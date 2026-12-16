@@ -4,12 +4,13 @@ import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
-import {IDLE_ACTIVITY, type ActivityState} from '@electron/studio/Activity';
+import {IDLE_ACTIVITY, type ActivityState, type ScreenShareAudioOutputIdentity} from '@electron/studio/Activity';
 import {isDiscordVoiceSendGateOpen, isPluginGateOpen} from '@electron/studio/Gate';
 import {projectRuntimeProfile} from '@electron/studio/RuntimeProfile';
 import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {lowSpecHooks, type MachineSpec, type QualityTier} from '@electron/studio/QualityTier';
+import {builtinPluginDisplayName} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {app} from 'electron';
 
 const logger = createChildLogger('StudioEngine');
@@ -32,7 +33,7 @@ const logger = createChildLogger('StudioEngine');
  *   A native plugin crash kills this process, so no event can name
  *   it; crash identification happens on unexpected exit (below).
  *   Anything non-JSON on stderr is treated as a plain log line.
- * - stdout: binary PCM frames at 48 kHz — magic `FXP1`, bus u8
+ * - stdout: binary PCM frames at 48 kHz — magic `FXP2`, bus u8
  *   (0 = voice mono, 1 = live stereo), channels u8, frames u16 LE,
  *   seq u32 LE, then `frames * channels` interleaved f32 LE samples.
  *
@@ -117,13 +118,107 @@ export interface StudioEngineLatencyDiagnostics {
 	/** Direct-share capture proof counters (diagnostics). */
 	readonly shareCaptureFrames?: number;
 	readonly shareCaptureAgeMs?: number | null;
-	/** Suppression proof: would-be peak kept out of Bus/Master. */
+	/** Retiring capture evidence: captures asked to stop but
+	 * not yet join-proven (share + mic/mixer), cumulative
+	 * retiring joins actually reaped, and how long the oldest
+	 * share-capture stop has been pending (null = none). A
+	 * wedged capture thread reads as a growing pending age,
+	 * never as a proven stop. */
+	readonly retiringCaptureCount?: number;
+	readonly retiringCaptureReapedEvents?: number;
+	readonly shareCaptureStopPendingMs?: number | null;
+	/** Oldest retiring stop pending across share + mic/mixer
+	 * captures (null = none): a wedged mic/mixer thread was
+	 * previously only a count, with its requested-at stamp
+	 * stored natively but never reported. */
+	readonly retiringCapturePendingMs?: number | null;
+	/** Oldest retiring source name, named no-send sources
+	 * (replacement withheld behind unproven join), and
+	 * episode/expiry/recovery/discarded-event counters. */
+	readonly retiringCaptureSource?: string | null;
+	readonly retiringNoSendSources?: ReadonlyArray<string>;
+	readonly retiringEpisodeEvents?: number;
+	readonly retiringExpiryEvents?: number;
+	readonly retiringRecoveryEvents?: number;
+	readonly retiringDiscardedEvents?: number;
+	/** Suppression proof: would-be peak kept out of Bus/Master.
+	 * The 1 Hz diagnostics carry the FULL suppression snapshot
+	 * (ids, wanted, verdict, generation, counters), so main can
+	 * replace its state from diagnostics alone when a
+	 * suppression-state event was lost. */
 	readonly suppressedPeakDb?: number;
+	readonly suppressedEpisodePeakDb?: number;
 	readonly suppressedRoutes?: number;
 	readonly screenShareDirect?: boolean;
+	readonly audioShareWanted?: boolean;
 	readonly audioShareDirectLive?: boolean;
 	readonly audioShareSuppressed?: boolean;
+	readonly suppressedSourceIds?: ReadonlyArray<string>;
+	readonly suppressionVerdict?: StudioSuppressionVerdict;
+	readonly suppressionReason?: string;
+	readonly suppressionGeneration?: number;
+	readonly suppressionReportSeq?: number;
+	readonly suppressionStartedEvents?: number;
+	readonly suppressionReleasedEvents?: number;
+	readonly suppressionUnprovenEvents?: number;
+	/** Overlap-unproven exclusion (additional input excluded
+	 * before graph evaluation because separation from a live
+	 * direct track is unproven) + started/released counters. */
+	readonly overlapExcluded?: boolean;
+	readonly overlapExcludedStartedEvents?: number;
+	readonly overlapExcludedReleasedEvents?: number;
+	readonly audioShareProofReason?: string;
+	/** Separation-proof verdict + counters at 1 Hz (the
+	 * suppression-state event fires only on verdict change,
+	 * so evaluations would otherwise never leave the engine). */
+	readonly audioShareProofShareable?: boolean;
+	readonly audioShareProofCode?: string;
+	readonly audioShareProofEvaluations?: number;
+	readonly audioShareProofBlockedEvents?: number;
+	readonly audioShareProofResumedEvents?: number;
+	readonly audioShareProofAgeMs?: number | null;
+	readonly audioShareProofStaleEvents?: number;
+	/** Native proof generation the verdict is bound to +
+	 * verdicts discarded for generation mismatch (cumulative). */
+	readonly audioShareProofGeneration?: number;
+	readonly audioShareProofDiscardedEvents?: number;
+	readonly audioShareSpawnAttempts?: number;
+	readonly audioShareSpawnFailures?: number;
+	/** Designated-output capture handle actually established. */
+	readonly audioShareCaptureLive?: boolean;
+	/** Capture stop requested but not yet proven (thread join
+	 * not returned): captureLive stays true meanwhile and no
+	 * replacement capture spawns beside it. */
+	readonly audioShareCaptureStopping?: boolean;
+	/** Live captures actually stopped (join returned) because
+	 * separation proof was not Proven while still needed. */
+	readonly audioShareProofStopEvents?: number;
+	/** Effective-verdict episode (bumps on every Proven /
+	 * Blocked / not-evaluated transition, proof-stale expiry
+	 * included). Bus-2/252 PCM frames carry this stamp; main
+	 * forwards only frames of the current Proven episode. */
+	readonly audioShareProofEpisode?: number;
+	/** Engine wall-clock emission time of this snapshot.
+	 * Freshness anchors here, not pipe receipt. */
+	readonly suppressionReportEmittedAtMs?: number;
+	/** True only when every suppression/proof field of the
+	 * complete snapshot is present and well-typed. A partial
+	 * report is discarded whole, never default-filled. */
+	readonly suppressionReportComplete?: boolean;
+	/** Any suppression/proof field present at all. */
+	readonly suppressionReportPresent?: boolean;
 }
+
+/**
+ * What the engine can prove about same-output doubling:
+ * signal-proven (audible excluded signal measured), structural
+ * (exclusion in force, no audible proof this episode),
+ * unproven (direct track sounds and identity cannot prove the
+ * additional input is a different output: doubling possible),
+ * none (no direct suppression in force). Unproven must never
+ * be displayed as proven.
+ */
+export type StudioSuppressionVerdict = 'none' | 'structural' | 'signal-proven' | 'unproven';
 
 /** Direct-share suppression proof state (engine, on change). */
 export interface StudioSuppressionState {
@@ -135,10 +230,129 @@ export interface StudioSuppressionState {
 	readonly audioShareSuppressed: boolean;
 	/** Same-output additional inputs excluded from Bus/Master. */
 	readonly suppressedSourceIds: ReadonlyArray<string>;
-	/** Would-be peak (dB) measured on the excluded routes;
-	 * -120 = suppressed source silent (structural only). */
+	/** Would-be peak (dB) measured on the excluded routes in
+	 * the last diagnostics window; -120 = suppressed source
+	 * silent in that window (structural only). */
 	readonly suppressedPeakDb: number;
+	/** Would-be peak since the current suppression generation
+	 * began; the signal proof behind a signal-proven verdict. */
+	readonly suppressedEpisodePeakDb?: number;
 	readonly suppressedRoutes: number;
+	readonly suppressionVerdict?: StudioSuppressionVerdict;
+	/** Named verdict reason (e.g. direct-identity-incomplete). */
+	readonly suppressionReason?: string;
+	/** Engine suppression generation (identity/route episode). */
+	readonly suppressionGeneration?: number;
+	/** Monotonic engine report sequence within one engine
+	 * generation; regressing reports are discarded as stale. */
+	readonly suppressionReportSeq?: number;
+	/** Cumulative episode counters across engine generations
+	 * (main-owned offsets): suppression starts, releases and
+	 * unproven episodes. */
+	readonly suppressionStartedEvents?: number;
+	readonly suppressionReleasedEvents?: number;
+	readonly suppressionUnprovenEvents?: number;
+	/** Overlap-unproven exclusion state + cumulative
+	 * started/released counters (main-owned offsets). */
+	readonly overlapExcluded?: boolean;
+	readonly overlapExcludedStartedEvents?: number;
+	readonly overlapExcludedReleasedEvents?: number;
+	/** Retiring capture evidence (diagnostics-carried):
+	 * source/count/reaped/pending, named no-send sources,
+	 * episode/expiry/recovery/discarded counters. */
+	readonly retiringCaptureCount?: number;
+	readonly retiringCaptureReapedEvents?: number;
+	readonly retiringCapturePendingMs?: number | null;
+	readonly retiringCaptureSource?: string | null;
+	readonly retiringNoSendSources?: ReadonlyArray<string>;
+	readonly retiringEpisodeEvents?: number;
+	readonly retiringExpiryEvents?: number;
+	readonly retiringRecoveryEvents?: number;
+	readonly retiringDiscardedEvents?: number;
+	/** Reports discarded for sequence regression (main-owned). */
+	readonly suppressionStaleReportsDiscarded?: number;
+	/** Age of this snapshot when read (main-computed). */
+	readonly suppressionAgeMs?: number;
+	/** True when no fresh snapshot arrived within the deadline
+	 * while the engine runs: the verdict is stale evidence,
+	 * not current proof. */
+	readonly suppressionStale?: boolean;
+	/** Separation-proof owner verdict (engine): false while
+	 * the designated output cannot be proven separate from
+	 * own playback; the direct share is stopped then, with
+	 * audioShareProofReason naming why. Counters prove
+	 * re-evaluation (default-output switch, route change). */
+	readonly audioShareProofShareable?: boolean;
+	readonly audioShareProofCode?: string;
+	readonly audioShareProofReason?: string;
+	readonly audioShareProofEvaluations?: number;
+	readonly audioShareProofBlockedEvents?: number;
+	readonly audioShareProofResumedEvents?: number;
+	readonly audioShareProofAgeMs?: number | null;
+	readonly audioShareProofStaleEvents?: number;
+	/** Native proof generation the verdict is bound to +
+	 * verdicts discarded for generation mismatch (cumulative). */
+	readonly audioShareProofGeneration?: number;
+	readonly audioShareProofDiscardedEvents?: number;
+	readonly audioShareSpawnAttempts?: number;
+	readonly audioShareSpawnFailures?: number;
+	/** Main-owned wanted-but-unevaluated continuity (see
+	 * createShareProofNotEvaluatedTracker): episode age at
+	 * read time (null = no episode), cumulative episode and
+	 * deadline-expiry counters. Main observes every accepted
+	 * report, so the age is correct even when no renderer
+	 * surface was open while the share sat unevaluated. */
+	readonly audioShareNotEvaluatedAgeMs?: number | null;
+	readonly audioShareNotEvaluatedEpisodes?: number;
+	readonly audioShareNotEvaluatedExpiries?: number;
+	/** Main single-owner wanted snapshot identity (designated
+	 * + enabled + live surface): seq orders transitions,
+	 * generation binds to the engine generation, state keeps
+	 * measured idle distinct from unknown. */
+	readonly audioShareWantedSeq?: number;
+	readonly audioShareWantedGeneration?: number;
+	readonly audioShareWantedState?: 'wanted' | 'idle' | 'unknown';
+	/** Designated-output capture actually established (engine).
+	 * False + a named blocked code is the stop proof for a
+	 * share that never captured; audioShareProofStopEvents
+	 * counts live captures actually stopped on proof loss. */
+	readonly audioShareCaptureLive?: boolean;
+	/** Stop requested, join not yet returned (see diagnostics). */
+	readonly audioShareCaptureStopping?: boolean;
+	readonly audioShareProofStopEvents?: number;
+	/** Effective-verdict episode, cumulative across engine
+	 * generations for display; PCM stamps compare against the
+	 * current process's raw episode (owner-internal). */
+	readonly audioShareProofEpisode?: number;
+	/** Engine emission time the freshness age anchors to. */
+	readonly suppressionReportEmittedAtMs?: number;
+	/** Partial/malformed suppression reports discarded whole
+	 * (main-owned): a partial report must not fabricate an
+	 * idle/proven state or refresh freshness. */
+	readonly suppressionIncompleteReportsDiscarded?: number;
+	/** Bus-2 frames dropped in main because separation proof
+	 * was blocked/expired when the frame arrived (in-flight
+	 * frames generated before the flip). */
+	readonly shareDirectPcmDroppedEvents?: number;
+	/** Bus-252 (Discord mix containing direct share) frames
+	 * dropped whole in main for the same reason; Master-only
+	 * bus 253 is never dropped by this gate. */
+	readonly discordSharePcmDroppedEvents?: number;
+	/** PCM chunks dropped whole because they arrived from a
+	 * dead engine process after a respawn (main-owned): old
+	 * Master/share audio must never ride the new generation,
+	 * whose proof episode numbering restarts and could
+	 * collide with the dead process's stamps. */
+	readonly staleEnginePcmChunksDropped?: number;
+	/** Parse-time completeness of the snapshot this state came
+	 * from (event reports only; stored states are complete or
+	 * a named main-synthesized discard placeholder). */
+	readonly suppressionReportComplete?: boolean;
+	/** Engine generation that produced this verdict. A verdict
+	 * from a dead generation is discarded (blocked/unknown),
+	 * never carried into the next process; counters are
+	 * cumulative across generations (main-owned offsets). */
+	readonly engineGeneration?: number;
 	readonly atMs: number;
 }
 export interface StudioEngineChainSlotDiag {
@@ -222,14 +436,70 @@ export type StudioEngineEvent =
 			readonly voiceSendMuted: boolean;
 			readonly pushToTalkGated: boolean;
 			readonly masterSendBlocked: boolean;
+			readonly playbackRoute: 'default' | 'explicit' | 'unknown';
+			readonly screenSeq: number;
+			readonly liveSharing: boolean;
+			readonly screenShareAudioDirect: boolean;
+			readonly screenShareAudioOutput: ScreenShareAudioOutputIdentity | null;
 	  }
 	| {readonly type: 'pong'};
 
-/** Desired Master OUT gate values a gate report must ack. */
+/** Desired Master OUT gate values a gate report must ack.
+ * playbackRoute rides the same acked hop: the engine
+ * separation-proof owner consumes it, so an ack that does
+ * not echo the route proves nothing about the route. */
 export interface StudioGateValues {
 	readonly voiceSendMuted: boolean;
 	readonly pushToTalkGated: boolean;
 	readonly masterSendBlocked: boolean;
+	readonly playbackRoute: 'default' | 'explicit' | 'unknown';
+}
+
+/** Screen-share suppression tuple a screen report must ack:
+ * the engine echoes it (with the main seq) only after the
+ * tuple is stored in the shared state suppression reads.
+ * Publish of a direct track waits for this ack, so doubling
+ * cannot precede suppression. */
+export interface StudioScreenValues {
+	readonly liveSharing: boolean;
+	readonly screenShareAudioDirect: boolean;
+	readonly screenShareAudioOutput: ScreenShareAudioOutputIdentity | null;
+}
+
+export interface StudioScreenAckCounters {
+	readonly attempts: number;
+	readonly successes: number;
+	readonly failures: number;
+	readonly staleEngineAcks: number;
+}
+
+export interface StudioScreenAckResult {
+	readonly ok: boolean;
+	/** False with ok:true means the engine is stopped (no
+	 * Master audio exists; the stored tuple ships on spawn
+	 * before any PCM). */
+	readonly engineAcked: boolean;
+	readonly error: string | null;
+	readonly seq: number;
+	readonly echo: StudioScreenValues | null;
+	readonly counters: StudioScreenAckCounters;
+}
+
+/** Identity echo match: every field the intent named must
+ * echo exactly; an unnamed deviceName may echo freely. */
+export function screenIdentityEchoMatches(
+	desired: ScreenShareAudioOutputIdentity | null,
+	echo: ScreenShareAudioOutputIdentity | null,
+): boolean {
+	if (desired == null || echo == null) return desired == null && echo == null;
+	return (
+		desired.inputKind === echo.inputKind &&
+		(desired.inputGroup ?? null) === (echo.inputGroup ?? null) &&
+		desired.deviceId === echo.deviceId &&
+		desired.targetProcessId === echo.targetProcessId &&
+		desired.targetProcessName === echo.targetProcessName &&
+		desired.channelPairStart === echo.channelPairStart
+	);
 }
 
 export interface StudioGateAckResult {
@@ -240,6 +510,78 @@ export interface StudioGateAckResult {
 	 * spawn before any PCM). */
 	readonly engineAcked: boolean;
 	readonly error: string | null;
+	/** Owner latch state after this attempt (see snapshot).
+	 * True during a provisional lift: recovery is unproven
+	 * until the unblocked gate itself is acked. */
+	readonly failed: boolean;
+	/** True when a newer gate wait owned the outcome; this
+	 * attempt neither proved nor latched the gate. */
+	readonly superseded: boolean;
+	readonly counters: StudioGateAckCounters;
+}
+
+/** Proof counters for the gate-ack hop (main -> engine). */
+export interface StudioGateAckCounters {
+	/** waitForGateAck calls, incl. owner self-recovery. */
+	readonly attempts: number;
+	/** Attempts the engine acked applying the desired gate. */
+	readonly successes: number;
+	/** Attempts that timed out and (re-)latched fail-closed. */
+	readonly failures: number;
+	/** Latch true -> false transitions proven by an engine ack
+	 * of the unblocked desired gate (never by engine stop). */
+	readonly recoveries: number;
+	/** Attempts abandoned because a newer gate report owns
+	 * the outcome; they never flip the latch. */
+	readonly superseded: number;
+	/** Provisional lifts rolled back unproven (superseded,
+	 * timed out, or engine stopped mid-lift). */
+	readonly provisionalRollbacks: number;
+	/** Engine acks discarded as stale/future/regressing seq;
+	 * they never prove the current gate. */
+	readonly staleEngineAcks: number;
+	/** Renderer gateSeq values behind the highest seen (page
+	 * reload, second window): ordering is owned by the main
+	 * wait token, so a regressed seq is evidence, not a wedge. */
+	readonly gateSeqRegressions: number;
+	/** Identical desired-gate reports that joined the pending
+	 * proof instead of superseding it / resetting its deadline. */
+	readonly coalescedReports: number;
+	/** Proof epochs that hit their anchored deadline (churn
+	 * cannot extend an epoch; expiry latches fail-closed). */
+	readonly deadlineExpirations: number;
+	/** Engine generations whose gate/share proof was discarded
+	 * on exit/spawn failure while a send needed the engine. */
+	readonly proofDiscards: number;
+	/** Spawn failures (binary missing / spawn error): retried
+	 * at capped backoff while wanted, never budget-stopped. */
+	readonly spawnFailures: number;
+	readonly spawnRetries: number;
+}
+
+/**
+ * The gate-ack failure latch has exactly ONE owner: this
+ * main-process StudioEngine, the hop that can prove the
+ * native engine applied the gate. The renderer keeps only a
+ * mirror of this snapshot (plus its own IPC-transport proof)
+ * and never sets/clears the latch from its retry count.
+ * The latch survives renderer reload and engine restart;
+ * recovery is proven here (two-phase: blocked ack, then an
+ * ack of the unblocked desired gate) and broadcast, so a
+ * stopped engine or a reloaded renderer can neither fix the
+ * call into silent no-send nor falsely claim recovery.
+ */
+export interface StudioGateAckSnapshot {
+	readonly failed: boolean;
+	/** Gate values main currently holds for the engine. */
+	readonly desired: StudioGateValues;
+	readonly lastEngineAckAtMs: number | null;
+	readonly lastEngineAck: StudioGateValues | null;
+	readonly lastError: string | null;
+	readonly counters: StudioGateAckCounters;
+	/** Current engine generation; acks/verdicts from older
+	 * generations are discarded, never applied. */
+	readonly engineGeneration: number;
 }
 
 export interface StudioEngineStatus {
@@ -280,15 +622,16 @@ export interface StudioEngineStatus {
 	readonly isolatedSlotIds: ReadonlyArray<string>;
 	/** Why the engine is not running, or null while running/starting. */
 	readonly stopReason: string | null;
-	/** Gate ack diagnostics: failure latch + last engine ack. */
-	readonly gateAck: {
-		readonly failed: boolean;
-		readonly lastEngineAckAtMs: number | null;
-		readonly lastEngineAck: StudioGateValues | null;
-	};
+	/** Gate ack owner snapshot: latch + proof counters. */
+	readonly gateAck: StudioGateAckSnapshot;
+	readonly engineGeneration: number;
+	readonly spawnFailures: number;
+	readonly spawnRetries: number;
 }
 
 export interface StudioEngineCallbacks {
+	/** Gate-ack latch transition (owner -> renderer mirror). */
+	readonly onGateAckChange?: (snapshot: StudioGateAckSnapshot) => void;
 	/** Master OUT PCM (bus 1): interleaved stereo float32,
 	 * 48 kHz. The one signal: published as a single stereo
 	 * track and listened to locally by Monitor playback and
@@ -302,10 +645,13 @@ export interface StudioEngineCallbacks {
 	 */
 	readonly onShareDirectPcm?: (samples: Float32Array) => void;
 	/**
-	 * Discord PCM (reserved bus 253): interleaved stereo
-	 * float32, 48 kHz. The same Master OUT as bus 1.
+	 * Discord PCM (bus 253 Master-only, bus 252 Master+direct
+	 * share): interleaved stereo float32, 48 kHz. Bus 252 is
+	 * dropped whole in main while separation proof is
+	 * blocked/expired, so in-flight share audio generated
+	 * before a proof flip never reaches Discord.
 	 */
-	readonly onDiscordPcm?: (samples: Float32Array) => void;
+	readonly onDiscordPcm?: (samples: Float32Array, containsShare: boolean) => void;
 	/** Every parsed engine event, for UI/logging. */
 	readonly onEvent?: (event: StudioEngineEvent) => void;
 	/**
@@ -320,12 +666,20 @@ export interface StudioEngineCallbacks {
 	) => StudioProfile | null | undefined;
 }
 
-const PCM_MAGIC = Buffer.from('FXP1', 'ascii');
-const PCM_HEADER_BYTES = 12; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32
+const PCM_MAGIC = Buffer.from('FXP2', 'ascii');
+/** Legacy framing without the proof-episode stamp: Master /
+ * Master-only Discord frames still parse, but share-containing
+ * frames (bus 2/252) are dropped+counted — their generating
+ * verdict episode cannot be proven. */
+const PCM_MAGIC_LEGACY = Buffer.from('FXP1', 'ascii');
+const PCM_HEADER_BYTES = 16; // magic(4) + bus(1) + channels(1) + frames u16 + seq u32 + proof-episode u32
+const PCM_HEADER_BYTES_LEGACY = 12;
 const PCM_BUS_MASTER = 1;
 const PCM_BUS_SHARE_DIRECT = 2;
 /** Reserved dedicated Discord destination bus (same Master OUT). */
 const PCM_BUS_DISCORD = 253;
+/** Discord mix containing direct-share audio (proof-gated). */
+const PCM_BUS_DISCORD_WITH_SHARE = 252;
 const MAX_PCM_CHANNELS = 8;
 const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
 const MAX_RESTARTS = 5;
@@ -380,6 +734,8 @@ export interface StudioEngineOptions {
 	readonly powerGraceMs?: number;
 	/** Test seam; production uses EDITOR_OPEN_TIMEOUT_MS. */
 	readonly editorOpenTimeoutMs?: number;
+	/** Test seam; production self-recovery deadline is 2 s. */
+	readonly gateAckRecoveryTimeoutMs?: number;
 }
 
 export const ENGINE_NOT_FOUND_ERROR =
@@ -502,7 +858,1386 @@ export function mergeLevelsDiagnostics(
 	};
 }
 
+/** Suppressed peak dB: absent/invalid is silence (-120),
+ * never 0 dB. Defaulting a missing peak to 0 fabricated a
+ * full-scale measured signal and made an incomplete report
+ * look signal-proven. */
+function parseSuppressedPeakDb(value: unknown): number {
+	return typeof value === 'number' && Number.isFinite(value)
+		? Math.min(24, Math.max(-120, value))
+		: -120;
+}
+
+/** Non-negative integer counter/route count, else null. */
+function parseSuppressionCount(value: unknown): number | null {
+	return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function parseSuppressionVerdict(value: unknown): StudioSuppressionVerdict | null {
+	return value === 'none' || value === 'structural' || value === 'signal-proven' || value === 'unproven'
+		? value
+		: null;
+}
+
+/**
+ * Verdict for a report that carries none (old engine or a
+ * malformed event): any claimed suppression without a verdict
+ * is unproven, never proven; a fully idle report is none.
+ */
+function deriveSuppressionVerdict(input: {
+	screenShareDirect: boolean;
+	audioShareWanted: boolean;
+	audioShareDirectLive: boolean;
+	audioShareSuppressed: boolean;
+	suppressedSourceIds: ReadonlyArray<string>;
+}): {verdict: StudioSuppressionVerdict; reason: string} {
+	if (
+		input.suppressedSourceIds.length > 0 ||
+		input.audioShareSuppressed ||
+		input.audioShareDirectLive ||
+		(input.screenShareDirect && input.audioShareWanted)
+	) {
+		return {verdict: 'unproven', reason: 'suppression-report-incomplete'};
+	}
+	return {verdict: 'none', reason: 'no-direct-suppression'};
+}
+
+/**
+ * Cross-check a reported verdict against the signal evidence
+ * in the same report. The verdict word alone is not proof:
+ * signal-proven requires suppressed ids, at least one
+ * would-have-sounded route and an audible episode peak
+ * (> -70 dB, the silence-detector threshold; a -100 dB dither
+ * peak kept out proves nothing audible); structural requires
+ * an actual exclusion (ids or the audio share stopped by
+ * screen priority); none must not coexist with excluded ids
+ * or a suppressed share. Any inconsistency downgrades to
+ * unproven with a named reason, never to proven.
+ */
+export function reconcileSuppressionVerdict(input: {
+	verdict: StudioSuppressionVerdict;
+	reason: string;
+	screenShareDirect: boolean;
+	audioShareWanted?: boolean;
+	audioShareDirectLive: boolean;
+	audioShareSuppressed: boolean;
+	/** Stop in progress: direct already left the mix, but the
+	 * episode evidence is the stop proof, not a contradiction. */
+	audioShareCaptureStopping?: boolean;
+	suppressedSourceIds: ReadonlyArray<string>;
+	suppressedRoutes: number;
+	suppressedPeakDb?: number;
+	suppressedEpisodePeakDb: number;
+}): {verdict: StudioSuppressionVerdict; reason: string} {
+	const inconsistent = {verdict: 'unproven' as const, reason: 'suppression-report-inconsistent'};
+	// Both direct tracks live is accepted as the named
+	// unproven state it is (never discarded whole, never
+	// proven): the PCM gate stays stopped because the proven
+	// tuple requires screen/suppressed false.
+	if (input.screenShareDirect && input.audioShareDirectLive) {
+		return {verdict: 'unproven', reason: 'both-direct-tracks-live'};
+	}
+	// Direct-state contradictions poison every verdict word:
+	// both direct tracks live, a share simultaneously live and
+	// suppressed, suppression without screen priority or
+	// without a wanted share, a live share nobody wanted, and
+	// an episode peak below the window peak it must contain.
+	if (
+		(input.audioShareSuppressed && input.audioShareDirectLive) ||
+		(input.audioShareSuppressed && !input.screenShareDirect) ||
+		(input.audioShareSuppressed && input.audioShareWanted === false) ||
+		(input.audioShareDirectLive && input.audioShareWanted === false) ||
+		(input.suppressedPeakDb != null &&
+			input.suppressedEpisodePeakDb < input.suppressedPeakDb - 0.01) ||
+		(input.suppressedRoutes > 0 && input.suppressedSourceIds.length === 0)
+	) {
+		return inconsistent;
+	}
+	switch (input.verdict) {
+		case 'signal-proven':
+			return input.suppressedSourceIds.length > 0 &&
+				input.suppressedRoutes > 0 &&
+				input.suppressedEpisodePeakDb > -70 &&
+				(input.screenShareDirect ||
+					input.audioShareDirectLive ||
+					input.audioShareCaptureStopping === true)
+				? {verdict: input.verdict, reason: input.reason}
+				: inconsistent;
+		case 'structural':
+			// Exclusion must be in force for a live direct track:
+			// ids with no direct track, or routes/peaks without
+			// excluded ids, are not structural proof.
+			return (input.screenShareDirect ||
+				input.audioShareDirectLive ||
+				input.audioShareSuppressed ||
+				input.audioShareCaptureStopping === true) &&
+				(input.suppressedSourceIds.length > 0 || input.audioShareSuppressed) &&
+				(input.suppressedSourceIds.length > 0 || input.suppressedRoutes === 0)
+				? {verdict: input.verdict, reason: input.reason}
+				: inconsistent;
+		case 'none':
+			// Both direct tracks sounding, a suppressed share,
+			// excluded ids/routes, or an audible would-be peak
+			// can never be "none": each is suppression evidence
+			// the verdict word denies.
+			return input.suppressedSourceIds.length === 0 &&
+				!input.audioShareSuppressed &&
+				!(input.screenShareDirect && input.audioShareDirectLive) &&
+				input.suppressedRoutes === 0 &&
+				input.suppressedEpisodePeakDb <= -70 &&
+				(input.suppressedPeakDb == null || input.suppressedPeakDb <= -70)
+				? {verdict: input.verdict, reason: input.reason}
+				: inconsistent;
+		case 'unproven':
+			return {verdict: input.verdict, reason: input.reason};
+	}
+}
+
+/** Suppression snapshots arrive on change and at 1 Hz via
+ * diagnostics; older than this while read, the snapshot is
+ * stale evidence, not current proof. */
+export const SUPPRESSION_FRESH_MS = 2500;
+
+/** Engine separation-proof deadline (SHARE_PROOF_MAX_AGE_MS in
+ * the native engine): a Proven verdict is honoured at most
+ * this long after its evaluation started. The engine already
+ * expires it to proof-stale; main mirrors the deadline so a
+ * malformed / merged / report-stalled Proven cannot read as
+ * current proof in the bridge gate or the UI. */
+export const SHARE_PROOF_MAX_AGE_MS = 1000;
+
+/** How long a wanted share may stay not-evaluated before it
+ * is the named proof-not-evaluated-timeout failure (mirrors
+ * STUDIO_SHARE_PROOF_NOT_EVALUATED_DEADLINE_MS in the
+ * renderer). Generation churn restarts the episode clock but
+ * expiry is capped at twice this from the start of the
+ * continuous wanted-but-unevaluated stretch, so restarts
+ * cannot postpone the failure forever. */
+export const SHARE_PROOF_NOT_EVALUATED_DEADLINE_MS = 2500;
+
+export interface ShareProofNotEvaluatedSnapshot {
+	readonly ageMs: number | null;
+	readonly episodes: number;
+	readonly expiries: number;
+	readonly expired: boolean;
+	readonly wantedState: 'wanted' | 'idle' | 'unknown';
+	readonly wantedSeq: number;
+	readonly wantedGeneration: number;
+}
+
+/** The one wanted definition, owned by main: designated
+ * output + enabled + a live send surface (call / live share
+ * / Discord sending). wanted=null is unknown (no profile
+ * yet), never idle. receivedMonoMs is the monotonic receipt
+ * time; seq orders snapshots within a generation. */
+export interface ShareProofWantedSnapshot {
+	readonly wanted: boolean | null;
+	readonly generation: number;
+	readonly seq: number;
+	readonly receivedMonoMs: number;
+}
+
+/**
+ * Single owner of the wanted-but-unevaluated deadline in
+ * main. The renderer tracker alone started its clock at
+ * first surface observation: a share stuck unevaluated while
+ * the mixer and settings were closed read as freshly pending
+ * when a surface finally opened, and its expiry was never
+ * counted. Main observes every accepted suppression report
+ * (on change and 1 Hz), so continuity is measured whether
+ * or not any surface is watching. Unknown states (incomplete
+ * report / discarded generation placeholders) keep the
+ * clock; an evaluated verdict or an explicitly unwanted
+ * share ends the episode; idle not-evaluated never expires.
+ */
+export function createShareProofNotEvaluatedTracker(): {
+	observe: (
+		state: StudioSuppressionState | null,
+		/** Monotonic clock (performance.now in main). */
+		nowMs: number,
+		wantedSnapshot?: ShareProofWantedSnapshot,
+	) => void;
+	snapshot: (nowMs: number) => ShareProofNotEvaluatedSnapshot;
+} {
+	let episodeKey: string | null = null;
+	let firstSeenAtMs: number | null = null;
+	let continuousSinceMs: number | null = null;
+	let expiryCounted = false;
+	let episodes = 0;
+	let expiries = 0;
+	/** Emission time of the last applied observation: an
+	 * older report (queued pipe snapshot, wall-clock step in
+	 * the engine) arriving after a newer one is stale
+	 * evidence and must not end, restart or pre-expire the
+	 * episode the newer report owns. */
+	let lastObservedAtMs: number | null = null;
+	let idleLatched = false;
+	let wantedState: 'wanted' | 'idle' | 'unknown' = 'unknown';
+	let wantedSeq = 0;
+	let wantedGeneration = 0;
+	let lastWantedSeq: number | null = null;
+	let lastWantedGeneration: number | null = null;
+	const deadlineAtMs = (): number | null =>
+		firstSeenAtMs == null
+			? null
+			: Math.min(
+					firstSeenAtMs + SHARE_PROOF_NOT_EVALUATED_DEADLINE_MS,
+					(continuousSinceMs ?? firstSeenAtMs) + 2 * SHARE_PROOF_NOT_EVALUATED_DEADLINE_MS,
+				);
+	const countExpiryIfDue = (nowMs: number): void => {
+		const deadline = deadlineAtMs();
+		if (
+			firstSeenAtMs != null &&
+			!expiryCounted &&
+			(!Number.isFinite(nowMs) || nowMs < firstSeenAtMs || (deadline != null && nowMs > deadline))
+		) {
+			expiryCounted = true;
+			expiries += 1;
+		}
+	};
+	const endEpisode = (nowMs: number): void => {
+		countExpiryIfDue(nowMs);
+		episodeKey = null;
+		firstSeenAtMs = null;
+		continuousSinceMs = null;
+		expiryCounted = false;
+	};
+	return {
+		observe: (state, nowMs, wantedSnapshot) => {
+			if (!Number.isFinite(nowMs)) {
+				return;
+			}
+			// Wanted-snapshot ordering: a duplicate/older seq in
+			// the same generation only advances expiry counting.
+			if (wantedSnapshot != null) {
+				// Seq is main-owned and monotonic across engine
+				// generations (it never resets on respawn), so an
+				// older seq from a previous generation is stale
+				// evidence exactly like a same-generation replay:
+				// requiring generation equality let a held
+				// pre-restart snapshot end/restart the episode
+				// the new generation owns.
+				if (lastWantedSeq != null && wantedSnapshot.seq <= lastWantedSeq) {
+					countExpiryIfDue(nowMs);
+					return;
+				}
+				lastWantedSeq = wantedSnapshot.seq;
+				lastWantedGeneration = wantedSnapshot.generation;
+				wantedSeq = wantedSnapshot.seq;
+				wantedGeneration = wantedSnapshot.generation;
+				// The snapshot is the single wanted owner: its
+				// state is current on every observation, evaluated
+				// verdicts included. Updating it only in the
+				// pending/idle branches left a directly-proven
+				// wanted share reading unknown (and an evaluated
+				// idle share reading wanted) in the transported
+				// snapshot that overwrites the engine boolean.
+				wantedState =
+					wantedSnapshot.wanted === true
+						? 'wanted'
+						: wantedSnapshot.wanted === false
+							? 'idle'
+							: 'unknown';
+				if (wantedSnapshot.wanted === false) idleLatched = true;
+				else if (wantedSnapshot.wanted === true) idleLatched = false;
+			}
+			const snapshotWanted = wantedSnapshot?.wanted;
+			if (state == null) {
+				// No report: initial unknown / wanted-unknown
+				// starts the named-deadline episode (settings
+				// diagnostics alone must not read 不明 forever);
+				// measured idle ends and latches it, so idle
+				// stopping never expires as a timeout. A running
+				// episode is kept, never reset by the interlude.
+				if (snapshotWanted === false) {
+					idleLatched = true;
+					wantedState = 'idle';
+					endEpisode(nowMs);
+					return;
+				}
+				if (snapshotWanted === true) {
+					idleLatched = false;
+					wantedState = 'wanted';
+				} else if (idleLatched) {
+					countExpiryIfDue(nowMs);
+					return;
+				} else {
+					wantedState = 'unknown';
+				}
+				if (firstSeenAtMs == null) {
+					episodeKey = null;
+					firstSeenAtMs = nowMs;
+					continuousSinceMs = nowMs;
+					expiryCounted = false;
+					episodes += 1;
+				}
+				countExpiryIfDue(nowMs);
+				return;
+			}
+			if (lastObservedAtMs != null && nowMs < lastObservedAtMs) return;
+			lastObservedAtMs = nowMs;
+			const code = state.audioShareProofCode;
+			const effectiveWanted = snapshotWanted !== undefined ? snapshotWanted : state.audioShareWanted;
+			if (effectiveWanted === false) {
+				idleLatched = true;
+				wantedState = 'idle';
+				// Explicit idle ends the episode even when the
+				// code is an unknown placeholder: checking the
+				// placeholder first kept the clock running
+				// through idle, pre-expiring the next episode.
+				endEpisode(nowMs);
+				return;
+			}
+			const unknownCode =
+				code === 'suppression-report-incomplete' || code === 'engine-proof-discarded';
+			if (code != null && code !== '' && code !== 'not-evaluated' && !unknownCode) {
+				endEpisode(nowMs); // evaluated verdict landed
+				return;
+			}
+			if (code === 'not-evaluated' && state.audioShareProofAgeMs != null) {
+				// Not-evaluated carries no evaluation timestamp; a
+				// measured age beside it is the blocked
+				// contradiction (renderer verdict agrees), not a
+				// pending state expiring underneath the warning.
+				endEpisode(nowMs);
+				return;
+			}
+			if (state.audioShareProofShareable === true) {
+				if (code === 'not-evaluated' || unknownCode) {
+					// Named blocked contradiction, not pending.
+					endEpisode(nowMs);
+				}
+				// Absent/empty code beside shareable=true is a
+				// partial tuple: unknown evidence that keeps a
+				// running clock and starts none (the renderer
+				// verdict agrees). Ending here reset the main
+				// deadline on alternating partial reports while
+				// the renderer kept measuring, splitting the
+				// episode/expiry counter evidence.
+				return;
+			}
+			// Wanted with no evaluated verdict — not-evaluated,
+			// a missing/empty code, or an unknown placeholder
+			// (incomplete/discarded) — is one pending state
+			// with one deadline. Keeping the clock without
+			// ever starting it on placeholders let a wanted
+			// share stuck incomplete expire never: age read
+			// null and the expiry counter never moved,
+			// although nothing was shared.
+			if (
+				code !== 'not-evaluated' &&
+				code != null &&
+				code !== '' &&
+				!unknownCode
+			) {
+				return;
+			}
+			if (effectiveWanted !== true) {
+				// Wanted absent/unknown is not measured idle:
+				// it starts/continues the unknown episode with
+				// the same named deadline (initial unknown must
+				// not read 不明 forever), unless measured idle
+				// latched. Alternating present/absent wanted
+				// never resets a running clock.
+				if (idleLatched) return;
+				wantedState = 'unknown';
+				if (firstSeenAtMs == null) {
+					episodeKey = null;
+					firstSeenAtMs = nowMs;
+					continuousSinceMs = nowMs;
+					expiryCounted = false;
+					episodes += 1;
+				}
+				countExpiryIfDue(nowMs);
+				return;
+			}
+			idleLatched = false;
+			wantedState = 'wanted';
+			// A null/no-report unknown anchor must not advance
+			// the ordering token past a real report stamped
+			// earlier: re-anchor to the report, same episode.
+			if (firstSeenAtMs != null && nowMs < firstSeenAtMs) {
+				firstSeenAtMs = nowMs;
+				continuousSinceMs = nowMs;
+				expiryCounted = false;
+			}
+			const part = (value: number | undefined): string | null =>
+				value != null && Number.isInteger(value) && value >= 0 ? String(value) : null;
+			const enginePart = part(state.engineGeneration);
+			const proofPart = part(state.audioShareProofGeneration);
+			const key = enginePart != null && proofPart != null ? `${enginePart}:${proofPart}` : null;
+			if (firstSeenAtMs == null) {
+				episodeKey = key;
+				firstSeenAtMs = nowMs;
+				continuousSinceMs = nowMs;
+				expiryCounted = false;
+				episodes += 1;
+			} else if (key != null && episodeKey != null && episodeKey !== key) {
+				countExpiryIfDue(nowMs);
+				episodeKey = key;
+				firstSeenAtMs = nowMs;
+				expiryCounted = false;
+				episodes += 1;
+			} else if (key != null) {
+				// Same or previously-unknown generation: adopt
+				// without restarting (alternating present/absent
+				// generations must not reset the clock).
+				episodeKey = key;
+			}
+			countExpiryIfDue(nowMs);
+		},
+		snapshot: (nowMs) => {
+			countExpiryIfDue(nowMs);
+			const deadline = deadlineAtMs();
+			return {
+				ageMs:
+					firstSeenAtMs == null
+						? null
+						: !Number.isFinite(nowMs) || nowMs < firstSeenAtMs
+							? Number.POSITIVE_INFINITY
+							: nowMs - firstSeenAtMs,
+				episodes,
+				expiries,
+				expired:
+					deadline != null &&
+					(!Number.isFinite(nowMs) ||
+						(firstSeenAtMs != null && nowMs < firstSeenAtMs) ||
+						nowMs > deadline),
+				wantedState,
+				wantedSeq,
+				wantedGeneration,
+			};
+		},
+	};
+}
+
+export function withSuppressionFreshness(
+	state: StudioSuppressionState | null,
+	nowMs: number,
+	staleReportsDiscarded?: number,
+	overlays?: {
+		readonly incompleteReportsDiscarded?: number;
+		readonly shareDirectPcmDroppedEvents?: number;
+		readonly discordSharePcmDroppedEvents?: number;
+		readonly staleEnginePcmChunksDropped?: number;
+		readonly notEvaluated?: ShareProofNotEvaluatedSnapshot;
+	},
+): StudioSuppressionState | null {
+	if (state == null) {
+		// No engine report yet: the main-owned wanted /
+		// not-evaluated episode must still be transported, or
+		// initial unknown / wanted-with-no-report sat in main
+		// forever while every surface read suppression null
+		// (no episode, no deadline, no counters). Synthesize
+		// the named not-evaluated placeholder from the single
+		// wanted snapshot; report age stays unmeasured (absent
+		// suppressionAgeMs) because no engine report exists,
+		// and nothing here claims capture/suppression proof.
+		if (overlays?.notEvaluated == null) return null;
+		const notEvaluated = overlays.notEvaluated;
+		return {
+			screenShareDirect: false,
+			audioShareWanted: notEvaluated.wantedState === 'wanted',
+			audioShareDirectLive: false,
+			audioShareSuppressed: false,
+			suppressedSourceIds: [],
+			suppressedPeakDb: -120,
+			suppressedEpisodePeakDb: -120,
+			suppressedRoutes: 0,
+			suppressionVerdict: 'none',
+			suppressionReason: 'suppression-report-missing',
+			suppressionStaleReportsDiscarded: staleReportsDiscarded,
+			suppressionIncompleteReportsDiscarded: overlays.incompleteReportsDiscarded,
+			shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents,
+			discordSharePcmDroppedEvents: overlays.discordSharePcmDroppedEvents,
+			staleEnginePcmChunksDropped: overlays.staleEnginePcmChunksDropped,
+			audioShareProofShareable: false,
+			audioShareProofCode: 'not-evaluated',
+			audioShareProofAgeMs: null,
+			audioShareNotEvaluatedAgeMs: notEvaluated.ageMs,
+			audioShareNotEvaluatedEpisodes: notEvaluated.episodes,
+			audioShareNotEvaluatedExpiries: notEvaluated.expiries,
+			audioShareWantedSeq: notEvaluated.wantedSeq,
+			audioShareWantedGeneration: notEvaluated.wantedGeneration,
+			audioShareWantedState: notEvaluated.wantedState,
+			atMs: nowMs,
+		};
+	}
+	// A read time before the snapshot stamp (wall clock
+	// stepped back) makes the age unmeasurable, never zero:
+	// clamping to 0 kept a Proven fresh until the clock
+	// caught up with its own stamp. Unmeasurable is stale.
+	const ageMs =
+		nowMs < state.atMs ? SUPPRESSION_FRESH_MS + 1 : nowMs - state.atMs;
+	const suppressionStale = ageMs > SUPPRESSION_FRESH_MS;
+	// The reported proof age was measured when the snapshot
+	// was taken; by read time the proof is that much older.
+	// Present the EFFECTIVE age (reported + snapshot age) so
+	// every downstream gate/chip expires Proven at the real
+	// deadline, not up to a freshness window after it.
+	const effectiveProofAgeMs =
+		state.audioShareProofAgeMs == null || state.audioShareProofAgeMs < 0
+			? null
+			: state.audioShareProofAgeMs + ageMs;
+	// A Proven tuple whose proof age is unmeasured, past the
+	// engine deadline, or carried by a report older than the
+	// freshness window is expired evidence, not proof: present
+	// it as the named proof-stale block (fail-closed in the
+	// bridge enable, the PCM gate and the chip alike) while
+	// keeping the reported age/generation/counters as evidence.
+	// Blocked / not-evaluated verdicts pass through; their
+	// staleness stays readable via suppressionStale.
+	const proofExpired =
+		state.audioShareProofShareable === true &&
+		state.audioShareProofCode === 'proven' &&
+		(effectiveProofAgeMs == null ||
+			effectiveProofAgeMs < 0 ||
+			effectiveProofAgeMs > SHARE_PROOF_MAX_AGE_MS ||
+			suppressionStale);
+	return {
+		...state,
+		...(proofExpired
+			? {
+					audioShareProofShareable: false,
+					audioShareProofCode: 'proof-stale',
+					audioShareProofReason:
+						'音声共有の分離証明が期限切れのため直接音声共有を停止しました。再証明でき次第、自動で再開します。',
+				}
+			: {}),
+		// The discard counter is main-owned and moves exactly
+		// when a report is rejected, i.e. when no new snapshot
+		// is stored: overlay the live count so a discarded
+		// stale report is visible immediately, not only after
+		// the next accepted report (which may never come).
+		...(staleReportsDiscarded != null
+			? {suppressionStaleReportsDiscarded: staleReportsDiscarded}
+			: {}),
+		...(overlays?.incompleteReportsDiscarded != null
+			? {suppressionIncompleteReportsDiscarded: overlays.incompleteReportsDiscarded}
+			: {}),
+		...(overlays?.shareDirectPcmDroppedEvents != null
+			? {shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents}
+			: {}),
+		...(overlays?.discordSharePcmDroppedEvents != null
+			? {discordSharePcmDroppedEvents: overlays.discordSharePcmDroppedEvents}
+			: {}),
+		...(overlays?.staleEnginePcmChunksDropped != null
+			? {staleEnginePcmChunksDropped: overlays.staleEnginePcmChunksDropped}
+			: {}),
+		...(overlays?.notEvaluated != null
+			? {
+					// Transported wanted is overwritten by the main
+					// single snapshot, never the engine-computed
+					// boolean riding the report: settings/activity
+					// lag (or a stopped engine serving its last
+					// report) split main and renderer wanted, so
+					// the deadline, chip and PCM gate judged
+					// different shares. Unknown overwrites to
+					// false (fail-closed); audioShareWantedState
+					// keeps unknown distinct from measured idle.
+					audioShareWanted: overlays.notEvaluated.wantedState === 'wanted',
+					audioShareNotEvaluatedAgeMs: overlays.notEvaluated.ageMs,
+					audioShareNotEvaluatedEpisodes: overlays.notEvaluated.episodes,
+					audioShareNotEvaluatedExpiries: overlays.notEvaluated.expiries,
+					audioShareWantedSeq: overlays.notEvaluated.wantedSeq,
+					audioShareWantedGeneration: overlays.notEvaluated.wantedGeneration,
+					audioShareWantedState: overlays.notEvaluated.wantedState,
+				}
+			: {}),
+		audioShareProofAgeMs: effectiveProofAgeMs,
+		suppressionAgeMs: ageMs,
+		suppressionStale,
+	};
+}
+
+
+/**
+ * Whether the separation-proof verdict blocks the direct
+ * share. Any named blocked code blocks even if the shareable
+ * flag disagrees (a partial/merged report must not resurrect
+ * an old shareable=true over a new blocked code, or the
+ * reverse); only a fresh proven tuple does not block.
+ * 'not-evaluated' and no verdict keep the saved intent: the
+ * engine evaluates before capturing anything.
+ */
+export function audioShareProofBlockedState(
+	proof: StudioSuppressionState | null | undefined,
+): boolean {
+	if (proof == null) return false;
+	const code = proof.audioShareProofCode;
+	if (code == null || code === '' || code === 'not-evaluated') return false;
+	if (proof.audioShareProofShareable === true && code === 'proven') {
+		return (
+			proof.audioShareProofAgeMs == null ||
+			proof.audioShareProofAgeMs < 0 ||
+			proof.audioShareProofAgeMs > SHARE_PROOF_MAX_AGE_MS ||
+			proof.suppressionStale === true
+		);
+	}
+	return true;
+}
+
+/**
+ * PCM-hop proof gate: only a fresh Proven tuple forwards
+ * direct-share PCM. Blocked, expired, not-evaluated and
+ * unknown (no report yet / partial report discarded) all
+ * drop: the engine should not emit bus 2/252 in those
+ * states, so a frame arriving then is in-flight or stray
+ * evidence, never a reason to send. Bridge publish intent
+ * is separate (muted until PCM proof); this gate is the
+ * actual transfer stop.
+ */
+export function audioShareProofProvenState(
+	proof: StudioSuppressionState | null | undefined,
+): boolean {
+	// The whole direct tuple, not the proof word alone: a
+	// Proven verdict beside an unwanted / suppressed /
+	// screen-priority / not-actually-capturing share must not
+	// forward share PCM (stray or in-flight frames included).
+	return (
+		proof?.audioShareProofShareable === true &&
+		proof.audioShareProofCode === 'proven' &&
+		proof.audioShareWanted === true &&
+		proof.audioShareDirectLive === true &&
+		proof.audioShareCaptureLive === true &&
+		proof.audioShareCaptureStopping !== true &&
+		proof.screenShareDirect !== true &&
+		proof.audioShareSuppressed !== true &&
+		!audioShareProofBlockedState(proof)
+	);
+}
+
+/**
+ * Material identity of a suppression/proof snapshot for
+ * bridge broadcasts: suppression verdict/ids/routes/counters
+ * AND the separation-proof verdict tuple, generation and
+ * discard/stale counters. The old key omitted every proof
+ * field, so a proof flip healed by the 1 Hz diagnostics
+ * snapshot (lost suppression-state event, suppression verdict
+ * unchanged) never reached the renderer: bridge enable and
+ * generation/discard counters stayed stale indefinitely.
+ * Evaluations/age churn is deliberately excluded.
+ */
+export function suppressionMaterialKeyOf(
+	suppression: StudioSuppressionState | null | undefined,
+): string {
+	if (suppression == null) return 'null';
+	return [
+		suppression.screenShareDirect,
+		suppression.audioShareWanted,
+		suppression.audioShareWantedState ?? '',
+		suppression.audioShareWantedSeq ?? '',
+		suppression.audioShareWantedGeneration ?? '',
+		suppression.audioShareNotEvaluatedEpisodes ?? '',
+		suppression.audioShareNotEvaluatedExpiries ?? '',
+		suppression.audioShareDirectLive,
+		suppression.audioShareSuppressed,
+		JSON.stringify(suppression.suppressedSourceIds),
+		suppression.suppressedRoutes,
+		suppression.suppressionVerdict ?? '',
+		suppression.suppressionReason ?? '',
+		suppression.suppressionGeneration ?? '',
+		suppression.suppressionStartedEvents ?? '',
+		suppression.suppressionReleasedEvents ?? '',
+		suppression.suppressionUnprovenEvents ?? '',
+		suppression.overlapExcluded ?? '',
+		suppression.overlapExcludedStartedEvents ?? '',
+		suppression.overlapExcludedReleasedEvents ?? '',
+		suppression.suppressionStaleReportsDiscarded ?? '',
+		suppression.engineGeneration ?? '',
+		suppression.suppressionStale ?? '',
+		suppression.audioShareProofShareable ?? '',
+		suppression.audioShareProofCode ?? '',
+		suppression.audioShareProofReason ?? '',
+		suppression.audioShareProofGeneration ?? '',
+		suppression.audioShareProofDiscardedEvents ?? '',
+		suppression.audioShareProofBlockedEvents ?? '',
+		suppression.audioShareProofResumedEvents ?? '',
+		suppression.audioShareProofStaleEvents ?? '',
+		suppression.audioShareCaptureLive ?? '',
+		suppression.audioShareCaptureStopping ?? '',
+		suppression.audioShareProofStopEvents ?? '',
+		suppression.audioShareProofEpisode ?? '',
+		suppression.suppressionIncompleteReportsDiscarded ?? '',
+		suppression.shareDirectPcmDroppedEvents ?? '',
+		suppression.discordSharePcmDroppedEvents ?? '',
+		suppression.staleEnginePcmChunksDropped ?? '',
+		suppression.audioShareSpawnAttempts ?? '',
+		suppression.audioShareSpawnFailures ?? '',
+	].join('|');
+}
+
+/** Every field of the complete suppression/proof snapshot.
+ * The engine emits all of them in both suppression-state and
+ * the 1 Hz latency-diagnostics snapshot; anything less is a
+ * partial report and must be discarded whole (default-filling
+ * missing flags/ids/verdict fabricated an idle "none" state
+ * that cleared a live suppression and refreshed freshness). */
+const SUPPRESSION_SNAPSHOT_FIELDS = [
+	'screenShareDirect',
+	'audioShareWanted',
+	'audioShareDirectLive',
+	'audioShareSuppressed',
+	'suppressedSourceIds',
+	'suppressedPeakDb',
+	'suppressedEpisodePeakDb',
+	'suppressedRoutes',
+	'suppressionVerdict',
+	'suppressionReason',
+	'suppressionGeneration',
+	'suppressionReportSeq',
+	'suppressionStartedEvents',
+	'suppressionReleasedEvents',
+	'suppressionUnprovenEvents',
+	'audioShareProofShareable',
+	'audioShareProofCode',
+	'audioShareProofReason',
+	'audioShareProofEvaluations',
+	'audioShareProofBlockedEvents',
+	'audioShareProofResumedEvents',
+	'audioShareProofAgeMs',
+	'audioShareProofStaleEvents',
+	'audioShareProofGeneration',
+	'audioShareProofDiscardedEvents',
+	'audioShareSpawnAttempts',
+	'audioShareSpawnFailures',
+	'audioShareCaptureLive',
+	'audioShareCaptureStopping',
+	'audioShareProofStopEvents',
+	'audioShareProofEpisode',
+	'suppressionReportEmittedAtMs',
+] as const;
+
+export function suppressionSnapshotPresent(raw: Record<string, unknown>): boolean {
+	return SUPPRESSION_SNAPSHOT_FIELDS.some((field) => field in raw);
+}
+
+/** Complete = every field present and well-typed, ids all
+ * non-empty strings, verdict/code/reason named, counters
+ * non-negative integers, proof age null or finite >= 0, and
+ * the proof tuple internally consistent (shareable exactly
+ * when code is proven; proven needs a measured in-deadline
+ * age at report time). */
+export function suppressionSnapshotComplete(raw: Record<string, unknown>): boolean {
+	const bool = (v: unknown): boolean => typeof v === 'boolean';
+	const count = (v: unknown): boolean => parseSuppressionCount(v) != null;
+	const peak = (v: unknown): boolean =>
+		typeof v === 'number' && Number.isFinite(v) && v >= -120 && v <= 24;
+	if (
+		!bool(raw.screenShareDirect) ||
+		!bool(raw.audioShareWanted) ||
+		!bool(raw.audioShareDirectLive) ||
+		!bool(raw.audioShareSuppressed) ||
+		!bool(raw.audioShareCaptureLive) ||
+		!bool(raw.audioShareCaptureStopping) ||
+		!Array.isArray(raw.suppressedSourceIds) ||
+		raw.suppressedSourceIds.length > 64 ||
+		!raw.suppressedSourceIds.every(
+			(id) => typeof id === 'string' && id !== '' && id.length <= 256,
+		) ||
+		new Set(raw.suppressedSourceIds).size !== raw.suppressedSourceIds.length ||
+		!peak(raw.suppressedPeakDb) ||
+		!peak(raw.suppressedEpisodePeakDb) ||
+		!count(raw.suppressedRoutes) ||
+		parseSuppressionVerdict(raw.suppressionVerdict) == null ||
+		typeof raw.suppressionReason !== 'string' ||
+		raw.suppressionReason === '' ||
+		!count(raw.suppressionGeneration) ||
+		!count(raw.suppressionReportSeq) ||
+		!count(raw.suppressionStartedEvents) ||
+		!count(raw.suppressionReleasedEvents) ||
+		!count(raw.suppressionUnprovenEvents) ||
+		!bool(raw.audioShareProofShareable) ||
+		typeof raw.audioShareProofCode !== 'string' ||
+		raw.audioShareProofCode === '' ||
+		typeof raw.audioShareProofReason !== 'string' ||
+		!count(raw.audioShareProofEvaluations) ||
+		!count(raw.audioShareProofBlockedEvents) ||
+		!count(raw.audioShareProofResumedEvents) ||
+		!count(raw.audioShareProofStaleEvents) ||
+		!count(raw.audioShareProofGeneration) ||
+		!count(raw.audioShareProofDiscardedEvents) ||
+		!count(raw.audioShareSpawnAttempts) ||
+		!count(raw.audioShareSpawnFailures) ||
+		!count(raw.audioShareProofStopEvents) ||
+		!count(raw.audioShareProofEpisode) ||
+		!count(raw.suppressionReportEmittedAtMs) ||
+		(raw.suppressionReportEmittedAtMs as number) <= 0 ||
+		!(
+			raw.audioShareProofAgeMs === null ||
+			(typeof raw.audioShareProofAgeMs === 'number' &&
+				Number.isFinite(raw.audioShareProofAgeMs) &&
+				raw.audioShareProofAgeMs >= 0)
+		)
+	) {
+		return false;
+	}
+	const proven = raw.audioShareProofCode === 'proven';
+	// Both direct tracks live, named unproven by the engine:
+	// accepted as that named state (PCM gate stays stopped:
+	// the proven tuple requires screen/suppressed false),
+	// never discarded whole and never folded as proven. Any
+	// other verdict word beside both-direct is contradictory.
+	const bothDirect =
+		raw.screenShareDirect === true &&
+		raw.audioShareDirectLive === true &&
+		raw.suppressionVerdict === 'unproven' &&
+		raw.suppressionReason === 'both-direct-tracks-live';
+	if ((raw.audioShareProofShareable === true) !== proven) return false;
+	// Proof codes are a closed set mirroring the engine
+	// verdict construction: an unknown code word is not a
+	// named blocked state main may fold (it read as blocked
+	// for the PCM gate but reached the display as an
+	// unrecognised reason, and its counter/age relations
+	// were never the ones checked below).
+	if (
+		![
+			'proven',
+			'not-evaluated',
+			'proof-stale',
+			'undesignated',
+			'unknown-system-audio',
+			'stereo-mix-unproven',
+			'playback-explicit',
+			'playback-route-unknown',
+			'designated-is-default',
+			'default-unprovable',
+		].includes(raw.audioShareProofCode as string)
+	) {
+		return false;
+	}
+	if (
+		proven &&
+		(typeof raw.audioShareProofAgeMs !== 'number' ||
+			raw.audioShareProofAgeMs > SHARE_PROOF_MAX_AGE_MS)
+	) {
+		return false;
+	}
+	// Identity binding: the engine evaluates proof only for a
+	// wanted share with no screen-direct priority, and clears
+	// the verdict in the same lock acquisition that flips
+	// either input. Any evaluated verdict (Proven or blocked)
+	// beside an unwanted / suppressed / screen-priority share
+	// is therefore stale designation evidence, not a current
+	// verdict: discard whole (downgrading any stored Proven)
+	// instead of letting it satisfy the bridge enable until
+	// its age expires, or folding a blocked word the engine
+	// had already cleared to not-evaluated.
+	if (
+		!bothDirect &&
+		raw.audioShareProofCode !== 'not-evaluated' &&
+		(raw.audioShareWanted !== true ||
+			raw.screenShareDirect === true ||
+			raw.audioShareSuppressed === true)
+	) {
+		return false;
+	}
+	// Evaluated verdicts require an evaluation, and a live (or
+	// proof-stopped) capture requires a spawn attempt: the
+	// engine counts both by construction, so a verdict/capture
+	// claim with zero behind it is fabricated evidence.
+	if (
+		(raw.audioShareProofCode !== 'not-evaluated' &&
+			(raw.audioShareProofEvaluations as number) < 1) ||
+		((raw.audioShareCaptureLive === true ||
+			(raw.audioShareProofStopEvents as number) > 0) &&
+			(raw.audioShareSpawnAttempts as number) < 1) ||
+		(raw.suppressionGeneration as number) < 1 ||
+		(raw.suppressionReportSeq as number) < 1
+	) {
+		return false;
+	}
+	// A blocked verdict must name its reason, and proven /
+	// not-evaluated carry exactly none (the engine emits the
+	// empty string for both): a reasonless stop cannot reach
+	// the display as a named state, and a reason riding a
+	// Proven/not-evaluated tuple is a verdict word paired
+	// with another verdict's evidence. Blocked code/reason
+	// pairing is closed too, mirroring the engine verdict
+	// construction: a code carrying another code's guidance
+	// (e.g. designated-is-default with the Stereo Mix text)
+	// is contradictory evidence, not a label to display.
+	const proofReasons: Record<string, string> = {
+		proven: '',
+		'not-evaluated': '',
+		'proof-stale':
+			'音声共有の分離証明が期限切れのため直接音声共有を停止しました。再証明でき次第、自動で再開します。',
+		undesignated: '音声共有のアウトプットが未指定のため直接音声共有を停止しました。',
+		'unknown-system-audio':
+			'指定された音声の正体を確認できず、自再生音が乗っていないことを証明できないため直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
+		'stereo-mix-unproven':
+			'Stereo Mix（ステレオ ミキサー）は再生デバイス全体のミックスで自再生音（相手の声）が乗るため、分離を証明できず直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
+		'playback-explicit':
+			'再生先（標準出力）に個別デバイスが選ばれているため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。再生先を既定経路にするか、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
+		'playback-route-unknown':
+			'再生先（標準出力）の経路を確認できないため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。',
+		'designated-is-default':
+			'選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
+		'default-unprovable':
+			'既定出力を現在の一覧で確認できないため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。',
+	};
+	if (proofReasons[raw.audioShareProofCode as string] !== raw.audioShareProofReason) {
+		return false;
+	}
+	// Generation/episode are bounded by the report sequence
+	// by construction: a suppression-generation change and
+	// an effective-verdict episode change each force a
+	// suppression-state emission (both are in the emission
+	// key), and every emission increments the seq in the
+	// same tick. A generation or episode ahead of the seq
+	// is a tuple the engine cannot emit (fabricated identity
+	// riding a small seq, which would then poison the
+	// generation/episode regression checks for real reports).
+	if (
+		(raw.suppressionGeneration as number) > (raw.suppressionReportSeq as number) ||
+		(raw.audioShareProofEpisode as number) > (raw.suppressionReportSeq as number)
+	) {
+		return false;
+	}
+	// Direct-state tuple: one direct track only; a live share
+	// is wanted, capturing, not stopping, not suppressed and
+	// under a Proven verdict. A live capture under a blocked
+	// verdict is NOT contradictory by itself — it is a stop
+	// in progress (stopping=true, direct-live=false) and the
+	// report carrying it is the stop evidence; discarding it
+	// hid exactly that state. Stopping without a live capture
+	// is contradictory.
+	if (
+		(!bothDirect &&
+			raw.screenShareDirect === true &&
+			raw.audioShareDirectLive === true) ||
+		(!bothDirect &&
+			raw.audioShareSuppressed === true &&
+			raw.audioShareDirectLive === true) ||
+		(raw.audioShareSuppressed === true && raw.screenShareDirect !== true) ||
+		(raw.audioShareSuppressed === true && raw.audioShareWanted !== true) ||
+		(raw.audioShareDirectLive === true &&
+			(raw.audioShareWanted !== true ||
+				raw.audioShareCaptureLive !== true ||
+				raw.audioShareCaptureStopping === true ||
+				!proven)) ||
+		(raw.audioShareCaptureStopping === true && raw.audioShareCaptureLive !== true)
+	) {
+		return false;
+	}
+	// A live capture that is NOT stopping exists only as the
+	// current Proven direct capture: the engine state machine
+	// retires it in the same tick proof is lost, the share
+	// becomes unwanted/suppressed, or screen direct wins, so
+	// live + not-stopping beside any of those is a capture
+	// that escaped the unproven stop, not a state to fold
+	// (accepting it kept the direct claim readable while the
+	// capture kept running unproven).
+	if (
+		!bothDirect &&
+		raw.audioShareCaptureLive === true &&
+		raw.audioShareCaptureStopping !== true &&
+		(!proven ||
+			raw.audioShareWanted !== true ||
+			raw.audioShareSuppressed === true ||
+			raw.screenShareDirect === true ||
+			raw.audioShareDirectLive !== true)
+	) {
+		return false;
+	}
+	// Proof age/code relation: not-evaluated carries no
+	// evaluation timestamp (age null); a blocked verdict was
+	// evaluated at a measured time, except proof-stale, which
+	// is exactly the unmeasured/over-age Proven expiry.
+	if (
+		(raw.audioShareProofCode === 'not-evaluated' && raw.audioShareProofAgeMs !== null) ||
+		(!proven &&
+			raw.audioShareProofCode !== 'not-evaluated' &&
+			raw.audioShareProofCode !== 'proof-stale' &&
+			raw.audioShareProofAgeMs === null) ||
+		// Proof-stale is exactly the expiry of a Proven whose
+		// age was unmeasured or past the deadline: a measured
+		// in-deadline age beside proof-stale is a tuple the
+		// engine cannot emit (it would still be Proven).
+		(raw.audioShareProofCode === 'proof-stale' &&
+			typeof raw.audioShareProofAgeMs === 'number' &&
+			raw.audioShareProofAgeMs <= SHARE_PROOF_MAX_AGE_MS)
+	) {
+		return false;
+	}
+	// Verdict/evidence tuple, mirroring the engine verdict
+	// construction: signal-proven needs excluded ids, a
+	// would-have-sounded route and an audible episode peak;
+	// structural needs an exclusion in force; none denies
+	// every exclusion and any audible would-be peak; routes
+	// and peaks exist only for excluded ids, and the episode
+	// peak contains the window peak. A verdict word that
+	// contradicts its own evidence is discarded whole (and
+	// downgrades any stored Proven; see acceptSuppressionReport)
+	// instead of being folded with a reconciled label while
+	// its proof tuple still forwards PCM.
+	const verdictIds = raw.suppressedSourceIds as Array<string>;
+	const episodePeakDb = raw.suppressedEpisodePeakDb as number;
+	const windowPeakDb = raw.suppressedPeakDb as number;
+	// Verdict/reason pairing is closed, mirroring the engine
+	// verdict construction: a verdict word carrying another
+	// verdict's reason is contradictory evidence, not a
+	// label to reconcile downstream.
+	const verdictReasons: Record<string, ReadonlyArray<string>> = {
+		'signal-proven': ['same-output-excluded-signal'],
+		structural: [
+			'same-output-excluded-structural',
+			'audio-share-suppressed-by-screen-direct',
+			'direct-overlap-unproven-excluded',
+		],
+		unproven: [
+			'both-direct-tracks-live',
+			'screen-direct-identity-unknown',
+			'direct-identity-incomplete',
+			'suppression-report-inconsistent',
+		],
+		none: ['no-direct-suppression'],
+	};
+	if (
+		!verdictReasons[raw.suppressionVerdict as string]?.includes(
+			raw.suppressionReason as string,
+		)
+	) {
+		return false;
+	}
+	const directInForce =
+		raw.screenShareDirect === true ||
+		raw.audioShareDirectLive === true ||
+		raw.audioShareSuppressed === true;
+	if (
+		episodePeakDb < windowPeakDb - 0.01 ||
+		((raw.suppressedRoutes as number) > 0 && verdictIds.length === 0) ||
+		(verdictIds.length === 0 && (episodePeakDb > -70 || windowPeakDb > -70)) ||
+		// Capture-stopping is NOT direct-in-force for the
+		// verdict: the engine verdict construction never reads
+		// it, and a stop-in-progress snapshot (blocked + live
+		// + stopping, direct already out of the mix) carries
+		// no excluded ids and verdict none. Accepting
+		// signal-proven/structural on stopping alone folded a
+		// tuple the engine cannot emit.
+		(raw.suppressionVerdict === 'signal-proven' &&
+			(verdictIds.length === 0 ||
+				(raw.suppressedRoutes as number) === 0 ||
+				episodePeakDb <= -70 ||
+				!directInForce)) ||
+		(raw.suppressionVerdict === 'structural' &&
+			(!directInForce ||
+				(verdictIds.length === 0 && raw.audioShareSuppressed !== true) ||
+				// Excluded ids + a would-have-sounded route + an
+				// audible episode peak is signal-proven in the
+				// engine construction, never structural --
+				// except the overlap exclusion, where
+				// separation is unproven and signal-proven
+				// must never be claimed however audible the
+				// excluded signal was.
+				(raw.suppressionReason !== 'direct-overlap-unproven-excluded' &&
+					verdictIds.length > 0 &&
+					(raw.suppressedRoutes as number) > 0 &&
+					episodePeakDb > -70))) ||
+		// Unproven has exactly two shapes in the engine
+		// construction: a direct track sounds with no excluded
+		// ids (identity unknown/incomplete), or excluded ids
+		// exist with no direct track in force (inconsistent
+		// report). Unproven beside excluded ids AND a direct
+		// track is signal/structural evidence wearing the
+		// wrong word.
+		(raw.suppressionVerdict === 'unproven' &&
+			!(bothDirect ||
+				(verdictIds.length === 0 &&
+					(raw.screenShareDirect === true || raw.audioShareDirectLive === true)) ||
+				(verdictIds.length > 0 && !directInForce))) ||
+		(raw.suppressionVerdict === 'none' &&
+			(verdictIds.length > 0 ||
+				raw.audioShareSuppressed === true ||
+				(raw.suppressedRoutes as number) > 0 ||
+				episodePeakDb > -70 ||
+				windowPeakDb > -70)) ||
+		// Reason/shape pairing within a verdict, same mirror:
+		// the suppressed-by-screen reason exists only with no
+		// excluded ids, the same-output reason only with ids,
+		// and each unproven reason names its own shape.
+		(raw.suppressionReason === 'audio-share-suppressed-by-screen-direct' &&
+			(verdictIds.length > 0 || raw.audioShareSuppressed !== true)) ||
+		(raw.suppressionReason === 'same-output-excluded-structural' &&
+			verdictIds.length === 0) ||
+		(raw.suppressionReason === 'both-direct-tracks-live' &&
+			(raw.screenShareDirect !== true || raw.audioShareDirectLive !== true)) ||
+		(raw.suppressionReason === 'screen-direct-identity-unknown' &&
+			(raw.screenShareDirect !== true || verdictIds.length > 0)) ||
+		(raw.suppressionReason === 'direct-identity-incomplete' &&
+			((raw.screenShareDirect !== true && raw.audioShareDirectLive !== true) ||
+				verdictIds.length > 0)) ||
+		(raw.suppressionReason === 'suppression-report-inconsistent' &&
+			(verdictIds.length === 0 || directInForce))
+	) {
+		return false;
+	}
+	// Overlap-exclusion tuple: absent entirely (old engine)
+	// stays unknown; any field present makes all required,
+	// counters balance (started == released, or one open
+	// exclusion), and the named reason exists exactly while
+	// the exclusion is in force (both-direct outranks it).
+	const overlapPresent =
+		raw.overlapExcluded !== undefined ||
+		raw.overlapExcludedStartedEvents !== undefined ||
+		raw.overlapExcludedReleasedEvents !== undefined;
+	if (overlapPresent) {
+		if (
+			typeof raw.overlapExcluded !== 'boolean' ||
+			!count(raw.overlapExcludedStartedEvents) ||
+			!count(raw.overlapExcludedReleasedEvents) ||
+			(raw.overlapExcludedStartedEvents as number) <
+				(raw.overlapExcludedReleasedEvents as number) ||
+			(raw.overlapExcludedStartedEvents as number) >
+				(raw.overlapExcludedReleasedEvents as number) + 1 ||
+			(raw.overlapExcluded === true
+				? (raw.overlapExcludedStartedEvents as number) !==
+					(raw.overlapExcludedReleasedEvents as number) + 1
+				: (raw.overlapExcludedStartedEvents as number) !==
+					(raw.overlapExcludedReleasedEvents as number)) ||
+			(raw.suppressionReason === 'direct-overlap-unproven-excluded' &&
+				(raw.overlapExcluded !== true || verdictIds.length === 0 || !directInForce)) ||
+			(raw.overlapExcluded === true &&
+				raw.suppressionReason !== 'direct-overlap-unproven-excluded' &&
+				!bothDirect)
+		) {
+			return false;
+		}
+	} else if (raw.suppressionReason === 'direct-overlap-unproven-excluded') {
+		return false;
+	}
+	// Counter relations the engine maintains by construction;
+	// a report breaking one is contradictory evidence, not a
+	// state to fold: spawn failures are a subset of attempts,
+	// resumes follow blocks, blocked+resumed transitions are
+	// evaluations, and suppression episodes balance
+	// (started == released, or one open episode).
+	const started = raw.suppressionStartedEvents as number;
+	const released = raw.suppressionReleasedEvents as number;
+	if (
+		(raw.audioShareSpawnFailures as number) > (raw.audioShareSpawnAttempts as number) ||
+		// Every proof-loss stop joins a capture that was
+		// spawned, so stops are a subset of spawn attempts.
+		(raw.audioShareProofStopEvents as number) >
+			(raw.audioShareSpawnAttempts as number) ||
+		// A live (or stopping) capture is a spawn that
+		// succeeded, and every proof-loss stop joins one
+		// successful spawn: attempts minus failures is the
+		// successful-spawn count (kind/thread failures and
+		// the self-finished phantom attempt each count as
+		// attempt+failure). Live capture with every attempt
+		// failed, or more stops than successful spawns, is
+		// stop/liveness proof the engine cannot emit.
+		((raw.audioShareCaptureLive === true ||
+			raw.audioShareDirectLive === true ||
+			raw.audioShareCaptureStopping === true) &&
+			(raw.audioShareSpawnAttempts as number) <=
+				(raw.audioShareSpawnFailures as number)) ||
+		(raw.audioShareProofStopEvents as number) >
+			(raw.audioShareSpawnAttempts as number) -
+				(raw.audioShareSpawnFailures as number) ||
+		// A live capture is one successful spawn not yet
+		// counted as a proof-loss stop (current or retiring):
+		// stops plus the live capture cannot exceed the
+		// successful spawns. Attempts=1, failures=0,
+		// proofStops=1 beside a live direct capture claimed
+		// the one spawn both stopped-proven and sounding.
+		(raw.audioShareProofStopEvents as number) +
+			(raw.audioShareCaptureLive === true ? 1 : 0) >
+			(raw.audioShareSpawnAttempts as number) -
+				(raw.audioShareSpawnFailures as number) ||
+		// Each proof-stale expiry expires a Proven verdict an
+		// evaluation applied, and re-proving after an expiry
+		// is another evaluation: stale expiries cannot
+		// outnumber evaluations.
+		(raw.audioShareProofStaleEvents as number) >
+			(raw.audioShareProofEvaluations as number) ||
+		(raw.audioShareProofResumedEvents as number) >
+			(raw.audioShareProofBlockedEvents as number) ||
+		(raw.audioShareProofEvaluations as number) <
+			(raw.audioShareProofBlockedEvents as number) +
+				(raw.audioShareProofResumedEvents as number) ||
+		// The episode advances on every effective verdict
+		// transition (blocked/resumed included) and on proof
+		// generation change, so it covers blocked+resumed and
+		// is at least 1 once any verdict was evaluated.
+		(raw.audioShareProofEpisode as number) <
+			(raw.audioShareProofBlockedEvents as number) +
+				(raw.audioShareProofResumedEvents as number) ||
+		(raw.audioShareProofCode !== 'not-evaluated' &&
+			(raw.audioShareProofEpisode as number) < 1) ||
+		// A current blocked verdict was counted when it
+		// landed (proof-stale in its own counter, every other
+		// blocked code in blocked events); a current unproven
+		// suppression verdict was counted on entry.
+		(raw.audioShareProofCode === 'proof-stale' &&
+			(raw.audioShareProofStaleEvents as number) < 1) ||
+		(!proven &&
+			raw.audioShareProofCode !== 'not-evaluated' &&
+			raw.audioShareProofCode !== 'proof-stale' &&
+			(raw.audioShareProofBlockedEvents as number) < 1) ||
+		(raw.suppressionVerdict === 'unproven' &&
+			(raw.suppressionUnprovenEvents as number) < 1) ||
+		started < released ||
+		started > released + 1 ||
+		(raw.suppressionVerdict === 'none' ? started !== released : started !== released + 1)
+	) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Retiring-capture evidence riding the 1 Hz diagnostics
+ * snapshot, judged as one tuple: count is every retiring
+ * handle (finished-but-unreaped included), pending ages
+ * cover only unfinished threads, the share pending age is
+ * present exactly while a share stop is unproven
+ * (captureStopping), and the all-source oldest pending age
+ * never reads younger than the share one it contains. Any
+ * retiring field present makes all of them required: a
+ * partial tuple (count without pending, pending without
+ * count, stopping without a pending age) previously folded
+ * beside a fresh Proven snapshot, so the deadline warning
+ * and join evidence could contradict the proof tuple they
+ * rode in on. Absent entirely (old engine) stays unknown.
+ */
+export function retiringDiagnosticsConsistent(report: {
+	readonly retiringCaptureCount?: number;
+	readonly retiringCaptureReapedEvents?: number;
+	readonly shareCaptureStopPendingMs?: number | null;
+	readonly retiringCapturePendingMs?: number | null;
+	readonly retiringCaptureSource?: string | null;
+	readonly retiringNoSendSources?: ReadonlyArray<string>;
+	readonly retiringEpisodeEvents?: number;
+	readonly retiringExpiryEvents?: number;
+	readonly retiringRecoveryEvents?: number;
+	readonly retiringDiscardedEvents?: number;
+	readonly audioShareCaptureStopping?: boolean;
+	readonly audioShareProofStopEvents?: number;
+}): boolean {
+	const present =
+		report.retiringCaptureCount !== undefined ||
+		report.retiringCaptureReapedEvents !== undefined ||
+		report.shareCaptureStopPendingMs !== undefined ||
+		report.retiringCapturePendingMs !== undefined;
+	if (!present) return true;
+	if (
+		report.retiringCaptureCount === undefined ||
+		report.retiringCaptureReapedEvents === undefined ||
+		report.shareCaptureStopPendingMs === undefined ||
+		report.retiringCapturePendingMs === undefined ||
+		report.audioShareCaptureStopping === undefined
+	) {
+		return false;
+	}
+	const count = report.retiringCaptureCount;
+	const sharePending = report.shareCaptureStopPendingMs;
+	const oldestPending = report.retiringCapturePendingMs;
+	// Value shapes: counts are non-negative integers and
+	// pending ages are null or finite non-negative; a
+	// negative/fractional/NaN tuple is not join evidence.
+	const pendingOk = (value: number | null): boolean =>
+		value === null || (Number.isFinite(value) && value >= 0);
+	if (
+		parseSuppressionCount(count) == null ||
+		parseSuppressionCount(report.retiringCaptureReapedEvents) == null ||
+		!pendingOk(sharePending) ||
+		!pendingOk(oldestPending)
+	) {
+		return false;
+	}
+	// Proof-loss stops are a subset of reaped joins: the
+	// engine increments share_proof_stop_events only from
+	// the reap that also increments retiring_reaped_events
+	// for the same handle. More proof stops than joins is
+	// stop proof without a join behind it.
+	if (
+		report.audioShareProofStopEvents !== undefined &&
+		(parseSuppressionCount(report.audioShareProofStopEvents) == null ||
+			report.audioShareProofStopEvents >
+				(report.retiringCaptureReapedEvents as number))
+	) {
+		return false;
+	}
+	// Extended retiring tuple: any field present makes all
+	// required (old engine absent entirely stays unknown).
+	const extendedPresent =
+		report.retiringCaptureSource !== undefined ||
+		report.retiringNoSendSources !== undefined ||
+		report.retiringEpisodeEvents !== undefined ||
+		report.retiringExpiryEvents !== undefined ||
+		report.retiringRecoveryEvents !== undefined ||
+		report.retiringDiscardedEvents !== undefined;
+	if (extendedPresent) {
+		if (
+			report.retiringCaptureSource === undefined ||
+			report.retiringNoSendSources === undefined ||
+			parseSuppressionCount(report.retiringEpisodeEvents) == null ||
+			parseSuppressionCount(report.retiringExpiryEvents) == null ||
+			parseSuppressionCount(report.retiringRecoveryEvents) == null ||
+			parseSuppressionCount(report.retiringDiscardedEvents) == null ||
+			!Array.isArray(report.retiringNoSendSources) ||
+			report.retiringNoSendSources.some(
+				(source) => typeof source !== 'string' || source.length === 0,
+			) ||
+			(report.retiringCaptureSource !== null &&
+				(typeof report.retiringCaptureSource !== 'string' ||
+					report.retiringCaptureSource.length === 0))
+		) {
+			return false;
+		}
+		// Source named exactly when a stop is pending; no-send
+		// sources exist only beside a pending retiring stop.
+		if ((oldestPending !== null) !== (report.retiringCaptureSource !== null)) {
+			return false;
+		}
+		if (report.retiringNoSendSources.length > 0 && count < 1) return false;
+		if (
+			(report.retiringRecoveryEvents as number) >
+			(report.retiringExpiryEvents as number)
+		) {
+			return false;
+		}
+	}
+	if (count === 0 && (sharePending !== null || oldestPending !== null)) return false;
+	if (oldestPending !== null && count < 1) return false;
+	if ((sharePending !== null) !== (report.audioShareCaptureStopping === true)) {
+		return false;
+	}
+	if (
+		sharePending !== null &&
+		(oldestPending === null || oldestPending < sharePending || count < 1)
+	) {
+		return false;
+	}
+	return true;
+}
+
 /** Exported for synthetic editor-event tests. */
+function parseScreenIdentity(raw: unknown): ScreenShareAudioOutputIdentity | null {
+	if (raw == null || typeof raw !== 'object') return null;
+	const value = raw as Record<string, unknown>;
+	const strOrNull = (v: unknown): string | null =>
+		typeof v === 'string' && v.length > 0 ? v : null;
+	const inputKind = strOrNull(value.inputKind);
+	if (inputKind == null) return null;
+	return {
+		inputKind,
+		inputGroup: strOrNull(value.inputGroup),
+		deviceId: strOrNull(value.deviceId),
+		targetProcessId:
+			typeof value.targetProcessId === 'number' && Number.isFinite(value.targetProcessId)
+				? value.targetProcessId
+				: null,
+		targetProcessName: strOrNull(value.targetProcessName),
+		channelPairStart:
+			typeof value.channelPairStart === 'number' && Number.isFinite(value.channelPairStart)
+				? value.channelPairStart
+				: null,
+	};
+}
+
 export function parseEngineEvent(line: string): StudioEngineEvent | null {
 	let raw: unknown;
 	try {
@@ -581,21 +2316,113 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 					? {lastFrameAgeMs: raw.lastFrameAgeMs as number | null}
 					: {}),
 			};
-		case 'suppression-state':
-			return {
-				type: 'suppression-state',
+		case 'suppression-state': {
+			const suppressedSourceIds = Array.isArray(raw.suppressedSourceIds)
+				? raw.suppressedSourceIds.filter(
+						(id): id is string => typeof id === 'string' && id !== '',
+					)
+				: [];
+			const flags = {
 				screenShareDirect: raw.screenShareDirect === true,
 				audioShareWanted: raw.audioShareWanted === true,
 				audioShareDirectLive: raw.audioShareDirectLive === true,
 				audioShareSuppressed: raw.audioShareSuppressed === true,
-				suppressedSourceIds: Array.isArray(raw.suppressedSourceIds)
-					? raw.suppressedSourceIds.filter(
-							(id): id is string => typeof id === 'string' && id !== '',
-						)
-					: [],
-				suppressedPeakDb: num(raw.suppressedPeakDb),
-				suppressedRoutes: num(raw.suppressedRoutes),
+				suppressedSourceIds,
 			};
+			const parsedVerdict = parseSuppressionVerdict(raw.suppressionVerdict);
+			const derived = deriveSuppressionVerdict(flags);
+			return {
+				type: 'suppression-state',
+				...flags,
+				suppressedPeakDb: parseSuppressedPeakDb(raw.suppressedPeakDb),
+				suppressedEpisodePeakDb: parseSuppressedPeakDb(raw.suppressedEpisodePeakDb),
+				suppressedRoutes: parseSuppressionCount(raw.suppressedRoutes) ?? 0,
+				suppressionVerdict: parsedVerdict ?? derived.verdict,
+				suppressionReason:
+					typeof raw.suppressionReason === 'string' && raw.suppressionReason !== ''
+						? raw.suppressionReason
+						: derived.reason,
+				...(parseSuppressionCount(raw.suppressionGeneration) != null
+					? {suppressionGeneration: parseSuppressionCount(raw.suppressionGeneration) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReportSeq) != null
+					? {suppressionReportSeq: parseSuppressionCount(raw.suppressionReportSeq) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionStartedEvents) != null
+					? {suppressionStartedEvents: parseSuppressionCount(raw.suppressionStartedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReleasedEvents) != null
+					? {suppressionReleasedEvents: parseSuppressionCount(raw.suppressionReleasedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionUnprovenEvents) != null
+					? {suppressionUnprovenEvents: parseSuppressionCount(raw.suppressionUnprovenEvents) as number}
+					: {}),
+				...(typeof raw.overlapExcluded === 'boolean'
+					? {overlapExcluded: raw.overlapExcluded}
+					: {}),
+				...(parseSuppressionCount(raw.overlapExcludedStartedEvents) != null
+					? {overlapExcludedStartedEvents: parseSuppressionCount(raw.overlapExcludedStartedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.overlapExcludedReleasedEvents) != null
+					? {overlapExcludedReleasedEvents: parseSuppressionCount(raw.overlapExcludedReleasedEvents) as number}
+					: {}),
+				// Proof fields preserve absence (unknown), like the
+				// latency-diagnostics parse: defaulting an absent
+				// verdict to shareable=false and absent counters /
+				// generation to 0 fabricated a measured blocked
+				// state the engine never reported.
+				...(typeof raw.audioShareProofShareable === 'boolean'
+					? {audioShareProofShareable: raw.audioShareProofShareable}
+					: {}),
+				...(typeof raw.audioShareProofCode === 'string'
+					? {audioShareProofCode: raw.audioShareProofCode}
+					: {}),
+				...(typeof raw.audioShareProofReason === 'string'
+					? {audioShareProofReason: raw.audioShareProofReason}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofEvaluations) != null
+					? {audioShareProofEvaluations: parseSuppressionCount(raw.audioShareProofEvaluations) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofBlockedEvents) != null
+					? {audioShareProofBlockedEvents: parseSuppressionCount(raw.audioShareProofBlockedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofResumedEvents) != null
+					? {audioShareProofResumedEvents: parseSuppressionCount(raw.audioShareProofResumedEvents) as number}
+					: {}),
+				audioShareProofAgeMs: raw.audioShareProofAgeMs === null || (typeof raw.audioShareProofAgeMs === 'number' && Number.isFinite(raw.audioShareProofAgeMs) && raw.audioShareProofAgeMs >= 0) ? raw.audioShareProofAgeMs as number | null : null,
+				...(parseSuppressionCount(raw.audioShareProofStaleEvents) != null
+					? {audioShareProofStaleEvents: parseSuppressionCount(raw.audioShareProofStaleEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofGeneration) != null
+					? {audioShareProofGeneration: parseSuppressionCount(raw.audioShareProofGeneration) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofDiscardedEvents) != null
+					? {audioShareProofDiscardedEvents: parseSuppressionCount(raw.audioShareProofDiscardedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnAttempts) != null
+					? {audioShareSpawnAttempts: parseSuppressionCount(raw.audioShareSpawnAttempts) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnFailures) != null
+					? {audioShareSpawnFailures: parseSuppressionCount(raw.audioShareSpawnFailures) as number}
+					: {}),
+				...(typeof raw.audioShareCaptureLive === 'boolean'
+					? {audioShareCaptureLive: raw.audioShareCaptureLive}
+					: {}),
+				...(typeof raw.audioShareCaptureStopping === 'boolean'
+					? {audioShareCaptureStopping: raw.audioShareCaptureStopping}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofStopEvents) != null
+					? {audioShareProofStopEvents: parseSuppressionCount(raw.audioShareProofStopEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofEpisode) != null
+					? {audioShareProofEpisode: parseSuppressionCount(raw.audioShareProofEpisode) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
+					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
+					: {}),
+				suppressionReportComplete: suppressionSnapshotComplete(raw),
+			};
+		}
 		case 'latency': {
 			const path = isRecord(raw.path) ? raw.path : null;
 			return {
@@ -670,16 +2497,67 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 					Number.isFinite(raw.shareCaptureAgeMs))
 					? {shareCaptureAgeMs: raw.shareCaptureAgeMs as number | null}
 					: {}),
+				...(parseSuppressionCount(raw.retiringCaptureCount) != null
+					? {retiringCaptureCount: parseSuppressionCount(raw.retiringCaptureCount) as number}
+					: {}),
+				...(parseSuppressionCount(raw.retiringCaptureReapedEvents) != null
+					? {
+							retiringCaptureReapedEvents: parseSuppressionCount(
+								raw.retiringCaptureReapedEvents,
+							) as number,
+						}
+					: {}),
+				...(raw.shareCaptureStopPendingMs === null ||
+				(typeof raw.shareCaptureStopPendingMs === 'number' &&
+					Number.isFinite(raw.shareCaptureStopPendingMs) &&
+					raw.shareCaptureStopPendingMs >= 0)
+					? {shareCaptureStopPendingMs: raw.shareCaptureStopPendingMs as number | null}
+					: {}),
+				...(raw.retiringCapturePendingMs === null ||
+				(typeof raw.retiringCapturePendingMs === 'number' &&
+					Number.isFinite(raw.retiringCapturePendingMs) &&
+					raw.retiringCapturePendingMs >= 0)
+					? {retiringCapturePendingMs: raw.retiringCapturePendingMs as number | null}
+					: {}),
+				...(raw.retiringCaptureSource === null ||
+				(typeof raw.retiringCaptureSource === 'string' &&
+					raw.retiringCaptureSource.length > 0)
+					? {retiringCaptureSource: raw.retiringCaptureSource as string | null}
+					: {}),
+				...(Array.isArray(raw.retiringNoSendSources) &&
+				raw.retiringNoSendSources.every(
+					(source) => typeof source === 'string' && source.length > 0,
+				)
+					? {retiringNoSendSources: raw.retiringNoSendSources as Array<string>}
+					: {}),
+				...(parseSuppressionCount(raw.retiringEpisodeEvents) != null
+					? {retiringEpisodeEvents: parseSuppressionCount(raw.retiringEpisodeEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.retiringExpiryEvents) != null
+					? {retiringExpiryEvents: parseSuppressionCount(raw.retiringExpiryEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.retiringRecoveryEvents) != null
+					? {retiringRecoveryEvents: parseSuppressionCount(raw.retiringRecoveryEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.retiringDiscardedEvents) != null
+					? {retiringDiscardedEvents: parseSuppressionCount(raw.retiringDiscardedEvents) as number}
+					: {}),
 				...(typeof raw.suppressedPeakDb === 'number' &&
 				Number.isFinite(raw.suppressedPeakDb)
-					? {suppressedPeakDb: raw.suppressedPeakDb}
+					? {suppressedPeakDb: parseSuppressedPeakDb(raw.suppressedPeakDb)}
 					: {}),
-				...(typeof raw.suppressedRoutes === 'number' &&
-				Number.isFinite(raw.suppressedRoutes)
-					? {suppressedRoutes: raw.suppressedRoutes}
+				...(typeof raw.suppressedEpisodePeakDb === 'number' &&
+				Number.isFinite(raw.suppressedEpisodePeakDb)
+					? {suppressedEpisodePeakDb: parseSuppressedPeakDb(raw.suppressedEpisodePeakDb)}
+					: {}),
+				...(parseSuppressionCount(raw.suppressedRoutes) != null
+					? {suppressedRoutes: parseSuppressionCount(raw.suppressedRoutes) as number}
 					: {}),
 				...(typeof raw.screenShareDirect === 'boolean'
 					? {screenShareDirect: raw.screenShareDirect}
+					: {}),
+				...(typeof raw.audioShareWanted === 'boolean'
+					? {audioShareWanted: raw.audioShareWanted}
 					: {}),
 				...(typeof raw.audioShareDirectLive === 'boolean'
 					? {audioShareDirectLive: raw.audioShareDirectLive}
@@ -687,6 +2565,99 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(typeof raw.audioShareSuppressed === 'boolean'
 					? {audioShareSuppressed: raw.audioShareSuppressed}
 					: {}),
+				...(Array.isArray(raw.suppressedSourceIds)
+					? {
+							suppressedSourceIds: raw.suppressedSourceIds.filter(
+								(id): id is string => typeof id === 'string' && id !== '',
+							),
+						}
+					: {}),
+				...(parseSuppressionVerdict(raw.suppressionVerdict) != null
+					? {suppressionVerdict: parseSuppressionVerdict(raw.suppressionVerdict) as StudioSuppressionVerdict}
+					: {}),
+				...(typeof raw.suppressionReason === 'string' && raw.suppressionReason !== ''
+					? {suppressionReason: raw.suppressionReason}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionGeneration) != null
+					? {suppressionGeneration: parseSuppressionCount(raw.suppressionGeneration) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReportSeq) != null
+					? {suppressionReportSeq: parseSuppressionCount(raw.suppressionReportSeq) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionStartedEvents) != null
+					? {suppressionStartedEvents: parseSuppressionCount(raw.suppressionStartedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReleasedEvents) != null
+					? {suppressionReleasedEvents: parseSuppressionCount(raw.suppressionReleasedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionUnprovenEvents) != null
+					? {suppressionUnprovenEvents: parseSuppressionCount(raw.suppressionUnprovenEvents) as number}
+					: {}),
+				...(typeof raw.overlapExcluded === 'boolean'
+					? {overlapExcluded: raw.overlapExcluded}
+					: {}),
+				...(parseSuppressionCount(raw.overlapExcludedStartedEvents) != null
+					? {overlapExcludedStartedEvents: parseSuppressionCount(raw.overlapExcludedStartedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.overlapExcludedReleasedEvents) != null
+					? {overlapExcludedReleasedEvents: parseSuppressionCount(raw.overlapExcludedReleasedEvents) as number}
+					: {}),
+				...(typeof raw.audioShareProofShareable === 'boolean'
+					? {audioShareProofShareable: raw.audioShareProofShareable}
+					: {}),
+				...(str(raw.audioShareProofCode)
+					? {audioShareProofCode: str(raw.audioShareProofCode)}
+					: {}),
+				...(typeof raw.audioShareProofReason === 'string'
+					? {audioShareProofReason: raw.audioShareProofReason}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofEvaluations) != null
+					? {audioShareProofEvaluations: parseSuppressionCount(raw.audioShareProofEvaluations) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofBlockedEvents) != null
+					? {audioShareProofBlockedEvents: parseSuppressionCount(raw.audioShareProofBlockedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofResumedEvents) != null
+					? {audioShareProofResumedEvents: parseSuppressionCount(raw.audioShareProofResumedEvents) as number}
+					: {}),
+				...(raw.audioShareProofAgeMs === null ||
+				(typeof raw.audioShareProofAgeMs === 'number' &&
+					Number.isFinite(raw.audioShareProofAgeMs) &&
+					raw.audioShareProofAgeMs >= 0)
+					? {audioShareProofAgeMs: raw.audioShareProofAgeMs as number | null}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofStaleEvents) != null
+					? {audioShareProofStaleEvents: parseSuppressionCount(raw.audioShareProofStaleEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofGeneration) != null
+					? {audioShareProofGeneration: parseSuppressionCount(raw.audioShareProofGeneration) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofDiscardedEvents) != null
+					? {audioShareProofDiscardedEvents: parseSuppressionCount(raw.audioShareProofDiscardedEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnAttempts) != null
+					? {audioShareSpawnAttempts: parseSuppressionCount(raw.audioShareSpawnAttempts) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnFailures) != null
+					? {audioShareSpawnFailures: parseSuppressionCount(raw.audioShareSpawnFailures) as number}
+					: {}),
+				...(typeof raw.audioShareCaptureLive === 'boolean'
+					? {audioShareCaptureLive: raw.audioShareCaptureLive}
+					: {}),
+				...(typeof raw.audioShareCaptureStopping === 'boolean'
+					? {audioShareCaptureStopping: raw.audioShareCaptureStopping}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofStopEvents) != null
+					? {audioShareProofStopEvents: parseSuppressionCount(raw.audioShareProofStopEvents) as number}
+					: {}),
+				...(parseSuppressionCount(raw.audioShareProofEpisode) != null
+					? {audioShareProofEpisode: parseSuppressionCount(raw.audioShareProofEpisode) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
+					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
+					: {}),
+				suppressionReportComplete: suppressionSnapshotComplete(raw),
+				suppressionReportPresent: suppressionSnapshotPresent(raw),
 			};
 		case 'load-failed':
 			return {type: 'load-failed', slotId: str(raw.slotId), reason: str(raw.reason)};
@@ -729,6 +2700,14 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				voiceSendMuted: raw.voiceSendMuted === true,
 				pushToTalkGated: raw.pushToTalkGated === true,
 				masterSendBlocked: raw.masterSendBlocked === true,
+				playbackRoute:
+					raw.playbackRoute === 'default' || raw.playbackRoute === 'explicit'
+						? raw.playbackRoute
+						: 'unknown',
+				screenSeq: num(raw.screenSeq),
+				liveSharing: raw.liveSharing === true,
+				screenShareAudioDirect: raw.screenShareAudioDirect === true,
+				screenShareAudioOutput: parseScreenIdentity(raw.screenShareAudioOutput),
 			};
 		case 'pong':
 			return {type: 'pong'};
@@ -866,6 +2845,65 @@ export class StudioEngine {
 	private latency: StudioEngineLatency | null = null;
 	private latencyDiagnostics: StudioEngineLatencyDiagnostics | null = null;
 	private suppression: StudioSuppressionState | null = null;
+	/** Monotonic freshness anchor for the stored snapshot:
+	 * its age at receipt plus elapsed monotonic time. Wall
+	 * clock alone let a clock step backwards extend a
+	 * Proven verdict (and PCM forwarding) by the step size,
+	 * and a step forwards could not be distinguished from
+	 * a genuinely old snapshot. */
+	private suppressionAnchor: {readonly ageAtReceiptMs: number; readonly monoAtReceiptMs: number} | null =
+		null;
+	/** Main-owned not-evaluated deadline tracker: observes
+	 * every stored suppression state so continuity does not
+	 * depend on a renderer surface being open. */
+	private readonly notEvaluatedTracker = createShareProofNotEvaluatedTracker();
+	private wantedSnapshotSeq = 0;
+	/** The single wanted snapshot (main owner): designated +
+	 * enabled + live send surface. No profile yet = unknown,
+	 * never idle. Seq increments per snapshot so duplicate
+	 * polls cannot re-apply transitions in either tracker. */
+	/** The one wanted definition (designated + enabled + live
+	 * send surface; no profile = unknown, never idle). Every
+	 * main-side wanted read goes through here: placeholder
+	 * synthesis used to re-derive it from activity flags, so
+	 * a lagging activity report split the placeholder from
+	 * the snapshot the renderer consumes. */
+	private computeShareWanted(): boolean | null {
+		const settings = this.profile?.settings;
+		return settings == null
+			? null
+			: settings.audioShareEnabled === true &&
+					settings.audioShareOutput != null &&
+					(this.activity.inCall ||
+						this.activity.liveSharing ||
+						this.activity.discordSending);
+	}
+	private nextWantedSnapshot(): ShareProofWantedSnapshot {
+		this.wantedSnapshotSeq += 1;
+		const wanted = this.computeShareWanted();
+		return {
+			wanted,
+			generation: this.engineGeneration,
+			seq: this.wantedSnapshotSeq,
+			receivedMonoMs: performance.now(),
+		};
+	}
+	private observeWantedSnapshot(): void {
+		const snapshot = this.nextWantedSnapshot();
+		this.notEvaluatedTracker.observe(this.suppression, snapshot.receivedMonoMs, snapshot);
+	}
+	private setSuppression(state: StudioSuppressionState | null): void {
+		this.suppression = state;
+		this.suppressionAnchor =
+			state == null
+				? null
+				: {
+						ageAtReceiptMs: Math.max(0, Date.now() - state.atMs),
+						monoAtReceiptMs: performance.now(),
+					};
+		const wantedSnapshot = this.nextWantedSnapshot();
+		this.notEvaluatedTracker.observe(state, wantedSnapshot.receivedMonoMs, wantedSnapshot);
+	}
 	private lastLatencyLogAtMs = 0;
 	/** Measured engine->main PCM inter-arrival gaps per bus. */
 	private lastPcmAtByBus = new Map<number, number>();
@@ -961,10 +2999,180 @@ export class StudioEngine {
 	private lastSentGateSeq = 0;
 	private lastEngineGateAck: (StudioGateValues & {gateSeq: number; atMs: number}) | null = null;
 	private gateAckWaiters = new Set<() => void>();
-	/** Ack failure latch: OR-ed into masterSendBlocked so an
-	 * unacknowledged gate change fails closed in the engine
-	 * until a later gate report acks. */
+	/** Screen suppression ack: main seq assigned by the
+	 * StudioIpc lease owner per accepted screen report; the
+	 * engine echoes it with the applied tuple. */
+	private screenReportSeq = 0;
+	private lastEngineScreenAck:
+		| (StudioScreenValues & {seq: number; atMs: number})
+		| null = null;
+	private screenAckWaiters = new Set<() => void>();
+	private screenAckCounters = {attempts: 0, successes: 0, failures: 0, staleEngineAcks: 0};
+	/** Ack failure latch (sole owner): OR-ed into
+	 * masterSendBlocked so an unacknowledged gate change
+	 * fails closed in the engine until recovery is proven
+	 * by an ack of the unblocked desired gate. */
 	private gateAckFailed = false;
+	private gateAckLastError: string | null = null;
+	private gateAckCounters = {
+		attempts: 0,
+		successes: 0,
+		failures: 0,
+		recoveries: 0,
+		superseded: 0,
+		provisionalRollbacks: 0,
+		staleEngineAcks: 0,
+		gateSeqRegressions: 0,
+		coalescedReports: 0,
+		deadlineExpirations: 0,
+		proofDiscards: 0,
+		spawnFailures: 0,
+		spawnRetries: 0,
+	};
+	/** Engine process generation (spawn/exit bump it). Gate
+	 * acks and share-proof verdicts are valid only for the
+	 * generation that produced them. */
+	private engineGeneration = 0;
+	/** Anchored gate-proof epoch deadline: the FIRST unproven
+	 * report sets it; churn (identical or alternating gate
+	 * reports) joins the epoch and can never extend it, so a
+	 * dead engine latches fail-closed by this deadline instead
+	 * of being deferred forever by report churn. Cleared on
+	 * proven ack / stopped-engine acceptance / latch expiry
+	 * (the next bounded recovery attempt opens a new epoch). */
+	private gateProofEpochDeadlineMs: number | null = null;
+	/** Pending gate proof for coalescing identical reports. */
+	private pendingGateWait: {
+		readonly key: string;
+		readonly promise: Promise<StudioGateAckResult>;
+	} | null = null;
+	/** Cumulative share-proof counters across engine
+	 * generations: native counters reset per process, so main
+	 * (the external owner) keeps offsets and never lets the
+	 * published counters go backwards or vanish on exit. */
+	private shareProofCounterBase = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, discarded: 0, proofStops: 0, episode: 0};
+	/** Which proof counters any accepted report has actually
+	 * carried: a never-reported counter is unknown (undefined),
+	 * never a fabricated measured 0. Once seen, the cumulative
+	 * value is retained across reports/generations as evidence. */
+	private shareProofCounterSeen = {evaluations: false, blocked: false, resumed: false, stale: false, spawnAttempts: false, spawnFailures: false, discarded: false, proofStops: false, episode: false};
+	private shareProofCounterRaw = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, discarded: 0, proofStops: 0, episode: 0};
+	/** Cumulative suppression episode counters (started /
+	 * released / unproven), same main-owned offset scheme. */
+	private suppressionCounterBase = {started: 0, released: 0, unproven: 0, overlapStarted: 0, overlapReleased: 0};
+	private suppressionCounterRaw = {started: 0, released: 0, unproven: 0, overlapStarted: 0, overlapReleased: 0};
+	private suppressionCounterSeen = {started: false, released: false, unproven: false, overlapStarted: false, overlapReleased: false};
+	/** Last accepted engine suppression report sequence in the
+	 * current engine generation; regressing reports are stale
+	 * evidence and are discarded whole, counted here. */
+	private lastSuppressionReportSeq: number | null = null;
+	/** Highest report seq seen (accepted or discarded) in
+	 * this engine generation. The engine increments seq on
+	 * every state/diagnostics emission and the pipe delivers
+	 * them in order, so an accepted seq must be exactly the
+	 * next one: a forward jump means reports were lost (or
+	 * the seq was fabricated, poisoning every later real
+	 * report into regression-discard until restart). A gap
+	 * report is discarded whole and resyncs this tracker,
+	 * so the next consecutive report recovers. */
+	private lastSuppressionSeenSeq: number | null = null;
+	/** Last accepted suppression generation in the current
+	 * engine generation; a regressing generation is stale
+	 * evidence even when its seq happens to be newer. */
+	private lastSuppressionGeneration: number | null = null;
+	/** Last accepted separation-proof generation in the current
+	 * engine generation; a regressing proof generation is a
+	 * superseded verdict and is discarded whole. */
+	private lastShareProofGeneration: number | null = null;
+	/** Raw effective-verdict episode of the current engine
+	 * process: bus-2/252 PCM stamps must equal it (under a
+	 * fresh Proven tuple) to forward. Reset per generation. */
+	private lastShareProofEpisodeRaw: number | null = null;
+	/** Emission stamp of the last accepted report in this
+	 * engine generation; a newer seq carrying an older stamp
+	 * is contradictory ordering (queued/duplicated evidence),
+	 * discarded as stale so freshness never moves backwards
+	 * onto an older tuple. */
+	private lastSuppressionEmittedAtMs: number | null = null;
+	/** Material fingerprint + proof code of the last accepted
+	 * report: a duplicate seq carrying different content is
+	 * not a replay but contradictory evidence under the same
+	 * sequence number, and a proof-code change without an
+	 * episode advance is a verdict flip the episode stamp
+	 * cannot distinguish for in-flight PCM. */
+	private lastSuppressionReportFingerprint: string | null = null;
+	private lastShareProofCode: string | null = null;
+	/** Verdict / capture liveness of the last accepted
+	 * report: transition counter relations (a verdict flip
+	 * must move its named counter) are checked against
+	 * these, not only within the arriving tuple. */
+	private lastSuppressionVerdict: string | null = null;
+	private lastOverlapExcluded: boolean | null = null;
+	private lastShareCaptureLive: boolean | null = null;
+	private lastShareCaptureStopping: boolean | null = null;
+	/** Proof-stop / reaped counters at the last accepted
+	 * diagnostics snapshot: each proof-loss stop increments
+	 * both in the same reap, so between diagnostics the
+	 * proof-stop delta cannot exceed the reaped delta. The
+	 * within-tuple subset check alone let proofStops jump
+	 * into slack an earlier mic reap had left in reaped,
+	 * fabricating join-proven stops no reap produced. */
+	private lastDiagProofStops: number | null = null;
+	private lastDiagRetiringReaped: number | null = null;
+	/** Pending-age anchors (pending age minus monotonic
+	 * receipt time) for the oldest retiring stop and the
+	 * share stop, fixed while no join is reaped: a pending
+	 * stop only gets older, so its anchor must not move
+	 * forward (a younger pending age with the reaped
+	 * counter unmoved resets the unproven-stop deadline
+	 * evidence). A reaped join may surface the next-oldest
+	 * stop, which re-anchors; 500 ms covers pipe-queue
+	 * jitter between diagnostics receipts. */
+	private lastDiagRetiringPendingAnchorMs: number | null = null;
+	private lastDiagSharePendingAnchorMs: number | null = null;
+	/** Evaluation-instant anchor (emission stamp minus proof
+	 * age) of the last accepted report, fixed while the
+	 * evaluations counter does not move: without a new
+	 * evaluation the age is measured from the same instant,
+	 * so the anchor must not drift forward (see the
+	 * transition relations in acceptSuppressionReport). */
+	private lastShareProofEvalAnchorMs: number | null = null;
+	private suppressionStaleReportsDiscarded = 0;
+	private suppressionIncompleteReportsDiscarded = 0;
+	/** Cumulative retiring-capture reaped (join-proven) count:
+	 * the native counter resets per engine process, so main
+	 * folds it like the proof counters; publishing the raw
+	 * per-process value made stop evidence go backwards (or
+	 * vanish with the diagnostics snapshot) on every restart. */
+	private retiringReapedBase = 0;
+	private retiringReapedRaw = 0;
+	private retiringReapedSeen = false;
+	private shareDirectPcmDroppedEvents = 0;
+	private discordSharePcmDroppedEvents = 0;
+	private staleEnginePcmChunksDropped = 0;
+	/** Spawn-failure retry backoff count (separate from the
+	 * crash restart budget: no plug-in ran, so recovery must
+	 * not stop while the engine is wanted). */
+	private spawnRetryCount = 0;
+	/** Phase-2 lift in progress, owned by the single active
+	 * gate wait. The wire block is lifted to obtain proof,
+	 * but every snapshot still reports failed until the
+	 * unblocked ack lands; rollback re-latches. */
+	private gateAckProvisionalLift = false;
+	/** Main-owned monotonic gate-wait token: the ONLY report
+	 * ordering. Renderer gateSeq restarts on page reload and
+	 * differs per window, so it can never order reports. */
+	private gateWaitCounter = 0;
+	private latestGateWaitToken = 0;
+	private maxRendererGateSeq = 0;
+	/** Serializes gate waits: one active wait owns the latch
+	 * and any provisional lift; queued waits are superseded
+	 * by newer tokens and never flip the latch. */
+	private gateAckQueue: Promise<unknown> = Promise.resolve();
+	private gateAckRecoveryInFlight = false;
+	private gateAckWaitsInFlight = 0;
+	private gateAckRecoveryAtMs = 0;
+	private readonly gateAckRecoveryTimeoutMs: number;
 
 	/** Apply runtime machine detection and reconfigure if caps move. */
 	public setMachineSpec(spec: MachineSpec | null): void {
@@ -1003,6 +3211,7 @@ export class StudioEngine {
 		this.pcmWatchdogMs = options.pcmWatchdogMs ?? PCM_WATCHDOG_MS;
 		this.powerGraceMs = options.powerGraceMs ?? 10000;
 		this.editorOpenTimeoutMs = options.editorOpenTimeoutMs ?? EDITOR_OPEN_TIMEOUT_MS;
+		this.gateAckRecoveryTimeoutMs = options.gateAckRecoveryTimeoutMs ?? 2_000;
 	}
 
 	/** Activity, an open editor, or a queued editor all demand the engine. */
@@ -1025,6 +3234,55 @@ export class StudioEngine {
 		);
 	}
 
+	/** Latest engine suppression / separation-proof state,
+	 * with snapshot age/staleness computed at read time so a
+	 * hung engine's last verdict cannot read as current proof. */
+	public getSuppressionState(): StudioSuppressionState | null {
+		// Wanted is read from the current profile/activity,
+		// not only from the last report/activity transition:
+		// a settings save or surface change that reached
+		// main without an engine report must move the single
+		// snapshot (and the deadline) at read time instead
+		// of serving the previous wanted until the next
+		// report. Observe only on a category change so the
+		// PCM gate's per-frame reads do not churn seq.
+		const wantedNow = this.computeShareWanted();
+		const wantedStateNow =
+			wantedNow === true ? 'wanted' : wantedNow === false ? 'idle' : 'unknown';
+		if (this.notEvaluatedTracker.snapshot(performance.now()).wantedState !== wantedStateNow) {
+			this.observeWantedSnapshot();
+		}
+		// Effective read time from the monotonic anchor, so
+		// wall-clock steps neither extend nor shorten proof.
+		const effectiveNowMs =
+			this.suppression != null && this.suppressionAnchor != null
+				? this.suppression.atMs +
+					this.suppressionAnchor.ageAtReceiptMs +
+					Math.max(0, performance.now() - this.suppressionAnchor.monoAtReceiptMs)
+				: Date.now();
+		return withSuppressionFreshness(
+			this.suppression,
+			effectiveNowMs,
+			this.suppressionStaleReportsDiscarded,
+			{
+				incompleteReportsDiscarded: this.suppressionIncompleteReportsDiscarded,
+				shareDirectPcmDroppedEvents: this.shareDirectPcmDroppedEvents,
+				discordSharePcmDroppedEvents: this.discordSharePcmDroppedEvents,
+				staleEnginePcmChunksDropped: this.staleEnginePcmChunksDropped,
+				// Same monotonic effective clock as the
+				// suppression freshness above: wall-clock steps
+				// must neither extend nor pre-expire the
+				// not-evaluated deadline.
+				notEvaluated: this.notEvaluatedTracker.snapshot(performance.now()),
+			},
+		);
+	}
+
+	/** Latest 1 Hz latency/retiring diagnostics snapshot. */
+	public getLatencyDiagnostics(): StudioEngineLatencyDiagnostics | null {
+		return this.latencyDiagnostics;
+	}
+
 	public getStatus(): StudioEngineStatus {
 		const binaryPath = this.child != null ? this.binaryPath : locateStudioEngineBinary();
 		return {
@@ -1045,7 +3303,7 @@ export class StudioEngine {
 			loadingSlotIds: [...this.loadingSlotIds],
 			latency: this.latency,
 			latencyDiagnostics: this.latencyDiagnostics,
-			suppression: this.suppression,
+			suppression: this.getSuppressionState(),
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			fixedInputError: this.fixedInputError,
 			restartCount: this.restartCount,
@@ -1054,18 +3312,10 @@ export class StudioEngine {
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
 			desiredRunning: this.desiredRunning,
 			isolatedSlotIds: [...this.isolatedSlotIds],
-			gateAck: {
-				failed: this.gateAckFailed,
-				lastEngineAckAtMs: this.lastEngineGateAck?.atMs ?? null,
-				lastEngineAck:
-					this.lastEngineGateAck == null
-						? null
-						: {
-								voiceSendMuted: this.lastEngineGateAck.voiceSendMuted,
-								pushToTalkGated: this.lastEngineGateAck.pushToTalkGated,
-								masterSendBlocked: this.lastEngineGateAck.masterSendBlocked,
-							},
-			},
+			gateAck: this.getGateAckSnapshot(),
+			engineGeneration: this.engineGeneration,
+			spawnFailures: this.gateAckCounters.spawnFailures,
+			spawnRetries: this.gateAckCounters.spawnRetries,
 			stopReason:
 				this.child != null
 					? null
@@ -1112,6 +3362,9 @@ export class StudioEngine {
 		// No stale level snapshot may resurface on resume.
 		if (activity.metersVisible !== true) this.levels = null;
 		this.profile = profile;
+		// Wanted transitions (live surface on/off) reach the
+		// not-evaluated owner even with no engine report yet.
+		this.observeWantedSnapshot();
 		const active = activity.inCall || activity.liveSharing || activity.discordSending || activity.studioUiVisible || activity.micTestMonitor === true; // monitor mode
 		if (active) {
 			const wasDesired = this.desiredRunning;
@@ -1163,12 +3416,14 @@ export class StudioEngine {
 	 */
 	public adoptProfile(profile: StudioProfile): void {
 		this.profile = profile;
+		this.observeWantedSnapshot();
 	}
 
 	/** Profile saved: reconfigure a running engine; never spawn just for a save. */
 	public configure(profile: StudioProfile): void {
 		const previousAlwaysOnTop = this.profile?.settings.pluginEditorAlwaysOnTop === true;
 		this.profile = profile;
+		this.observeWantedSnapshot();
 		if (this.child != null && this.stoppingChild !== this.child) {
 			this.sendConfigure();
 			// The always-on-top checkbox must reach already-open
@@ -1221,9 +3476,12 @@ export class StudioEngine {
 			logger.warn('Studio plugin editor requested for unknown slot', {slotId, knownSlotIds: known});
 			return {ok: false, error: `スロット ${slotId} が現在のプロファイルにありません（既知スロット: ${known.length > 0 ? known.join(', ') : 'なし'}）。ミキサーを開き直して再保存してから開いてください。`};
 		}
-		logger.info('Studio plugin editor requested', {slotId, name: slot.name, path: slot.path, classId: slot.classId, enabled: slot.enabled, bypassed: slot.bypassed});
+		logger.info('Studio plugin editor requested', {slotId, name: builtinPluginDisplayName(slot.builtinKind) ?? slot.name, path: slot.path, classId: slot.classId, enabled: slot.enabled, bypassed: slot.bypassed});
 		if (isBuiltinSlot(slot)) {
-			return {ok: false, error: '内蔵プラグインには外部エディタがありません。アプリ内で編集してください。'};
+			return {
+				ok: false,
+				error: `${builtinPluginDisplayName(slot.builtinKind)}には外部エディタがありません。アプリ内で編集してください。`,
+			};
 		}
 		if (slot != null && !slot.enabled) {
 			return {
@@ -1498,92 +3756,1408 @@ export class StudioEngine {
 				this.fixedInputError != null ||
 				this.gateAckFailed,
 		};
-		const baseJson = JSON.stringify({type: 'activity', ...effective});
+		const baseJson = JSON.stringify({
+			type: 'activity',
+			screenSeq: this.screenReportSeq,
+			...effective,
+		});
 		if (baseJson === this.lastActivityJson) return;
 		this.gateSeqCounter += 1;
 		const gateSeq = this.gateSeqCounter;
-		const json = JSON.stringify({type: 'activity', gateSeq, ...effective});
+		const json = JSON.stringify({
+			type: 'activity',
+			gateSeq,
+			screenSeq: this.screenReportSeq,
+			...effective,
+		});
 		if (this.sendRaw(json)) {
 			this.lastActivityJson = baseJson;
 			this.lastSentGateSeq = gateSeq;
 		}
 	}
 
-	/** Engine ack matches desired gate when mute/PTT echo
-	 * exactly and the engine block is at least the desired
-	 * block (main ORs fixed-input failure / ack latch in). */
-	private engineGateAckMatches(desired: StudioGateValues): boolean {
+	/** Owner snapshot: the only latch state anyone may read. */
+	public getGateAckSnapshot(): StudioGateAckSnapshot {
+		return {
+			failed: this.gateAckFailed || this.gateAckProvisionalLift,
+			desired: {
+				voiceSendMuted: this.activity.voiceSendMuted === true,
+				pushToTalkGated: this.activity.pushToTalkGated === true,
+				masterSendBlocked: this.activity.masterSendBlocked === true,
+				playbackRoute: this.activity.playbackRoute ?? 'unknown',
+			},
+			lastEngineAckAtMs: this.lastEngineGateAck?.atMs ?? null,
+			lastEngineAck:
+				this.lastEngineGateAck == null
+					? null
+					: {
+							voiceSendMuted: this.lastEngineGateAck.voiceSendMuted,
+							pushToTalkGated: this.lastEngineGateAck.pushToTalkGated,
+							masterSendBlocked: this.lastEngineGateAck.masterSendBlocked,
+							playbackRoute: this.lastEngineGateAck.playbackRoute,
+						},
+			lastError: this.gateAckLastError,
+			counters: {...this.gateAckCounters},
+			engineGeneration: this.engineGeneration,
+		};
+	}
+
+	private notifyGateAckChange(): void {
+		try {
+			this.callbacks.onGateAckChange?.(this.getGateAckSnapshot());
+		} catch {
+			// A listener fault must not break gate proof.
+		}
+	}
+
+	private gateAckResult(
+		ok: boolean,
+		engineAcked: boolean,
+		error: string | null,
+		superseded = false,
+	): StudioGateAckResult {
+		return {
+			ok,
+			engineAcked,
+			error,
+			failed: this.gateAckFailed || this.gateAckProvisionalLift,
+			superseded,
+			counters: {...this.gateAckCounters},
+		};
+	}
+
+	private wakeGateAckWaiters(): void {
+		for (const waiter of [...this.gateAckWaiters]) waiter();
+	}
+
+	/** Stamp the main screen-report seq and put the current
+	 * activity (with the seq) on the wire even when the
+	 * tuple itself is unchanged (periodic lease re-report
+	 * must re-prove engine application). */
+	public noteScreenReportSeq(seq: number): void {
+		if (seq > this.screenReportSeq) this.screenReportSeq = seq;
+		this.sendActivity();
+	}
+
+	public getScreenAckCounters(): StudioScreenAckCounters {
+		return {...this.screenAckCounters};
+	}
+
+	/**
+	 * Deadline-bound wait for the engine to ack applying a
+	 * screen suppression tuple under the main seq. Publish
+	 * of a direct track is withheld until this resolves ok;
+	 * expiry is a named failure with a counter, never a
+	 * silent proceed.
+	 */
+	public async waitForScreenAck(
+		desired: StudioScreenValues,
+		seq: number,
+		timeoutMs: number,
+	): Promise<StudioScreenAckResult> {
+		this.screenAckCounters.attempts += 1;
+		const result = (
+			ok: boolean,
+			engineAcked: boolean,
+			error: string | null,
+			echo: StudioScreenValues | null,
+		): StudioScreenAckResult => ({
+			ok,
+			engineAcked,
+			error,
+			seq,
+			echo,
+			counters: {...this.screenAckCounters},
+		});
+		if (this.child == null || this.stoppingChild === this.child) {
+			// No engine, no Master audio: the stored tuple
+			// ships on spawn before any PCM.
+			return result(true, false, null, desired);
+		}
+		this.sendActivity();
+		const deadline = Date.now() + Math.max(0, timeoutMs);
+		for (;;) {
+			const ack = this.lastEngineScreenAck;
+			if (
+				ack != null &&
+				ack.seq >= seq &&
+				ack.liveSharing === desired.liveSharing &&
+				ack.screenShareAudioDirect === desired.screenShareAudioDirect &&
+				screenIdentityEchoMatches(
+					desired.screenShareAudioOutput,
+					ack.screenShareAudioOutput,
+				)
+			) {
+				this.screenAckCounters.successes += 1;
+				return result(true, true, null, {
+					liveSharing: ack.liveSharing,
+					screenShareAudioDirect: ack.screenShareAudioDirect,
+					screenShareAudioOutput: ack.screenShareAudioOutput,
+				});
+			}
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				this.screenAckCounters.failures += 1;
+				return result(false, false, 'screen-suppression-ack-timeout', null);
+			}
+			if (this.child == null || this.stoppingChild === this.child) {
+				return result(true, false, null, desired);
+			}
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(() => {
+					this.screenAckWaiters.delete(onAck);
+					resolve();
+				}, Math.min(remaining, 250));
+				const onAck = () => {
+					clearTimeout(timer);
+					this.screenAckWaiters.delete(onAck);
+					resolve();
+				};
+				this.screenAckWaiters.add(onAck);
+			});
+		}
+	}
+
+	/** Roll back an unproven provisional lift (active wait
+	 * only, under the queue): re-latch fail-closed and put
+	 * the block back on the wire. Snapshot failed was true
+	 * throughout the lift, so no mirror transition is owed. */
+	private rollbackProvisionalLift(): void {
+		if (!this.gateAckProvisionalLift) return;
+		this.gateAckProvisionalLift = false;
+		this.gateAckFailed = true;
+		this.gateAckCounters.provisionalRollbacks += 1;
+		this.sendActivity();
+	}
+
+	/** Effective engine block for a desired gate. The latch is
+	 * one OR term owned here; fixed-input failure is another. */
+	private effectiveMasterSendBlocked(desired: StudioGateValues, includeLatch: boolean): boolean {
+		return (
+			desired.masterSendBlocked ||
+			this.fixedInputError != null ||
+			(includeLatch && this.gateAckFailed)
+		);
+	}
+
+	/** Engine ack proves the effective gate only on an exact
+	 * echo: mute/PTT identical, block identical to the effective block, and playbackRoute identical (separation-proof owner input; an ack without the route echo proves nothing about it). Block identical to the
+	 * effective block that was on the wire. A blocked ack
+	 * never proves an unblocked desired gate (false recovery). */
+	private engineGateAckMatches(desired: StudioGateValues, includeLatch: boolean): boolean {
 		const ack = this.lastEngineGateAck;
 		if (ack == null || ack.gateSeq < this.lastSentGateSeq) return false;
 		return (
 			ack.voiceSendMuted === desired.voiceSendMuted &&
 			ack.pushToTalkGated === desired.pushToTalkGated &&
-			(!desired.masterSendBlocked || ack.masterSendBlocked)
+			ack.masterSendBlocked === this.effectiveMasterSendBlocked(desired, includeLatch) &&
+			ack.playbackRoute === (desired.playbackRoute ?? 'unknown')
 		);
+	}
+
+	private waitGateAckWake(remainingMs: number): Promise<void> {
+		return new Promise<void>((resolve) => {
+			const timer = setTimeout(() => {
+				this.gateAckWaiters.delete(onAck);
+				resolve();
+			}, remainingMs);
+			const onAck = (): void => {
+				clearTimeout(timer);
+				this.gateAckWaiters.delete(onAck);
+				resolve();
+			};
+			this.gateAckWaiters.add(onAck);
+		});
 	}
 
 	/**
 	 * Wait until the native engine acks applying the desired
-	 * gate (deadline-bounded). Engine stopped: ok without an
-	 * engine ack — no Master audio exists and the stored gate
-	 * is sent on spawn before PCM. Timeout/mismatch sets the
-	 * fail-closed latch (Master portion blocked in-engine)
-	 * and returns ok:false; the caller must not claim the
-	 * gate applied. A later acked report clears the latch.
+	 * gate (deadline-bounded), as the latch's sole owner.
+	 *
+	 * Engine stopped: no Master audio exists and the stored
+	 * gate ships on spawn before PCM, so an unlatched gate is
+	 * accepted without an engine ack — but a set latch is NOT
+	 * cleared by the stop (that was false recovery: the next
+	 * spawn shipped the latch block while the renderer
+	 * claimed acked). It stays failed/explicit until spawn +
+	 * ack proves recovery here and broadcasts the snapshot.
+	 *
+	 * Latched recovery is two-phase within the deadline: an
+	 * ack of the blocked effective gate proves the engine is
+	 * responsive with mute/PTT applied, then the latch is
+	 * provisionally lifted, the unblocked desired gate is
+	 * sent, and only its ack counts as recovery. Timeout in
+	 * either phase (re-)latches fail-closed. A superseded
+	 * attempt never flips the latch; a provisional lift is
+	 * rolled back before returning.
 	 */
 	public async waitForGateAck(
-		desired: StudioGateValues,
+		desiredInput: StudioGateValues,
 		timeoutMs = 2_000,
 		isLatest: () => boolean = () => true,
+		rendererGateSeq?: unknown,
 	): Promise<StudioGateAckResult> {
+		const desired: StudioGateValues = {
+			...desiredInput,
+			playbackRoute: desiredInput.playbackRoute ?? this.activity.playbackRoute ?? 'unknown',
+		};
+		this.gateAckCounters.attempts += 1;
+		// Identical-report churn joins the pending proof: it
+		// must neither supersede the active wait nor reset
+		// the proof deadline (a flapping reporter could
+		// otherwise defer the fail-closed latch forever
+		// against a dead engine).
+		const pendingKey = JSON.stringify(desired);
+		if (this.pendingGateWait?.key === pendingKey) {
+			this.gateAckCounters.coalescedReports += 1;
+			return this.pendingGateWait.promise;
+		}
+		this.gateAckWaitsInFlight += 1;
+		// Main-owned generation token. A renderer gateSeq that
+		// regressed (reload/second window/missing) is counted
+		// as evidence but never orders or wedges reports: this
+		// token, assigned in arrival order here, is the order.
+		const token = ++this.gateWaitCounter;
+		this.latestGateWaitToken = token;
+		if (typeof rendererGateSeq === 'number' && Number.isFinite(rendererGateSeq)) {
+			if (rendererGateSeq < this.maxRendererGateSeq) {
+				this.gateAckCounters.gateSeqRegressions += 1;
+			} else {
+				this.maxRendererGateSeq = rendererGateSeq;
+			}
+		}
+		// Wake the active wait at once: if this report
+		// supersedes it, it rolls back any provisional lift
+		// and frees the queue instead of holding the latch
+		// (lifted) until its deadline.
+		this.wakeGateAckWaiters();
+		// Anchored proof epoch: alternating churn supersedes
+		// individual waits, but the epoch deadline set by the
+		// first unproven report bounds them all. Only a proven
+		// ack (or the latch expiring, after which recovery is
+		// throttled) opens a new epoch.
+		const nowMs = Date.now();
+		if (this.gateProofEpochDeadlineMs == null || this.gateProofEpochDeadlineMs <= nowMs) {
+			this.gateProofEpochDeadlineMs = nowMs + timeoutMs;
+		}
+		const deadlineMs = Math.min(nowMs + timeoutMs, this.gateProofEpochDeadlineMs);
+		const run = this.gateAckQueue.then(() =>
+			this.waitForGateAckOnce(
+				desired,
+				timeoutMs,
+				deadlineMs,
+				() => token === this.latestGateWaitToken && isLatest(),
+			),
+		);
+		// Keep the queue alive across a faulting wait; the
+		// caller still receives that wait's own rejection.
+		this.gateAckQueue = run.catch(() => undefined);
+		this.pendingGateWait = {key: pendingKey, promise: run};
+		try {
+			return await run;
+		} finally {
+			if (this.pendingGateWait?.promise === run) this.pendingGateWait = null;
+			this.gateAckWaitsInFlight -= 1;
+		}
+	}
+
+	private async waitForGateAckOnce(
+		desired: StudioGateValues,
+		timeoutMs: number,
+		deadlineMs: number,
+		isLatest: () => boolean,
+	): Promise<StudioGateAckResult> {
+		if (!isLatest()) {
+			this.gateAckCounters.superseded += 1;
+			return this.gateAckResult(false, false, 'superseded by a newer gate report', true);
+		}
 		if (this.child == null || this.stoppingChild === this.child) {
-			return {ok: true, engineAcked: false, error: null};
+			if (!this.gateAckFailed && !this.gateAckProvisionalLift) {
+				this.gateProofEpochDeadlineMs = null;
+			}
+			return this.gateAckFailed || this.gateAckProvisionalLift
+				? this.gateAckResult(false, false, this.gateAckLastError)
+				: this.gateAckResult(true, false, null);
 		}
 		// Make sure the latest activity (with this gate) is on
 		// the wire before waiting; dedupe makes this free when
 		// setActivity already sent it.
 		this.sendActivity();
-		const deadlineMs = Date.now() + timeoutMs;
+		let provisionalLift = false;
 		for (;;) {
 			if (!isLatest()) {
 				// A newer gate report superseded this one: its
 				// outcome owns the latch, never this stale wait.
-				return {ok: false, engineAcked: false, error: 'superseded by a newer gate report'};
+				// Roll the lift back BEFORE the newer wait runs
+				// (queue), so it can never clobber a recovery the
+				// newer wait already proved.
+				if (provisionalLift) this.rollbackProvisionalLift();
+				this.gateAckCounters.superseded += 1;
+				return this.gateAckResult(false, false, 'superseded by a newer gate report', true);
 			}
-			if (this.engineGateAckMatches(desired)) {
-				if (this.gateAckFailed) {
-					this.gateAckFailed = false;
-					this.sendActivity();
+			if (!provisionalLift && this.engineGateAckMatches(desired, true)) {
+				if (!this.gateAckFailed) {
+					this.gateAckCounters.successes += 1;
+					this.gateAckLastError = null;
+					this.gateProofEpochDeadlineMs = null;
+					return this.gateAckResult(true, true, null);
 				}
-				return {ok: true, engineAcked: true, error: null};
+				if (
+					this.effectiveMasterSendBlocked(desired, false) ===
+					this.effectiveMasterSendBlocked(desired, true)
+				) {
+					// Desired/fixed-input block already equals the
+					// acked block: clearing the latch changes
+					// nothing on the wire, so this ack is proof.
+					this.gateAckFailed = false;
+					this.gateAckCounters.successes += 1;
+					this.gateAckCounters.recoveries += 1;
+					this.gateAckLastError = null;
+					this.gateProofEpochDeadlineMs = null;
+					this.notifyGateAckChange();
+					return this.gateAckResult(true, true, null);
+				}
+				// Phase 2: lift provisionally (mirror still shows
+				// failed), send the unblocked desired gate, and
+				// require its own ack before claiming recovery.
+				provisionalLift = true;
+				this.gateAckProvisionalLift = true;
+				this.gateAckFailed = false;
+				this.sendActivity();
+			} else if (provisionalLift && this.engineGateAckMatches(desired, false)) {
+				this.gateAckProvisionalLift = false;
+				this.gateAckCounters.successes += 1;
+				this.gateAckCounters.recoveries += 1;
+				this.gateAckLastError = null;
+				this.gateProofEpochDeadlineMs = null;
+				this.notifyGateAckChange();
+				return this.gateAckResult(true, true, null);
 			}
-			if (this.child == null) return {ok: true, engineAcked: false, error: null};
+			if (this.child == null) {
+				if (provisionalLift) {
+					this.gateAckLastError =
+						'音声エンジンがゲート回復確認中に停止しました。無送信にしています。';
+					this.rollbackProvisionalLift();
+				}
+				return this.gateAckFailed
+					? this.gateAckResult(false, false, this.gateAckLastError)
+					: this.gateAckResult(true, false, null);
+			}
 			const remainingMs = deadlineMs - Date.now();
 			if (remainingMs <= 0) break;
-			await new Promise<void>((resolve) => {
-				const timer = setTimeout(() => {
-					this.gateAckWaiters.delete(onAck);
-					resolve();
-				}, remainingMs);
-				const onAck = (): void => {
-					clearTimeout(timer);
-					this.gateAckWaiters.delete(onAck);
-					resolve();
-				};
-				this.gateAckWaiters.add(onAck);
-			});
+			await this.waitGateAckWake(remainingMs);
 		}
 		if (!isLatest()) {
-			return {ok: false, engineAcked: false, error: 'superseded by a newer gate report'};
+			if (provisionalLift) this.rollbackProvisionalLift();
+			this.gateAckCounters.superseded += 1;
+			return this.gateAckResult(false, false, 'superseded by a newer gate report', true);
 		}
+		const wasFailed = this.gateAckFailed || provisionalLift;
+		if (provisionalLift) this.rollbackProvisionalLift();
 		this.gateAckFailed = true;
+		this.gateAckCounters.failures += 1;
+		this.gateAckCounters.deadlineExpirations += 1;
+		this.gateProofEpochDeadlineMs = null;
+		this.gateAckLastError = `gate-ack-deadline-expired: 音声エンジンがミュート／PTTゲートと再生経路（${desired.playbackRoute}）の適用を確認しませんでした（証明期限${timeoutMs}ms）。無送信にしています。`;
 		this.sendActivity();
-		logger.warn('Studio engine gate ack timed out; Master portion fail-closed', {desired});
-		return {
-			ok: false,
-			engineAcked: false,
-			error: `音声エンジンがミュート／PTTゲート適用を確認しませんでした（${timeoutMs}ms）。無送信にしています。`,
+		if (!wasFailed) this.notifyGateAckChange();
+		logger.warn('Studio engine gate ack timed out; Master portion fail-closed', {
+			desired,
+			counters: {...this.gateAckCounters},
+		});
+		return this.gateAckResult(false, false, this.gateAckLastError);
+	}
+
+	/**
+	 * Owner self-recovery: an engine activity-ack while
+	 * latched (e.g. first ack after a respawn that shipped
+	 * the latch block) re-proves the stored desired gate
+	 * here, without needing a renderer gate report — a
+	 * reloaded renderer or a stopped-then-respawned engine
+	 * cannot fix the call into no-send. Throttled; the
+	 * two-phase proof in waitForGateAck decides the outcome
+	 * and broadcasts it to the renderer mirror.
+	 */
+	private recoverGateAckLatch(): void {
+		if (!this.gateAckFailed || this.gateAckProvisionalLift || this.gateAckRecoveryInFlight || this.gateAckWaitsInFlight > 0) return;
+		const nowMs = Date.now();
+		if (nowMs - this.gateAckRecoveryAtMs < 5_000) return;
+		this.gateAckRecoveryAtMs = nowMs;
+		this.gateAckRecoveryInFlight = true;
+		const desired: StudioGateValues = {
+			voiceSendMuted: this.activity.voiceSendMuted === true,
+			pushToTalkGated: this.activity.pushToTalkGated === true,
+			masterSendBlocked: this.activity.masterSendBlocked === true,
+			playbackRoute: this.activity.playbackRoute ?? 'unknown',
 		};
+		void this.waitForGateAck(desired, this.gateAckRecoveryTimeoutMs)
+			.catch(() => undefined)
+			.finally(() => {
+				this.gateAckRecoveryInFlight = false;
+			});
+	}
+
+	/** Cumulative share-proof counters: native counters reset
+	 * per process; a raw value behind the last seen raw means
+	 * a new generation, so the previous raw folds into the
+	 * main-owned base. Published counters never go backwards
+	 * and never vanish on engine exit. */
+	private cumulativeShareProofCounters(raw: {
+		evaluations?: number;
+		blocked?: number;
+		resumed?: number;
+		stale?: number;
+		spawnAttempts?: number;
+		spawnFailures?: number;
+		discarded?: number;
+		proofStops?: number;
+		episode?: number;
+	}): {evaluations: number | undefined; blocked: number | undefined; resumed: number | undefined; stale: number | undefined; spawnAttempts: number | undefined; spawnFailures: number | undefined; discarded: number | undefined; proofStops: number | undefined; episode: number | undefined} {
+		type Key = keyof typeof this.shareProofCounterRaw;
+		const fold = (key: Key, value: number | undefined): number | undefined => {
+			if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+				this.shareProofCounterSeen[key] = true;
+				// Regression within one engine generation is
+				// discarded whole by acceptSuppressionReport
+				// before folding; generation resets are folded
+				// into the base by discardEngineProof. Never
+				// fold a regression here (that double-counted).
+				this.shareProofCounterRaw[key] = Math.max(this.shareProofCounterRaw[key], value);
+			}
+			return this.shareProofCounterSeen[key]
+				? this.shareProofCounterBase[key] + this.shareProofCounterRaw[key]
+				: undefined;
+		};
+		return {
+			evaluations: fold('evaluations', raw.evaluations),
+			blocked: fold('blocked', raw.blocked),
+			resumed: fold('resumed', raw.resumed),
+			stale: fold('stale', raw.stale),
+			spawnAttempts: fold('spawnAttempts', raw.spawnAttempts),
+			spawnFailures: fold('spawnFailures', raw.spawnFailures),
+			discarded: fold('discarded', raw.discarded),
+			proofStops: fold('proofStops', raw.proofStops),
+			episode: fold('episode', raw.episode),
+		};
+	}
+
+	private cumulativeSuppressionCounters(raw: {
+		started?: number;
+		released?: number;
+		unproven?: number;
+		overlapStarted?: number;
+		overlapReleased?: number;
+	}): {
+		started: number | undefined;
+		released: number | undefined;
+		unproven: number | undefined;
+		overlapStarted: number | undefined;
+		overlapReleased: number | undefined;
+	} {
+		type Key = keyof typeof this.suppressionCounterRaw;
+		const fold = (key: Key, value: number | undefined): number | undefined => {
+			if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+				this.suppressionCounterSeen[key] = true;
+				this.suppressionCounterRaw[key] = Math.max(this.suppressionCounterRaw[key], value);
+			}
+			// Never-reported is unknown, never a fabricated 0.
+			return this.suppressionCounterSeen[key]
+				? this.suppressionCounterBase[key] + this.suppressionCounterRaw[key]
+				: undefined;
+		};
+		return {
+			started: fold('started', raw.started),
+			released: fold('released', raw.released),
+			unproven: fold('unproven', raw.unproven),
+			overlapStarted: fold('overlapStarted', raw.overlapStarted),
+			overlapReleased: fold('overlapReleased', raw.overlapReleased),
+		};
+	}
+
+	/**
+	 * Accept a suppression report only as a complete snapshot
+	 * in sequence order within the current engine generation.
+	 * Partial/malformed reports are discarded whole (counted
+	 * separately) and never default-filled into an idle/proven
+	 * state; regressing/duplicate seq, suppression generation,
+	 * proof generation, or any cumulative counter is stale or
+	 * contradictory evidence and is likewise discarded whole
+	 * before any counter folding (folding a regression
+	 * double-counted episodes). Discards never refresh the
+	 * stored snapshot's freshness.
+	 */
+	/** Fingerprint of a complete snapshot for duplicate-seq
+	 * content comparison: EVERY snapshot field, peaks, proof
+	 * age and emission stamp included. The engine never
+	 * re-emits a seq (state and diagnostics each increment
+	 * it), so a duplicate seq differing in any field is two
+	 * contradictory tuples under one sequence number; the
+	 * old material-only fingerprint let a duplicate carrying
+	 * an older proof age / different peaks be discarded as
+	 * a replay while the stored Proven kept its younger age
+	 * and forwarded past the real deadline. */
+	// Ids are JSON-encoded in the fingerprint/material key:
+	// join(',') made ["a,b","c"] and ["a","b,c"] identical,
+	// so a duplicate seq carrying different excluded ids
+	// read as a replay instead of contradictory evidence.
+	private suppressionReportFingerprint(report: {
+		readonly screenShareDirect?: boolean;
+		readonly audioShareWanted?: boolean;
+		readonly audioShareDirectLive?: boolean;
+		readonly audioShareSuppressed?: boolean;
+		readonly suppressedSourceIds?: ReadonlyArray<string>;
+		readonly suppressedPeakDb?: number;
+		readonly suppressedEpisodePeakDb?: number;
+		readonly suppressedRoutes?: number;
+		readonly suppressionVerdict?: string;
+		readonly suppressionReason?: string;
+		readonly suppressionGeneration?: number;
+		readonly suppressionStartedEvents?: number;
+		readonly suppressionReleasedEvents?: number;
+		readonly suppressionUnprovenEvents?: number;
+		readonly overlapExcluded?: boolean;
+		readonly overlapExcludedStartedEvents?: number;
+		readonly overlapExcludedReleasedEvents?: number;
+		readonly audioShareProofShareable?: boolean;
+		readonly audioShareProofCode?: string;
+		readonly audioShareProofReason?: string;
+		readonly audioShareProofEvaluations?: number;
+		readonly audioShareProofBlockedEvents?: number;
+		readonly audioShareProofResumedEvents?: number;
+		readonly audioShareProofStaleEvents?: number;
+		readonly audioShareProofGeneration?: number;
+		readonly audioShareProofDiscardedEvents?: number;
+		readonly audioShareSpawnAttempts?: number;
+		readonly audioShareSpawnFailures?: number;
+		readonly audioShareCaptureLive?: boolean;
+		readonly audioShareCaptureStopping?: boolean;
+		readonly audioShareProofStopEvents?: number;
+		readonly audioShareProofEpisode?: number;
+		readonly audioShareProofAgeMs?: number | null;
+		readonly suppressionReportEmittedAtMs?: number;
+		readonly retiringCaptureCount?: number;
+		readonly retiringCaptureReapedEvents?: number;
+		readonly shareCaptureStopPendingMs?: number | null;
+		readonly retiringCapturePendingMs?: number | null;
+	}): string {
+		return [
+			report.screenShareDirect,
+			report.audioShareWanted,
+			report.audioShareDirectLive,
+			report.audioShareSuppressed,
+			JSON.stringify(report.suppressedSourceIds ?? null),
+			report.suppressedPeakDb,
+			report.suppressedEpisodePeakDb,
+			report.suppressedRoutes,
+			report.suppressionVerdict,
+			report.suppressionReason,
+			report.suppressionGeneration,
+			report.suppressionStartedEvents,
+			report.suppressionReleasedEvents,
+			report.suppressionUnprovenEvents,
+			report.overlapExcluded,
+			report.overlapExcludedStartedEvents,
+			report.overlapExcludedReleasedEvents,
+			report.audioShareProofShareable,
+			report.audioShareProofCode,
+			report.audioShareProofReason,
+			report.audioShareProofEvaluations,
+			report.audioShareProofBlockedEvents,
+			report.audioShareProofResumedEvents,
+			report.audioShareProofStaleEvents,
+			report.audioShareProofGeneration,
+			report.audioShareProofDiscardedEvents,
+			report.audioShareSpawnAttempts,
+			report.audioShareSpawnFailures,
+			report.audioShareCaptureLive,
+			report.audioShareCaptureStopping,
+			report.audioShareProofStopEvents,
+			report.audioShareProofEpisode,
+			report.audioShareProofAgeMs,
+			report.suppressionReportEmittedAtMs,
+			// Retiring evidence rides the diagnostics snapshot
+			// under the same seq: a duplicate seq differing
+			// only there is still two contradictory tuples,
+			// not a replay (it previously read as identical
+			// and kept the stored Proven undowngraded).
+			report.retiringCaptureCount,
+			report.retiringCaptureReapedEvents,
+			report.shareCaptureStopPendingMs,
+			report.retiringCapturePendingMs,
+		].join('|');
+	}
+
+	private acceptSuppressionReport(report: {
+		readonly complete: boolean;
+		readonly seq?: number;
+		readonly generation?: number;
+		readonly proofGeneration?: number;
+		readonly proofEpisode?: number;
+		readonly proofCode?: string;
+		readonly verdict?: string;
+		readonly captureLive?: boolean;
+		readonly captureStopping?: boolean;
+		readonly directLive?: boolean;
+		readonly overlapExcluded?: boolean;
+		readonly retiringReaped?: number;
+		readonly retiringPendingMs?: number | null;
+		readonly sharePendingMs?: number | null;
+		readonly proofAgeMs?: number | null;
+		readonly fingerprint?: string;
+		readonly emittedAtMs?: number;
+		readonly counters: ReadonlyArray<readonly [number | undefined, number]>;
+		readonly counterValues: {
+			readonly started?: number;
+			readonly released?: number;
+			readonly unproven?: number;
+			readonly overlapStarted?: number;
+			readonly overlapReleased?: number;
+			readonly evaluations?: number;
+			readonly blocked?: number;
+			readonly resumed?: number;
+			readonly stale?: number;
+			readonly discarded?: number;
+			readonly spawnAttempts?: number;
+			readonly spawnFailures?: number;
+			readonly proofStops?: number;
+		};
+	}): boolean {
+		// Emission stamp from the future (clock stepped back
+		// while the report queued): its age is unmeasurable,
+		// so it is incomplete evidence, never fresh proof.
+		// No tolerance: same machine, same wall clock, and
+		// both stamps truncate to ms, so a genuine emission
+		// never reads after its receipt; the old +250 ms
+		// tolerance forwarded share PCM up to 250 ms past
+		// the proof deadline on a future-stamped tuple.
+		if (
+			!report.complete ||
+			report.seq == null ||
+			report.generation == null ||
+			report.proofGeneration == null ||
+			report.proofEpisode == null ||
+			report.emittedAtMs == null ||
+			report.emittedAtMs > Date.now()
+		) {
+			if (
+				report.seq != null &&
+				(this.lastSuppressionSeenSeq == null || report.seq > this.lastSuppressionSeenSeq)
+			) {
+				this.lastSuppressionSeenSeq = report.seq;
+			}
+			this.suppressionIncompleteReportsDiscarded += 1;
+			this.noteIncompleteSuppressionReport();
+			return false;
+		}
+		// Forward seq gap: reports between the last seen seq
+		// and this one never arrived (lost line, cleared
+		// stderr buffer) or the seq was fabricated. Either
+		// way this tuple's predecessors are unknown, so it
+		// cannot prove continuity: discard whole, downgrade
+		// any stored Proven, and resync the seen tracker so
+		// the next consecutive report (<=1 Hz diagnostics)
+		// recovers instead of every later real report
+		// regressing against a poisoned seq until restart.
+		if (
+			this.lastSuppressionSeenSeq != null &&
+			report.seq > this.lastSuppressionSeenSeq + 1
+		) {
+			this.lastSuppressionSeenSeq = report.seq;
+			this.suppressionStaleReportsDiscarded += 1;
+			this.noteIncompleteSuppressionReport();
+			return false;
+		}
+		// A report from a process already asked to stop is
+		// old-generation evidence: its proof was discarded at
+		// stop request, and accepting it would resurrect a
+		// fresh Proven (and bridge enable) from a dying
+		// process while its PCM is already being dropped.
+		if (this.stoppingChild != null && this.stoppingChild === this.child) {
+			this.suppressionIncompleteReportsDiscarded += 1;
+			this.noteIncompleteSuppressionReport();
+			return false;
+		}
+		// Duplicate seq, different material content: not a
+		// replay (an identical re-emission changes nothing)
+		// but two contradictory tuples under one sequence
+		// number. Discarding it while keeping the stored
+		// Proven fresh forwarded PCM on evidence the engine
+		// just contradicted under the same seq.
+		if (
+			this.lastSuppressionReportSeq != null &&
+			report.seq === this.lastSuppressionReportSeq &&
+			report.fingerprint != null &&
+			this.lastSuppressionReportFingerprint != null &&
+			report.fingerprint !== this.lastSuppressionReportFingerprint
+		) {
+			this.suppressionStaleReportsDiscarded += 1;
+			this.noteIncompleteSuppressionReport();
+			return false;
+		}
+		const regresses =
+			(this.lastSuppressionReportSeq != null && report.seq <= this.lastSuppressionReportSeq) ||
+			(this.lastSuppressionGeneration != null && report.generation < this.lastSuppressionGeneration) ||
+			(this.lastShareProofGeneration != null && report.proofGeneration < this.lastShareProofGeneration) ||
+			(this.lastSuppressionEmittedAtMs != null &&
+				report.emittedAtMs < this.lastSuppressionEmittedAtMs) ||
+			report.counters.some(([value, raw]) => value != null && value < raw);
+		if (regresses) {
+			this.suppressionStaleReportsDiscarded += 1;
+			// A regressing report whose seq still ADVANCES is
+			// newer contradictory evidence (generation, episode,
+			// a cumulative counter or the emission stamp moved
+			// backwards inside one engine generation): discarding
+			// it while keeping the stored Proven fresh forwarded
+			// share PCM on evidence the engine just contradicted,
+			// until the proof-age deadline happened to expire.
+			// Downgrade at once, like an incomplete report. An
+			// identical duplicate / older seq is a replay and
+			// changes nothing (the stored tuple already
+			// supersedes it; a duplicate seq with different
+			// content is handled above).
+			if (
+				this.lastSuppressionReportSeq == null ||
+				report.seq > this.lastSuppressionReportSeq
+			) {
+				this.noteIncompleteSuppressionReport();
+			}
+			if (
+				this.lastSuppressionSeenSeq == null ||
+				report.seq > this.lastSuppressionSeenSeq
+			) {
+				this.lastSuppressionSeenSeq = report.seq;
+			}
+			return false;
+		}
+		// A proof-generation advance without an episode advance
+		// is contradictory newer evidence: identity changed, so
+		// frames stamped with the old episode must not ride the
+		// new designation. The engine bumps the episode on
+		// generation change even when the verdict word stays
+		// Proven; a report that does not is discarded whole and
+		// downgrades any stored Proven immediately. The same
+		// holds for a proof-code change without an episode
+		// advance: the episode stamp is the only thing telling
+		// in-flight PCM which verdict generated it.
+		if (
+			(this.lastShareProofGeneration != null &&
+				report.proofGeneration > this.lastShareProofGeneration &&
+				this.lastShareProofEpisodeRaw != null &&
+				report.proofEpisode <= this.lastShareProofEpisodeRaw) ||
+			(report.proofCode != null &&
+				this.lastShareProofCode != null &&
+				report.proofCode !== this.lastShareProofCode &&
+				this.lastShareProofEpisodeRaw != null &&
+				report.proofEpisode <= this.lastShareProofEpisodeRaw &&
+				this.lastSuppressionReportSeq != null &&
+				report.seq > this.lastSuppressionReportSeq)
+		) {
+			if (
+				this.lastSuppressionSeenSeq == null ||
+				report.seq > this.lastSuppressionSeenSeq
+			) {
+				this.lastSuppressionSeenSeq = report.seq;
+			}
+			this.suppressionIncompleteReportsDiscarded += 1;
+			this.noteIncompleteSuppressionReport();
+			return false;
+		}
+		// Transition counter relations: within-tuple checks
+		// only proved a current blocked/unproven verdict was
+		// counted at least once in history, so a flip whose
+		// named counter never moved (blocked -> proven with
+		// resumed/evaluations unchanged, none -> structural
+		// with started unchanged, capture appearing with no
+		// spawn attempt, failures rising faster than
+		// attempts) folded as fresh evidence and forwarded
+		// PCM under the new episode. The engine moves the
+		// named counter in the same tick as the transition;
+		// discarded interim reports only make the delta
+		// larger, never smaller, so each required delta is
+		// at least one against the last accepted raw value.
+		if (this.lastSuppressionReportSeq != null) {
+			const values = report.counterValues;
+			const delta = (value: number | undefined, raw: number): number =>
+				value == null ? -1 : value - raw;
+			const evaluationsDelta = delta(
+				values.evaluations,
+				this.shareProofCounterRaw.evaluations,
+			);
+			const blockedDelta = delta(values.blocked, this.shareProofCounterRaw.blocked);
+			const resumedDelta = delta(values.resumed, this.shareProofCounterRaw.resumed);
+			const staleDelta = delta(values.stale, this.shareProofCounterRaw.stale);
+			const discardedDelta = delta(
+				values.discarded,
+				this.shareProofCounterRaw.discarded,
+			);
+			const attemptsDelta = delta(
+				values.spawnAttempts,
+				this.shareProofCounterRaw.spawnAttempts,
+			);
+			const failuresDelta = delta(
+				values.spawnFailures,
+				this.shareProofCounterRaw.spawnFailures,
+			);
+			const prevCode = this.lastShareProofCode;
+			const code = report.proofCode ?? null;
+			const codeChanged = prevCode != null && code != null && code !== prevCode;
+			const prevEvaluated = prevCode != null && prevCode !== 'not-evaluated';
+			const codeEvaluated = code != null && code !== 'not-evaluated';
+			const generationAdvanced =
+				this.lastShareProofGeneration != null &&
+				report.proofGeneration > this.lastShareProofGeneration;
+			const prevVerdict = this.lastSuppressionVerdict;
+			const verdict = report.verdict ?? null;
+			const transitionBroken =
+				// An evaluated verdict landing is an evaluation
+				// (proof-stale expiry and clearing to
+				// not-evaluated are the two non-evaluation
+				// transitions); blocked/resumed transitions
+				// are evaluations too, counted in aggregate
+				// for interim flips between accepted reports.
+				(codeChanged &&
+					codeEvaluated &&
+					code !== 'proof-stale' &&
+					evaluationsDelta < 1) ||
+				blockedDelta + resumedDelta > evaluationsDelta ||
+				// Each stale expiry after the first needs a
+				// re-proving evaluation between expiries.
+				staleDelta > evaluationsDelta + 1 ||
+				(codeChanged &&
+					codeEvaluated &&
+					code !== 'proven' &&
+					code !== 'proof-stale' &&
+					blockedDelta < 1) ||
+				(codeChanged && code === 'proof-stale' && staleDelta < 1) ||
+				(prevCode != null &&
+					prevCode !== 'proven' &&
+					prevCode !== 'not-evaluated' &&
+					prevCode !== 'proof-stale' &&
+					code === 'proven' &&
+					resumedDelta < 1) ||
+				// Clearing an evaluated verdict, or advancing
+				// the proof generation past one, discards it
+				// in the same lock acquisition; re-proving
+				// under the new generation is an evaluation.
+				(((codeChanged && code === 'not-evaluated') || generationAdvanced) &&
+					prevEvaluated &&
+					discardedDelta < 1) ||
+				(generationAdvanced && codeEvaluated && evaluationsDelta < 1) ||
+				(prevVerdict === 'none' &&
+					verdict != null &&
+					verdict !== 'none' &&
+					delta(values.started, this.suppressionCounterRaw.started) < 1) ||
+				(prevVerdict != null &&
+					prevVerdict !== 'none' &&
+					verdict === 'none' &&
+					delta(values.released, this.suppressionCounterRaw.released) < 1) ||
+				(prevVerdict != null &&
+					prevVerdict !== 'unproven' &&
+					verdict === 'unproven' &&
+					delta(values.unproven, this.suppressionCounterRaw.unproven) < 1) ||
+				// Overlap exclusion start/release moves its
+				// named counter in the same tick.
+				(this.lastOverlapExcluded === false &&
+					report.overlapExcluded === true &&
+					delta(values.overlapStarted, this.suppressionCounterRaw.overlapStarted) < 1) ||
+				(this.lastOverlapExcluded === true &&
+					report.overlapExcluded === false &&
+					delta(values.overlapReleased, this.suppressionCounterRaw.overlapReleased) < 1) ||
+				// A suppression episode starting or releasing
+				// flips the identity/route base key (direct
+				// track in force, excluded ids, suppressed
+				// flag), so the suppression generation moves
+				// with it. Started/released churn with the
+				// generation standing still is counter motion
+				// no transition produced.
+				((delta(values.started, this.suppressionCounterRaw.started) > 0 ||
+					delta(values.released, this.suppressionCounterRaw.released) > 0) &&
+					this.lastSuppressionGeneration != null &&
+					report.generation <= this.lastSuppressionGeneration) ||
+				(this.lastShareCaptureLive === false &&
+					report.captureLive === true &&
+					attemptsDelta < 1) ||
+				// A stopping capture is retiring: it can never
+				// become the direct capture again, and no
+				// replacement spawns beside an unproven stop.
+				// Direct-live after stopping therefore needs a
+				// new spawn attempt since the stopping report;
+				// without one the live claim has no capture
+				// behind it.
+				(this.lastShareCaptureStopping === true &&
+					report.directLive === true &&
+					attemptsDelta < 1) ||
+				// The episode advances only on an effective
+				// verdict transition or a proof-generation
+				// change. Same code, same generation and every
+				// transition counter (blocked/resumed/stale/
+				// discarded) unmoved means no transition was
+				// observed, however many same-verdict
+				// re-evaluations landed: an episode jump there
+				// re-stamps PCM with an episode no verdict
+				// produced (the aggregate bound below let
+				// 250 ms re-evaluations fund the jump).
+				(report.proofEpisode >
+					(this.lastShareProofEpisodeRaw ?? report.proofEpisode) &&
+					!codeChanged &&
+					!generationAdvanced &&
+					blockedDelta <= 0 &&
+					resumedDelta <= 0 &&
+					staleDelta <= 0 &&
+					discardedDelta <= 0) ||
+				// Proof-stop delta between diagnostics cannot
+				// exceed the reaped-join delta (same reap
+				// increments both); see lastDiagProofStops.
+				(report.retiringReaped != null &&
+					this.lastDiagRetiringReaped != null &&
+					this.lastDiagProofStops != null &&
+					values.proofStops != null &&
+					values.proofStops - this.lastDiagProofStops >
+						report.retiringReaped - this.lastDiagRetiringReaped) ||
+				// Every spawn failure is a spawn attempt.
+				failuresDelta > attemptsDelta ||
+				// A retiring stop pending age only grows while
+				// no join is reaped: the oldest unfinished
+				// thread either stays oldest (age grows with
+				// the monotonic clock) or finishes and is
+				// reaped (reaped counter moves, next-oldest
+				// may surface younger). A younger pending age
+				// against the fixed anchor with reaped unmoved
+				// resets the unproven-stop deadline evidence.
+				(report.retiringReaped != null &&
+					this.lastDiagRetiringReaped != null &&
+					report.retiringReaped <= this.lastDiagRetiringReaped &&
+					((report.retiringPendingMs != null &&
+						this.lastDiagRetiringPendingAnchorMs != null &&
+						report.retiringPendingMs - performance.now() <
+							this.lastDiagRetiringPendingAnchorMs - 500) ||
+						(report.sharePendingMs != null &&
+							this.lastDiagSharePendingAnchorMs != null &&
+							report.sharePendingMs - performance.now() <
+								this.lastDiagSharePendingAnchorMs - 500))) ||
+				// Proof age without a new evaluation is measured
+				// from the same instant, so emission-minus-age
+				// (the evaluation anchor) must not drift
+				// forward while the evaluations counter is
+				// unmoved. The anchor is fixed, not per-report,
+				// so small rejuvenations cannot accumulate;
+				// 10 ms covers tick-processing skew between the
+				// age sample and the emission stamp. An age
+				// that rejuvenates, or grows slower than the
+				// emission clock, extends the Proven deadline
+				// on fabricated freshness and forwarded
+				// bus-2/252 PCM past it.
+				(evaluationsDelta <= 0 &&
+					this.lastShareProofEvalAnchorMs != null &&
+					report.proofAgeMs != null &&
+					report.emittedAtMs - report.proofAgeMs >
+						this.lastShareProofEvalAnchorMs + 10) ||
+				// The episode advances only on an effective
+				// verdict transition or a proof-generation
+				// change, and each such advance is funded by
+				// a named transition counter, never by
+				// same-verdict re-evaluations (250 ms cadence)
+				// or discarded watcher verdicts: proven ->
+				// blocked and blocked -> blocked move blocked,
+				// blocked -> proven moves resumed, entering
+				// and leaving proof-stale are funded by the
+				// stale entry (two advances per expiry),
+				// clearing to not-evaluated and re-proving
+				// under a new identity are funded by the
+				// generation advance (two per identity), and
+				// a first entry to proven from the previous
+				// not-evaluated / proof-stale state is the
+				// one unfunded advance. An episode jump
+				// beyond that sum stamps PCM with an episode
+				// no transition produced.
+				report.proofEpisode -
+					(this.lastShareProofEpisodeRaw ?? report.proofEpisode) >
+					blockedDelta +
+						resumedDelta +
+						2 * staleDelta +
+						2 *
+							(report.proofGeneration -
+								(this.lastShareProofGeneration ?? report.proofGeneration)) +
+						(prevCode === 'not-evaluated' || prevCode === 'proof-stale' ? 1 : 0);
+			if (transitionBroken) {
+				if (
+					this.lastSuppressionSeenSeq == null ||
+					report.seq > this.lastSuppressionSeenSeq
+				) {
+					this.lastSuppressionSeenSeq = report.seq;
+				}
+				this.suppressionIncompleteReportsDiscarded += 1;
+				this.noteIncompleteSuppressionReport();
+				return false;
+			}
+		}
+		this.lastSuppressionReportSeq = report.seq;
+		this.lastSuppressionSeenSeq = report.seq;
+		this.lastSuppressionGeneration = report.generation;
+		this.lastShareProofGeneration = report.proofGeneration;
+		this.lastShareProofEpisodeRaw = report.proofEpisode;
+		this.lastSuppressionEmittedAtMs = report.emittedAtMs;
+		this.lastSuppressionReportFingerprint = report.fingerprint ?? null;
+		this.lastShareProofCode = report.proofCode ?? null;
+		this.lastSuppressionVerdict = report.verdict ?? null;
+		this.lastOverlapExcluded = report.overlapExcluded ?? null;
+		this.lastShareCaptureLive = report.captureLive ?? null;
+		this.lastShareCaptureStopping = report.captureStopping ?? null;
+		if (report.retiringReaped != null && report.counterValues.proofStops != null) {
+			const reapedAdvanced =
+				this.lastDiagRetiringReaped == null ||
+				report.retiringReaped > this.lastDiagRetiringReaped;
+			this.lastDiagRetiringReaped = report.retiringReaped;
+			this.lastDiagProofStops = report.counterValues.proofStops;
+			// Re-anchor pending ages only when a join was
+			// reaped (next-oldest may surface), the pending
+			// stop cleared, or no anchor exists yet; while
+			// the same stop pends the anchor stays fixed so
+			// slow rejuvenation cannot accumulate.
+			if (report.retiringPendingMs !== undefined) {
+				this.lastDiagRetiringPendingAnchorMs =
+					report.retiringPendingMs == null
+						? null
+						: reapedAdvanced || this.lastDiagRetiringPendingAnchorMs == null
+							? report.retiringPendingMs - performance.now()
+							: this.lastDiagRetiringPendingAnchorMs;
+			}
+			if (report.sharePendingMs !== undefined) {
+				this.lastDiagSharePendingAnchorMs =
+					report.sharePendingMs == null
+						? null
+						: reapedAdvanced || this.lastDiagSharePendingAnchorMs == null
+							? report.sharePendingMs - performance.now()
+							: this.lastDiagSharePendingAnchorMs;
+			}
+		}
+		// A new evaluation (or the first measured age) sets a
+		// fresh anchor; an unmoved evaluations counter keeps
+		// the fixed anchor so drift cannot accumulate. A
+		// cleared verdict (age null) drops the anchor.
+		if (report.proofAgeMs == null) {
+			this.lastShareProofEvalAnchorMs = null;
+		} else if (
+			this.lastShareProofEvalAnchorMs == null ||
+			report.counterValues.evaluations == null ||
+			report.counterValues.evaluations > this.shareProofCounterRaw.evaluations
+		) {
+			this.lastShareProofEvalAnchorMs = report.emittedAtMs - report.proofAgeMs;
+		}
+		return true;
+	}
+
+	/** Counter pairs (reported, last raw) for regression checks. */
+	private suppressionCounterPairs(report: {
+		readonly suppressionStartedEvents?: number;
+		readonly suppressionReleasedEvents?: number;
+		readonly suppressionUnprovenEvents?: number;
+		readonly overlapExcludedStartedEvents?: number;
+		readonly overlapExcludedReleasedEvents?: number;
+		readonly audioShareProofEvaluations?: number;
+		readonly audioShareProofBlockedEvents?: number;
+		readonly audioShareProofResumedEvents?: number;
+		readonly audioShareProofStaleEvents?: number;
+		readonly audioShareProofDiscardedEvents?: number;
+		readonly audioShareSpawnAttempts?: number;
+		readonly audioShareSpawnFailures?: number;
+		readonly audioShareProofStopEvents?: number;
+		readonly audioShareProofEpisode?: number;
+		readonly retiringCaptureReapedEvents?: number;
+	}): ReadonlyArray<readonly [number | undefined, number]> {
+		return [
+			[report.suppressionStartedEvents, this.suppressionCounterRaw.started],
+			[report.suppressionReleasedEvents, this.suppressionCounterRaw.released],
+			[report.suppressionUnprovenEvents, this.suppressionCounterRaw.unproven],
+			[report.overlapExcludedStartedEvents, this.suppressionCounterRaw.overlapStarted],
+			[report.overlapExcludedReleasedEvents, this.suppressionCounterRaw.overlapReleased],
+			[report.audioShareProofEvaluations, this.shareProofCounterRaw.evaluations],
+			[report.audioShareProofBlockedEvents, this.shareProofCounterRaw.blocked],
+			[report.audioShareProofResumedEvents, this.shareProofCounterRaw.resumed],
+			[report.audioShareProofStaleEvents, this.shareProofCounterRaw.stale],
+			[report.audioShareProofDiscardedEvents, this.shareProofCounterRaw.discarded],
+			[report.audioShareSpawnAttempts, this.shareProofCounterRaw.spawnAttempts],
+			[report.audioShareSpawnFailures, this.shareProofCounterRaw.spawnFailures],
+			[report.audioShareProofStopEvents, this.shareProofCounterRaw.proofStops],
+			[report.audioShareProofEpisode, this.shareProofCounterRaw.episode],
+			// Retiring reaped joins are cumulative evidence:
+			// a regressing diagnostics value is contradictory
+			// newer evidence (discard + downgrade), not a
+			// value to silently max() over while the rest of
+			// the tuple folds as fresh.
+			[report.retiringCaptureReapedEvents, this.retiringReapedRaw],
+		];
+	}
+
+	/** Named counter values for transition relations. */
+	private suppressionCounterValues(report: {
+		readonly suppressionStartedEvents?: number;
+		readonly suppressionReleasedEvents?: number;
+		readonly suppressionUnprovenEvents?: number;
+		readonly overlapExcludedStartedEvents?: number;
+		readonly overlapExcludedReleasedEvents?: number;
+		readonly audioShareProofEvaluations?: number;
+		readonly audioShareProofBlockedEvents?: number;
+		readonly audioShareProofResumedEvents?: number;
+		readonly audioShareProofStaleEvents?: number;
+		readonly audioShareProofDiscardedEvents?: number;
+		readonly audioShareSpawnAttempts?: number;
+		readonly audioShareSpawnFailures?: number;
+		readonly audioShareProofStopEvents?: number;
+	}): {
+		started?: number;
+		released?: number;
+		unproven?: number;
+		overlapStarted?: number;
+		overlapReleased?: number;
+		evaluations?: number;
+		blocked?: number;
+		resumed?: number;
+		stale?: number;
+		discarded?: number;
+		spawnAttempts?: number;
+		spawnFailures?: number;
+		proofStops?: number;
+	} {
+		return {
+			started: report.suppressionStartedEvents,
+			released: report.suppressionReleasedEvents,
+			unproven: report.suppressionUnprovenEvents,
+			overlapStarted: report.overlapExcludedStartedEvents,
+			overlapReleased: report.overlapExcludedReleasedEvents,
+			evaluations: report.audioShareProofEvaluations,
+			blocked: report.audioShareProofBlockedEvents,
+			resumed: report.audioShareProofResumedEvents,
+			stale: report.audioShareProofStaleEvents,
+			discarded: report.audioShareProofDiscardedEvents,
+			spawnAttempts: report.audioShareSpawnAttempts,
+			spawnFailures: report.audioShareSpawnFailures,
+			proofStops: report.audioShareProofStopEvents,
+		};
+	}
+
+	/**
+	 * A partial/contradictory report must read as a named
+	 * unproven/blocked state (with the discard counter
+	 * reachable), never as unknown-but-shareable. With no
+	 * stored snapshot it synthesizes that state when a send
+	 * needs it. With a stored snapshot that still claims
+	 * Proven (or a wanted/not-yet-evaluated share), the
+	 * stored claim is downgraded at once: discarding the
+	 * contradictory report while keeping the previous Proven
+	 * fresh forwarded share PCM on evidence the engine just
+	 * contradicted, until the proof-age deadline happened to
+	 * expire. An already-blocked stored state is untouched
+	 * (only the counter moves; its freshness is not refreshed).
+	 * Counter/generation evidence from the stored state is
+	 * preserved in the downgrade; capture liveness becomes
+	 * unknown (absent), never a fabricated stop proof.
+	 */
+	private noteIncompleteSuppressionReport(): void {
+		const previous = this.suppression;
+		if (
+			previous != null &&
+			previous.audioShareProofShareable !== true &&
+			previous.audioShareProofCode !== 'not-evaluated' &&
+			previous.audioShareProofCode != null &&
+			previous.audioShareProofCode !== ''
+		) {
+			return;
+		}
+		const screenDirect =
+			previous?.screenShareDirect ?? this.activity.screenShareAudioDirect === true;
+		const shareWanted = this.computeShareWanted() === true;
+		if (previous == null && !screenDirect && !shareWanted && !this.audioDestinationLive()) return;
+		if (
+			previous != null &&
+			!shareWanted &&
+			!screenDirect &&
+			!previous.audioShareDirectLive &&
+			previous.audioShareProofShareable !== true
+		) {
+			return;
+		}
+		const counters = this.cumulativeShareProofCounters({});
+		const suppressionCounters = this.cumulativeSuppressionCounters({});
+		this.setSuppression({
+			screenShareDirect: screenDirect,
+			audioShareWanted: shareWanted,
+			audioShareDirectLive: false,
+			audioShareSuppressed: false,
+			suppressedSourceIds: [],
+			suppressedPeakDb: -120,
+			suppressedEpisodePeakDb: -120,
+			suppressedRoutes: 0,
+			suppressionVerdict: 'unproven',
+			suppressionReason: 'suppression-report-incomplete',
+			suppressionGeneration: previous?.suppressionGeneration,
+			suppressionReportSeq: previous?.suppressionReportSeq,
+			suppressionStartedEvents: suppressionCounters.started,
+			suppressionReleasedEvents: suppressionCounters.released,
+			suppressionUnprovenEvents: suppressionCounters.unproven,
+			overlapExcluded: previous?.overlapExcluded,
+		overlapExcludedStartedEvents: suppressionCounters.overlapStarted,
+			overlapExcludedReleasedEvents: suppressionCounters.overlapReleased,
+			suppressionStaleReportsDiscarded: this.suppressionStaleReportsDiscarded,
+			suppressionIncompleteReportsDiscarded: this.suppressionIncompleteReportsDiscarded,
+			audioShareProofShareable: false,
+			audioShareProofCode: 'suppression-report-incomplete',
+			audioShareProofReason:
+				'画面共有抑止／分離証明の報告が不完全なため直接音声共有を停止しました。完全な報告で再証明でき次第、自動で再開します。',
+			audioShareProofEvaluations: counters.evaluations,
+			audioShareProofBlockedEvents: counters.blocked,
+			audioShareProofResumedEvents: counters.resumed,
+			audioShareProofAgeMs: null,
+			audioShareProofStaleEvents: counters.stale,
+			audioShareProofGeneration: previous?.audioShareProofGeneration,
+			audioShareProofDiscardedEvents: counters.discarded,
+			audioShareSpawnAttempts: counters.spawnAttempts,
+			audioShareSpawnFailures: counters.spawnFailures,
+			// Capture liveness is unknown here (the engine is
+			// alive, its report was partial): claiming stopped
+			// fabricated stop proof. Absent = unknown.
+			audioShareProofStopEvents: counters.proofStops,
+			audioShareProofEpisode: counters.episode,
+			engineGeneration: this.engineGeneration,
+			atMs: Date.now(),
+		});
+	}
+
+	/**
+	 * Discard proof produced by a dead engine generation.
+	 * The gate ack and the share separation verdict must
+	 * never carry into the next process: while a send needs
+	 * the engine the gate latch re-sets (explicit no-send,
+	 * named reason) and a wanted share verdict becomes
+	 * blocked/unknown until the new generation re-proves.
+	 * Counters are evidence and are retained cumulatively.
+	 * Idle teardown does not latch the gate (no send exists;
+	 * the stored gate ships on spawn and is acked there).
+	 */
+	private discardEngineProof(reason: string): void {
+		this.engineGeneration += 1;
+		// Report sequence is per engine process; the new
+		// generation starts its own sequence.
+		this.lastSuppressionReportSeq = null;
+		this.lastSuppressionSeenSeq = null;
+		this.lastSuppressionGeneration = null;
+		this.lastShareProofGeneration = null;
+		this.lastShareProofEpisodeRaw = null;
+		this.lastSuppressionEmittedAtMs = null;
+		this.lastSuppressionReportFingerprint = null;
+		this.lastShareProofCode = null;
+		this.lastSuppressionVerdict = null;
+		this.lastOverlapExcluded = null;
+		this.lastShareCaptureLive = null;
+		this.lastShareCaptureStopping = null;
+		this.lastDiagProofStops = null;
+		this.lastDiagRetiringReaped = null;
+		this.lastDiagRetiringPendingAnchorMs = null;
+		this.lastDiagSharePendingAnchorMs = null;
+		this.lastShareProofEvalAnchorMs = null;
+		// Fold the dead generation's raw counters into the
+		// cumulative base NOW. Regression detection alone
+		// undercounts when the new process's first accepted
+		// report already exceeds the old raw value (episodes
+		// between spawn and the first 1 Hz snapshot): base+raw
+		// would drop the whole previous generation. Folding
+		// here is idempotent across exit+spawn (raw is 0 on
+		// the second call).
+		for (const key of Object.keys(this.shareProofCounterRaw) as Array<
+			keyof typeof this.shareProofCounterRaw
+		>) {
+			this.shareProofCounterBase[key] += this.shareProofCounterRaw[key];
+			this.shareProofCounterRaw[key] = 0;
+		}
+		for (const key of Object.keys(this.suppressionCounterRaw) as Array<
+			keyof typeof this.suppressionCounterRaw
+		>) {
+			this.suppressionCounterBase[key] += this.suppressionCounterRaw[key];
+			this.suppressionCounterRaw[key] = 0;
+		}
+		this.retiringReapedBase += this.retiringReapedRaw;
+		this.retiringReapedRaw = 0;
+		const hadProof =
+			this.lastEngineGateAck != null ||
+			(this.suppression != null &&
+				this.suppression.audioShareProofCode != null &&
+				this.suppression.audioShareProofCode !== 'not-evaluated' &&
+				this.suppression.audioShareProofCode !== 'engine-proof-discarded');
+		this.lastEngineGateAck = null;
+		this.lastEngineScreenAck = null;
+		this.gateProofEpochDeadlineMs = null;
+		const live = this.audioDestinationLive();
+		let latched = false;
+		if (live && !this.gateAckFailed) {
+			this.gateAckFailed = true;
+			latched = true;
+		}
+		if (live) {
+			this.gateAckLastError =
+				`engine-proof-discarded: 音声エンジン世代が変わったためゲート／再生経路の証明を破棄しました（${reason}）。` +
+				'再証明まで無送信にしています。';
+		}
+		if (hadProof || latched) this.gateAckCounters.proofDiscards += 1;
+		const previous = this.suppression;
+		const activityScreenDirect = this.activity.screenShareAudioDirect === true;
+		const activityShareWanted = this.computeShareWanted() === true;
+		if (
+			(previous != null && (previous.audioShareWanted || live)) ||
+			(previous == null && (activityScreenDirect || activityShareWanted))
+		) {
+			const counters = this.cumulativeShareProofCounters({});
+			const suppressionCounters = this.cumulativeSuppressionCounters({});
+			this.setSuppression({
+				screenShareDirect: previous?.screenShareDirect ?? activityScreenDirect,
+				audioShareWanted: activityShareWanted,
+				audioShareDirectLive: false,
+				audioShareSuppressed: false,
+				suppressedSourceIds: [],
+				suppressedPeakDb: -120,
+				suppressedEpisodePeakDb: -120,
+				suppressedRoutes: 0,
+				// The discarded generation's suppression claim is
+				// dead: until the new process re-reports, doubling
+				// prevention is unproven, never carried as proven.
+				suppressionVerdict: 'unproven',
+				suppressionReason: 'engine-proof-discarded',
+				suppressionGeneration: previous?.suppressionGeneration,
+				suppressionStartedEvents: suppressionCounters.started,
+				suppressionReleasedEvents: suppressionCounters.released,
+				suppressionUnprovenEvents: suppressionCounters.unproven,
+				overlapExcluded: previous?.overlapExcluded,
+			overlapExcludedStartedEvents: suppressionCounters.overlapStarted,
+				overlapExcludedReleasedEvents: suppressionCounters.overlapReleased,
+				suppressionStaleReportsDiscarded: this.suppressionStaleReportsDiscarded,
+				audioShareProofShareable: false,
+				audioShareProofCode: 'engine-proof-discarded',
+				audioShareProofReason:
+					'音声エンジンが再起動したため分離証明を破棄しました。再証明まで直接音声共有を停止しています。',
+				audioShareProofEvaluations: counters.evaluations,
+				audioShareProofBlockedEvents: counters.blocked,
+				audioShareProofResumedEvents: counters.resumed,
+				audioShareProofAgeMs: null,
+				audioShareProofStaleEvents: counters.stale,
+				// Keep the discarded verdict's generation as
+				// evidence (with the bumped engineGeneration and
+				// the engine-proof-discarded code naming it dead);
+				// dropping it made the generation read unknown
+				// exactly at the discard the UI must show.
+				audioShareProofGeneration: previous?.audioShareProofGeneration,
+				audioShareProofDiscardedEvents: counters.discarded,
+				audioShareSpawnAttempts: counters.spawnAttempts,
+				audioShareSpawnFailures: counters.spawnFailures,
+				audioShareCaptureLive: false,
+				audioShareCaptureStopping: false,
+				audioShareProofStopEvents: counters.proofStops,
+				audioShareProofEpisode: counters.episode,
+				engineGeneration: this.engineGeneration,
+				atMs: Date.now(),
+			});
+		} else {
+			this.setSuppression(null);
+		}
+		if (latched) this.notifyGateAckChange();
 	}
 
 	private spawnEngine(): boolean {
@@ -1592,7 +5166,9 @@ export class StudioEngine {
 		this.binaryPath = binaryPath;
 		if (binaryPath == null) {
 			this.lastError = ENGINE_NOT_FOUND_ERROR;
+			this.gateAckCounters.spawnFailures += 1;
 			logger.warn('Studio engine binary not found; studio audio unavailable');
+			this.discardEngineProof('engine binary not found');
 			this.scheduleSpawnRetry();
 			return false;
 		}
@@ -1607,7 +5183,9 @@ export class StudioEngine {
 			child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false});
 		} catch (error) {
 			this.lastError = `studio-engine の起動に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
+			this.gateAckCounters.spawnFailures += 1;
 			logger.warn('Failed to spawn studio engine', {binaryPath, message: this.lastError});
+			this.discardEngineProof('engine spawn failed');
 			this.scheduleSpawnRetry();
 			return false;
 		}
@@ -1619,7 +5197,10 @@ export class StudioEngine {
 		this.fixedInputError = null;
 		this.lastPcmAtMs = Date.now();
 		this.latencyDiagnostics = null;
-		this.suppression = null;
+		// New generation: any verdict from the previous
+		// process is discarded (blocked/unknown if a share
+		// was wanted), counters retained cumulatively.
+		this.discardEngineProof('engine spawned');
 		this.lastPcmAtByBus.clear();
 		this.pcmGapMaxMsByBus.clear();
 		this.stderrBuffer = '';
@@ -1630,7 +5211,15 @@ export class StudioEngine {
 		this.lastConfigureFingerprint = null;
 		this.lastActivityJson = null;
 		this.lastEngineGateAck = null;
-		this.lastSentGateSeq = 0;
+		this.lastEngineScreenAck = null;
+		// gateSeqCounter/lastSentGateSeq are NOT reset: they
+		// are main-owned and monotonic across engine restarts,
+		// so an ack from the previous process can never match
+		// the new process's gate proof by seq collision.
+		// Latch itself survives the restart (owner state); only
+		// the self-recovery throttle resets so the first ack
+		// from the new process re-proves immediately.
+		this.gateAckRecoveryAtMs = 0;
 		this.spawnFailed = false;
 		this.loadedSlotIds.clear();
 		this.loadingSlotIds.clear();
@@ -1638,8 +5227,8 @@ export class StudioEngine {
 		this.failedSlotIds.clear();
 		this.slotFaultReasons.clear();
 		this.diagBySlotId.clear();
-		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk));
-		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk));
+		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk, child));
+		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk, child));
 		child.stdin.on('error', () => undefined); // EPIPE on engine death is expected
 		child.on('error', (error) => {
 			// Spawn failure (ENOENT/EACCES/wrong arch) before
@@ -1727,6 +5316,12 @@ export class StudioEngine {
 		if (child == null || this.stoppingChild === child) return;
 		this.intentionalStop = true;
 		this.stoppingChild = child;
+		// Proof dies at stop request, not at exit: until the
+		// process actually ends (kill timer if it hangs) its
+		// stored Proven would otherwise stay fresh, its PCM
+		// keep forwarding, and a late suppression report
+		// resurrect the bridge enable from a dying process.
+		this.discardEngineProof('engine stopping');
 		this.send({type: 'shutdown'});
 		if (this.killTimer != null) clearTimeout(this.killTimer);
 		this.killTimer = setTimeout(() => {
@@ -1773,25 +5368,50 @@ export class StudioEngine {
 		this.restartTimer.unref?.();
 	}
 
-	/** Spawn failure retry: same backoff/budget, no strike. */
+	/**
+	 * Spawn-failure retry: capped backoff, NO budget stop and
+	 * no strike. No plug-in ran, so exhausting the crash
+	 * restart budget here would fix a live call into
+	 * permanent no-send for a transient missing/locked
+	 * binary; while the engine is wanted, recovery keeps
+	 * trying at the cap and picks the binary up when it
+	 * appears. Crash restarts stay budget-bounded.
+	 */
 	private scheduleSpawnRetry(): void {
 		if (!this.wantsEngine() || this.child != null || this.restartTimer != null) return;
-		this.scheduleRestart(this.lastError ?? 'studio-engine の起動に失敗しました。');
+		this.spawnRetryCount += 1;
+		this.gateAckCounters.spawnRetries += 1;
+		const delay = Math.min(
+			RESTART_BASE_DELAY_MS * 2 ** Math.min(this.spawnRetryCount - 1, 6),
+			RESTART_MAX_DELAY_MS,
+		);
+		this.restartTimer = setTimeout(() => {
+			this.restartTimer = null;
+			if (this.wantsEngine() && this.child == null) this.spawnEngine();
+		}, delay);
+		this.restartTimer.unref?.();
 	}
 
 	private handleExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: string | null): void {
 		if (this.child !== child) return;
 		this.child = null;
+		// Partial PCM frame / stderr line from the dead process
+		// must not be completed by the next process's bytes.
+		this.pcmBuffer = Buffer.alloc(0);
+		this.stderrBuffer = '';
 		this.ready = false;
 		this.levels = null;
 		this.latency = null;
 		this.latencyDiagnostics = null;
-		this.suppression = null;
+		this.discardEngineProof('engine exited');
 		this.silenceWarnings.clear();
 		this.lastConfigureJson = null;
 		this.lastConfigureProfile = null;
 		this.lastConfigureFingerprint = null;
 		this.lastActivityJson = null;
+		this.lastEngineGateAck = null;
+		this.lastEngineScreenAck = null;
+		this.wakeGateAckWaiters();
 		if (this.stableTimer != null) clearTimeout(this.stableTimer);
 		this.stableTimer = null;
 		if (this.killTimer != null) clearTimeout(this.killTimer);
@@ -1863,10 +5483,19 @@ export class StudioEngine {
 		}
 		this.lastError = reason;
 		logger.warn('Studio engine exited unexpectedly', {code, signal, restartCount: this.restartCount});
-		this.scheduleRestart(reason);
+		if (spawnFailed) {
+			this.gateAckCounters.spawnFailures += 1;
+			this.scheduleSpawnRetry();
+		} else {
+			this.scheduleRestart(reason);
+		}
 	}
 
-	private handleStderrChunk(chunk: Buffer): void {
+	private handleStderrChunk(chunk: Buffer, child?: ChildProcessWithoutNullStreams): void {
+		// Events from a previous engine process (buffered pipe
+		// data delivered after respawn) prove nothing about
+		// the current process: drop them whole.
+		if (child != null && this.child !== child) return;
 		this.stderrBuffer += chunk.toString('utf8');
 		let newline = this.stderrBuffer.indexOf('\n');
 		while (newline >= 0) {
@@ -1892,6 +5521,7 @@ export class StudioEngine {
 		switch (event.type) {
 			case 'ready': {
 				this.ready = true;
+				this.spawnRetryCount = 0;
 				this.version = event.version;
 				this.platform = event.platform;
 				this.lastError = null;
@@ -1975,18 +5605,105 @@ export class StudioEngine {
 					}
 				}
 				break;
-			case 'suppression-state':
-				this.suppression = {
+			case 'suppression-state': {
+				if (
+					!this.acceptSuppressionReport({
+						complete: event.suppressionReportComplete === true,
+						seq: event.suppressionReportSeq,
+						generation: event.suppressionGeneration,
+						proofGeneration: event.audioShareProofGeneration,
+						proofEpisode: event.audioShareProofEpisode,
+						proofCode: event.audioShareProofCode,
+						verdict: event.suppressionVerdict,
+						captureLive: event.audioShareCaptureLive,
+						captureStopping: event.audioShareCaptureStopping,
+						directLive: event.audioShareDirectLive,
+						overlapExcluded: event.overlapExcluded,
+						proofAgeMs: event.audioShareProofAgeMs ?? null,
+						fingerprint: this.suppressionReportFingerprint(event),
+						emittedAtMs: event.suppressionReportEmittedAtMs,
+						counters: this.suppressionCounterPairs(event),
+						counterValues: this.suppressionCounterValues(event),
+					})
+				) {
+					break;
+				}
+				const reconciled = reconcileSuppressionVerdict({
+					verdict: event.suppressionVerdict ?? 'unproven',
+					reason: event.suppressionReason ?? 'suppression-report-incomplete',
+					screenShareDirect: event.screenShareDirect,
+					audioShareWanted: event.audioShareWanted,
+					audioShareDirectLive: event.audioShareDirectLive,
+					audioShareSuppressed: event.audioShareSuppressed,
+					audioShareCaptureStopping: event.audioShareCaptureStopping,
+					suppressedSourceIds: event.suppressedSourceIds,
+					suppressedRoutes: event.suppressedRoutes,
+					suppressedPeakDb: event.suppressedPeakDb,
+					suppressedEpisodePeakDb: event.suppressedEpisodePeakDb ?? -120,
+				});
+				const suppressionCounters = this.cumulativeSuppressionCounters({
+					started: event.suppressionStartedEvents,
+					released: event.suppressionReleasedEvents,
+					unproven: event.suppressionUnprovenEvents,
+					overlapStarted: event.overlapExcludedStartedEvents,
+					overlapReleased: event.overlapExcludedReleasedEvents,
+				});
+				const proofCounters = this.cumulativeShareProofCounters({
+					evaluations: event.audioShareProofEvaluations,
+					blocked: event.audioShareProofBlockedEvents,
+					resumed: event.audioShareProofResumedEvents,
+					stale: event.audioShareProofStaleEvents,
+					discarded: event.audioShareProofDiscardedEvents,
+					spawnAttempts: event.audioShareSpawnAttempts,
+					spawnFailures: event.audioShareSpawnFailures,
+					proofStops: event.audioShareProofStopEvents,
+					episode: event.audioShareProofEpisode,
+				});
+				this.setSuppression({
 					screenShareDirect: event.screenShareDirect,
 					audioShareWanted: event.audioShareWanted,
 					audioShareDirectLive: event.audioShareDirectLive,
 					audioShareSuppressed: event.audioShareSuppressed,
 					suppressedSourceIds: event.suppressedSourceIds,
 					suppressedPeakDb: event.suppressedPeakDb,
+					suppressedEpisodePeakDb: event.suppressedEpisodePeakDb ?? -120,
 					suppressedRoutes: event.suppressedRoutes,
-					atMs: Date.now(),
-				};
+					suppressionVerdict: reconciled.verdict,
+					suppressionReason: reconciled.reason,
+					suppressionGeneration: event.suppressionGeneration,
+					suppressionReportSeq: event.suppressionReportSeq,
+					suppressionStartedEvents: suppressionCounters.started,
+					suppressionReleasedEvents: suppressionCounters.released,
+					suppressionUnprovenEvents: suppressionCounters.unproven,
+					overlapExcluded: event.overlapExcluded,
+					overlapExcludedStartedEvents: suppressionCounters.overlapStarted,
+					overlapExcludedReleasedEvents: suppressionCounters.overlapReleased,
+					suppressionStaleReportsDiscarded: this.suppressionStaleReportsDiscarded,
+					audioShareProofShareable: event.audioShareProofShareable,
+					audioShareProofCode: event.audioShareProofCode,
+					audioShareProofReason: event.audioShareProofReason,
+					audioShareProofEvaluations: proofCounters.evaluations,
+					audioShareProofBlockedEvents: proofCounters.blocked,
+					audioShareProofResumedEvents: proofCounters.resumed,
+					audioShareProofAgeMs: event.audioShareProofAgeMs ?? null,
+					audioShareProofStaleEvents: proofCounters.stale,
+					audioShareProofGeneration: event.audioShareProofGeneration,
+					audioShareProofDiscardedEvents: proofCounters.discarded,
+					audioShareSpawnAttempts: proofCounters.spawnAttempts,
+					audioShareSpawnFailures: proofCounters.spawnFailures,
+					audioShareCaptureLive: event.audioShareCaptureLive,
+					audioShareCaptureStopping: event.audioShareCaptureStopping,
+					audioShareProofStopEvents: proofCounters.proofStops,
+					audioShareProofEpisode: proofCounters.episode,
+					suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
+					engineGeneration: this.engineGeneration,
+					// Freshness anchors to engine emission, not
+					// pipe receipt: a queued snapshot is as old
+					// as its emission stamp says.
+					atMs: Math.min(event.suppressionReportEmittedAtMs ?? Date.now(), Date.now()),
+				});
 				break;
+			}
 			case 'latency':
 				// Engine chain state is authoritative for loading
 				// placeholders (plugin-loading events only cover
@@ -2023,52 +5740,358 @@ export class StudioEngine {
 				});
 				break;
 			case 'latency-diagnostics': {
+				// Order first, fold second: a stale (seq/generation
+				// regressing) diagnostics report must not fold its
+				// proof counters (regression folding would double
+				// count) nor replace the suppression snapshot.
+				// A report carrying no suppression identity at all
+				// (old engine) is latency-only and always accepted
+				// as such; it never touches suppression state.
+				const suppressionReportPresent = event.suppressionReportPresent === true;
+				const reportAccepted =
+					!suppressionReportPresent ||
+					this.acceptSuppressionReport({
+						// Retiring evidence rides this snapshot:
+						// a partial/contradictory retiring tuple
+						// makes the whole report incomplete
+						// (discard + downgrade), never fresh
+						// proof beside broken stop evidence.
+						complete:
+							event.suppressionReportComplete === true &&
+							retiringDiagnosticsConsistent(event),
+						seq: event.suppressionReportSeq,
+						generation: event.suppressionGeneration,
+						proofGeneration: event.audioShareProofGeneration,
+						proofEpisode: event.audioShareProofEpisode,
+						proofCode: event.audioShareProofCode,
+						verdict: event.suppressionVerdict,
+						captureLive: event.audioShareCaptureLive,
+						captureStopping: event.audioShareCaptureStopping,
+						directLive: event.audioShareDirectLive,
+						overlapExcluded: event.overlapExcluded,
+						retiringReaped: event.retiringCaptureReapedEvents,
+						retiringPendingMs: event.retiringCapturePendingMs,
+						sharePendingMs: event.shareCaptureStopPendingMs,
+						proofAgeMs: event.audioShareProofAgeMs ?? null,
+						fingerprint: this.suppressionReportFingerprint(event),
+						emittedAtMs: event.suppressionReportEmittedAtMs,
+						counters: this.suppressionCounterPairs(event),
+						counterValues: this.suppressionCounterValues(event),
+					});
+				const proofCounters = this.cumulativeShareProofCounters(
+					reportAccepted
+						? {
+								evaluations: event.audioShareProofEvaluations,
+								blocked: event.audioShareProofBlockedEvents,
+								resumed: event.audioShareProofResumedEvents,
+								stale: event.audioShareProofStaleEvents,
+								discarded: event.audioShareProofDiscardedEvents,
+								spawnAttempts: event.audioShareSpawnAttempts,
+								spawnFailures: event.audioShareSpawnFailures,
+								proofStops: event.audioShareProofStopEvents,
+								episode: event.audioShareProofEpisode,
+							}
+						: {},
+				);
+				const suppressionDiagCounters =
+					suppressionReportPresent && reportAccepted
+						? this.cumulativeSuppressionCounters({
+								started: event.suppressionStartedEvents,
+								released: event.suppressionReleasedEvents,
+								unproven: event.suppressionUnprovenEvents,
+								overlapStarted: event.overlapExcludedStartedEvents,
+								overlapReleased: event.overlapExcludedReleasedEvents,
+							})
+						: this.cumulativeSuppressionCounters({});
+				// Counter/state fields riding the diagnostics
+				// snapshot obey the same acceptance as the
+				// suppression tuple: a discarded (stale /
+				// incomplete / contradictory) report must not
+				// move capture-frame or retiring counters
+				// backwards, resurrect a stop-pending age, or
+				// make the reaped evidence vanish. Capture
+				// age/stalled latches obey the same acceptance:
+				// they previously escaped it, so a discarded
+				// contradictory diagnostics report could still
+				// flip a stall latch or age. The reaped
+				// count is cumulative across engine processes
+				// (base folded on discard, raw never regresses).
+				const prevDiag = this.latencyDiagnostics;
+				if (reportAccepted && event.retiringCaptureReapedEvents != null) {
+					this.retiringReapedSeen = true;
+					this.retiringReapedRaw = Math.max(
+						this.retiringReapedRaw,
+						event.retiringCaptureReapedEvents,
+					);
+				}
+				const retiringReapedEvents = this.retiringReapedSeen
+					? this.retiringReapedBase + this.retiringReapedRaw
+					: undefined;
 				this.latencyDiagnostics = {
 					tickLateMs: event.tickLateMs,
 					captureRingMs: event.captureRingMs,
 					captureRingMicMs: event.captureRingMicMs,
 					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
-					...(event.fixedCaptureFrames != null
+					...(reportAccepted && event.fixedCaptureFrames != null
 						? {fixedCaptureFrames: event.fixedCaptureFrames}
-						: {}),
-					...(event.fixedCaptureAgeMs !== undefined
+						: prevDiag?.fixedCaptureFrames != null
+							? {fixedCaptureFrames: prevDiag.fixedCaptureFrames}
+							: {}),
+					...(reportAccepted && event.fixedCaptureAgeMs !== undefined
 						? {fixedCaptureAgeMs: event.fixedCaptureAgeMs}
-						: {}),
-					...(event.fixedCaptureStalled != null
+						: prevDiag?.fixedCaptureAgeMs !== undefined
+							? {fixedCaptureAgeMs: prevDiag.fixedCaptureAgeMs}
+							: {}),
+					...(reportAccepted && event.fixedCaptureStalled != null
 						? {fixedCaptureStalled: event.fixedCaptureStalled}
-						: {}),
-					...(event.additionalCaptureFrames != null
+						: prevDiag?.fixedCaptureStalled != null
+							? {fixedCaptureStalled: prevDiag.fixedCaptureStalled}
+							: {}),
+					...(reportAccepted && event.additionalCaptureFrames != null
 						? {additionalCaptureFrames: event.additionalCaptureFrames}
-						: {}),
-					...(event.additionalCaptureAgeMs !== undefined
+						: prevDiag?.additionalCaptureFrames != null
+							? {additionalCaptureFrames: prevDiag.additionalCaptureFrames}
+							: {}),
+					...(reportAccepted && event.additionalCaptureAgeMs !== undefined
 						? {additionalCaptureAgeMs: event.additionalCaptureAgeMs}
-						: {}),
-					...(event.additionalCaptureStalled != null
+						: prevDiag?.additionalCaptureAgeMs !== undefined
+							? {additionalCaptureAgeMs: prevDiag.additionalCaptureAgeMs}
+							: {}),
+					...(reportAccepted && event.additionalCaptureStalled != null
 						? {additionalCaptureStalled: event.additionalCaptureStalled}
-						: {}),
-					...(event.shareCaptureFrames != null
+						: prevDiag?.additionalCaptureStalled != null
+							? {additionalCaptureStalled: prevDiag.additionalCaptureStalled}
+							: {}),
+					...(reportAccepted && event.shareCaptureFrames != null
 						? {shareCaptureFrames: event.shareCaptureFrames}
-						: {}),
-					...(event.shareCaptureAgeMs !== undefined
+						: prevDiag?.shareCaptureFrames != null
+							? {shareCaptureFrames: prevDiag.shareCaptureFrames}
+							: {}),
+					...(reportAccepted && event.shareCaptureAgeMs !== undefined
 						? {shareCaptureAgeMs: event.shareCaptureAgeMs}
+						: prevDiag?.shareCaptureAgeMs !== undefined
+							? {shareCaptureAgeMs: prevDiag.shareCaptureAgeMs}
+							: {}),
+					...(reportAccepted && event.retiringCaptureCount != null
+						? {retiringCaptureCount: event.retiringCaptureCount}
+						: prevDiag?.retiringCaptureCount != null
+							? {retiringCaptureCount: prevDiag.retiringCaptureCount}
+							: {}),
+					...(retiringReapedEvents != null
+						? {retiringCaptureReapedEvents: retiringReapedEvents}
 						: {}),
-					...(event.suppressedPeakDb != null
+					...(reportAccepted && event.shareCaptureStopPendingMs !== undefined
+						? {shareCaptureStopPendingMs: event.shareCaptureStopPendingMs}
+						: prevDiag?.shareCaptureStopPendingMs !== undefined
+							? {shareCaptureStopPendingMs: prevDiag.shareCaptureStopPendingMs}
+							: {}),
+					...(reportAccepted && event.retiringCapturePendingMs !== undefined
+						? {retiringCapturePendingMs: event.retiringCapturePendingMs}
+						: prevDiag?.retiringCapturePendingMs !== undefined
+							? {retiringCapturePendingMs: prevDiag.retiringCapturePendingMs}
+							: {}),
+					...(reportAccepted && event.retiringCaptureSource !== undefined
+						? {retiringCaptureSource: event.retiringCaptureSource}
+						: prevDiag?.retiringCaptureSource !== undefined
+							? {retiringCaptureSource: prevDiag.retiringCaptureSource}
+							: {}),
+					...(reportAccepted && event.retiringNoSendSources != null
+						? {retiringNoSendSources: event.retiringNoSendSources}
+						: prevDiag?.retiringNoSendSources != null
+							? {retiringNoSendSources: prevDiag.retiringNoSendSources}
+							: {}),
+					...(reportAccepted && event.retiringEpisodeEvents != null
+						? {retiringEpisodeEvents: event.retiringEpisodeEvents}
+						: prevDiag?.retiringEpisodeEvents != null
+							? {retiringEpisodeEvents: prevDiag.retiringEpisodeEvents}
+							: {}),
+					...(reportAccepted && event.retiringExpiryEvents != null
+						? {retiringExpiryEvents: event.retiringExpiryEvents}
+						: prevDiag?.retiringExpiryEvents != null
+							? {retiringExpiryEvents: prevDiag.retiringExpiryEvents}
+							: {}),
+					...(reportAccepted && event.retiringRecoveryEvents != null
+						? {retiringRecoveryEvents: event.retiringRecoveryEvents}
+						: prevDiag?.retiringRecoveryEvents != null
+							? {retiringRecoveryEvents: prevDiag.retiringRecoveryEvents}
+							: {}),
+					...(reportAccepted && event.retiringDiscardedEvents != null
+						? {retiringDiscardedEvents: event.retiringDiscardedEvents}
+						: prevDiag?.retiringDiscardedEvents != null
+							? {retiringDiscardedEvents: prevDiag.retiringDiscardedEvents}
+							: {}),
+					...(reportAccepted && event.suppressedPeakDb != null
 						? {suppressedPeakDb: event.suppressedPeakDb}
 						: {}),
-					...(event.suppressedRoutes != null
+					...(reportAccepted && event.suppressedRoutes != null
 						? {suppressedRoutes: event.suppressedRoutes}
 						: {}),
-					...(event.screenShareDirect != null
+					...(reportAccepted && event.screenShareDirect != null
 						? {screenShareDirect: event.screenShareDirect}
 						: {}),
-					...(event.audioShareDirectLive != null
+					...(reportAccepted && event.audioShareDirectLive != null
 						? {audioShareDirectLive: event.audioShareDirectLive}
 						: {}),
-					...(event.audioShareSuppressed != null
+					...(reportAccepted && event.audioShareSuppressed != null
 						? {audioShareSuppressed: event.audioShareSuppressed}
 						: {}),
+					...(reportAccepted && event.suppressedEpisodePeakDb != null
+						? {suppressedEpisodePeakDb: event.suppressedEpisodePeakDb}
+						: {}),
+					...(reportAccepted && event.audioShareWanted != null
+						? {audioShareWanted: event.audioShareWanted}
+						: {}),
+					...(reportAccepted && event.suppressedSourceIds != null
+						? {suppressedSourceIds: event.suppressedSourceIds}
+						: {}),
+					...(reportAccepted && event.suppressionVerdict != null
+						? {suppressionVerdict: event.suppressionVerdict}
+						: {}),
+					...(reportAccepted && event.suppressionReason != null
+						? {suppressionReason: event.suppressionReason}
+						: {}),
+					...(reportAccepted && event.suppressionGeneration != null
+						? {suppressionGeneration: event.suppressionGeneration}
+						: {}),
+					...(reportAccepted && event.suppressionReportSeq != null
+						? {suppressionReportSeq: event.suppressionReportSeq}
+						: {}),
+					suppressionStartedEvents: suppressionDiagCounters.started,
+					suppressionReleasedEvents: suppressionDiagCounters.released,
+					suppressionUnprovenEvents: suppressionDiagCounters.unproven,
+					...(reportAccepted && event.overlapExcluded != null
+						? {overlapExcluded: event.overlapExcluded}
+						: {}),
+					overlapExcludedStartedEvents: suppressionDiagCounters.overlapStarted,
+					overlapExcludedReleasedEvents: suppressionDiagCounters.overlapReleased,
+					...(reportAccepted && event.audioShareProofReason != null
+						? {audioShareProofReason: event.audioShareProofReason}
+						: {}),
+					...(reportAccepted && event.audioShareProofShareable != null
+						? {audioShareProofShareable: event.audioShareProofShareable}
+						: {}),
+					...(reportAccepted && event.audioShareProofCode != null
+						? {audioShareProofCode: event.audioShareProofCode}
+						: {}),
+					audioShareProofEvaluations: proofCounters.evaluations,
+					audioShareProofBlockedEvents: proofCounters.blocked,
+					audioShareProofResumedEvents: proofCounters.resumed,
+					audioShareProofAgeMs: reportAccepted
+						? event.audioShareProofAgeMs
+						: this.latencyDiagnostics?.audioShareProofAgeMs,
+					audioShareProofStaleEvents: proofCounters.stale,
+					audioShareProofGeneration: reportAccepted
+						? event.audioShareProofGeneration
+						: this.latencyDiagnostics?.audioShareProofGeneration,
+					audioShareProofDiscardedEvents: proofCounters.discarded,
+					audioShareSpawnAttempts: proofCounters.spawnAttempts,
+					audioShareSpawnFailures: proofCounters.spawnFailures,
+					...(reportAccepted && event.audioShareCaptureLive != null
+						? {audioShareCaptureLive: event.audioShareCaptureLive}
+						: {}),
+					...(reportAccepted && event.audioShareCaptureStopping != null
+						? {audioShareCaptureStopping: event.audioShareCaptureStopping}
+						: {}),
+					audioShareProofStopEvents: proofCounters.proofStops,
+					audioShareProofEpisode: proofCounters.episode,
+					...(reportAccepted && event.suppressionReportEmittedAtMs != null
+						? {suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs}
+						: {}),
+					suppressionReportComplete: event.suppressionReportComplete,
+					suppressionReportPresent,
 				};
+				// The 1 Hz diagnostics carry the FULL suppression
+				// snapshot: replace, never merge-prefer-previous.
+				// The old merge kept previous ids/peak/routes/live
+				// flags and refreshed atMs every second, so a lost
+				// release event left a stale suppression displayed
+				// as fresh forever. Only a COMPLETE snapshot
+				// (every suppression/proof field present and
+				// well-typed, in seq/generation/counter order)
+				// replaces state: a partial report must not
+				// fabricate a fresh idle state from defaulted
+				// flags and clear a live suppression/unproven
+				// verdict, nor refresh its freshness timestamp.
+				if (suppressionReportPresent && reportAccepted) {
+					const suppressionCounters = suppressionDiagCounters;
+					const flags = {
+						screenShareDirect: event.screenShareDirect ?? false,
+						audioShareWanted: event.audioShareWanted ?? false,
+						audioShareDirectLive: event.audioShareDirectLive ?? false,
+						audioShareSuppressed: event.audioShareSuppressed ?? false,
+						suppressedSourceIds: event.suppressedSourceIds ?? [],
+					};
+					const derived = deriveSuppressionVerdict(flags);
+					const reconciled = reconcileSuppressionVerdict({
+						verdict: event.suppressionVerdict ?? derived.verdict,
+						reason: event.suppressionReason ?? derived.reason,
+						screenShareDirect: flags.screenShareDirect,
+						audioShareWanted: flags.audioShareWanted,
+						audioShareDirectLive: flags.audioShareDirectLive,
+						audioShareSuppressed: flags.audioShareSuppressed,
+						audioShareCaptureStopping: event.audioShareCaptureStopping,
+						suppressedSourceIds: flags.suppressedSourceIds,
+						suppressedRoutes: event.suppressedRoutes ?? 0,
+						suppressedPeakDb: event.suppressedPeakDb ?? -120,
+						suppressedEpisodePeakDb: event.suppressedEpisodePeakDb ?? -120,
+					});
+					this.setSuppression({
+						...flags,
+						suppressedPeakDb: event.suppressedPeakDb ?? -120,
+						suppressedEpisodePeakDb: event.suppressedEpisodePeakDb ?? -120,
+						suppressedRoutes: event.suppressedRoutes ?? 0,
+						suppressionVerdict: reconciled.verdict,
+						suppressionReason: reconciled.reason,
+						suppressionGeneration: event.suppressionGeneration,
+						suppressionReportSeq: event.suppressionReportSeq,
+						suppressionStartedEvents: suppressionCounters.started,
+						suppressionReleasedEvents: suppressionCounters.released,
+						suppressionUnprovenEvents: suppressionCounters.unproven,
+						overlapExcluded: event.overlapExcluded,
+						overlapExcludedStartedEvents: suppressionCounters.overlapStarted,
+						overlapExcludedReleasedEvents: suppressionCounters.overlapReleased,
+						retiringCaptureCount: event.retiringCaptureCount,
+						retiringCaptureReapedEvents: event.retiringCaptureReapedEvents,
+						retiringCapturePendingMs: event.retiringCapturePendingMs,
+						retiringCaptureSource: event.retiringCaptureSource,
+						retiringNoSendSources: event.retiringNoSendSources,
+						retiringEpisodeEvents: event.retiringEpisodeEvents,
+						retiringExpiryEvents: event.retiringExpiryEvents,
+						retiringRecoveryEvents: event.retiringRecoveryEvents,
+						retiringDiscardedEvents: event.retiringDiscardedEvents,
+						suppressionStaleReportsDiscarded: this.suppressionStaleReportsDiscarded,
+						// The proof tuple is atomic and generation-bound:
+						// a report omitting shareable/code/reason/
+						// generation/age leaves them unknown, never
+						// carried from the previous snapshot. Carry-over
+						// paired an old Proven (or its generation/age)
+						// with a new generation and refreshed atMs, so
+						// expired proof read as current indefinitely.
+						audioShareProofShareable: event.audioShareProofShareable,
+						audioShareProofCode: event.audioShareProofCode,
+						audioShareProofReason: event.audioShareProofReason,
+						audioShareProofEvaluations: proofCounters.evaluations,
+						audioShareProofBlockedEvents: proofCounters.blocked,
+						audioShareProofResumedEvents: proofCounters.resumed,
+						// Explicit null age = unmeasured; absent age is
+						// likewise unmeasured here, never the previous
+						// snapshot's age refreshed as current.
+						audioShareProofAgeMs: event.audioShareProofAgeMs ?? null,
+						audioShareProofStaleEvents: proofCounters.stale,
+						audioShareProofGeneration: event.audioShareProofGeneration,
+						audioShareProofDiscardedEvents: proofCounters.discarded,
+						audioShareSpawnAttempts: proofCounters.spawnAttempts,
+						audioShareSpawnFailures: proofCounters.spawnFailures,
+						audioShareCaptureLive: event.audioShareCaptureLive,
+						audioShareCaptureStopping: event.audioShareCaptureStopping,
+						audioShareProofStopEvents: proofCounters.proofStops,
+						audioShareProofEpisode: proofCounters.episode,
+						suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
+						engineGeneration: this.engineGeneration,
+						atMs: Math.min(event.suppressionReportEmittedAtMs ?? Date.now(), Date.now()),
+					});
+				}
 				const nowMs = Date.now();
 				if (nowMs - this.lastLatencyLogAtMs >= 10000) {
 					this.lastLatencyLogAtMs = nowMs;
@@ -2235,16 +6258,52 @@ export class StudioEngine {
 					this.scheduleShutdown(this.powerGraceMs);
 				}
 				break;
-			case 'activity-ack':
+			case 'activity-ack': {
+				// Monotonic proof only: a regressing, zero, or
+				// never-sent (future) gateSeq is stale evidence
+				// from another process/report and must not
+				// overwrite the stored ack or prove this gate.
+				const storedSeq = this.lastEngineGateAck?.gateSeq ?? 0;
+				if (
+					(this.stoppingChild != null && this.stoppingChild === this.child) ||
+					!Number.isInteger(event.gateSeq) ||
+					event.gateSeq <= 0 ||
+					event.gateSeq > this.gateSeqCounter ||
+					event.gateSeq < storedSeq
+				) {
+					this.gateAckCounters.staleEngineAcks += 1;
+					break;
+				}
 				this.lastEngineGateAck = {
 					gateSeq: event.gateSeq,
 					voiceSendMuted: event.voiceSendMuted,
 					pushToTalkGated: event.pushToTalkGated,
 					masterSendBlocked: event.masterSendBlocked,
+					playbackRoute: event.playbackRoute,
 					atMs: Date.now(),
 				};
-				for (const waiter of [...this.gateAckWaiters]) waiter();
+				if (
+					Number.isInteger(event.screenSeq) &&
+					event.screenSeq >= (this.lastEngineScreenAck?.seq ?? 0) &&
+					event.screenSeq <= this.screenReportSeq
+				) {
+					this.lastEngineScreenAck = {
+						seq: event.screenSeq,
+						liveSharing: event.liveSharing,
+						screenShareAudioDirect: event.screenShareAudioDirect,
+						screenShareAudioOutput: event.screenShareAudioOutput,
+						atMs: Date.now(),
+					};
+					for (const waiter of [...this.screenAckWaiters]) waiter();
+				} else if (event.screenSeq > this.screenReportSeq) {
+					this.screenAckCounters.staleEngineAcks += 1;
+				}
+				this.wakeGateAckWaiters();
+				// Latched + engine acking again (respawn shipped the
+				// latch block): owner re-proves recovery itself.
+				this.recoverGateAckLatch();
 				break;
+			}
 			case 'pong':
 				break;
 		}
@@ -2257,49 +6316,114 @@ export class StudioEngine {
 		}
 	}
 
-	/** Incremental FXP1 frame parser; tolerates arbitrary chunk splits. */
-	private handlePcmChunk(chunk: Buffer): void {
+	/**
+	 * Incremental FXP2 frame parser; tolerates arbitrary chunk
+	 * splits. FXP2 stamps the separation-proof episode that
+	 * generated each frame. Legacy FXP1 frames (no stamp) parse
+	 * for Master / Master-only Discord, but share-containing
+	 * bus-2/252 legacy frames are dropped+counted: which verdict
+	 * generated them cannot be proven.
+	 */
+	private handlePcmChunk(chunk: Buffer, child?: ChildProcessWithoutNullStreams): void {
+		// PCM from a dead engine process (buffered pipe data
+		// delivered after respawn) proves nothing about the
+		// current process and must not mix into its frame
+		// buffer: proof-episode numbering restarts per process,
+		// so an old share frame's stamp can collide with the
+		// new generation's Proven episode, and old Master audio
+		// would sound as current. Drop whole, counted.
+		if (
+			child != null &&
+			(this.child !== child || this.stoppingChild === child)
+		) {
+			this.staleEnginePcmChunksDropped += 1;
+			return;
+		}
 		this.pcmBuffer = this.pcmBuffer.length === 0 ? chunk : Buffer.concat([this.pcmBuffer, chunk]);
 		for (;;) {
-			const magicAt = this.pcmBuffer.indexOf(PCM_MAGIC);
+			const magicAt2 = this.pcmBuffer.indexOf(PCM_MAGIC);
+			const magicAt1 = this.pcmBuffer.indexOf(PCM_MAGIC_LEGACY);
+			const magicAt =
+				magicAt2 < 0 ? magicAt1 : magicAt1 < 0 ? magicAt2 : Math.min(magicAt1, magicAt2);
 			if (magicAt < 0) {
 				// Keep a possible partial magic at the tail.
 				this.pcmBuffer = this.pcmBuffer.subarray(Math.max(0, this.pcmBuffer.length - (PCM_MAGIC.length - 1)));
 				return;
 			}
 			if (magicAt > 0) this.pcmBuffer = this.pcmBuffer.subarray(magicAt);
-			if (this.pcmBuffer.length < PCM_HEADER_BYTES) return;
+			const stamped = this.pcmBuffer.subarray(0, 4).equals(PCM_MAGIC);
+			const headerBytes = stamped ? PCM_HEADER_BYTES : PCM_HEADER_BYTES_LEGACY;
+			if (this.pcmBuffer.length < headerBytes) return;
 			const bus = this.pcmBuffer[4]!;
 			const channels = this.pcmBuffer[5]!;
 			const frames = this.pcmBuffer.readUInt16LE(6);
 			const seq = this.pcmBuffer.readUInt32LE(8);
+			const proofEpisode = stamped ? this.pcmBuffer.readUInt32LE(12) : null;
 			if (channels === 0 || channels > MAX_PCM_CHANNELS || frames > MAX_PCM_FRAMES_PER_PACKET) {
 				// Corrupt header: skip one byte and resync on the next magic.
 				this.pcmBuffer = this.pcmBuffer.subarray(1);
 				continue;
 			}
 			const sampleBytes = frames * channels * 4;
-			if (this.pcmBuffer.length < PCM_HEADER_BYTES + sampleBytes) return;
+			if (this.pcmBuffer.length < headerBytes + sampleBytes) return;
 			const samples = new Float32Array(frames * channels);
 			for (let i = 0; i < samples.length; i++) {
-				samples[i] = this.pcmBuffer.readFloatLE(PCM_HEADER_BYTES + i * 4);
+				samples[i] = this.pcmBuffer.readFloatLE(headerBytes + i * 4);
 			}
-			this.pcmBuffer = this.pcmBuffer.subarray(PCM_HEADER_BYTES + sampleBytes);
-			if ((bus === PCM_BUS_MASTER || bus === PCM_BUS_DISCORD) && channels !== 2) continue;
-			if (frames === 0) continue;
-			const lastSeq = this.lastSeqByBus.get(bus);
+			this.pcmBuffer = this.pcmBuffer.subarray(headerBytes + sampleBytes);
+			const knownBus =
+				bus === PCM_BUS_MASTER ||
+				bus === PCM_BUS_SHARE_DIRECT ||
+				bus === PCM_BUS_DISCORD ||
+				bus === PCM_BUS_DISCORD_WITH_SHARE;
+			if (!knownBus || frames === 0) {
+				// Unknown/retired buses (incl. Monitor cue 254 /
+				// mic-test 255) are ignored and, crucially, do not
+				// refresh the PCM watchdog: stray frames must not
+				// mask a wedged Master path as a live engine. An
+				// empty share-containing frame is still a dropped
+				// share frame and counts as one.
+				if (frames === 0 && bus === PCM_BUS_SHARE_DIRECT) {
+					this.shareDirectPcmDroppedEvents += 1;
+				} else if (frames === 0 && bus === PCM_BUS_DISCORD_WITH_SHARE) {
+					this.discordSharePcmDroppedEvents += 1;
+				}
+				continue;
+			}
+			if (channels !== 2) {
+				// Every live bus is stereo. A non-stereo share frame
+				// is dropped+counted, never forwarded mis-shaped.
+				if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
+				else if (bus === PCM_BUS_DISCORD_WITH_SHARE) this.discordSharePcmDroppedEvents += 1;
+				continue;
+			}
+			// 252/253 are one Discord stream whose bus id marks
+			// share content; seq/gap tracking is joint so a
+			// proof flip does not fabricate dropped frames.
+			const seqBus = bus === PCM_BUS_DISCORD_WITH_SHARE ? PCM_BUS_DISCORD : bus;
+			const lastSeq = this.lastSeqByBus.get(seqBus);
 			if (lastSeq != null) {
 				// Signed u32 difference: duplicates and out-of-order
 				// frames are dropped (never replayed into the bridge),
 				// and sequence wrap does not wedge the tracker.
 				const diff = ((seq - lastSeq + 0x80000000) >>> 0) - 0x80000000;
-				if (diff <= 0) continue;
+				if (diff <= 0) {
+					// Duplicate/out-of-order share frames drop
+					// counted, like every other share drop: an
+					// uncounted replay hole understated the
+					// stop evidence.
+					if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
+					else if (bus === PCM_BUS_DISCORD_WITH_SHARE) {
+						this.discordSharePcmDroppedEvents += 1;
+					}
+					continue;
+				}
 				if (diff > 1) this.droppedPcmFrames += diff - 1;
 			}
-			this.lastSeqByBus.set(bus, seq);
+			this.lastSeqByBus.set(seqBus, seq);
 			const pcmNowMs = Date.now();
 			this.lastPcmAtMs = pcmNowMs;
-			const lastPcmAtMs = this.lastPcmAtByBus.get(bus);
+			const lastPcmAtMs = this.lastPcmAtByBus.get(seqBus);
 			if (lastPcmAtMs != null) {
 				const gapMs = pcmNowMs - lastPcmAtMs;
 				// Gaps over 1 s mean the path was inactive, not a
@@ -2307,21 +6431,40 @@ export class StudioEngine {
 				// measured transfer latency.
 				if (gapMs <= 1000) {
 					this.pcmGapMaxMsByBus.set(
-						bus,
-						Math.max(this.pcmGapMaxMsByBus.get(bus) ?? 0, gapMs),
+						seqBus,
+						Math.max(this.pcmGapMaxMsByBus.get(seqBus) ?? 0, gapMs),
 					);
 				}
 			}
-			this.lastPcmAtByBus.set(bus, pcmNowMs);
+			this.lastPcmAtByBus.set(seqBus, pcmNowMs);
+			// Share-containing frames forward only under the
+			// exact fresh Proven episode that generated them:
+			// stdout PCM and stderr reports have no cross-stream
+			// ordering, so a frame from a superseded episode can
+			// arrive after the flip (or after a re-prove under a
+			// new designation) and must drop+count, not ride the
+			// new verdict.
+			const shareFrameProven =
+				proofEpisode != null &&
+				this.lastShareProofEpisodeRaw != null &&
+				proofEpisode === (this.lastShareProofEpisodeRaw >>> 0) &&
+				audioShareProofProvenState(this.getSuppressionState());
 			try {
-				// Bus 0 (legacy Voice mono fold) is never emitted
-				// and never forwarded: Master OUT is bus 1 only.
 				if (bus === PCM_BUS_MASTER) this.callbacks.onMasterPcm?.(samples);
-				else if (bus === PCM_BUS_SHARE_DIRECT) this.callbacks.onShareDirectPcm?.(samples);
-				else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples);
-				// Any other bus (incl. retired Monitor cue 254 /
-				// mic-test 255 from an older engine) is ignored:
-				// Monitor and mic test listen to bus 1 itself.
+				else if (bus === PCM_BUS_SHARE_DIRECT) {
+					if (!shareFrameProven) {
+						this.shareDirectPcmDroppedEvents += 1;
+					} else {
+						this.callbacks.onShareDirectPcm?.(samples);
+					}
+				} else if (bus === PCM_BUS_DISCORD) this.callbacks.onDiscordPcm?.(samples, false);
+				else if (bus === PCM_BUS_DISCORD_WITH_SHARE) {
+					if (!shareFrameProven) {
+						this.discordSharePcmDroppedEvents += 1;
+					} else {
+						this.callbacks.onDiscordPcm?.(samples, true);
+					}
+				}
 			} catch (error) {
 				logger.warn('Studio engine PCM callback failed', {
 					message: error instanceof Error ? error.message : String(error),
@@ -2329,4 +6472,5 @@ export class StudioEngine {
 			}
 		}
 	}
+
 }
