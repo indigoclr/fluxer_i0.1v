@@ -181,14 +181,16 @@ function expectedRendererVersion() {
 
 /**
  * The commit anchor for the renderer proof: SOURCE_SHA /
- * FLUXER_SOURCE_SHA / GITHUB_SHA when the caller stamps one,
- * else this checkout's HEAD. Two "dev" renderers from
+ * FLUXER_SOURCE_SHA when the caller stamps one, else this
+ * checkout's HEAD. GITHUB_SHA is not an anchor: under
+ * workflow_dispatch it is the workflow branch, not the
+ * checked-out commit (2026.1216.48). Two "dev" renderers from
  * different commits share a version; only the sourceSha
  * stamp tells them apart, so a missing anchor fails by name
  * in the proof instead of silently adopting either.
  */
 function expectedRendererSourceSha() {
-	for (const name of ['SOURCE_SHA', 'FLUXER_SOURCE_SHA', 'GITHUB_SHA']) {
+	for (const name of ['SOURCE_SHA', 'FLUXER_SOURCE_SHA']) {
 		const value = process.env[name]?.trim().toLowerCase();
 		if (value && /^[0-9a-f]{40}$/u.test(value)) return value;
 	}
