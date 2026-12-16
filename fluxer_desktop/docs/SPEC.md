@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.69（run 49889363861）でlingui macro未変換エラーにより根本がarm64ビルドのmacro変換欠落と明示（x64成功337,939,651 bytes）、高・実信号1、HEAD `cb1b30bb` に対する未コミット分で通し構造修正（レンダラーをx64で一度だけビルドし全archで共有する共有レンダラ方式へワークフロー変更、未変換macroスタブを検出するRendererUntransformedMacroErrorガードを証明三実装へ追加）を実装中（通し監査合格後最小ビルドでarm64 proof確認、棄却仮説は新証拠なしに復活させない）、証明定義緩和なし・arm64未証明の間は通常ビルド／アップロード停止、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.70（Windows run 49894777375 x64 337,939,974・arm64 335,790,706 bytes、Linux run 49900177591 333,190,099 bytes、系統閉鎖）。2026-12-17 06:30〜06:39 JST実機NG（no-publication・Master不達、Discord受信不達/断裂、音声共有カード不表示、設定ミキサーメーター無反応）＋UI指示（Discord色Fluxer統一・格納削除常時展開・DM別窓・PTT横ミキサーその横DM・上部重複削除・PTT文字削除）への通し修正をHEAD `47e48574` に対する未コミット分として実装（自己回復reconcile・stale publication再publish・hopカウンタ、Discord単一PLC・speaking互換・無音キープアライブ、音声共有カード到達証明、設定可視ゲート再束縛・面別メーター証明）。次は対応表付き06通し監査→合格後最小ビルド。実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
