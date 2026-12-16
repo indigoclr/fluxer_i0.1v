@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {describe, expect, it} from 'vitest';
 import {runSequentialStartupImports, STARTUP_IMPORT_HEARTBEAT_MS} from './StartupImportDiagnostics';
 
@@ -164,27 +164,6 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		}
 	});
 
-	it('keeps RestTransport body markers in evaluation order', () => {
-		// 2026.1216.60: all 14 value-import steps completed on arm64
-		// and evaluation stopped inside the RestTransport body. The
-		// body markers separate compilation/code-cache generation
-		// (body-start never prints) from top-level execution (last
-		// marker printed names the blocking point).
-		const bodySource = readFileSync(
-			new URL('../features/platform/transport/RestTransport.ts', import.meta.url),
-			'utf8',
-		);
-		const markers = [...bodySource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
-			(match) => match[1],
-		);
-		expect(markers).toEqual([
-			'rest-transport-body-start',
-			'rest-transport-class-defined',
-			'rest-transport-http-generated',
-			'rest-transport-body-end',
-		]);
-	});
-
 	it('keeps the eager-compile preamble out of the desktop bundle', () => {
 		// 2026.1216.61: arm64 stopped before RestTransport body-start
 		// printed, so evaluation never began; compilation/code-cache
@@ -228,66 +207,34 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		expect(protocolSource).not.toContain('codeCache: true');
 	});
 
-	it('keeps the 14 RestTransport value-import steps in static import order', () => {
-		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
-			'RestTransport/AccountRestriction',
-			'RestTransport/DesktopLocalAppRuntime',
-			'RestTransport/AccountScopedWork',
-			'RestTransport/EndpointError',
-			'RestTransport/URLOriginUtils',
-			'RestTransport/AppLogger',
-			'RestTransport/NativeUtils',
-			'RestTransport/ApiErrorCodes',
-			'RestTransport/Headers',
-			'RestTransport/HttpConstants',
-			'RestTransport/DateConstants',
-			'RestTransport/LocalAppRouteContract',
-			'RestTransport/RecordGuards',
-			'RestTransport/lingui-core',
-		]);
+	it('has no RestTransport-specific diagnostic steps', () => {
+		// 2026.1216.68 structural fix: general sequential proof stays,
+		// RestTransport-specific steps/splits/markers are removed.
+		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([]);
 	});
 });
 
-describe('chunk bisection diagnostic (2026.1216.65)', () => {
-	it('splits RestTransport out of the initial chunk as a diagnostic only', () => {
+describe('RestTransport structural fix (2026.1216.68)', () => {
+	it('removes diagnostic chunk splits and Init modules', () => {
 		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
-		expect(rspackSource).toContain('restTransportBisect');
-		expect(rspackSource).toContain('diagnostic only, never a');
+		expect(rspackSource).not.toContain('restTransportBisect');
+		expect(rspackSource).not.toContain('restTransportInitBisect');
+		expect(rspackSource).not.toContain('restTransportInitMsgBisect');
+		expect(existsSync(new URL('../features/platform/transport/RestTransportInit.ts', import.meta.url))).toBe(false);
+		expect(existsSync(new URL('../features/platform/transport/RestTransportInitMsg.ts', import.meta.url))).toBe(false);
 	});
 
-	it('splits RestTransport initialization into its own chunk (2026.1216.66)', () => {
-		// .66: bisection showed the stop follows RestTransport's own
-		// chunk. Internal bisection: initialization half (msg/Logger/
-		// constants/Sets) in its own chunk with init markers, class/
-		// helper/http half keeps body markers. Heartbeat ticks, CDP
-		// and body-start are recorded in the same artifact.
-		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
-		expect(rspackSource).toContain('restTransportInitBisect');
-		const initSource = readFileSync(
-			new URL('../features/platform/transport/RestTransportInit.ts', import.meta.url),
+	it('creates msg descriptor and Logger lazily, not at module evaluation', () => {
+		const source = readFileSync(
+			new URL('../features/platform/transport/RestTransport.ts', import.meta.url),
 			'utf8',
 		);
-		const markers = [...initSource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
-			(match) => match[1],
-		);
-		expect(markers).toEqual(['rest-transport-init-start', 'rest-transport-init-end']);
-		expect(initSource).toContain('Diagnostic only, never a shipped fix');
-	});
-
-	it('bisects initialization into constants/Set and msg/Logger halves (2026.1216.67)', () => {
-		// .67: init-start never printed; stop follows initialization
-		// half. Constants/Sets stay in RestTransportInit, msg/Logger
-		// move to RestTransportInitMsg, each own chunk with markers.
-		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
-		expect(rspackSource).toContain('restTransportInitMsgBisect');
-		const msgSource = readFileSync(
-			new URL('../features/platform/transport/RestTransportInitMsg.ts', import.meta.url),
-			'utf8',
-		);
-		const markers = [...msgSource.matchAll(/\[startup-stage\] (rest-transport-[a-z-]+)/g)].map(
-			(match) => match[1],
-		);
-		expect(markers).toEqual(['rest-transport-init-msg-start', 'rest-transport-init-msg-end']);
-		expect(msgSource).toContain('Diagnostic only, never a shipped fix');
+		expect(source).not.toContain('[startup-stage] rest-transport-');
+		expect(source).not.toMatch(/^export const log = new Logger/m);
+		expect(source).not.toMatch(/^export const TOO_MANY_REQUESTS_DESCRIPTOR/m);
+		expect(source).toContain("cachedLog ??= new Logger('RestClient')");
+		expect(source).toContain("msg({message: 'Too many requests. Try again later.'})");
+		expect(source).toContain('getLog().warn(');
+		expect(source).toContain('i18n._(tooManyRequestsDescriptor())');
 	});
 });
