@@ -41,6 +41,8 @@ import {Scroller} from '@app/features/ui/components/Scroller';
 import {clamp} from '@app/features/ui/components/slider/SliderMath';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
 import {CaretLeftIcon, CaretRightIcon} from '@app/features/ui/icons/DirectionalIcons';
+import {useDocumentScrollLock} from '@app/features/ui/overlay/DocumentScrollLock';
+import {usePortalHost} from '@app/features/ui/overlay/PortalHostContext';
 import LayerManager from '@app/features/ui/state/LayerManager';
 import MediaViewer from '@app/features/ui/state/MediaViewer';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
@@ -249,13 +251,12 @@ export const MediaModal: FC<MediaModalProps> = observer(
 			};
 		}, [handleClose]);
 		useEffect(() => OverlayStack.enableAboveOverlayBase(), []);
-		useEffect(() => {
-			const originalOverflow = document.body.style.overflow;
-			document.body.style.overflow = 'hidden';
-			return () => {
-				document.body.style.overflow = originalOverflow;
-			};
-		}, []);
+		// Hold on the single DocumentScrollLock owner instead of a naive
+		// save/restore: closing the media viewer must not restore the
+		// pre-viewer overflow over a modal/sheet lock still in force,
+		// and a viewer in a popout window locks that document, not main.
+		const mediaPortalHost = usePortalHost();
+		useDocumentScrollLock(true, mediaPortalHost?.ownerDocument ?? document);
 		useEffect(() => {
 			const updateViewportInsets = () => {
 				setViewportPadding(getViewportPadding());
