@@ -106,6 +106,12 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.maxStandingFrames = 0;
 		this.underrunFramesTotal = 0;
 		this.underrunFramesSinceReport = 0;
+		// Prebuffer re-primes after a sustained outage: counted
+		// so a ring that keeps re-priming (each one a prebuffer
+		// of silence on the next utterance) is visible in
+		// diagnostics instead of only audible.
+		this.reprimesTotal = 0;
+		this.reprimesSinceReport = 0;
 		// Drawn-frame proof: cumulative, so proof baselines are
 		// simple deltas like the PCM content counters.
 		this.processFramesTotal = 0;
@@ -142,12 +148,15 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			maxStandingMs: this.maxStandingFrames / 48,
 			underrunFrames: this.underrunFramesTotal,
 			underrunFramesDelta: this.underrunFramesSinceReport,
+			reprimes: this.reprimesTotal,
+			reprimesDelta: this.reprimesSinceReport,
 			processFrames: this.processFramesTotal,
 			drawnFrames: this.drawnFramesTotal,
 			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
 		});
 		this.maxStandingFrames = this.available / this.channels;
 		this.underrunFramesSinceReport = 0;
+		this.reprimesSinceReport = 0;
 	}
 	process(_inputs, outputs) {
 		const output = outputs[0];
@@ -208,6 +217,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				// re-arms the full jitter prebuffer.
 				this.continuousUnderrunFrames++;
 				if (this.prebuffer > 0 && this.continuousUnderrunFrames > ${STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES}) {
+					if (this.primed) {
+						this.reprimesTotal++;
+						this.reprimesSinceReport++;
+					}
 					this.primed = false;
 				}
 				if (!this.underrunning) {
