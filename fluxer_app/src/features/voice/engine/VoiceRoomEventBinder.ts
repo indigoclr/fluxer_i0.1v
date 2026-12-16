@@ -3,6 +3,7 @@
 import {SoundType} from '@app/features/notification/utils/SoundUtils';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import * as SoundCommands from '@app/features/ui/commands/SoundCommands';
+import {isAudioSharePlaceholderVideoPublication} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {isVoiceMeshRoom} from '@app/features/voice/engine/mesh/VoiceMeshRoom';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import ScreenSharePublicationMigration from '@app/features/voice/engine/ScreenSharePublicationMigration';
@@ -313,7 +314,10 @@ export function bindRoomEvents(
 		if (!publication) return;
 		if (dependencies.screenShare.isScreenSharePublicationReplaceInFlight()) return;
 		if (!('localParticipant' in room) || !room.localParticipant) return;
-		if (room.localParticipant.getTrackPublication(Track.Source.ScreenShare)) return;
+		// A republished audio-share black placeholder is not
+		// the real share returning.
+		const returned = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+		if (returned && !isAudioSharePlaceholderVideoPublication(returned)) return;
 		const didChangeLocalState = dependencies.mediaState.handleLocalTrackStateChange(Track.Source.ScreenShare, false);
 		if (!didChangeLocalState) return;
 		dependencies.screenShare.handleLocalScreenShareTrackUnpublished(room, didChangeLocalState, publication);
@@ -568,6 +572,15 @@ export function bindRoomEvents(
 		RoomEvent.LocalTrackUnpublished,
 		guard(attemptId, (pub, p: Participant) => {
 			if (p.isLocal) {
+				if (isAudioSharePlaceholderVideoPublication(pub)) {
+					// Audio share's black placeholder ended (share
+					// stop, or withdrawn for a real share): sync
+					// self_stream off, but never run real-share
+					// stop cleanup/sound/reconnect handling.
+					dependencies.mediaState.handleLocalTrackStateChange(pub.source, false);
+					dependencies.participants.upsertParticipant(p);
+					return;
+				}
 				if (pub.source === Track.Source.ScreenShare) {
 					if (dependencies.screenShare.isScreenSharePublicationReplaceInFlight()) {
 						dependencies.participants.upsertParticipant(p);
