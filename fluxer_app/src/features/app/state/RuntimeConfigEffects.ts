@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+// Keep this static import order in sync with the
+// RuntimeConfigEffects/<name> sequential diagnostic steps in
+// src/index.tsx (Windows arm64 startup block, 2026.1216.57).
 import {runtimeInstanceKey} from '@app/features/app/state/InstanceSnapshotStore';
 import RuntimeConfig from '@app/features/app/state/RuntimeConfig';
 import {
