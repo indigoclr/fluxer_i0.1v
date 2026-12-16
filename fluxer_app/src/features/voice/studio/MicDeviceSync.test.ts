@@ -8,6 +8,7 @@ import {
 	failMixerMicExplicitSelection,
 	failStandardMicExplicitChange,
 	getMixerSelectionGuard,
+	getStandardMicSyncReportCounters,
 	getStandardMicSyncState,
 	getStandardSelectionGuard,
 	matchDeviceByName,
@@ -1943,11 +1944,28 @@ describe('screen-independent Master no-send report', () => {
 		// owner itself reports the block synchronously, so a live
 		// Discord send stops its Master portion even with the
 		// mode closed, and never sends from the old device.
+		const countersBefore = getStandardMicSyncReportCounters();
 		noteStandardMicExplicitChange('browser-rme');
-		expect(bridge.updateActivity).toHaveBeenCalledWith({source: 'voice', masterSendBlocked: true});
+		// The gate report carries its sequence and the explicit
+		// unknown-PTT marker alongside the block: a partial
+		// report must never be mistaken for a known-open gate.
+		expect(bridge.updateActivity).toHaveBeenCalledWith(
+			expect.objectContaining({
+				source: 'voice',
+				masterSendBlocked: true,
+				pushToTalkGateKnown: false,
+				gateSeq: expect.any(Number),
+			}),
+		);
+		// Counter evidence: the explicit guard forced a report
+		// even if the visible unresolved text was unchanged.
+		expect(getStandardMicSyncReportCounters().forcedReports).toBe(countersBefore.forcedReports + 1);
+		expect(getStandardMicSyncReportCounters().reports).toBeGreaterThan(countersBefore.reports);
 		const state = await verifyStandardMicSync();
 		expect(state.unresolved).toBe(false);
-		expect(bridge.updateActivity).toHaveBeenLastCalledWith({source: 'voice', masterSendBlocked: false});
+		expect(bridge.updateActivity).toHaveBeenLastCalledWith(
+			expect.objectContaining({source: 'voice', masterSendBlocked: false}),
+		);
 	});
 
 	it('mixer explicit selection also blocks Master synchronously', async () => {
@@ -1957,8 +1975,17 @@ describe('screen-independent Master no-send report', () => {
 		noteStandardMicExplicitChange('browser-rme');
 		await verifyStandardMicSync();
 		bridge.updateActivity.mockClear();
+		const countersBefore = getStandardMicSyncReportCounters();
 		beginMixerMicExplicitSelection(RME, 'wasapi-1');
-		expect(bridge.updateActivity).toHaveBeenCalledWith({source: 'voice', masterSendBlocked: true});
+		expect(bridge.updateActivity).toHaveBeenCalledWith(
+			expect.objectContaining({
+				source: 'voice',
+				masterSendBlocked: true,
+				pushToTalkGateKnown: false,
+				gateSeq: expect.any(Number),
+			}),
+		);
+		expect(getStandardMicSyncReportCounters().forcedReports).toBe(countersBefore.forcedReports + 1);
 		// Leave resolved state for other tests.
 		noteStandardMicExplicitChange('browser-rme');
 		await verifyStandardMicSync();
