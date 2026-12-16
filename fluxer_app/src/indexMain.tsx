@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+// The 16 direct imports below are mirrored, in order, by the
+// sequential eager startup diagnostics in index.tsx; keep both
+// lists in sync when adding or removing a direct import here.
 import '@fluxer/schema/src/ZodJitless';
 import '@app/app/AbortSignalPolyfill';
 import {
