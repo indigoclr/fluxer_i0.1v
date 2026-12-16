@@ -86,6 +86,9 @@ function readOptions() {
 	if (values['expect-source'] != null && !['bundled', 'module'].includes(values['expect-source'])) {
 		fail('--expect-source must be bundled or module');
 	}
+	if (!/^\d+$/u.test(values['timeout-seconds'])) {
+		fail('--timeout-seconds must be a positive integer');
+	}
 	const timeoutSeconds = Number.parseInt(values['timeout-seconds'], 10);
 	if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0) {
 		fail('--timeout-seconds must be a positive integer');
@@ -112,42 +115,31 @@ function copyTree(source, target) {
 	fs.cpSync(source, target, {recursive: true, verbatimSymlinks: true});
 }
 
-function resolveMacExecutable(appBundle) {
-	const macOSDirectory = path.join(appBundle, 'Contents', 'MacOS');
-	const candidates = fs.readdirSync(macOSDirectory).filter((name) => !name.startsWith('.'));
-	const named = candidates.find((name) => name === path.basename(appBundle, '.app'));
-	const chosen = named ?? candidates[0];
-	if (chosen == null) fail(`${macOSDirectory} holds no executable`);
-	return path.join(macOSDirectory, chosen);
-}
-
-function stageApp(options, sandbox) {
-	const source = fs.statSync(options.app);
-	if (options.app.endsWith('.app') && source.isDirectory()) {
-		const staged = path.join(sandbox, path.basename(options.app));
-		copyTree(options.app, staged);
-		return {executable: resolveMacExecutable(staged), portableRoot: path.join(sandbox, 'data')};
+function stageApp(options, sandbox, packagedAppDir, packagedProof) {
+	// Always stage the whole proven package, whatever form
+	// --app took (folder, .app bundle, or the executable inside
+	// either): launching a bare copied executable proves a
+	// binary without the resources/app.asar beside it that the
+	// proof covered, and a folder holding a .app bundle has no
+	// top-level fluxer executable to find. The launched
+	// executable is the exact one the packaged proof verified
+	// (packagedProof.executable), at the same package-relative
+	// path in the staged copy, never a fluxer* helper or the
+	// launcher script a portable folder also holds.
+	const staged = path.join(sandbox, path.basename(packagedAppDir) || 'app');
+	copyTree(packagedAppDir, staged);
+	const executable = path.join(staged, path.relative(packagedAppDir, packagedProof.executable));
+	if (!fs.existsSync(executable) || !fs.statSync(executable).isFile()) {
+		fail(`staged package holds no executable at ${path.relative(packagedAppDir, packagedProof.executable)}`);
 	}
-	if (source.isDirectory()) {
-		const staged = path.join(sandbox, 'app');
-		copyTree(options.app, staged);
-		const executable = fs
-			.readdirSync(staged)
-			.map((name) => path.join(staged, name))
-			.find((candidate) => {
-				const stats = fs.statSync(candidate);
-				const name = path.basename(candidate);
-				if (!stats.isFile() || !/^fluxer/iu.test(name)) return false;
-				if (process.platform === 'win32') return /\.exe$/iu.test(name) && !/_ExecutionStub\.exe$/iu.test(name);
-				return (stats.mode & 0o111) !== 0;
-			});
-		if (executable == null) fail(`${options.app} holds no fluxer executable`);
-		return {executable, portableRoot: path.join(staged, 'data')};
-	}
-	const staged = path.join(sandbox, path.basename(options.app));
-	fs.copyFileSync(options.app, staged);
-	fs.chmodSync(staged, 0o755);
-	return {executable: staged, portableRoot: path.join(sandbox, 'data')};
+	// No chmod here: the staged copy must launch with the
+	// mode the package proof verified, or a non-executable
+	// package would pass on a repaired copy.
+	return {
+		executable,
+		portableRoot: packagedAppDir.endsWith('.app') ? path.join(sandbox, 'data') : path.join(staged, 'data'),
+		stagedAppDir: staged,
+	};
 }
 
 function freePort() {
@@ -325,6 +317,23 @@ async function stop(child, executable) {
 	}
 }
 
+function packagedAppDirFor(appPath) {
+	if (!fs.existsSync(appPath)) fail(`--app does not exist: ${appPath}`);
+	const stat = fs.statSync(appPath);
+	if (stat.isDirectory()) return appPath;
+	if (!stat.isFile()) fail(`--app is neither a packaged app directory nor its executable: ${appPath}`);
+	// An executable path still has to prove the package around
+	// it: the unpacked folder it sits in, or the .app bundle
+	// whose Contents/MacOS holds it. Verifying nothing and
+	// launching a bare binary would let a stale renderer beside
+	// it pass on the launch log alone.
+	const parent = path.dirname(appPath);
+	if (path.basename(parent) === 'MacOS' && path.basename(path.dirname(parent)) === 'Contents') {
+		return path.dirname(path.dirname(parent));
+	}
+	return parent;
+}
+
 async function run() {
 	const options = readOptions();
 	// Release gate before launch: a packaged app without its studio
@@ -332,25 +341,125 @@ async function run() {
 	// runtime fails here instead of shipping as a green build that
 	// only breaks when the user opens the studio. The check runs on
 	// the target machine, so host platform/arch are the target's.
-	if (fs.existsSync(options.app) && fs.statSync(options.app).isDirectory()) {
-		try {
-			verifyPackagedAppDir(options.app, {platform: process.platform, arch: process.arch});
-		} catch (error) {
-			fail(`packaged app verification failed: ${error.message}`);
+	const expectedRendererVersion = process.env.BUILD_VERSION || options.expectRenderer;
+	// Commit anchor when the operator/CI provides one; a
+	// portable package also carries it in BUILD-METADATA.json,
+	// which the packaged proof reads as the anchor. With
+	// neither, the proof fails by name instead of adopting
+	// the renderer's own stamp.
+	const expectedSourceSha =
+		[process.env.SOURCE_SHA, process.env.FLUXER_SOURCE_SHA, process.env.GITHUB_SHA]
+			.map((value) => value?.trim().toLowerCase())
+			.find((value) => value && /^[0-9a-f]{40}$/.test(value)) ?? undefined;
+	const packagedAppDir = packagedAppDirFor(options.app);
+	// The sandbox must not live inside the package being proven:
+	// staging would copy the sandbox into itself and the staged
+	// tree could never match the packaged proof.
+	{
+		const relativeWorkdir = path.relative(packagedAppDir, options.workdir);
+		if (
+			relativeWorkdir === '' ||
+			(!relativeWorkdir.startsWith(`..${path.sep}`) && relativeWorkdir !== '..' && !path.isAbsolute(relativeWorkdir))
+		) {
+			fail(`--workdir ${options.workdir} is inside the packaged app ${packagedAppDir}; point it elsewhere`);
 		}
+	}
+	let packagedProof;
+	let stagedProof = null;
+	try {
+		// Renderer anchor: BUILD_VERSION when the operator has
+		// it, else the expected renderer version (the bundled
+		// renderer must then be that version; set BUILD_VERSION
+		// to the bundled version when a newer module renderer
+		// is expected to be served instead).
+		packagedProof = verifyPackagedAppDir(packagedAppDir, {
+			platform: process.platform,
+			arch: process.arch,
+			expectedRendererVersion,
+			expectedSourceSha,
+		});
+	} catch (error) {
+		if (error instanceof ReleaseCheckError) throw error;
+		fail(`packaged app verification failed: ${error.message}`);
+	}
+	// An executable --app must be the packaged executable
+	// itself: proving Fluxer.exe in the folder and then
+	// launching a helper beside it would prove a different
+	// entry point than the one users run.
+	if (
+		fs.statSync(options.app).isFile() &&
+		fs.realpathSync(options.app) !== fs.realpathSync(packagedProof.executable)
+	) {
+		fail(
+			`--app ${options.app} is not the packaged executable ${packagedProof.executable}; ` +
+				'pass the packaged executable, its folder, or its .app bundle',
+		);
 	}
 	fs.mkdirSync(options.workdir, {recursive: true});
 	const sandbox = fs.mkdtempSync(path.join(options.workdir, 'fluxer-release-check-'));
-	const {executable, portableRoot} = stageApp(options, sandbox);
+	const {executable, portableRoot, stagedAppDir} = stageApp(options, sandbox, packagedAppDir, packagedProof);
+	{
+		// The copy that actually launches must be the package
+		// that was proven: re-verify the staged tree and hold its
+		// renderer digest against the original proof.
+		try {
+			stagedProof = verifyPackagedAppDir(stagedAppDir, {
+				platform: process.platform,
+				arch: process.arch,
+				expectedRendererVersion,
+				expectedSourceSha: packagedProof.renderer.sourceSha,
+			});
+			if (stagedProof.renderer.digest !== packagedProof.renderer.digest) {
+				fail(
+					`staged renderer digest ${stagedProof.renderer.digest} does not match the verified package ` +
+					`${packagedProof.renderer.digest} (RendererChangedAfterVerificationError)`,
+				);
+			}
+			if (stagedProof.treeDigest !== packagedProof.treeDigest) {
+				fail(
+					`staged whole-tree digest ${stagedProof.treeDigest} (${stagedProof.treeFileCount} files) does not match the verified package ` +
+					`${packagedProof.treeDigest} (${packagedProof.treeFileCount} files) (RendererChangedAfterVerificationError)`,
+				);
+			}
+			if (
+				stagedProof.shell.digest !== packagedProof.shell.digest ||
+				stagedProof.executableDigest !== packagedProof.executableDigest ||
+				stagedProof.engineDigest !== packagedProof.engineDigest
+			) {
+				fail(
+					`staged shell/executable/engine digests (${stagedProof.shell.digest}, ${stagedProof.executableDigest}, ` +
+						`${stagedProof.engineDigest}) do not match the verified package (${packagedProof.shell.digest}, ` +
+						`${packagedProof.executableDigest}, ${packagedProof.engineDigest}) (RendererChangedAfterVerificationError)`,
+				);
+			}
+		} catch (error) {
+			if (error instanceof ReleaseCheckError) throw error;
+			fail(`staged packaged app verification failed: ${error.message}`);
+		}
+	}
 	const profile = path.join(portableRoot, CHANNEL_DATA_DIRECTORIES[options.channel]);
 	if (options.seedProfile != null) {
-		fs.mkdirSync(portableRoot, {recursive: true});
-		copyTree(options.seedProfile, profile);
-		for (const stale of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']) {
-			fs.rmSync(path.join(profile, stale), {force: true});
+		// The seed replaces any profile the staged package
+		// carried; merging the two would launch a profile
+		// neither the seed nor the package proof describes.
+		const relativeSeed = path.relative(stagedAppDir, options.seedProfile);
+		if (
+			relativeSeed === '' ||
+			(!relativeSeed.startsWith(`..${path.sep}`) && relativeSeed !== '..' && !path.isAbsolute(relativeSeed))
+		) {
+			fail(`--seed-profile ${options.seedProfile} is inside the staged package; point it at the original profile`);
 		}
-		fs.rmSync(path.join(profile, 'logs'), {force: true, recursive: true});
+		fs.mkdirSync(portableRoot, {recursive: true});
+		fs.rmSync(profile, {force: true, recursive: true});
+		copyTree(options.seedProfile, profile);
 	}
+	// A staged portable folder that was run before carries its
+	// old profile logs: a stale "serving renderer" line must
+	// never satisfy this launch's proof, seed or no seed.
+	for (const stale of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']) {
+		fs.rmSync(path.join(profile, stale), {force: true});
+	}
+	fs.rmSync(path.join(profile, 'logs'), {force: true, recursive: true});
 	fs.mkdirSync(profile, {recursive: true});
 	const logPath = path.join(profile, 'logs', 'main.log');
 	const debugPort = await freePort();
@@ -365,6 +474,54 @@ async function run() {
 		executable,
 		profile,
 		expectRenderer: options.expectRenderer,
+		packagedRenderer: {
+			version: packagedProof.renderer.version,
+			digest: packagedProof.renderer.digest,
+			fileCount: packagedProof.renderer.fileCount,
+			verifiedAssetCount: packagedProof.renderer.verifiedAssetCount,
+			cssReferenceCount: packagedProof.renderer.cssReferenceCount,
+			linkedAssetCount: packagedProof.renderer.linkedAssets.length,
+			entryScripts: packagedProof.renderer.entryScripts,
+		},
+		packagedShell: packagedProof.shell,
+		packagedTree: {
+			digest: packagedProof.treeDigest,
+			fileDigest: packagedProof.treeFileDigest,
+			fileCount: packagedProof.treeFileCount,
+			symlinkCount: packagedProof.treeSymlinkCount,
+			directoryCount: packagedProof.treeDirectoryCount,
+			bytes: packagedProof.treeBytes,
+			executableDigest: packagedProof.executableDigest,
+			engineDigest: packagedProof.engineDigest,
+		},
+		stagedRenderer:
+			stagedProof == null
+				? null
+				: {
+						version: stagedProof.renderer.version,
+						digest: stagedProof.renderer.digest,
+						fileCount: stagedProof.renderer.fileCount,
+						verifiedAssetCount: stagedProof.renderer.verifiedAssetCount,
+						cssReferenceCount: stagedProof.renderer.cssReferenceCount,
+						linkedAssetCount: stagedProof.renderer.linkedAssets.length,
+						entryScripts: stagedProof.renderer.entryScripts,
+					},
+		stagedShell: stagedProof == null ? null : stagedProof.shell,
+		stagedTree:
+			stagedProof == null
+				? null
+				: {
+						digest: stagedProof.treeDigest,
+						fileDigest: stagedProof.treeFileDigest,
+						fileCount: stagedProof.treeFileCount,
+						symlinkCount: stagedProof.treeSymlinkCount,
+						directoryCount: stagedProof.treeDirectoryCount,
+						bytes: stagedProof.treeBytes,
+						executableDigest: stagedProof.executableDigest,
+						engineDigest: stagedProof.engineDigest,
+						rendererDigest: stagedProof.renderer.digest,
+						shellDigest: stagedProof.shell.digest,
+					},
 		stages: [],
 	};
 	try {
