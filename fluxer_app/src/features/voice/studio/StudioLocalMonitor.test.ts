@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	appendPendingFrame,
 	discordReceiveReportDue,
 	discordReceiveSinkFrameCount,
 	isLocalPlaybackDeafened,
@@ -65,9 +66,36 @@ describe('Discord receive sink proof reporting', () => {
 	});
 	it('sink chunks count 20 ms frames (catch-up chunk counts each frame)', () => {
 		const before = discordReceiveSinkFrameCount();
+		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2).fill(0.5), 'running');
+		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2 * 9).fill(0.5), 'running');
+		expect(discordReceiveSinkFrameCount()).toBe(before + 10);
+	});
+	it('all-zero keepalive chunks keep the ring primed but never prove playback', () => {
+		const before = discordReceiveSinkFrameCount();
 		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2), 'running');
 		noteDiscordReceiveSinkChunk(new Float32Array(960 * 2 * 9), 'running');
-		expect(discordReceiveSinkFrameCount()).toBe(before + 10);
+		expect(discordReceiveSinkFrameCount()).toBe(before);
+	});
+	it('pending queue keeps newest chunks and counts dropped frames', () => {
+		const chunk = (frames: number) => new Float32Array(960 * 2 * frames).fill(0.5);
+		let pending: Array<Float32Array> = [];
+		let dropped = 0;
+		for (let i = 0; i < 12; i++) {
+			const appended = appendPendingFrame(pending, chunk(1));
+			pending = appended.pending;
+			dropped += appended.droppedFrames;
+		}
+		expect(pending).toHaveLength(12);
+		expect(dropped).toBe(0);
+		// One catch-up chunk (9 frames) pushes out the oldest
+		// single-frame chunk: 1 dropped frame, counted.
+		const appended = appendPendingFrame(pending, chunk(9));
+		expect(appended.pending).toHaveLength(12);
+		expect(appended.droppedFrames).toBe(1);
+		// A dropped catch-up chunk counts all of its frames.
+		const big = appendPendingFrame([chunk(9)], chunk(1), 1);
+		expect(big.droppedFrames).toBe(9);
+		expect(big.pending).toHaveLength(1);
 	});
 });
 
