@@ -7,6 +7,10 @@
 // stdio pipes (stdin commands / stderr events / stdout PCM) still
 // work exactly as before.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// The complete suppression/proof snapshot in the 1 Hz
+// latency-diagnostics json! exceeds the default macro
+// recursion limit.
+#![recursion_limit = "256"]
 //! Fluxer Studio native audio engine (separate process).
 //!
 //! Protocol (see README.md in this crate):
@@ -16,11 +20,16 @@
 //!   latency / latency-diagnostics / load-failed / plugin-loaded /
 //!   editor-opened / editor-closed / editor-failed / plugin-loading /
 //!   editor-opening / plugin-state / error / pong)
-//! - stdout: binary PCM frames 'FXP1' (bus 1 = Master OUT
+//! - stdout: binary PCM frames 'FXP2' (proof-episode stamped) (bus 1 = Master OUT
 //!   stereo, the one transmitted signal; also the local
 //!   Monitor playback and mic-test return signal), bus 2 =
 //!   direct share audio stereo (bypasses mixer routing/master),
-//!   bus 253 = Discord stereo (same Master OUT), 48 kHz f32
+//!   bus 253 = Discord stereo (Master OUT only), bus 252 =
+//!   Discord stereo with the direct share mixed in (main drops
+//!   it whole while separation proof is blocked/expired, so an
+//!   in-flight frame generated before a proof flip cannot leak
+//!   own playback; the next engine frame is Master-only 253),
+//!   48 kHz f32
 //!   LE). There is no Voice/Mix split bus and no Monitor cue /
 //!   mic-test bus: both listen to Master OUT (bus 1) itself.
 //! - `studio-engine scan <path>`: throwaway VST3 scan, JSON to stdout.
@@ -48,10 +57,13 @@ mod vst3_linux;
 mod vst3_windows;
 
 use capture::{
-    spawn_capture, CaptureHandle, CaptureKind, CaptureStallTracker, EventSink, Ring,
-    CAPTURE_RING_CAPACITY_FRAMES,
+    discarded_capture_events, spawn_capture, CaptureHandle, CaptureKind, CaptureStallTracker,
+    EventSink, Ring, CAPTURE_RING_CAPACITY_FRAMES,
 };
-use config::{validate_process_loopback_target, Activity, EngineConfig};
+use config::{
+    builtin_plugin_display_name, validate_process_loopback_target, Activity, EngineConfig, PlaybackRoute,
+    BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
+};
 use dsp::{
     apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
@@ -74,6 +86,134 @@ struct Shared {
     chain_version: u64,
     capture_key: String,
     chain_key: String,
+    /// Audio-share separation-proof owner verdict + counters,
+    /// written only by the proof watcher thread (the OS
+    /// default-endpoint query must never block the audio
+    /// loop; on Linux it spawns pactl). None = no direct
+    /// share needed / not yet evaluated.
+    share_proof: Option<ShareProof>,
+    /// When the watcher last completed an evaluation that was
+    /// applied above. A Proven verdict is only honoured while
+    /// fresh (SHARE_PROOF_MAX_AGE_MS): if the watcher stalls
+    /// inside the OS default-endpoint query (COM / pactl), the
+    /// audio loop expires the proof and stops the share instead
+    /// of resending own playback for an unbounded window.
+    share_proof_at: Option<std::time::Instant>,
+    share_proof_evaluations: u64,
+    share_proof_blocked_events: u64,
+    share_proof_resumed_events: u64,
+    /// Monotonic proof generation: bumped atomically with any
+    /// change to the proof identity (designated output, playback
+    /// route, share-needed). A verdict is bound to the generation
+    /// that evaluated it; identity equality alone is not proof
+    /// (A -> B -> A must not resurrect the first A verdict, and a
+    /// route/designation flip must not let the audio loop spawn
+    /// the new designation under the old verdict before the
+    /// watcher re-evaluates).
+    share_proof_generation: u64,
+    share_proof_for_generation: u64,
+    /// Verdicts discarded / invalidated for generation mismatch.
+    share_proof_discarded_events: u64,
+}
+
+impl Shared {
+    fn share_proof_identity(&self) -> String {
+        // Every input the separation proof (or the capture it
+        // gates) reads must be in the identity: designation
+        // category/device/process/pair alone missed device_name
+        // (the Stereo Mix proof input), the raw kind/group
+        // notation, and own_process_id (process-loopback own-tree
+        // exclusion), so a same-device flip to Stereo Mix kept
+        // the old Proven until the periodic re-evaluation.
+        let designated = self.config.settings.audio_share_output.as_ref();
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            self.config.audio_share_output_key(),
+            designated
+                .and_then(|d| d.target_process_name.as_deref())
+                .unwrap_or(""),
+            designated.map(|d| d.input_kind.as_str()).unwrap_or(""),
+            designated
+                .and_then(|d| d.input_group.as_deref())
+                .unwrap_or(""),
+            designated
+                .and_then(|d| d.device_name.as_deref())
+                .unwrap_or(""),
+            self.config
+                .own_process_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            self.activity.playback_route.as_str(),
+            self.config.audio_share_capture_needed(&self.activity),
+        )
+    }
+
+    /// Call after config/activity mutation, with the identity
+    /// captured before it. On change the old verdict dies in the
+    /// same lock acquisition as the mutation, so no audio tick
+    /// can pair the new designation/route with the old proof.
+    fn invalidate_share_proof_if_identity_changed(&mut self, before: &str) {
+        if self.share_proof_identity() == before {
+            return;
+        }
+        self.share_proof_generation = self.share_proof_generation.wrapping_add(1);
+        if self.share_proof.is_some() {
+            self.share_proof_discarded_events += 1;
+        }
+        self.share_proof = None;
+        self.share_proof_at = None;
+    }
+
+    /// Apply a watcher verdict only for its own generation.
+    /// Returns the blocked reason when the verdict changed to
+    /// Blocked (for the named error event).
+    fn apply_share_proof(
+        &mut self,
+        generation: u64,
+        next: ShareProof,
+        evaluated_at: std::time::Instant,
+    ) -> Option<&'static str> {
+        if generation != self.share_proof_generation
+            || !self.config.audio_share_capture_needed(&self.activity)
+        {
+            self.share_proof_discarded_events += 1;
+            return None;
+        }
+        self.share_proof_evaluations += 1;
+        self.share_proof_at = Some(evaluated_at);
+        self.share_proof_for_generation = generation;
+        if self.share_proof == Some(next) {
+            return None;
+        }
+        let blocked_reason = match next {
+            ShareProof::Blocked { reason, .. } => {
+                self.share_proof_blocked_events += 1;
+                Some(reason)
+            }
+            ShareProof::Proven => {
+                if matches!(self.share_proof, Some(ShareProof::Blocked { .. })) {
+                    self.share_proof_resumed_events += 1;
+                }
+                None
+            }
+        };
+        self.share_proof = Some(next);
+        blocked_reason
+    }
+
+    /// Generation-bound verdict for the audio loop. A mismatch
+    /// (any invalidation path missed) clears and counts the
+    /// verdict instead of honouring it.
+    fn bound_share_proof(&mut self) -> Option<ShareProof> {
+        if self.share_proof.is_some()
+            && self.share_proof_for_generation != self.share_proof_generation
+        {
+            self.share_proof = None;
+            self.share_proof_at = None;
+            self.share_proof_discarded_events += 1;
+        }
+        self.share_proof
+    }
 }
 
 fn capture_key(
@@ -600,6 +740,14 @@ fn serve() {
         chain_version: 0,
         capture_key: String::new(),
         chain_key: String::new(),
+        share_proof: None,
+        share_proof_at: None,
+        share_proof_evaluations: 0,
+        share_proof_blocked_events: 0,
+        share_proof_resumed_events: 0,
+        share_proof_generation: 0,
+        share_proof_for_generation: 0,
+        share_proof_discarded_events: 0,
     }));
     let last_profile: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(serde_json::json!({})));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -611,6 +759,15 @@ fn serve() {
         "platform": if cfg!(windows) { "windows" } else if cfg!(target_os = "linux") { "linux" } else { "unsupported" },
     }));
 
+    let proof_watcher = {
+        let shared = shared.clone();
+        let events = events.clone();
+        let shutdown = shutdown.clone();
+        std::thread::Builder::new()
+            .name("studio-share-proof".into())
+            .spawn(move || share_proof_watcher(shared, events, shutdown))
+            .expect("spawn share proof watcher thread")
+    };
     let audio = {
         let shared = shared.clone();
         let events = events.clone();
@@ -638,6 +795,7 @@ fn serve() {
                 if let Some(profile) = command.get("profile") {
                     *last_profile.lock().unwrap() = profile.clone();
                     let mut guard = shared.lock().unwrap();
+                    let proof_identity_before = guard.share_proof_identity();
                     let mut config = EngineConfig::from_profile(profile);
                     // Monotonic configure sequence (separate from
                     // the persisted revision) so deferred drag
@@ -648,6 +806,7 @@ fn serve() {
                         config.configure_sequence = sequence;
                     }
                     guard.config = Arc::new(config);
+                    guard.invalidate_share_proof_if_identity_changed(&proof_identity_before);
                     let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                     let mixer_input_ids: Vec<String> = guard
                         .config
@@ -673,25 +832,49 @@ fn serve() {
             Some("activity") => {
                 let profile = last_profile.lock().unwrap().clone();
                 let gate_seq = command.get("gateSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let screen_seq = command.get("screenSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                 let applied = {
                     let mut guard = shared.lock().unwrap();
+                    let proof_identity_before = guard.share_proof_identity();
                     guard.activity = Activity::from_value(&command);
+                    guard.invalidate_share_proof_if_identity_changed(&proof_identity_before);
                     (
                         guard.activity.voice_send_muted,
                         guard.activity.push_to_talk_gated,
                         guard.activity.master_send_blocked,
+                        guard.activity.playback_route,
+                        guard.activity.live_sharing,
+                        guard.activity.screen_share_audio_direct,
+                        guard.activity.screen_share_output.clone(),
                     )
                 };
-                // Gate ack: emitted only after the activity (and
-                // its mute/PTT/masterSendBlocked gate) is stored
-                // in shared state the audio loop reads. Main must
-                // not claim a gate applied without this echo.
+                // Gate + screen-suppression ack: emitted only
+                // after the activity (mute/PTT/masterSendBlocked
+                // gate, playback route, AND the screen-share
+                // direct tuple feeding same-output/overlap
+                // suppression) is stored in shared state the
+                // audio loop reads. Main must not claim a gate,
+                // a route, or a suppression intent applied
+                // without this exact echo (main seq included).
                 events(serde_json::json!({
                     "type": "activity-ack",
                     "gateSeq": gate_seq,
                     "voiceSendMuted": applied.0,
                     "pushToTalkGated": applied.1,
                     "masterSendBlocked": applied.2,
+                    "playbackRoute": applied.3.as_str(),
+                    "screenSeq": screen_seq,
+                    "liveSharing": applied.4,
+                    "screenShareAudioDirect": applied.5,
+                    "screenShareAudioOutput": applied.6.as_ref().map(|identity| serde_json::json!({
+                        "inputKind": identity.input_kind,
+                        "inputGroup": identity.input_group,
+                        "deviceId": identity.device_id,
+                        "targetProcessId": identity.target_process_id,
+                        "targetProcessName": identity.target_process_name,
+                        "channelPairStart": identity.channel_pair_start,
+                        "deviceName": identity.device_name,
+                    })),
                 }));
                 let mut guard = shared.lock().unwrap();
                 let voice_needed = guard.config.voice_capture_needed(&guard.activity);
@@ -737,12 +920,14 @@ fn serve() {
     // stdin closed (Electron died) or shutdown: exit cleanly, never orphan.
     shutdown.store(true, Ordering::SeqCst);
     let _ = audio.join();
+    let _ = proof_watcher.join();
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::Media::timeEndPeriod(1);
     }
 }
 
+#[derive(Default)]
 struct Captures {
     mic: Option<CaptureHandle>,
     /// One capture per needed mixer input, keyed by source id,
@@ -755,22 +940,289 @@ struct Captures {
     mixer_inputs: Vec<(String, Option<CaptureHandle>, Arc<Ring>, bool)>,
     /// Designated audio-share output capture (direct, no strip).
     audio_share: Option<(CaptureHandle, Arc<Ring>)>,
+    /// Share captures asked to stop but not yet proven stopped
+    /// (thread join not returned). The bool marks a proof-loss
+    /// stop: share_proof_stop_events counts it only when the
+    /// reap below joins the finished thread. While any entry
+    /// is unfinished the capture is still live for reporting
+    /// (audioShareCaptureLive / stopping), the direct track
+    /// stays silent, and no replacement capture spawns beside
+    /// it. The audio loop never joins a wedged capture thread.
+    /// (handle, proof-loss stop, stop-requested ms)
+    retiring_share: Vec<(CaptureHandle, bool, u64)>,
+    /// Mic / mixer-input captures retiring the same way on a
+    /// capture rebuild: requested to stop, reaped (joined)
+    /// when their threads actually end, never joined inline.
+    /// The source name rides along so an overdue stop can be
+    /// named for the capture it belongs to.
+    /// (handle, stop-requested ms, source name)
+    retiring_other: Vec<(CaptureHandle, u64, String)>,
+    /// Retiring captures whose join actually returned
+    /// (share + mic/mixer): stop-completion evidence beyond
+    /// the proof-loss subset counted in share_proof_stop_events.
+    retiring_reaped_events: u64,
+    /// Replacement mic withheld until the retiring mic join
+    /// is proven (named no-send meanwhile): spawning beside
+    /// the old thread let two generations of one source run
+    /// at once. Spawned automatically after reap.
+    pending_mic: bool,
+    /// Replacement mixer inputs withheld the same way, with
+    /// the kind/ring they will spawn into after join proof.
+    pending_inputs: Vec<(String, CaptureKind, Arc<Ring>, bool)>,
     generation: u64,
 }
 
 impl Captures {
-    fn stop_all(&mut self) {
-        if let Some(handle) = self.mic.take() {
-            handle.stop();
+    /// Retire the share capture. `proof_stop` marks a stop
+    /// caused by lost/absent separation proof while the share
+    /// was still needed: reap_retiring counts it in
+    /// share_proof_stop_events only when the join returns.
+    fn retire_share(&mut self, proof_stop: bool, now_ms: u64) {
+        if let Some((handle, _)) = self.audio_share.take() {
+            handle.request_stop();
+            self.retiring_share.push((handle, proof_stop, now_ms));
         }
-        for (_, handle, _, _) in self.mixer_inputs.drain(..) {
+    }
+
+    fn stop_all(&mut self, share_proof_stop: bool, now_ms: u64) {
+        if let Some(handle) = self.mic.take() {
+            handle.request_stop();
+            self.retiring_other
+                .push((handle, now_ms, "voice-mic".to_string()));
+        }
+        for (source_id, handle, _, _) in self.mixer_inputs.drain(..) {
             if let Some(handle) = handle {
-                handle.stop();
+                handle.request_stop();
+                self.retiring_other.push((handle, now_ms, source_id));
             }
         }
-        if let Some((handle, _)) = self.audio_share.take() {
-            handle.stop();
+        // A capture rebuild observed in the same tick as proof
+        // loss is still a proof-loss stop: retiring it as a
+        // plain rebuild (proof_stop=false) left the state
+        // machine with no capture to stop, so the stop proof
+        // counter never reached that stop.
+        self.retire_share(share_proof_stop, now_ms);
+    }
+
+    /// Reap retiring captures whose threads have finished.
+    /// Returns how many proof-loss share stops this reap
+    /// proved (join returned), for share_proof_stop_events.
+    fn reap_retiring(&mut self) -> u64 {
+        let mut proof_stops = 0u64;
+        let mut still: Vec<(CaptureHandle, bool, u64)> = Vec::new();
+        for (handle, proof_stop, requested_ms) in self.retiring_share.drain(..) {
+            if handle.is_finished() {
+                // Join evidence counts only a thread that
+                // actually ran: a spawn-failed handle is
+                // finished by definition and its reap proves
+                // no stop.
+                let was_started = handle.was_started();
+                handle.reap();
+                if was_started {
+                    self.retiring_reaped_events += 1;
+                    if proof_stop {
+                        proof_stops += 1;
+                    }
+                }
+            } else {
+                still.push((handle, proof_stop, requested_ms));
+            }
         }
+        self.retiring_share = still;
+        // Mic/mixer retiring handles are joined too, not just
+        // dropped when finished: the join is the stop proof,
+        // and the reaped counter is its evidence. A wedged
+        // thread stays listed (retiring count / pending age),
+        // never silently forgotten.
+        let mut still_other: Vec<(CaptureHandle, u64, String)> = Vec::new();
+        for (handle, requested_ms, source) in self.retiring_other.drain(..) {
+            if handle.is_finished() {
+                let was_started = handle.was_started();
+                handle.reap();
+                if was_started {
+                    self.retiring_reaped_events += 1;
+                }
+            } else {
+                still_other.push((handle, requested_ms, source));
+            }
+        }
+        self.retiring_other = still_other;
+        proof_stops
+    }
+
+    /// Captures asked to stop but not yet join-proven.
+    fn retiring_count(&self) -> usize {
+        self.retiring_share.len() + self.retiring_other.len()
+    }
+
+    /// An unfinished retiring capture exists for this source:
+    /// its replacement must not spawn until the join proves
+    /// the old generation ended.
+    fn retiring_unfinished(&self, source: &str) -> bool {
+        if source == "audio-share" {
+            return self
+                .retiring_share
+                .iter()
+                .any(|(handle, _, _)| !handle.is_finished());
+        }
+        self.retiring_other
+            .iter()
+            .any(|(handle, _, name)| name == source && !handle.is_finished())
+    }
+
+    /// Sources currently in named no-send because their
+    /// replacement is withheld behind an unproven join.
+    fn retiring_no_send_sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
+        if self.pending_mic {
+            sources.push("voice-mic".to_string());
+        }
+        for (source_id, _, _, _) in &self.pending_inputs {
+            sources.push(source_id.clone());
+        }
+        sources
+    }
+
+    /// Spawn withheld replacements whose old generation is
+    /// now join-proven. Returns sources spawned this call.
+    fn spawn_pending(
+        &mut self,
+        events: &EventSink,
+        mic_ring: &Arc<Ring>,
+        mic_device_id: &Option<String>,
+    ) -> Vec<String> {
+        let mut spawned = Vec::new();
+        if self.pending_mic && !self.retiring_unfinished("voice-mic") {
+            self.pending_mic = false;
+            self.mic = Some(spawn_capture(
+                CaptureKind::Endpoint {
+                    device_id: mic_device_id.clone(),
+                    channel_pair_start: 0,
+                },
+                mic_ring.clone(),
+                events.clone(),
+                "voice-mic".to_string(),
+            ));
+            spawned.push("voice-mic".to_string());
+        }
+        let mut still_pending = Vec::new();
+        for (source_id, kind, ring, fault) in std::mem::take(&mut self.pending_inputs) {
+            if self.retiring_unfinished(&source_id) {
+                still_pending.push((source_id, kind, ring, fault));
+            } else {
+                let handle = spawn_capture(kind, ring.clone(), events.clone(), source_id.clone());
+                if let Some(entry) = self
+                    .mixer_inputs
+                    .iter_mut()
+                    .find(|(id, _, _, _)| *id == source_id)
+                {
+                    entry.1 = Some(handle);
+                    entry.2 = ring;
+                    entry.3 = fault;
+                } else {
+                    self.mixer_inputs.push((source_id.clone(), Some(handle), ring, fault));
+                }
+                spawned.push(source_id);
+            }
+        }
+        self.pending_inputs = still_pending;
+        spawned
+    }
+
+    /// How long the oldest share-capture stop has been
+    /// pending; None when no share stop is outstanding. A
+    /// wedged capture thread grows this without bound while
+    /// captureLive/stopping stay true: named, measurable
+    /// unproven stop, never a claimed stop.
+    fn share_stop_pending_ms(&self, now_ms: u64) -> Option<u64> {
+        self.retiring_share
+            .iter()
+            .filter(|(handle, _, _)| !handle.is_finished())
+            .map(|(_, _, requested_ms)| now_ms.saturating_sub(*requested_ms))
+            .max()
+    }
+
+    /// Oldest retiring stop still pending across share and
+    /// mic/mixer captures, with its source name; None when
+    /// every requested stop is join-proven. The mic/mixer
+    /// requested-at stamps were stored but never reported,
+    /// so a wedged mic thread read as a bare count with no
+    /// age and no name.
+    fn oldest_retiring_pending(&self, now_ms: u64) -> Option<(u64, String)> {
+        let share = self
+            .retiring_share
+            .iter()
+            .filter(|(handle, _, _)| !handle.is_finished())
+            .map(|(_, _, requested_ms)| {
+                (now_ms.saturating_sub(*requested_ms), "audio-share".to_string())
+            });
+        let other = self
+            .retiring_other
+            .iter()
+            .filter(|(handle, _, _)| !handle.is_finished())
+            .map(|(_, requested_ms, source)| {
+                (now_ms.saturating_sub(*requested_ms), source.clone())
+            });
+        share.chain(other).max_by_key(|(age_ms, _)| *age_ms)
+    }
+
+    /// Every retiring stop past the deadline, oldest age per
+    /// source: the deadline warning is per source, so a second
+    /// wedged capture must be named even while an older stop
+    /// is still pending (the single oldest-only warning left
+    /// it unnamed until the first stop recovered, and its
+    /// recovery then cleared the named failure while the
+    /// second stop was still unproven).
+    fn overdue_retiring_pending(
+        &self,
+        now_ms: u64,
+        deadline_ms: u64,
+    ) -> Vec<(u64, String)> {
+        let mut by_source: Vec<(u64, String)> = Vec::new();
+        let mut push = |age_ms: u64, source: String| {
+            if age_ms <= deadline_ms {
+                return;
+            }
+            if let Some(entry) = by_source.iter_mut().find(|(_, name)| *name == source) {
+                entry.0 = entry.0.max(age_ms);
+            } else {
+                by_source.push((age_ms, source));
+            }
+        };
+        for (handle, _, requested_ms) in &self.retiring_share {
+            if !handle.is_finished() {
+                push(
+                    now_ms.saturating_sub(*requested_ms),
+                    "audio-share".to_string(),
+                );
+            }
+        }
+        for (handle, requested_ms, source) in &self.retiring_other {
+            if !handle.is_finished() {
+                push(now_ms.saturating_sub(*requested_ms), source.clone());
+            }
+        }
+        by_source
+    }
+
+    /// A designated-output capture thread is actually running:
+    /// the current capture, or a retiring one whose stop is
+    /// not yet proven. Never inferred from intent.
+    fn share_capture_live(&self) -> bool {
+        self.audio_share
+            .as_ref()
+            .is_some_and(|(handle, _)| handle.started())
+            || self
+                .retiring_share
+                .iter()
+                .any(|(handle, _, _)| handle.started())
+    }
+
+    /// A share capture stop is requested but unproven.
+    fn share_capture_stopping(&self) -> bool {
+        self.retiring_share
+            .iter()
+            .any(|(handle, _, _)| !handle.is_finished())
     }
 }
 
@@ -1060,6 +1512,94 @@ fn accumulate_peak(
     peaks.insert(id.to_string(), (left_db, right_db, clip));
 }
 
+/// Separation-proof watcher: the single owner evaluating
+/// audio_share_separation_proof while a send needs the
+/// direct share. Re-evaluates on designation / playback
+/// route change and every SHARE_PROOF_REEVAL_MS for every
+/// designation, so an OS default-output switch during the
+/// share is caught and the verdict carries a freshness
+/// heartbeat the audio loop can expire (share_proof_effective).
+/// Non-render designations re-evaluate as a pure function
+/// (no OS query); only render loopback queries the default
+/// endpoint. Runs off the audio loop because that query can
+/// block (COM / pactl spawn). The audio loop only reads the
+/// verdict and stops/starts the capture; blocked transitions
+/// emit the named reason.
+fn share_proof_watcher(
+    shared: Arc<Mutex<Shared>>,
+    events: EventSink,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut last_key = String::new();
+    let mut last_eval: Option<std::time::Instant> = None;
+    while !shutdown.load(Ordering::SeqCst) {
+        let (config, activity, generation, identity) = {
+            let guard = shared.lock().unwrap();
+            (
+                guard.config.clone(),
+                guard.activity.clone(),
+                guard.share_proof_generation,
+                guard.share_proof_identity(),
+            )
+        };
+        if !config.audio_share_capture_needed(&activity) {
+            let mut guard = shared.lock().unwrap();
+            // Only the generation this snapshot read may be
+            // cleared here; a newer identity owns its own verdict.
+            if guard.share_proof_generation == generation {
+                if guard.share_proof.take().is_some() {
+                    guard.share_proof_discarded_events += 1;
+                }
+                guard.share_proof_at = None;
+            }
+            drop(guard);
+            last_key.clear();
+            last_eval = None;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        // The watcher key IS the proof identity (single owner):
+        // a hand-rolled subset missed device_name / process
+        // name / kind, so those flips waited for the periodic
+        // re-evaluation instead of re-proving at once.
+        let key = format!("{generation}|{identity}");
+        let due = key != last_key
+            || last_eval.is_none_or(|at| {
+                at.elapsed() >= std::time::Duration::from_millis(SHARE_PROOF_REEVAL_MS)
+            });
+        if due {
+            last_key = key;
+            // Freshness is measured from evaluation START: the
+            // OS default-endpoint fact is read somewhere inside
+            // the query, so stamping completion let a query that
+            // blocked for seconds (Linux pactl allows 3 s) mint a
+            // Proven honoured for query-duration + deadline after
+            // the fact was read. A query slower than the deadline
+            // now lands already stale (fail-closed proof-stale)
+            // and the next cycle re-evaluates at once.
+            let evaluated_at = std::time::Instant::now();
+            last_eval = Some(evaluated_at);
+            let next = audio_share_proof_now(&config, activity.playback_route);
+            // Discard a verdict computed for a superseded
+            // generation (designation / route / needed moved
+            // while the OS query blocked, including A -> B -> A:
+            // identity equality cannot resurrect it).
+            let blocked_reason = {
+                let mut guard = shared.lock().unwrap();
+                guard.apply_share_proof(generation, next, evaluated_at)
+            };
+            if let Some(reason) = blocked_reason {
+                events(serde_json::json!({
+                    "type": "error",
+                    "source": "audio-share",
+                    "message": reason,
+                }));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
@@ -1079,8 +1619,8 @@ fn audio_loop(
             .ok()
         }
     };
-    let mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
-    let mut captures = Captures { mic: None, mixer_inputs: Vec::new(), audio_share: None, generation: u64::MAX };
+    let mut mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+    let mut captures = Captures { generation: u64::MAX, ..Default::default() };
     let mut chain: Vec<ChainSlot> = Vec::new();
     let mut node_chains: NodeChains = HashMap::new();
     let mut chain_version = u64::MAX;
@@ -1131,10 +1671,76 @@ fn audio_loop(
     // as silence; frames/age tell them apart).
     let mut share_last_frames: u64 = 0;
     let mut share_last_advance_ms: Option<u64> = None;
-    // Suppression proof accumulation since the last diagnostics
-    // emission, plus the last emitted suppression state key.
+    // Audio-share separation proof owner state (see
+    // audio_share_separation_proof): None while no direct
+    // share is needed. The watcher re-evaluates on
+    // designation / playback route change and every 250 ms;
+    // this loop expires a Proven verdict older than
+    // SHARE_PROOF_MAX_AGE_MS so an OS default-output switch
+    // during the share stops it instead of resending own
+    // playback, even if the watcher query stalls.
+    let mut share_proof_prev: Option<ShareProof> = None;
+    let mut share_proof_generation_prev: Option<u64> = None;
+    // Effective-verdict episode: bumped on every Proven /
+    // Blocked / not-evaluated transition of the verdict the
+    // audio loop acts on (including proof-stale expiry, which
+    // the watcher never sees). Stamped into bus-2/252 PCM
+    // frames and the suppression snapshot so main can drop
+    // share frames generated under a superseded episode even
+    // when the PCM pipe delivers them after the flip report.
+    let mut share_proof_episode: u64 = 0;
+    // Spawn failures (capture kind unresolved, capture thread
+    // spawn failed) retry with capped backoff instead of the
+    // old one-shot attempt key, which left the share dead
+    // until an unrelated config/proof flip.
+    let mut share_spawn_retry = ShareSpawnRetry::default();
+    let mut share_proof_stale_events: u64 = 0;
+    let mut share_proof_stale_warned = false;
+    // Sources whose retiring stop already passed the deadline
+    // warning; recovery is emitted only when the set empties.
+    let mut retiring_stop_warned: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut retiring_stop_recovery_pending = false;
+    // Retiring evidence counters: episode (0 -> pending),
+    // expiry (deadline warning per source episode), recovery
+    // (overdue set emptied). Emitted in diagnostics so a
+    // wedged stop is counted evidence, not just a log line.
+    let mut retiring_episode_events: u64 = 0;
+    let mut retiring_expiry_events: u64 = 0;
+    let mut retiring_recovery_events: u64 = 0;
+    let mut retiring_was_pending = false;
+    // Proof-stop evidence: incremented only after a live
+    // designated-output capture handle was actually stopped
+    // (join returned) because separation proof was not Proven
+    // while the share was still needed. Blocked-from-start is
+    // proven by captureLive=false + the named blocked code;
+    // this counter proves the live -> stopped transition.
+    let mut share_proof_stop_events: u64 = 0;
+    // Suppression report state: window peak since the last
+    // diagnostics emission, episode peak since the current
+    // suppression generation began, the last emitted state key,
+    // and monotonic generation/sequence/counters so downstream
+    // can tell fresh proof from a stale or lost report and can
+    // count suppression starts, releases and unproven episodes.
     let mut suppressed_peak_max: f32 = 0.0;
+    let mut suppressed_episode_peak_max: f32 = 0.0;
     let mut last_suppression_key: Option<String> = None;
+    let mut last_suppression_base_key: Option<String> = None;
+    let mut suppression_generation: u64 = 0;
+    let mut suppression_report_seq: u64 = 0;
+    let mut suppression_started_events: u64 = 0;
+    let mut suppression_released_events: u64 = 0;
+    let mut suppression_unproven_events: u64 = 0;
+    let mut prev_suppression_verdict: &'static str = "none";
+    // Overlap-unproven exclusion evidence: episodes where the
+    // additional input was excluded from Master before graph
+    // evaluation because separation from a live direct track
+    // could not be proven, and releases when proof returned
+    // (or the path stopped sounding). Named state + counters
+    // ride every suppression snapshot.
+    let mut overlap_excluded = false;
+    let mut overlap_excluded_started_events: u64 = 0;
+    let mut overlap_excluded_released_events: u64 = 0;
     // Post-master PTT gate ramp state (None = snap on first block).
     let mut push_to_talk_ramp_step: Option<u16> = None;
     let mut push_to_talk_send_live = false;
@@ -1214,15 +1820,44 @@ fn audio_loop(
     let mut frame_bytes: Vec<u8> = Vec::with_capacity(8192);
 
     while !shutdown.load(Ordering::SeqCst) {
-        let (config, activity, capture_version, chain_version_now) = {
-            let guard = shared.lock().unwrap();
+        let (config, activity, capture_version, chain_version_now, share_proof_snapshot) = {
+            let mut guard = shared.lock().unwrap();
+            let bound_proof = guard.bound_share_proof();
             (
                 guard.config.clone(),
                 guard.activity.clone(),
                 guard.capture_version,
                 guard.chain_version,
+                (
+                    bound_proof,
+                    guard
+                        .share_proof_at
+                        .map(|at| at.elapsed().as_millis() as u64),
+                    guard.share_proof_evaluations,
+                    guard.share_proof_blocked_events,
+                    guard.share_proof_resumed_events,
+                    guard.share_proof_generation,
+                    guard.share_proof_discarded_events,
+                ),
             )
         };
+        let (
+            share_proof_raw,
+            share_proof_age_ms,
+            share_proof_evaluations,
+            share_proof_blocked_events,
+            share_proof_resumed_events,
+            share_proof_generation,
+            share_proof_discarded_events,
+        ) = share_proof_snapshot;
+        // Continuous-proof deadline: a Proven verdict older
+        // than SHARE_PROOF_MAX_AGE_MS (watcher stalled inside
+        // the OS query, thread wedged) is no longer proof.
+        // Everything downstream reads this effective verdict,
+        // so expiry stops the capture and the direct send and
+        // reports the named proof-stale state; a fresh Proven
+        // from the watcher resumes it.
+        let share_proof = share_proof_effective(share_proof_raw, share_proof_age_ms);
 
         // Immediate setting: latency compensation applies on the
         // next tick after a configure (routing or offset change),
@@ -1255,24 +1890,39 @@ fn audio_loop(
             // and fresh share proof counters.
             share_last_frames = 0;
             share_last_advance_ms = None;
-            captures.stop_all();
-            mic_ring.clear();
-            // Baseline after the old capture stopped, so its
-            // last frames cannot fake the new capture's proof.
-            fixed_stall.rearm(
+            captures.pending_mic = false;
+            captures.pending_inputs.clear();
+            captures.stop_all(
+                audio_share_needed && share_proof != Some(ShareProof::Proven),
                 started.elapsed().as_millis() as u64,
-                mic_ring.frames_pushed(),
             );
+            // Fresh mic ring per capture generation: the old
+            // ring was shared across rebuilds, so a retiring
+            // mic thread (stop requested, join unproven) kept
+            // pushing the OLD device's PCM into the new
+            // capture's ring and advancing its frame proof.
+            // The retiring thread now pushes into an orphaned
+            // ring nobody pulls.
+            mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+            fixed_stall.rearm(started.elapsed().as_millis() as u64, 0);
             if voice_needed {
-                captures.mic = Some(spawn_capture(
-                    CaptureKind::Endpoint {
-                        device_id: config.mic_device_id.clone(),
-                        channel_pair_start: 0,
-                    },
-                    mic_ring.clone(),
-                    events.clone(),
-                    "voice-mic".to_string(),
-                ));
+                if captures.retiring_unfinished("voice-mic") {
+                    // Named no-send: replacement withheld until
+                    // the old mic join is proven (spawn_pending
+                    // after reap), never two generations at once
+                    // and never a raw-mic bypass.
+                    captures.pending_mic = true;
+                } else {
+                    captures.mic = Some(spawn_capture(
+                        CaptureKind::Endpoint {
+                            device_id: config.mic_device_id.clone(),
+                            channel_pair_start: 0,
+                        },
+                        mic_ring.clone(),
+                        events.clone(),
+                        "voice-mic".to_string(),
+                    ));
+                }
             }
             // One capture per needed mixer input, under its own
             // source id/strip. A failed kind (unsupported,
@@ -1283,9 +1933,24 @@ fn audio_loop(
                 let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                 let frame_absence_is_fault =
                     kind.as_ref().is_some_and(|kind| kind.frame_absence_is_fault());
-                let handle = kind.map(|kind| {
-                    spawn_capture(kind, ring.clone(), events.clone(), source_id.clone())
-                });
+                let handle = match kind {
+                    Some(kind) if captures.retiring_unfinished(&source_id) => {
+                        captures.pending_inputs.push((
+                            source_id.clone(),
+                            kind,
+                            ring.clone(),
+                            frame_absence_is_fault,
+                        ));
+                        None
+                    }
+                    Some(kind) => Some(spawn_capture(
+                        kind,
+                        ring.clone(),
+                        events.clone(),
+                        source_id.clone(),
+                    )),
+                    None => None,
+                };
                 captures
                     .mixer_inputs
                     .push((source_id, handle, ring, frame_absence_is_fault));
@@ -1296,13 +1961,218 @@ fn audio_loop(
             // (same rearm contract as the fixed track). The new
             // ring starts at zero frames, so its baseline is 0.
             additional_stall.rearm(started.elapsed().as_millis() as u64, 0);
-            if audio_share_needed {
-                if let Some(kind) = audio_share_capture_kind(&config, &events) {
-                    let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
-                    let handle =
-                        spawn_capture(kind, ring.clone(), events.clone(), "audio-share".to_string());
-                    captures.audio_share = Some((handle, ring));
+            // The designated-output capture is spawned/stopped
+            // by the separation-proof state machine below, the
+            // single owner for every entry path (saved enabled
+            // share after restart, Discord-only sending, Fluxer
+            // call, region share). Capture rebuilds only clear
+            // it (stop_all above); proof re-spawns it same tick
+            // when separation is proven.
+            share_spawn_retry.reset();
+        }
+        // Direct-share capture follows the proof watcher's
+        // verdict (single owner; the renderer start gate is
+        // only a display mirror). No verdict yet = no capture:
+        // a saved enabled share never captures before proof,
+        // on any entry path. Proof loss (including expiry)
+        // stops the capture (no attenuated resend); proof
+        // return restarts it.
+        {
+            // Reap retiring captures first: a proof-loss stop
+            // counts only now, when the join proves the capture
+            // thread actually ended. A wedged thread stays
+            // retiring (reported live + stopping) and never
+            // blocks this loop or Master PCM behind a join.
+            share_proof_stop_events += captures.reap_retiring();
+            {
+                let pending_now = captures.retiring_count() > 0;
+                if pending_now && !retiring_was_pending {
+                    retiring_episode_events += 1;
                 }
+                retiring_was_pending = pending_now;
+            }
+            // Withheld mic/additional replacements spawn only
+            // now, after the old join was reaped above.
+            captures.spawn_pending(&events, &mic_ring, &config.mic_device_id);
+            // Retiring-stop deadline: an unproven stop past
+            // the deadline is named once per source episode
+            // (and cleared only when no overdue stop remains),
+            // with the source it belongs to. Source is the
+            // dedicated "retiring-capture", never
+            // voice-mic/audio-share: latching the fixed-input
+            // error for a wedged OLD mic thread would block
+            // Master while its replacement capture works. The
+            // consequence differs by kind and the message says
+            // which: a share stop withholds the replacement
+            // share capture, while a mic/mixer replacement
+            // already started beside the retiring thread
+            // (orphaned ring), so only the old thread's stop
+            // is unproven there.
+            {
+                let overdue = captures.overdue_retiring_pending(
+                    started.elapsed().as_millis() as u64,
+                    RETIRING_STOP_DEADLINE_MS,
+                );
+                for (age_ms, source) in &overdue {
+                    if retiring_stop_warned.insert(source.clone()) {
+                        retiring_expiry_events += 1;
+                        let consequence = if source == "audio-share" {
+                            "停止完了まで代替の音声共有キャプチャは開始せず、直接音声共有は停止したままです。"
+                        } else {
+                            "停止完了まで代替キャプチャは開始せず、その入力は名前付き無送信のままです（生マイクへの迂回はしません）。"
+                        };
+                        events(serde_json::json!({
+                            "type": "error",
+                            "source": "retiring-capture",
+                            "message": format!(
+                                "キャプチャ '{source}' の停止が{}秒以上証明できていません（スレッド終了未確認）。{consequence}",
+                                age_ms / 1000
+                            ),
+                        }));
+                    }
+                }
+                retiring_stop_warned
+                    .retain(|source| overdue.iter().any(|(_, name)| name == source));
+                if retiring_stop_warned.is_empty()
+                    && overdue.is_empty()
+                    && retiring_stop_recovery_pending
+                {
+                    retiring_stop_recovery_pending = false;
+                    retiring_recovery_events += 1;
+                    events(serde_json::json!({
+                        "type": "capture-recovered",
+                        "source": "retiring-capture",
+                    }));
+                }
+                if !overdue.is_empty() {
+                    retiring_stop_recovery_pending = true;
+                }
+            }
+            // Episode advances on verdict change AND on proof
+            // generation (identity) change: a re-designation
+            // re-proven before this loop observed the interim
+            // not-evaluated state kept the old episode, so PCM
+            // frames generated under the old designation could
+            // ride the new Proven verdict once the replacement
+            // capture spawned. Generation change also re-arms
+            // spawn retry (attempt identity moved).
+            let proof_generation_changed = share_proof_generation_prev
+                .is_some_and(|prev| prev != share_proof_generation);
+            if share_proof != share_proof_prev || proof_generation_changed {
+                share_proof_episode = share_proof_episode.wrapping_add(1);
+                if share_proof == Some(ShareProof::Proven) {
+                    // Proof return may spawn again at once even
+                    // when an earlier attempt failed.
+                    share_spawn_retry.reset();
+                }
+                share_proof_prev = share_proof;
+            }
+            share_proof_generation_prev = Some(share_proof_generation);
+            // Named stale-proof failure, once per episode (the
+            // suppression-state event carries code/reason too).
+            let proof_stale = audio_share_needed
+                && matches!(
+                    share_proof,
+                    Some(ShareProof::Blocked { code: "proof-stale", .. })
+                );
+            if proof_stale && !share_proof_stale_warned {
+                share_proof_stale_warned = true;
+                share_proof_stale_events += 1;
+                if let Some(ShareProof::Blocked { reason, .. }) = share_proof {
+                    events(serde_json::json!({
+                        "type": "error",
+                        "source": "audio-share",
+                        "message": reason,
+                    }));
+                }
+            } else if !proof_stale {
+                share_proof_stale_warned = false;
+            }
+            // A share capture thread that finished on its own
+            // (panic / fatal exit) is not established, however
+            // long its handle was stored: reap it and retry on
+            // the spawn backoff instead of pulling silence from
+            // an orphaned ring while claiming direct-live.
+            if captures
+                .audio_share
+                .as_ref()
+                .is_some_and(|(handle, _)| handle.is_finished())
+            {
+                // Route through retiring + reap so the join is
+                // counted (retiring_reaped_events, and the
+                // proof-stop subset when proof was already
+                // lost): reaping inline here left this stop
+                // outside every stop counter.
+                captures.retire_share(
+                    audio_share_needed && share_proof != Some(ShareProof::Proven),
+                    started.elapsed().as_millis() as u64,
+                );
+                share_proof_stop_events += captures.reap_retiring();
+                if audio_share_needed && share_proof == Some(ShareProof::Proven) {
+                    // Counted as a failed attempt so spawn
+                    // failures never exceed spawn attempts.
+                    share_spawn_retry.on_attempt();
+                    share_spawn_retry
+                        .on_failure(started.elapsed().as_millis() as u64);
+                }
+            }
+            if !audio_share_needed {
+                captures.retire_share(false, started.elapsed().as_millis() as u64);
+                share_spawn_retry.reset();
+            } else if share_proof == Some(ShareProof::Proven) {
+                let attempt_key = format!(
+                    "{}|{}",
+                    config.audio_share_output_key(),
+                    activity.playback_route.as_str()
+                );
+                let spawn_now_ms = started.elapsed().as_millis() as u64;
+                // No replacement beside an unproven stop: the
+                // old capture must actually end first, or two
+                // captures of the designated output coexist and
+                // the stop claim is false. Stopping is reported
+                // (captureLive + stopping) until the reap.
+                if captures.audio_share.is_none()
+                    && !captures.share_capture_stopping()
+                    && share_spawn_retry.due(&attempt_key, spawn_now_ms)
+                {
+                    share_spawn_retry.on_attempt();
+                    // Both failure shapes retry on the same
+                    // capped backoff as capture re-open
+                    // (250 ms doubling to 5 s): the kind may
+                    // resolve later (target app appears, PID
+                    // table settles) and a thread-spawn failure
+                    // is transient resource pressure. The old
+                    // one-shot key left either failure dead
+                    // until an unrelated flip; a started()==false
+                    // handle was even stored as if established.
+                    match audio_share_capture_kind(&config, &events) {
+                        Some(kind) => {
+                            let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+                            let handle = spawn_capture(
+                                kind,
+                                ring.clone(),
+                                events.clone(),
+                                "audio-share".to_string(),
+                            );
+                            if handle.started() {
+                                captures.audio_share = Some((handle, ring));
+                                share_spawn_retry.on_success();
+                            } else {
+                                share_spawn_retry.on_failure(spawn_now_ms);
+                            }
+                        }
+                        None => share_spawn_retry.on_failure(spawn_now_ms),
+                    }
+                }
+            } else {
+                // Unproven (blocked / not yet evaluated / expired):
+                // stop the capture itself, not just the send, and
+                // never resend it attenuated. The stop is only
+                // requested here; share_proof_stop_events counts
+                // it in reap_retiring when the join returns, and
+                // until then the snapshot reports the capture
+                // live + stopping instead of claiming stopped.
+                captures.retire_share(true, started.elapsed().as_millis() as u64);
             }
         }
         // Preload completions attach/fail per slot as they
@@ -1681,17 +2551,13 @@ fn audio_loop(
             if let Some(slot_config) =
                 configured_slots(&editor_config).find(|slot| slot.id == slot_id)
             {
-                if slot_config.builtin_kind.is_some() {
-                    let name = if slot_config.name.is_empty() {
-                        slot_id.as_str()
-                    } else {
-                        slot_config.name.as_str()
-                    };
+                if let Some(kind) = slot_config.builtin_kind {
+                    let name = builtin_plugin_display_name(kind);
                     events(serde_json::json!({
                         "type": "error",
                         "slotId": slot_id,
                         "message": format!(
-                            "内蔵プラグイン「{name}」の編集は設定UI（スタジオタブ）で行ってください (builtin editor is in the settings UI)"
+                            "「{name}」の編集は設定UI（スタジオタブ）で行ってください"
                         ),
                     }));
                     continue;
@@ -1916,7 +2782,7 @@ fn audio_loop(
                 events(serde_json::json!({
                     "type": "error",
                     "source": config.mixer_inputs.first().map(|input| input.source_id.clone()),
-                    "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲイン（プリアンプ＋内蔵インサート＋フェーダー＋下流）を制限し、外部VST3の内部ゲインもチェーン出力で実測制限して実効上限-12dBを保証します。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。",
+                    "message": format!("出力デバイスのループバックはFluxer自身の再生音（相手の声）も拾います。送信先へ戻る自己キャプチャ循環のため、入力の実効ゲイン（プリアンプ＋{BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL}＋フェーダー＋下流）を制限し、外部VST3の内部ゲインもチェーン出力で実測制限して実効上限-12dBを保証します。割当は保持されます。アプリ出力（プロセスループバック、自ツリー除外）への切替を推奨します。"),
                 }));
             }
         }
@@ -2143,6 +3009,19 @@ fn audio_loop(
             for (source_id, handle, ring, _) in captures.mixer_inputs.iter() {
                 input_part.fill(0.0);
                 ring.pull(&mut input_part);
+                // A capture that is not actually running (never
+                // started, thread finished, or stalled) must
+                // not sound residual ring samples: the
+                // would-sound judgment treats it as not live,
+                // so the graph input must be silence in fact,
+                // not just in the verdict.
+                if !handle.as_ref().is_some_and(|handle| handle.started())
+                    || (additional_stalled
+                        && config.additional_input_id.as_deref()
+                            == Some(source_id.as_str()))
+                {
+                    input_part.fill(0.0);
+                }
                 if handle.as_ref().is_some_and(|handle| handle.started()) {
                     any_capture = true;
                     if silence_source.as_deref() != Some(source_id.as_str())
@@ -2327,7 +3206,14 @@ fn audio_loop(
             .audio_share
             .as_ref()
             .is_some_and(|(handle, _)| handle.started());
-        let share_direct_live = audio_share_needed && share_capture_established;
+        // Reported capture liveness includes a retiring capture
+        // whose stop is not yet proven; direct-live above stays
+        // bound to the current established capture only.
+        let share_capture_live = captures.share_capture_live();
+        let share_capture_stopping = captures.share_capture_stopping();
+        let share_direct_live = audio_share_needed
+            && share_proof == Some(ShareProof::Proven)
+            && share_capture_established;
         share_direct_block.fill(0.0);
         if share_direct_live {
             if let Some((_, ring)) = &captures.audio_share {
@@ -2387,9 +3273,20 @@ fn audio_loop(
         // Double prevention: while a direct track sounds, sends
         // from the SAME output stay out of buses/master. Screen
         // direct suppresses only the input capturing its output
-        // identity (unknown identity suppresses nothing); audio
-        // share suppresses only its designated output. Other
-        // inputs keep capturing and sounding.
+        // identity; audio share suppresses only its designated
+        // output. Other inputs keep capturing and sounding --
+        // unless separation from the direct track cannot be
+        // proven (cross-category / incomplete / absent
+        // identity): then an additional input that would
+        // effectively sound into Master is excluded BEFORE
+        // graph evaluation (named overlap exclusion, counters
+        // below), never merely displayed as unproven while it
+        // keeps doubling. The would-sound judgment is the
+        // graph plan's own (solo, Bus downstream, summed gain)
+        // plus live capture / chain fault-loading state, so
+        // exclusion and evaluation cannot disagree. When
+        // separation is proven (or the path stops sounding)
+        // the exclusion lifts automatically next tick.
         let mut suppress_source_ids =
             config.screen_share_suppressed_source_ids(&activity);
         if share_direct_live {
@@ -2399,6 +3296,70 @@ fn audio_loop(
                 }
             }
         }
+        let screen_identity_absent =
+            activity.screen_share_audio_direct && activity.screen_share_output.is_none();
+        let direct_overlap_unproven = (activity.screen_share_audio_direct
+            && activity
+                .screen_share_output
+                .as_ref()
+                .map_or(true, |identity| {
+                    config.direct_overlap_unproven(identity)
+                }))
+            || (share_direct_live
+                && config
+                    .settings
+                    .audio_share_output
+                    .as_ref()
+                    .is_some_and(|identity| config.direct_overlap_unproven(identity)));
+        let chain_silent = |node_id: Option<&str>| {
+            node_id
+                .and_then(|id| node_chains.get(id))
+                .is_some_and(|chain| {
+                    chain
+                        .iter()
+                        .any(|slot| (slot.fault || slot.loading) && !slot.configured_bypassed)
+                })
+        };
+        let additional_capture_live = captures
+            .mixer_inputs
+            .iter()
+            .find(|(source_id, _, _, _)| {
+                config.additional_input_id.as_deref() == Some(source_id.as_str())
+            })
+            .is_some_and(|(_, handle, _, _)| {
+                handle.as_ref().is_some_and(|handle| handle.started())
+            })
+            && !additional_stalled;
+        let additional_would_sound = match config.additional_input_id.as_deref() {
+            Some(additional_id) => mixer_graph.source_would_sound_into_master(
+                &config,
+                &graph_inputs,
+                additional_id,
+                graph::SourceSoundState {
+                    capture_live: additional_capture_live,
+                    chain_silent: chain_silent(Some(additional_id)),
+                    bus_chain_silent: chain_silent(config.bus_id.as_deref()),
+                },
+            ),
+            None => false,
+        };
+        let overlap_excluded_now = direct_overlap_unproven
+            && additional_would_sound
+            && config
+                .additional_input_id
+                .as_ref()
+                .is_some_and(|id| !suppress_source_ids.contains(id));
+        if overlap_excluded_now {
+            if let Some(id) = &config.additional_input_id {
+                suppress_source_ids.push(id.clone());
+            }
+        }
+        if overlap_excluded_now && !overlap_excluded {
+            overlap_excluded_started_events += 1;
+        } else if !overlap_excluded_now && overlap_excluded {
+            overlap_excluded_released_events += 1;
+        }
+        overlap_excluded = overlap_excluded_now;
 
         // No pre-master mute: the graph sums everything routed
         // to Master; call mute and PTT gate Master OUT below.
@@ -2449,35 +3410,135 @@ fn audio_loop(
         // Bus/Master with its measured would-be peak. Release
         // (screen direct ends / share stops) emits the cleared
         // state the same way, so the display can never stick.
+        // The change key covers every reported field that can
+        // move without the verdict flipping (routes, proof
+        // reason/generation, identity completeness): the old key
+        // froze peak/routes at the transition tick's 5 ms
+        // snapshot. Peak itself rides the 1 Hz diagnostics
+        // snapshot (window + episode), which now carries the
+        // full suppression state so a lost state event heals
+        // within a second instead of sticking forever.
         suppressed_peak_max = suppressed_peak_max.max(graph_out.suppressed_peak);
         let audio_share_wanted = config.settings.audio_share_enabled
             && config.settings.audio_share_output.is_some()
             && (activity.in_call || activity.live_sharing || activity.discord_sending);
         let audio_share_suppressed =
             audio_share_wanted && activity.screen_share_audio_direct && !share_direct_live;
-        let suppression_key = format!(
-            "{}|{}|{}|{}|{}",
+        let (proof_shareable, proof_code, proof_reason) = match share_proof {
+            Some(ShareProof::Proven) => (true, "proven", ""),
+            Some(ShareProof::Blocked { code, reason }) => (false, code, reason),
+            None => (false, "not-evaluated", ""),
+        };
+        let direct_identity_incomplete = direct_overlap_unproven;
+        // Generation identity only: which direct track sounds,
+        // which inputs are excluded, and whether overlap is
+        // unprovable. Proof verdict/generation, route count,
+        // wanted and would-sound churn must not reset the
+        // episode peak or bump the generation (a separation
+        // proof flip used to erase signal proof mid-episode);
+        // they belong to the emission key below.
+        let suppression_base_key = format!(
+            "{}|{}|{}|{}|{}|{}",
             activity.screen_share_audio_direct,
-            audio_share_wanted,
             share_direct_live,
             audio_share_suppressed,
-            suppress_source_ids.join(",")
+            suppress_source_ids.join(","),
+            direct_identity_incomplete,
+            overlap_excluded
+        );
+        if last_suppression_base_key.as_deref() != Some(suppression_base_key.as_str()) {
+            // New suppression generation: episode peak evidence
+            // from the previous identity/route set must not
+            // prove the new one.
+            last_suppression_base_key = Some(suppression_base_key.clone());
+            suppression_generation = suppression_generation.wrapping_add(1);
+            suppressed_episode_peak_max = graph_out.suppressed_peak;
+            suppressed_peak_max = graph_out.suppressed_peak;
+        } else {
+            suppressed_episode_peak_max =
+                suppressed_episode_peak_max.max(graph_out.suppressed_peak);
+        }
+        let (suppression_verdict, suppression_reason) = suppression_verdict(
+            activity.screen_share_audio_direct,
+            share_direct_live,
+            audio_share_suppressed,
+            suppress_source_ids.is_empty(),
+            graph_out.suppressed_routes,
+            suppressed_episode_peak_max,
+            screen_identity_absent,
+            direct_identity_incomplete,
+            additional_would_sound,
+            overlap_excluded,
+        );
+        // Discarded/stale counters are material for the report
+        // (not for the suppression episode above): a superseded
+        // verdict discarded by the watcher, after its generation
+        // was already reported, must reach main/UI at once, not
+        // only on the 1 Hz diagnostics snapshot. Evaluations/age
+        // churn stays on diagnostics.
+        let suppression_key = format!(
+            "{suppression_base_key}|{suppression_verdict}|{audio_share_wanted}|{}|{proof_code}|{proof_reason}|{share_proof_generation}|{share_proof_episode}|{additional_would_sound}|{share_proof_discarded_events}|{share_proof_stale_events}|{share_capture_live}|{share_capture_stopping}|{share_proof_stop_events}|{}|{}|{share_proof_blocked_events}|{share_proof_resumed_events}|{overlap_excluded}|{overlap_excluded_started_events}|{overlap_excluded_released_events}",
+            graph_out.suppressed_routes,
+            share_spawn_retry.attempts,
+            share_spawn_retry.failed_attempts
         );
         if last_suppression_key.as_deref() != Some(suppression_key.as_str()) {
             last_suppression_key = Some(suppression_key);
+            let (started, released, unproven) =
+                suppression_counter_transition(prev_suppression_verdict, suppression_verdict);
+            suppression_started_events += started;
+            suppression_released_events += released;
+            suppression_unproven_events += unproven;
+            prev_suppression_verdict = suppression_verdict;
+            suppression_report_seq = suppression_report_seq.wrapping_add(1);
             events(serde_json::json!({
                 "type": "suppression-state",
                 "screenShareDirect": activity.screen_share_audio_direct,
                 "audioShareWanted": audio_share_wanted,
                 "audioShareDirectLive": share_direct_live,
                 "audioShareSuppressed": audio_share_suppressed,
-                "suppressedSourceIds": suppress_source_ids,
-                "suppressedPeakDb": if graph_out.suppressed_peak > 0.0 {
-                    20.0 * graph_out.suppressed_peak.log10()
+                "suppressedSourceIds": suppress_source_ids.clone(),
+                "suppressedPeakDb": if suppressed_peak_max > 0.0 {
+                    20.0 * suppressed_peak_max.log10()
+                } else {
+                    -120.0
+                },
+                "suppressedEpisodePeakDb": if suppressed_episode_peak_max > 0.0 {
+                    20.0 * suppressed_episode_peak_max.log10()
                 } else {
                     -120.0
                 },
                 "suppressedRoutes": graph_out.suppressed_routes,
+                "suppressionVerdict": suppression_verdict,
+                "suppressionReason": suppression_reason,
+                "suppressionGeneration": suppression_generation,
+                "suppressionReportSeq": suppression_report_seq,
+                "suppressionStartedEvents": suppression_started_events,
+                "suppressionReleasedEvents": suppression_released_events,
+                "suppressionUnprovenEvents": suppression_unproven_events,
+                "overlapExcluded": overlap_excluded,
+                "overlapExcludedStartedEvents": overlap_excluded_started_events,
+                "overlapExcludedReleasedEvents": overlap_excluded_released_events,
+                // Separation-proof owner verdict + counters:
+                // wanted-but-blocked is a named stopped state
+                // with its reason, never a silent share.
+                "audioShareProofShareable": proof_shareable,
+                "audioShareProofCode": proof_code,
+                "audioShareProofReason": proof_reason,
+                "audioShareProofEvaluations": share_proof_evaluations,
+                "audioShareProofBlockedEvents": share_proof_blocked_events,
+                "audioShareProofResumedEvents": share_proof_resumed_events,
+                "audioShareProofAgeMs": share_proof_age_ms,
+                "audioShareProofStaleEvents": share_proof_stale_events,
+                "audioShareProofGeneration": share_proof_generation,
+                "audioShareProofDiscardedEvents": share_proof_discarded_events,
+                "audioShareSpawnAttempts": share_spawn_retry.attempts,
+                "audioShareSpawnFailures": share_spawn_retry.failed_attempts,
+                "audioShareCaptureLive": share_capture_live,
+                "audioShareCaptureStopping": share_capture_stopping,
+                "audioShareProofStopEvents": share_proof_stop_events,
+                "audioShareProofEpisode": share_proof_episode,
+                "suppressionReportEmittedAtMs": epoch_ms_now(),
             }));
         }
         // (busId, leftDb, rightDb, clip) in profile order; JSON is
@@ -2562,9 +3623,9 @@ fn audio_loop(
         // its own state (publish bridge / monitor flag / test).
         let monitor_playback = config.monitor_playback_enabled() && activity.any_audio();
         if activity.in_call || activity.live_sharing || activity.mic_test_monitor || monitor_playback {
-            encode_pcm_frame(1, 2, master_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
+            encode_pcm_frame(1, 2, master_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &master_tap, &mut frame_bytes);
             if (activity.in_call || activity.live_sharing) && share_direct_live {
-                encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, &share_direct_block, &mut frame_bytes);
+                encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &share_direct_block, &mut frame_bytes);
             }
         }
         if activity.discord_sending {
@@ -2580,9 +3641,12 @@ fn audio_loop(
                     *dst = dsp::sanitize(*dst + *src);
                 }
                 clamp_output(&mut discord_mix);
-                encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &discord_mix, &mut frame_bytes);
+                // Bus 252 (not 253) marks "contains direct share":
+                // main can drop in-flight frames whole when proof
+                // flips blocked before this frame is forwarded.
+                encode_pcm_frame(discord_pcm_bus(true), 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &discord_mix, &mut frame_bytes);
             } else {
-                encode_pcm_frame(253, 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, &master_tap, &mut frame_bytes);
+                encode_pcm_frame(discord_pcm_bus(false), 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &master_tap, &mut frame_bytes);
             }
         }
         if !frame_bytes.is_empty() {
@@ -2614,6 +3678,7 @@ fn audio_loop(
             tick_late_ms_max = 0.0;
             engine_process_ms_max = 0.0;
             last_latency_diag = Some(snapshot);
+            suppression_report_seq = suppression_report_seq.wrapping_add(1);
             events(serde_json::json!({
                 "type": "latency-diagnostics",
                 "tickLateMs": snapshot.0,
@@ -2632,15 +3697,74 @@ fn audio_loop(
                 "additionalCaptureStalled": additional_stalled,
                 "shareCaptureFrames": share_frames,
                 "shareCaptureAgeMs": share_frame_age_ms,
+                "retiringCaptureCount": captures.retiring_count(),
+                "retiringCaptureReapedEvents": captures.retiring_reaped_events,
+                "shareCaptureStopPendingMs": captures.share_stop_pending_ms(now_ms),
+                "retiringCapturePendingMs": captures
+                    .oldest_retiring_pending(now_ms)
+                    .map(|(age_ms, _)| age_ms),
+                "retiringCaptureSource": captures
+                    .oldest_retiring_pending(now_ms)
+                    .map(|(_, source)| source),
+                "retiringNoSendSources": captures.retiring_no_send_sources(),
+                "retiringEpisodeEvents": retiring_episode_events,
+                "retiringExpiryEvents": retiring_expiry_events,
+                "retiringRecoveryEvents": retiring_recovery_events,
+                "retiringDiscardedEvents": discarded_capture_events(),
                 "suppressedPeakDb": if suppressed_peak_max > 0.0 {
                     20.0 * suppressed_peak_max.log10()
                 } else {
                     -120.0
                 },
+                "suppressedEpisodePeakDb": if suppressed_episode_peak_max > 0.0 {
+                    20.0 * suppressed_episode_peak_max.log10()
+                } else {
+                    -120.0
+                },
                 "suppressedRoutes": graph_out.suppressed_routes,
+                // Full suppression snapshot at 1 Hz (ids, wanted,
+                // verdict, generation, counters, proof reason):
+                // main replaces its state from this, so a lost or
+                // dropped suppression-state event heals here and
+                // a released suppression cannot stick.
                 "screenShareDirect": activity.screen_share_audio_direct,
+                "audioShareWanted": audio_share_wanted,
                 "audioShareDirectLive": share_direct_live,
                 "audioShareSuppressed": audio_share_suppressed,
+                "suppressedSourceIds": suppress_source_ids,
+                "suppressionVerdict": suppression_verdict,
+                "suppressionReason": suppression_reason,
+                "suppressionGeneration": suppression_generation,
+                "suppressionReportSeq": suppression_report_seq,
+                "suppressionStartedEvents": suppression_started_events,
+                "suppressionReleasedEvents": suppression_released_events,
+                "suppressionUnprovenEvents": suppression_unproven_events,
+                "overlapExcluded": overlap_excluded,
+                "overlapExcludedStartedEvents": overlap_excluded_started_events,
+                "overlapExcludedReleasedEvents": overlap_excluded_released_events,
+                // Separation-proof counters at 1 Hz: the
+                // suppression-state event only fires on verdict
+                // change, so without this the evaluations
+                // counter (250 ms continuous re-evaluation)
+                // never reaches main /
+                // renderer diagnostics and looks frozen.
+                "audioShareProofShareable": proof_shareable,
+                "audioShareProofCode": proof_code,
+                "audioShareProofReason": proof_reason,
+                "audioShareProofEvaluations": share_proof_evaluations,
+                "audioShareProofBlockedEvents": share_proof_blocked_events,
+                "audioShareProofResumedEvents": share_proof_resumed_events,
+                "audioShareProofAgeMs": share_proof_age_ms,
+                "audioShareProofStaleEvents": share_proof_stale_events,
+                "audioShareProofGeneration": share_proof_generation,
+                "audioShareProofDiscardedEvents": share_proof_discarded_events,
+                "audioShareSpawnAttempts": share_spawn_retry.attempts,
+                "audioShareSpawnFailures": share_spawn_retry.failed_attempts,
+                "audioShareCaptureLive": share_capture_live,
+                "audioShareCaptureStopping": share_capture_stopping,
+                "audioShareProofStopEvents": share_proof_stop_events,
+                "audioShareProofEpisode": share_proof_episode,
+                "suppressionReportEmittedAtMs": epoch_ms_now(),
             }));
             suppressed_peak_max = 0.0;
         }
@@ -2843,7 +3967,7 @@ fn audio_loop(
             events(event);
         }
     }
-    captures.stop_all();
+    captures.stop_all(false, started.elapsed().as_millis() as u64);
     // Dropping chain unloads plugins before exit. This is
     // the one synchronous drop left: the audio loop is
     // ending, so the bounded shutdown wait cannot stall a
@@ -2983,24 +4107,309 @@ fn mixer_input_capture_kinds(
         .collect()
 }
 
-/// Designated audio-share output capture kind (direct).
-/// Ruling: a designation that may contain own playback and
-/// cannot separate it (output-device loopback, unknown system
-/// audio) is refused here with the reason, and direct share
-/// stops; it is never captured and resent attenuated.
-/// Process loopback (own tree excluded by validation) and
-/// capture endpoints (IF/TotalMix loopback input pairs, no
-/// own playback) share at full level.
+/// Audio-share separation proof: the single owner verdict for
+/// whether the designated output may be captured direct.
+/// Process loopback (own tree excluded) and IF/TotalMix
+/// loopback input pairs carry no own playback and are proven
+/// by construction. A Stereo Mix style capture endpoint is
+/// not: it mirrors a render device's whole mix, own playback
+/// included, and which render device it mirrors cannot be
+/// proven from the designation, so it blocks by name on every
+/// playback route. An output device (render
+/// loopback) is proven only when BOTH facts hold at decision
+/// time: playback follows the default route (own playback
+/// lands on the OS default render endpoint) AND the
+/// designated endpoint id differs from that current default.
+/// Explicit playback, an unreported route, a missing id, or
+/// an unprovable default all block with the named reason;
+/// own playback is never resent attenuated. Unknown system
+/// audio is always blocked. The audio loop re-evaluates this
+/// while the share is needed (playback-route change, OS
+/// default-output switch, restart with a saved enabled share
+/// and Discord-only sending included), stops the capture on
+/// proof loss, and restarts it when proof returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareProof {
+    Proven,
+    Blocked { code: &'static str, reason: &'static str },
+}
+
+/// Continuous-proof cadence and deadline. The watcher
+/// re-evaluates every 250 ms while the share is needed; a
+/// Proven verdict is honoured for at most 1000 ms (four
+/// missed cycles) after its evaluation completed. That bounds
+/// the detection window for an OS default-output switch onto
+/// the designated endpoint even when the watcher stalls inside
+/// the default-endpoint query (Windows COM has no timeout;
+/// Linux pactl allows 3 s): past the deadline the share stops
+/// fail-closed with the named proof-stale state instead of
+/// resending own playback until the query happens to return.
+const SHARE_PROOF_REEVAL_MS: u64 = 250;
+const SHARE_PROOF_MAX_AGE_MS: u64 = 1000;
+/// A retiring capture stop pending past this is a named
+/// unproven-stop failure (error event once per episode,
+/// pending age in diagnostics), never a silently growing
+/// count: the replacement share capture cannot spawn beside
+/// it, so without a deadline the share stayed dead with
+/// only captureStopping=true to show for it.
+const RETIRING_STOP_DEADLINE_MS: u64 = 5_000;
+
+/// Wall-clock emission stamp for suppression snapshots.
+/// Main anchors report/proof freshness to emission, not pipe
+/// receipt, so a snapshot queued behind a stalled main loop
+/// or a full stderr pipe cannot read as fresh on arrival.
+/// Same machine, same wall clock as the reader.
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Suppression report verdict: what the engine can actually
+/// prove this tick about same-output doubling, named so an
+/// unproven state can never read as proven downstream.
+/// - signal-proven: suppressed routes exist and the episode
+///   peak shows audible signal was kept out of Bus/Master.
+/// - structural: exclusion is in force by construction but no
+///   audible would-be signal has been measured this episode
+///   (silent source, muted/OFF route, or audio-share stopped
+///   by screen-share priority).
+/// - unproven: a direct track sounds while the additional
+///   input would sound and identity cannot prove it is a
+///   different output (or both direct tracks sound): doubling
+///   is possible and must be displayed as such.
+/// - none: no direct suppression in force.
+#[allow(clippy::too_many_arguments)]
+fn suppression_verdict(
+    screen_direct: bool,
+    share_direct_live: bool,
+    audio_share_suppressed: bool,
+    suppressed_ids_empty: bool,
+    suppressed_routes: usize,
+    episode_peak: f32,
+    screen_identity_absent: bool,
+    direct_identity_incomplete: bool,
+    additional_would_sound: bool,
+    overlap_excluded: bool,
+) -> (&'static str, &'static str) {
+    if screen_direct && share_direct_live {
+        return ("unproven", "both-direct-tracks-live");
+    }
+    // Overlap-unproven additional input excluded before graph
+    // evaluation: the stop is in force by construction, but
+    // separation is NOT proven, so this is structural with
+    // its own named reason -- never signal-proven (that word
+    // is reserved for same-output exclusion) and never
+    // unproven (the doubling is stopped, not merely shown).
+    if overlap_excluded {
+        return ("structural", "direct-overlap-unproven-excluded");
+    }
+    if screen_direct && screen_identity_absent && additional_would_sound {
+        return ("unproven", "screen-direct-identity-unknown");
+    }
+    if (screen_direct || share_direct_live)
+        && suppressed_ids_empty
+        && direct_identity_incomplete
+        && additional_would_sound
+    {
+        return ("unproven", "direct-identity-incomplete");
+    }
+    // Excluded ids with no direct track in force prove
+    // nothing: the exclusion list and the direct state
+    // contradict each other, so name it unproven instead of
+    // structural/signal-proven.
+    if !suppressed_ids_empty && !screen_direct && !share_direct_live && !audio_share_suppressed {
+        return ("unproven", "suppression-report-inconsistent");
+    }
+    // Audible means above the -70 dB silence threshold: any
+    // nonzero dither/noise peak kept out is not signal proof.
+    if !suppressed_ids_empty
+        && suppressed_routes > 0
+        && episode_peak > 10f32.powf(-70.0 / 20.0)
+    {
+        return ("signal-proven", "same-output-excluded-signal");
+    }
+    if !suppressed_ids_empty {
+        return ("structural", "same-output-excluded-structural");
+    }
+    if audio_share_suppressed {
+        return ("structural", "audio-share-suppressed-by-screen-direct");
+    }
+    ("none", "no-direct-suppression")
+}
+
+/// Episode counter transition (started, released, unproven)
+/// for a verdict change. An episode starts when the verdict
+/// leaves none (proven, structural or unproven alike) and
+/// releases when it returns to none, so structural ->
+/// unproven -> none and none -> unproven -> none both balance
+/// (the old active-only counting lost the release in the
+/// first path and never counted the start in the second).
+/// Unproven counts each entry into unproven.
+fn suppression_counter_transition(prev: &str, next: &str) -> (u64, u64, u64) {
+    (
+        u64::from(prev == "none" && next != "none"),
+        u64::from(prev != "none" && next == "none"),
+        u64::from(next == "unproven" && prev != "unproven"),
+    )
+}
+
+/// Effective verdict the audio loop may act on: Proven only
+/// while fresh; a stale or untimestamped Proven expires to
+/// the named proof-stale block. Blocked / not-yet-evaluated
+/// pass through unchanged.
+/// Discord PCM bus: 252 = Master + direct share mixed in
+/// (main drops it whole while separation proof is
+/// blocked/expired), 253 = Master only (never proof-gated).
+fn discord_pcm_bus(share_direct_live: bool) -> u8 {
+    if share_direct_live {
+        252
+    } else {
+        253
+    }
+}
+
+fn share_proof_effective(proof: Option<ShareProof>, age_ms: Option<u64>) -> Option<ShareProof> {
+    match proof {
+        Some(ShareProof::Proven) if age_ms.is_some_and(|age| age <= SHARE_PROOF_MAX_AGE_MS) => {
+            Some(ShareProof::Proven)
+        }
+        Some(ShareProof::Proven) => Some(ShareProof::Blocked {
+            code: "proof-stale",
+            reason: "音声共有の分離証明が期限切れのため直接音声共有を停止しました。再証明でき次第、自動で再開します。",
+        }),
+        other => other,
+    }
+}
+
+/// Direct-share spawn retry: one owner for attempt identity,
+/// backoff deadline and counters. A failed attempt (capture
+/// kind unresolved or capture thread spawn failed) retries
+/// after 250 ms doubling to a 5 s cap — the same schedule as
+/// capture re-open — for as long as the share stays needed
+/// and proven, so a target app/device appearing later starts
+/// the share without an unrelated config flip. A new attempt
+/// key (re-designation / route change) or reset() (proof
+/// return, capture rebuild, share no longer needed) attempts
+/// immediately; counters are cumulative diagnostics and
+/// survive resets.
+#[derive(Default)]
+struct ShareSpawnRetry {
+    key: String,
+    failures: u32,
+    next_attempt_ms: u64,
+    attempts: u64,
+    failed_attempts: u64,
+}
+
+impl ShareSpawnRetry {
+    fn reset(&mut self) {
+        self.key.clear();
+        self.failures = 0;
+        self.next_attempt_ms = 0;
+    }
+
+    /// True when an attempt for `key` may run at `now_ms`.
+    /// A key change re-arms immediately.
+    fn due(&mut self, key: &str, now_ms: u64) -> bool {
+        if self.key != key {
+            self.key = key.to_string();
+            self.failures = 0;
+            self.next_attempt_ms = 0;
+        }
+        now_ms >= self.next_attempt_ms
+    }
+
+    fn on_attempt(&mut self) {
+        self.attempts += 1;
+    }
+
+    fn on_failure(&mut self, now_ms: u64) {
+        self.failed_attempts += 1;
+        self.failures += 1;
+        let backoff_ms = (250u64 << (self.failures - 1).min(5)).min(5000);
+        self.next_attempt_ms = now_ms + backoff_ms;
+    }
+
+    fn on_success(&mut self) {
+        self.failures = 0;
+        self.next_attempt_ms = 0;
+    }
+}
+
+fn audio_share_separation_proof(
+    config: &EngineConfig,
+    playback_route: PlaybackRoute,
+    default_render_id: Option<&str>,
+) -> ShareProof {
+    let Some(designated) = config.settings.audio_share_output.as_ref() else {
+        return ShareProof::Blocked {
+            code: "undesignated",
+            reason: "音声共有のアウトプットが未指定のため直接音声共有を停止しました。",
+        };
+    };
+    if designated.capture_category() == "unknown-system" {
+        return ShareProof::Blocked {
+            code: "unknown-system-audio",
+            reason: "指定された音声の正体を確認できず、自再生音が乗っていないことを証明できないため直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。",
+        };
+    }
+    if designated.is_stereo_mix_capture() {
+        return ShareProof::Blocked {
+            code: "stereo-mix-unproven",
+            reason: "Stereo Mix（ステレオ ミキサー）は再生デバイス全体のミックスで自再生音（相手の声）が乗るため、分離を証明できず直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。",
+        };
+    }
+    if !designated.is_render_loopback() {
+        return ShareProof::Proven;
+    }
+    match playback_route {
+        PlaybackRoute::Explicit => ShareProof::Blocked {
+            code: "playback-explicit",
+            reason: "再生先（標準出力）に個別デバイスが選ばれているため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。再生先を既定経路にするか、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。",
+        },
+        PlaybackRoute::Unknown => ShareProof::Blocked {
+            code: "playback-route-unknown",
+            reason: "再生先（標準出力）の経路を確認できないため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。",
+        },
+        PlaybackRoute::Default => match (designated.device_id.as_deref(), default_render_id) {
+            (Some(id), Some(default_id)) if id != default_id => ShareProof::Proven,
+            (Some(id), Some(default_id)) if id == default_id => ShareProof::Blocked {
+                code: "designated-is-default",
+                reason: "選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。",
+            },
+            _ => ShareProof::Blocked {
+                code: "default-unprovable",
+                reason: "既定出力を現在の一覧で確認できないため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。",
+            },
+        },
+    }
+}
+
+/// Current proof, querying the OS default render endpoint
+/// only for a render-loopback designation on the default
+/// playback route (the only case the answer can prove).
+fn audio_share_proof_now(config: &EngineConfig, playback_route: PlaybackRoute) -> ShareProof {
+    let needs_default = playback_route == PlaybackRoute::Default
+        && config
+            .settings
+            .audio_share_output
+            .as_ref()
+            .is_some_and(|designated| designated.is_render_loopback());
+    let default_render_id = if needs_default {
+        capture::default_render_endpoint_id()
+    } else {
+        None
+    };
+    audio_share_separation_proof(config, playback_route, default_render_id.as_deref())
+}
+
+/// Designated audio-share capture kind. Callers must hold a
+/// Proven verdict from audio_share_separation_proof; this
+/// only maps the designation to its capture kind.
 fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
     let designated = config.settings.audio_share_output.as_ref()?;
-    if config.audio_share_self_captures() {
-        events(serde_json::json!({
-            "type": "error",
-            "source": "audio-share",
-            "message": "出力デバイスのループバックはFluxer自身の再生音（相手の声）も含み分離できないため、直接音声共有を停止しました。アプリ出力（プロセスループバック、自ツリー除外）またはIFのループバック入力ペア（TotalMix等、自再生音が乗っていない入力）を共有先に選択してください。",
-        }));
-        return None;
-    }
     let processes = process_table_for(std::iter::once(designated));
     capture_kind_for(designated, config, events, &processes, "audio-share")
 }
@@ -3949,9 +5358,13 @@ mod editor_slot_tests {
 
     #[test]
     fn direct_share_refuses_self_capturing_designation() {
-        // Ruling: output-device loopback direct share stops
-        // with a reason (no -12 dB attenuated resend); an IF
-        // loopback input pair (no own playback) shares.
+        // Output-device direct share runs only when separation
+        // is proven by the engine owner: playback on the
+        // default route AND designated endpoint proven not to
+        // be the current default render endpoint. Every other
+        // combination blocks with a named reason (no -12 dB
+        // attenuated resend). An IF/TotalMix loopback input
+        // pair (no own playback) shares on any playback route.
         let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = captured.clone();
         let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
@@ -3963,23 +5376,89 @@ mod editor_slot_tests {
             target_process_id: None,
             target_process_name: None,
             channel_pair_start: Some(2),
+            device_name: None,
+        };
+        let blocked_code = |proof: ShareProof| match proof {
+            ShareProof::Blocked { code, reason } => {
+                assert!(reason.contains("直接音声共有を停止"), "{reason}");
+                code
+            }
+            ShareProof::Proven => panic!("expected blocked proof"),
         };
         let mut config = EngineConfig::default();
         config.settings.audio_share_enabled = true;
         config.settings.audio_share_output =
             Some(designated("wasapi-loopback", Some("render-loopback")));
-        assert!(audio_share_capture_kind(&config, &events).is_none());
-        let errors = captured.lock().unwrap();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0]["source"], "audio-share");
-        assert!(errors[0]["message"].as_str().unwrap().contains("直接音声共有を停止"));
-        drop(errors);
-        // Unknown system audio may contain own playback: refused.
+        // Designated == current default endpoint (incl. the OS
+        // default switching onto it mid-share): blocked.
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(
+                &config,
+                PlaybackRoute::Default,
+                Some("{dev}")
+            )),
+            "designated-is-default"
+        );
+        // Default endpoint unprovable: blocked, never assumed apart.
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(&config, PlaybackRoute::Default, None)),
+            "default-unprovable"
+        );
+        // Saved enabled share + playback moved to an explicit
+        // device (restart / Discord-only entry): blocked even
+        // though the designated endpoint is not the default.
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(
+                &config,
+                PlaybackRoute::Explicit,
+                Some("{default}")
+            )),
+            "playback-explicit"
+        );
+        // Playback route never reported: unproven, blocked.
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(
+                &config,
+                PlaybackRoute::Unknown,
+                Some("{default}")
+            )),
+            "playback-route-unknown"
+        );
+        // Proven separate on the default route: shares.
+        assert_eq!(
+            audio_share_separation_proof(&config, PlaybackRoute::Default, Some("{default}")),
+            ShareProof::Proven
+        );
+        assert_eq!(
+            audio_share_capture_kind(&config, &events),
+            Some(CaptureKind::RenderLoopback {
+                device_id: Some("{dev}".into()),
+            })
+        );
+        // Unknown system audio may contain own playback: blocked.
         config.settings.audio_share_output = Some(designated("unknown-system-audio", None));
-        assert!(audio_share_capture_kind(&config, &events).is_none());
-        // IF/TotalMix loopback input pair: shareable, pair kept.
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(
+                &config,
+                PlaybackRoute::Default,
+                Some("{default}")
+            )),
+            "unknown-system-audio"
+        );
+        // IF/TotalMix loopback input pair: proven on every
+        // playback route, pair kept (TotalMix path unbroken).
         config.settings.audio_share_output =
             Some(designated("wasapi-loopback", Some("capture")));
+        for route in [
+            PlaybackRoute::Default,
+            PlaybackRoute::Explicit,
+            PlaybackRoute::Unknown,
+        ] {
+            assert_eq!(
+                audio_share_separation_proof(&config, route, None),
+                ShareProof::Proven
+            );
+        }
         assert_eq!(
             audio_share_capture_kind(&config, &events),
             Some(CaptureKind::Endpoint {
@@ -3987,6 +5466,472 @@ mod editor_slot_tests {
                 channel_pair_start: 2,
             })
         );
+        // Stereo Mix capture mirrors a render mix (own playback
+        // included): no separation proof exists for it, so it
+        // blocks by name on every playback route, including
+        // behind a generic display name (deviceName identity).
+        for name in [
+            "Stereo Mix (Realtek)",
+            "ステレオ ミキサー (Realtek)",
+            "What U Hear",
+            "Stereo Mix (Realtek) In1",
+        ] {
+            let mut stereo_mix = designated("wasapi-loopback", Some("capture"));
+            stereo_mix.device_name = Some(name.into());
+            config.settings.audio_share_output = Some(stereo_mix);
+            for route in [
+                PlaybackRoute::Default,
+                PlaybackRoute::Explicit,
+                PlaybackRoute::Unknown,
+            ] {
+                assert_eq!(
+                    blocked_code(audio_share_separation_proof(
+                        &config,
+                        route,
+                        Some("{default}")
+                    )),
+                    "stereo-mix-unproven",
+                    "{name}"
+                );
+            }
+        }
+        // A named IF/TotalMix pair still proves (user routing).
+        let mut totalmix = designated("wasapi-loopback", Some("capture"));
+        totalmix.device_name = Some("Loopback 1-2 (TotalMix)".into());
+        config.settings.audio_share_output = Some(totalmix);
+        assert_eq!(
+            audio_share_separation_proof(&config, PlaybackRoute::Explicit, None),
+            ShareProof::Proven
+        );
+    }
+
+    #[test]
+    fn suppression_verdict_names_unproven_instead_of_proven() {
+        // Audible excluded signal: signal-proven.
+        assert_eq!(
+            suppression_verdict(true, false, false, false, 1, 0.25, false, false, true, false),
+            ("signal-proven", "same-output-excluded-signal")
+        );
+        // Silent suppressed source: structural only, honestly.
+        assert_eq!(
+            suppression_verdict(true, false, false, false, 1, 0.0, false, false, true, false).0,
+            "structural"
+        );
+        // Suppressed id but no would-sound route (muted/OFF):
+        // structural, never signal-proven.
+        assert_eq!(
+            suppression_verdict(false, true, false, false, 0, 0.25, false, false, false, false).0,
+            "structural"
+        );
+        // Screen direct with absent identity and a sounding
+        // additional input: unproven doubling risk.
+        assert_eq!(
+            suppression_verdict(true, false, false, true, 0, 0.0, true, false, true, false),
+            ("unproven", "screen-direct-identity-unknown")
+        );
+        // Incomplete identity, nothing suppressed, input would
+        // sound: unproven. Same state with the input muted/OFF
+        // (would not sound) is not a doubling risk.
+        assert_eq!(
+            suppression_verdict(true, false, false, true, 0, 0.0, false, true, true, false).0,
+            "unproven"
+        );
+        assert_eq!(
+            suppression_verdict(true, false, false, true, 0, 0.0, false, true, false, false).0,
+            "none"
+        );
+        // Both direct tracks live is always unproven.
+        assert_eq!(
+            suppression_verdict(true, true, false, false, 1, 0.25, false, false, true, false),
+            ("unproven", "both-direct-tracks-live")
+        );
+        // Audio-share stopped by screen priority, no same-output
+        // input: structural suppression of the share itself.
+        assert_eq!(
+            suppression_verdict(true, false, true, true, 0, 0.0, false, false, false, false),
+            ("structural", "audio-share-suppressed-by-screen-direct")
+        );
+        // Idle: none.
+        assert_eq!(
+            suppression_verdict(false, false, false, true, 0, 0.0, false, false, false, false).0,
+            "none"
+        );
+        // Excluded ids with no direct track: inconsistent,
+        // never structural/signal-proven.
+        assert_eq!(
+            suppression_verdict(false, false, false, false, 1, 0.25, false, false, true, false),
+            ("unproven", "suppression-report-inconsistent")
+        );
+        // Overlap-unproven exclusion in force: structural
+        // with its own named reason, even with an audible
+        // excluded peak (separation is not proven, so never
+        // signal-proven; doubling is stopped, so not unproven).
+        assert_eq!(
+            suppression_verdict(true, false, false, false, 1, 0.25, false, true, true, true),
+            ("structural", "direct-overlap-unproven-excluded")
+        );
+        // Sub-audible episode peak (-100 dB dither) is not
+        // signal proof.
+        assert_eq!(
+            suppression_verdict(true, false, false, false, 1, 0.00001, false, false, true, false).0,
+            "structural"
+        );
+    }
+
+    #[test]
+    fn suppression_counters_balance_across_unproven() {
+        // structural -> unproven -> none: one start, one
+        // release, one unproven entry.
+        assert_eq!(suppression_counter_transition("none", "structural"), (1, 0, 0));
+        assert_eq!(
+            suppression_counter_transition("structural", "unproven"),
+            (0, 0, 1)
+        );
+        assert_eq!(suppression_counter_transition("unproven", "none"), (0, 1, 0));
+        // none -> unproven -> structural -> none balances too.
+        assert_eq!(suppression_counter_transition("none", "unproven"), (1, 0, 1));
+        assert_eq!(
+            suppression_counter_transition("unproven", "structural"),
+            (0, 0, 0)
+        );
+        assert_eq!(suppression_counter_transition("structural", "none"), (0, 1, 0));
+        // structural -> signal-proven is the same episode.
+        assert_eq!(
+            suppression_counter_transition("structural", "signal-proven"),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn discord_bus_marks_share_content_for_main_proof_gate() {
+        assert_eq!(discord_pcm_bus(true), 252);
+        assert_eq!(discord_pcm_bus(false), 253);
+    }
+
+    #[test]
+    fn share_proof_expires_when_continuous_proof_stalls() {
+        // Fresh Proven (incl. the exact deadline) is honoured.
+        assert_eq!(
+            share_proof_effective(Some(ShareProof::Proven), Some(0)),
+            Some(ShareProof::Proven)
+        );
+        assert_eq!(
+            share_proof_effective(Some(ShareProof::Proven), Some(SHARE_PROOF_MAX_AGE_MS)),
+            Some(ShareProof::Proven)
+        );
+        // Past the deadline the verdict is the named
+        // proof-stale block, never a lingering Proven: the
+        // watcher stalling inside the OS query cannot keep
+        // the share (and possible own-playback resend) alive.
+        let stale = share_proof_effective(
+            Some(ShareProof::Proven),
+            Some(SHARE_PROOF_MAX_AGE_MS + 1),
+        );
+        match stale {
+            Some(ShareProof::Blocked { code, reason }) => {
+                assert_eq!(code, "proof-stale");
+                assert!(reason.contains("直接音声共有を停止"), "{reason}");
+            }
+            other => panic!("expected proof-stale block, got {other:?}"),
+        }
+        // Untimestamped Proven is not proof either.
+        assert!(matches!(
+            share_proof_effective(Some(ShareProof::Proven), None),
+            Some(ShareProof::Blocked { code: "proof-stale", .. })
+        ));
+        // Blocked / not-yet-evaluated pass through at any age.
+        let blocked = ShareProof::Blocked { code: "x", reason: "y" };
+        assert_eq!(share_proof_effective(Some(blocked), Some(u64::MAX)), Some(blocked));
+        assert_eq!(share_proof_effective(None, None), None);
+        // The deadline must tolerate several missed cycles,
+        // not flap on one slow evaluation.
+        assert!(SHARE_PROOF_MAX_AGE_MS >= SHARE_PROOF_REEVAL_MS * 3);
+    }
+
+    #[test]
+    fn share_proof_is_bound_to_its_generation() {
+        // Regression: the verdict carried no generation, so a
+        // designation/route flip left the old Proven in place
+        // until the watcher re-evaluated, and the audio loop
+        // could spawn the NEW designation under the OLD proof.
+        // A -> B -> A also resurrected the first verdict by
+        // identity equality.
+        let designated = |device: &str| config::CaptureInputConfig {
+            source_id: String::new(),
+            input_kind: "wasapi-loopback".into(),
+            input_group: Some("capture".into()),
+            device_id: Some(device.into()),
+            target_process_id: None,
+            target_process_name: None,
+            channel_pair_start: Some(0),
+            device_name: None,
+        };
+        let mut config = EngineConfig::default();
+        config.settings.audio_share_enabled = true;
+        config.settings.audio_share_output = Some(designated("{a}"));
+        let mut activity = Activity::default();
+        activity.in_call = true;
+        activity.playback_route = PlaybackRoute::Default;
+        let mut shared = Shared {
+            config: Arc::new(config),
+            activity,
+            capture_version: 0,
+            chain_version: 0,
+            capture_key: String::new(),
+            chain_key: String::new(),
+            share_proof: None,
+            share_proof_at: None,
+            share_proof_evaluations: 0,
+            share_proof_blocked_events: 0,
+            share_proof_resumed_events: 0,
+            share_proof_generation: 0,
+            share_proof_for_generation: 0,
+            share_proof_discarded_events: 0,
+        };
+        let now = std::time::Instant::now();
+        assert_eq!(shared.apply_share_proof(0, ShareProof::Proven, now), None);
+        assert_eq!(shared.bound_share_proof(), Some(ShareProof::Proven));
+        // Route flip invalidates in the same mutation: no tick
+        // can pair Explicit playback with the Default-route proof.
+        let before = shared.share_proof_identity();
+        shared.activity.playback_route = PlaybackRoute::Explicit;
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 1);
+        assert_eq!(shared.bound_share_proof(), None);
+        assert_eq!(shared.share_proof_discarded_events, 1);
+        // Back to the original identity is a NEW generation: the
+        // generation-0 verdict landing late is discarded, counted.
+        let before = shared.share_proof_identity();
+        shared.activity.playback_route = PlaybackRoute::Default;
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 2);
+        assert_eq!(shared.apply_share_proof(0, ShareProof::Proven, now), None);
+        assert_eq!(shared.bound_share_proof(), None);
+        assert_eq!(shared.share_proof_discarded_events, 2);
+        assert_eq!(shared.share_proof_evaluations, 1);
+        // The current generation re-proves and is honoured.
+        assert_eq!(shared.apply_share_proof(2, ShareProof::Proven, now), None);
+        assert_eq!(shared.bound_share_proof(), Some(ShareProof::Proven));
+        // Designation flip likewise; unchanged identity does not.
+        let before = shared.share_proof_identity();
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 2);
+        let before = shared.share_proof_identity();
+        let mut next_config = (*shared.config).clone();
+        next_config.settings.audio_share_output = Some(designated("{b}"));
+        shared.config = Arc::new(next_config);
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 3);
+        assert_eq!(shared.bound_share_proof(), None);
+        assert_eq!(shared.share_proof_discarded_events, 3);
+        // Same device, new device_name: the Stereo Mix proof
+        // input. Identity must change or the old Proven would
+        // gate a Stereo Mix capture until periodic re-eval.
+        assert_eq!(shared.apply_share_proof(3, ShareProof::Proven, now), None);
+        let before = shared.share_proof_identity();
+        let mut next_config = (*shared.config).clone();
+        next_config
+            .settings
+            .audio_share_output
+            .as_mut()
+            .unwrap()
+            .device_name = Some("Stereo Mix (Realtek)".into());
+        shared.config = Arc::new(next_config);
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 4);
+        assert_eq!(shared.bound_share_proof(), None);
+        assert_eq!(shared.share_proof_discarded_events, 4);
+        // Own-process identity (process-loopback own-tree
+        // exclusion) is a proof input too.
+        assert_eq!(shared.apply_share_proof(4, ShareProof::Proven, now), None);
+        let before = shared.share_proof_identity();
+        let mut next_config = (*shared.config).clone();
+        next_config.own_process_id = Some(4242);
+        shared.config = Arc::new(next_config);
+        shared.invalidate_share_proof_if_identity_changed(&before);
+        assert_eq!(shared.share_proof_generation, 5);
+        assert_eq!(shared.bound_share_proof(), None);
+        assert_eq!(shared.share_proof_discarded_events, 5);
+    }
+
+    #[test]
+    fn share_spawn_failure_retries_with_capped_backoff() {
+        // Regression: the old one-shot attempt key made a
+        // single spawn failure (kind unresolved / thread
+        // spawn failed) kill the share until an unrelated
+        // config or proof flip.
+        let mut retry = ShareSpawnRetry::default();
+        assert!(retry.due("dev|default", 0), "first attempt immediate");
+        retry.on_attempt();
+        retry.on_failure(0);
+        assert!(!retry.due("dev|default", 249), "backoff holds");
+        assert!(retry.due("dev|default", 250), "retry after 250 ms");
+        retry.on_attempt();
+        retry.on_failure(250);
+        assert!(!retry.due("dev|default", 749));
+        assert!(retry.due("dev|default", 750), "backoff doubles to 500 ms");
+        // Backoff caps at 5 s however long the failure lasts.
+        let mut now = 750;
+        let mut last_interval = 0;
+        for _ in 0..10 {
+            retry.on_attempt();
+            retry.on_failure(now);
+            last_interval = retry.next_attempt_ms - now;
+            assert!(last_interval <= 5000, "backoff capped at 5 s, got {last_interval}");
+            assert!(!retry.due("dev|default", retry.next_attempt_ms - 1));
+            now = retry.next_attempt_ms;
+            assert!(retry.due("dev|default", now));
+        }
+        assert_eq!(last_interval, 5000, "backoff reaches the 5 s cap");
+        assert_eq!(retry.attempts, retry.failed_attempts);
+        // Success re-arms immediately and clears the failure
+        // run; counters stay cumulative.
+        retry.on_attempt();
+        retry.on_success();
+        assert!(retry.due("dev|default", now));
+        assert_eq!(retry.failed_attempts + 1, retry.attempts);
+        // A new designation attempts at once even mid-backoff.
+        retry.on_failure(now);
+        assert!(!retry.due("dev|default", now));
+        assert!(retry.due("other|default", now), "key change re-arms");
+        // Reset (proof return / rebuild / not needed) too.
+        retry.on_failure(now);
+        retry.reset();
+        assert!(retry.due("other|default", now));
+    }
+
+    #[test]
+    fn mic_replacement_withheld_until_retiring_join_proven() {
+        // Old mic thread wedged: replacement stays pending
+        // (named no-send), spawn_pending spawns nothing.
+        // After the join is reaped, the replacement spawns.
+        let (old_handle, release) = CaptureHandle::for_test(false);
+        let mut captures = Captures {
+            retiring_other: vec![(old_handle, 0, "voice-mic".to_string())],
+            pending_mic: true,
+            ..Default::default()
+        };
+        let events: EventSink = Arc::new(|_| {});
+        let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        assert!(captures.retiring_unfinished("voice-mic"));
+        assert_eq!(captures.retiring_no_send_sources(), vec!["voice-mic"]);
+        assert!(captures.spawn_pending(&events, &ring, &None).is_empty());
+        assert!(captures.mic.is_none(), "no spawn beside retiring mic");
+        release.store(true, Ordering::SeqCst);
+        while !captures.retiring_other[0].0.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        captures.reap_retiring();
+        assert_eq!(captures.spawn_pending(&events, &ring, &None), vec!["voice-mic"]);
+        assert!(captures.mic.is_some());
+        assert!(captures.retiring_no_send_sources().is_empty());
+        if let Some(handle) = captures.mic.take() {
+            handle.request_stop();
+            handle.reap();
+        }
+    }
+
+    #[test]
+    fn retiring_captures_reap_by_join_and_report_pending_age() {
+        // Proof-loss share stop + mic rebuild stop: neither
+        // counts as stopped until its thread actually ends
+        // and is joined; pending age measures the wedge.
+        let (share_handle, share_release) = CaptureHandle::for_test(false);
+        let (mic_handle, mic_release) = CaptureHandle::for_test(false);
+        let mut captures = Captures {
+            mic: None,
+            mixer_inputs: Vec::new(),
+            audio_share: None,
+            retiring_share: vec![(share_handle, true, 1_000)],
+            retiring_other: vec![(mic_handle, 900, "voice-mic".to_string())],
+            retiring_reaped_events: 0,
+            generation: 0,
+            ..Default::default()
+        };
+        assert_eq!(captures.retiring_count(), 2);
+        assert_eq!(captures.share_stop_pending_ms(3_500), Some(2_500));
+        // Oldest pending across share + mic names the mic
+        // stop (requested earlier), not just the share one.
+        assert_eq!(
+            captures.oldest_retiring_pending(3_500),
+            Some((2_600, "voice-mic".to_string()))
+        );
+        // Overdue stops are listed per source, not oldest
+        // only: both wedged stops pass a 2 s deadline at
+        // 3_500, and neither does before it.
+        let mut overdue = captures.overdue_retiring_pending(3_500, 2_000);
+        overdue.sort();
+        assert_eq!(
+            overdue,
+            vec![
+                (2_500, "audio-share".to_string()),
+                (2_600, "voice-mic".to_string()),
+            ]
+        );
+        assert!(captures.overdue_retiring_pending(2_900, 2_000).is_empty());
+        assert!(captures.share_capture_live());
+        assert!(captures.share_capture_stopping());
+        assert_eq!(captures.reap_retiring(), 0, "no join, no stop proof");
+        assert_eq!(captures.retiring_reaped_events, 0);
+        // Share thread ends: reap joins it and only then
+        // counts the proof stop; mic still retiring.
+        share_release.store(true, Ordering::SeqCst);
+        while captures.retiring_share[0].0.is_finished() == false {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(captures.reap_retiring(), 1);
+        assert_eq!(captures.retiring_reaped_events, 1);
+        assert_eq!(captures.share_stop_pending_ms(3_500), None);
+        assert_eq!(
+            captures.oldest_retiring_pending(3_500),
+            Some((2_600, "voice-mic".to_string()))
+        );
+        assert!(!captures.share_capture_live());
+        assert_eq!(captures.retiring_count(), 1);
+        mic_release.store(true, Ordering::SeqCst);
+        while captures.retiring_other[0].0.is_finished() == false {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(captures.reap_retiring(), 0);
+        assert_eq!(captures.retiring_reaped_events, 2);
+        assert_eq!(captures.retiring_count(), 0);
+        // A rebuild observed in the same tick as proof loss
+        // (stop_all with proof_stop) and a capture that
+        // finished on its own (retire + reap) both reach the
+        // proof-stop counter at join, not neither.
+        let (rebuild_handle, _) = CaptureHandle::for_test(true);
+        while !rebuild_handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        captures.audio_share = Some((
+            rebuild_handle,
+            Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES)),
+        ));
+        captures.stop_all(true, 4_000);
+        assert_eq!(captures.reap_retiring(), 1);
+        assert_eq!(captures.retiring_reaped_events, 3);
+        let (finished_handle, _) = CaptureHandle::for_test(true);
+        while !finished_handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        captures.audio_share = Some((
+            finished_handle,
+            Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES)),
+        ));
+        captures.retire_share(true, 4_100);
+        assert_eq!(captures.reap_retiring(), 1);
+        assert_eq!(captures.retiring_reaped_events, 4);
+        // A spawn-failed handle never ran: reaping it proves
+        // no stop and must not reach either counter.
+        captures
+            .retiring_other
+            .push((CaptureHandle::for_test_not_started(), 4_200, "voice-mic".to_string()));
+        captures
+            .retiring_share
+            .push((CaptureHandle::for_test_not_started(), true, 4_200));
+        assert_eq!(captures.reap_retiring(), 0);
+        assert_eq!(captures.retiring_reaped_events, 4);
+        assert_eq!(captures.retiring_count(), 0);
     }
 
     #[cfg(not(windows))]
