@@ -63,6 +63,18 @@ export interface FinalOutputMonitor {
 /** Ready-then-stalled deadline for the mic-test return. */
 export const FINAL_OUTPUT_STALL_MS = 1_500;
 
+/**
+ * Standing jitter prebuffer for the mic-test return ring.
+ * Master OUT PCM arrives as 5 ms IPC frames through the
+ * renderer main thread (busy with the settings UI while the
+ * test runs); a zero-standing ring underruns on any stall
+ * past the frame phase and realtime-rate input never
+ * rebuilds the fill, so the return stays choppy (ブツブツ).
+ * The return already carries a deliberate ~0.9 s delay, so
+ * 120 ms of prebuffer is inaudible as added latency.
+ */
+export const FINAL_OUTPUT_JITTER_MS = 120;
+
 export async function startFinalOutputMonitor(options: {
 	outputGain: number;
 	delaySeconds: number;
@@ -99,6 +111,7 @@ export async function startFinalOutputMonitor(options: {
 			numberOfInputs: 0,
 			numberOfOutputs: 1,
 			outputChannelCount: [2],
+			processorOptions: {channels: 2, jitterBufferMs: FINAL_OUTPUT_JITTER_MS},
 		});
 		let lastRenderedAtMs = 0;
 		node.port.onmessage = (event) => {
