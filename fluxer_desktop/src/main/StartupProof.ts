@@ -16,6 +16,8 @@ export const STARTUP_PROOF_ENV = 'FLUXER_STARTUP_PROOF_FILE';
 const METRICS_DEADLINE_MS = 20_000;
 const METRICS_POLL_MS = 250;
 const DIAGNOSTIC_DEADLINE_MS = 60_000;
+const CDP_STACK_DELAY_MS = 25_000;
+const CDP_PAUSE_TIMEOUT_MS = 5_000;
 
 export interface StartupProofHops {
 	windowReady: boolean;
@@ -51,6 +53,45 @@ export interface StartupProofWindowState {
 	currentUrl: string | null;
 }
 
+export interface StartupCdpFrame {
+	functionName: string;
+	url: string;
+	lineNumber: number;
+	columnNumber: number;
+}
+
+export interface StartupCdpStack {
+	status: 'paused' | 'idle-timeout' | 'error';
+	frames: Array<StartupCdpFrame>;
+	error: string | null;
+	at: string;
+}
+
+// Pure extraction of Debugger.paused callFrames (capped): the top
+// frame names the compiling/evaluating function and chunk position,
+// which is the one-point naming the arm64 stop still lacks after the
+// cache hypotheses were all rejected (.62-.64). Unknown shapes yield
+// no frames, never a guessed location.
+export function formatCdpCallFrames(raw: unknown): Array<StartupCdpFrame> {
+	if (!Array.isArray(raw)) return [];
+	const frames: Array<StartupCdpFrame> = [];
+	for (const entry of raw.slice(0, 30)) {
+		if (!entry || typeof entry !== 'object') continue;
+		const frame = entry as Record<string, unknown>;
+		const location =
+			frame.location && typeof frame.location === 'object'
+				? (frame.location as Record<string, unknown>)
+				: {};
+		frames.push({
+			functionName: typeof frame.functionName === 'string' ? frame.functionName : '',
+			url: typeof frame.url === 'string' ? frame.url : '',
+			lineNumber: typeof location.lineNumber === 'number' ? location.lineNumber : -1,
+			columnNumber: typeof location.columnNumber === 'number' ? location.columnNumber : -1,
+		});
+	}
+	return frames;
+}
+
 export function buildStartupProofDiagnostic(
 	hops: StartupProofHops,
 	metrics: readonly {type: string; sandboxed?: boolean}[],
@@ -61,6 +102,7 @@ export function buildStartupProofDiagnostic(
 	at: string,
 	metricsError: string | null = null,
 	windowState: StartupProofWindowState | null = null,
+	cdpStack: StartupCdpStack | null = null,
 ): Record<string, unknown> {
 	// Diagnostic only, never proof: written beside the proof file on
 	// arm and on every hop transition so a failed CI launch names the
@@ -78,6 +120,7 @@ export function buildStartupProofDiagnostic(
 		// blank/current URL) from a committed document whose
 		// renderer stopped before confirming (2026.1216.54 arm64).
 		windowState,
+		cdpStack,
 		platform,
 		arch,
 		elapsedMs,
@@ -226,6 +269,8 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 	const armedAt = Date.now();
 	let diagnosticTimer: NodeJS.Timeout | null = null;
 	let mainWindow: BrowserWindow | null = null;
+	let cdpStack: StartupCdpStack | null = null;
+	let cdpTimer: NodeJS.Timeout | null = null;
 	const snapshotWindowState = (): StartupProofWindowState | null => {
 		try {
 			if (!mainWindow || mainWindow.isDestroyed()) return null;
@@ -262,6 +307,7 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 					new Date().toISOString(),
 					metricsError,
 					snapshotWindowState(),
+					cdpStack,
 				),
 			);
 			writeFileSync(`${proofFile}.diagnostic.json.tmp`, payload);
@@ -297,6 +343,8 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		// the main window closes (window-all-closed would not fire),
 		// nor survive into quit as a focusable about:blank window.
 		stopped = true;
+		if (cdpTimer) clearTimeout(cdpTimer);
+		cdpTimer = null;
 		if (diagnosticTimer) clearTimeout(diagnosticTimer);
 		diagnosticTimer = null;
 		if (polling) clearInterval(polling);
@@ -437,6 +485,83 @@ export function armStartupProof(env: NodeJS.ProcessEnv = process.env): void {
 		writeDiagnostic('pending');
 		maybePoll();
 	});
+	// CDP stack capture (proof mode only): if the renderer still has
+	// not confirmed 25s after arming, pause it over the debugger
+	// protocol and record the call frames into the diagnostic. A
+	// paused stack names the compiling/evaluating function and chunk
+	// position (specific syntax/scale); no paused event within the
+	// timeout proves the renderer is idle on an unresolved promise
+	// instead. Either outcome is the pre-registered falsification
+	// observation after the cache hypotheses were rejected (.62-.64);
+	// the renderer is always resumed and detached afterwards.
+	const captureCdpStack = async (): Promise<void> => {
+		if (stopped || written || hops.rendererConfirmed || cdpStack) return;
+		const window = mainWindow;
+		if (!window || window.isDestroyed()) return;
+		const dbg = window.webContents.debugger;
+		let attachedHere = false;
+		try {
+			if (!dbg.isAttached()) {
+				dbg.attach('1.3');
+				attachedHere = true;
+			}
+			await dbg.sendCommand('Debugger.enable');
+			const paused = new Promise<unknown>((resolve) => {
+				const timer = setTimeout(() => resolve(null), CDP_PAUSE_TIMEOUT_MS);
+				timer.unref();
+				const onMessage = (_event: unknown, method: string, params: unknown): void => {
+					if (method !== 'Debugger.paused') return;
+					clearTimeout(timer);
+					dbg.removeListener('message', onMessage);
+					resolve(params);
+				};
+				dbg.on('message', onMessage);
+			});
+			await dbg.sendCommand('Debugger.pause');
+			const params = (await paused) as {callFrames?: unknown} | null;
+			cdpStack = params
+				? {
+						status: 'paused',
+						frames: formatCdpCallFrames(params.callFrames),
+						error: null,
+						at: new Date().toISOString(),
+					}
+				: {
+						status: 'idle-timeout',
+						frames: [],
+						error: null,
+						at: new Date().toISOString(),
+					};
+			try {
+				await dbg.sendCommand('Debugger.resume');
+			} catch {
+				// Detach below also resumes a paused renderer.
+			}
+		} catch (error) {
+			cdpStack = {
+				status: 'error',
+				frames: [],
+				error: error instanceof Error ? error.message : String(error),
+				at: new Date().toISOString(),
+			};
+		} finally {
+			if (attachedHere) {
+				try {
+					dbg.detach();
+				} catch {
+					// Already detached (window gone) is fine.
+				}
+			}
+		}
+		appendStartupBreadcrumb('cdp-stack', env);
+		logger.error('Startup proof CDP stack captured', {...cdpStack});
+		writeDiagnostic('pending');
+	};
+	cdpTimer = setTimeout(() => {
+		cdpTimer = null;
+		void captureCdpStack();
+	}, CDP_STACK_DELAY_MS);
+	cdpTimer.unref();
 	// Early-stop diagnosis: even if windowReady/rendererConfirmed
 	// never land (so the sandbox-hop deadline never arms), the
 	// diagnostic names the missing hops. Expiry does not stop the
