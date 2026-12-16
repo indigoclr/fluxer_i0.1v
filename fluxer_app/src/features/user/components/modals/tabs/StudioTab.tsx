@@ -30,7 +30,8 @@ import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMix
 import {BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
-import {observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {createDynamicDisplayRef} from '@app/features/voice/studio/DynamicDisplayVisibility';
+import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {
 	formatStudioLatencyDiagnostics,
 	getStudioLatencySnapshot,
@@ -46,7 +47,7 @@ import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/Fi
 import {StudioBridgeDiagnostics} from '@app/features/voice/studio/StudioBridgeDiagnostics';
 import {getNativePlatformSync, isLinuxWaylandDesktopSession} from '@app/features/ui/utils/NativeUtils';
 import type React from 'react';
-import {useCallback, useEffect, useId, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
 
 /**
  * スタジオ settings tab (unified settings, 2026-12-14).
@@ -696,8 +697,25 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	const lastEditAtRef = useRef(0);
 	const lastEditKeyRef = useRef<string | null>(null);
 	const rootRef = useRef<HTMLDivElement | null>(null);
-	const [displayVisible, setDisplayVisible] = useState(true);
-	useEffect(() => observeDynamicDisplay(rootRef.current, setDisplayVisible), []);
+	// Visibility is observed through a callback ref, never a mount
+	// effect over rootRef.current: this tab first renders a loading
+	// placeholder (profile == null) whose root is a different
+	// element, so a mount-effect bind saw null, latched
+	// displayVisible=false forever, reported metersVisible=false
+	// to main, and the visibly-open settings mixer never received
+	// a levels push (meters dead in settings only; the call panel
+	// root exists at mount, so it worked). The callback ref is
+	// attached to every root branch below and rebinds on swap.
+	// Starts false (fail-closed) until the first real observation.
+	const [displayVisible, setDisplayVisible] = useState(false);
+	const displayRef = useMemo(() => createDynamicDisplayRef(setDisplayVisible), []);
+	const rootCallbackRef = useCallback(
+		(element: HTMLDivElement | null) => {
+			rootRef.current = element;
+			displayRef(element);
+		},
+		[displayRef],
+	);
 	// Wayland: the portal owns source selection and drag-region
 	// capture cannot start, so region guidance/preview is not
 	// shown (same gate as the picker). Saved region values are
@@ -1088,7 +1106,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	if (!api) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
-				<div className={styles.root}>
+				<div className={styles.root} ref={rootCallbackRef}>
 					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用可。</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
@@ -1101,7 +1119,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	if (loadError) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
-				<div className={styles.root}>
+				<div className={styles.root} ref={rootCallbackRef}>
 					<p className={styles.err}>{loadError}</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
@@ -1114,7 +1132,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	if (!profile) {
 		return (
 			<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
-				<div className={styles.root}>
+				<div className={styles.root} ref={rootCallbackRef}>
 					<Note>スタジオ読み込み中…</Note>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
@@ -1248,7 +1266,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 
 	return (
 		<SettingsTabContainer data-flx="user.studio-tab.settings-tab-container">
-			<div className={styles.root} ref={rootRef}>
+			<div className={styles.root} ref={rootCallbackRef}>
 				<div>
 					{props.embedded ? null : <h2 className={styles.sectionTitle}>スタジオ</h2>}
 					{showEngineStatus && <p className={engineIsError ? styles.err : styles.note}>{engineText}</p>}
@@ -1471,6 +1489,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<section className={styles.embeddedMixer} aria-label="ミキサー" data-flx="user.studio-tab.embedded-mixer">
 							<div className={styles.embeddedMixerHeader} data-flx="user.studio-tab.embedded-mixer-header">
 								<strong data-flx="user.studio-tab.embedded-mixer-title">ミキサー</strong>
+								<MixerMeterProofLine surface="settings" />
 								<MixerViewControls profile={profile} onEdit={update} />
 							</div>
 							<MixerStripBank
