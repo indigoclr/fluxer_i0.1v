@@ -53,7 +53,19 @@ export function getLocalMicrophonePublications(
 export function getPrimaryLocalMicrophonePublication(
 	participant: LocalParticipantWithAudioPublications,
 ): LocalTrackPublication | null {
-	return getLocalMicrophonePublications(participant)[0] ?? null;
+	const publications = getLocalMicrophonePublications(participant);
+	// The studio Master OUT track is the actual voice send and
+	// also publishes as Microphone source: when both it and a
+	// standard-mic publication exist (transition windows), the
+	// input-level display must read Master OUT itself, never
+	// whichever publication happens to enumerate first.
+	return (
+		publications.find((publication) =>
+			isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
+		) ??
+		publications[0] ??
+		null
+	);
 }
 
 function getLocalTrackPublicationsBySource(
