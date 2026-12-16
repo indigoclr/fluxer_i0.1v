@@ -283,6 +283,14 @@ export function discordRateLimitInfo(error: unknown): DiscordRateLimitInfo | nul
 	const queue: Array<Record<string, unknown>> = [error as Record<string, unknown>];
 	let global = false;
 	let looksRateLimited = false;
+	let retryAfterMs: number | null = null;
+	// Scan the whole (bounded) error graph before answering: the
+	// wait and the global flag routinely live on different nodes
+	// (discord.js RateLimitError carries retryAfter, the API body
+	// under rawError carries global/retry_after, headers carry
+	// x-ratelimit-global). Returning at the first wait found used
+	// to drop a nested global:true, so a global 429 was honoured
+	// only for the one channel/route that hit it.
 	while (queue.length > 0) {
 		const node = queue.shift()!;
 		if (seen.has(node)) continue;
@@ -294,15 +302,19 @@ export function discordRateLimitInfo(error: unknown): DiscordRateLimitInfo | nul
 		if (typeof node.message === 'string' && /rate limit|\b429\b/i.test(node.message)) {
 			looksRateLimited = true;
 		}
-		// Millisecond fields (discord.js RateLimitError).
-		for (const field of ['retryAfterMs', 'timeToReset', 'retryAfter']) {
-			const ms = rateLimitMsFromMs(node[field]);
-			if (ms != null) return {retryAfterMs: ms, global};
+		if (retryAfterMs == null) {
+			// Millisecond fields (discord.js RateLimitError).
+			for (const field of ['retryAfterMs', 'timeToReset', 'retryAfter']) {
+				const ms = rateLimitMsFromMs(node[field]);
+				if (ms != null) { retryAfterMs = ms; break; }
+			}
 		}
-		// Second fields (Discord API body).
-		for (const field of ['retry_after', 'retryAfterSeconds']) {
-			const ms = rateLimitMsFromSeconds(node[field]);
-			if (ms != null) return {retryAfterMs: ms, global};
+		if (retryAfterMs == null) {
+			// Second fields (Discord API body).
+			for (const field of ['retry_after', 'retryAfterSeconds']) {
+				const ms = rateLimitMsFromSeconds(node[field]);
+				if (ms != null) { retryAfterMs = ms; break; }
+			}
 		}
 		// Headers: Headers instance or a plain record.
 		const headers = node.headers;
@@ -313,14 +325,19 @@ export function discordRateLimitInfo(error: unknown): DiscordRateLimitInfo | nul
 					: (name: string) =>
 							(headers as Record<string, unknown>)[name] ??
 							(headers as Record<string, unknown>)[name.toLowerCase()];
-			for (const name of ['retry-after', 'x-ratelimit-reset-after']) {
-				const raw = get(name);
-				const ms = rateLimitMsFromSeconds(raw);
-				if (ms != null) return {retryAfterMs: ms, global};
-				if (typeof raw === 'string') {
-					const at = Date.parse(raw);
-					if (Number.isFinite(at)) {
-						return {retryAfterMs: Math.min(3_600_000, Math.max(0, at - Date.now())), global};
+			const globalHeader = get('x-ratelimit-global');
+			if (globalHeader === true || globalHeader === 'true') global = true;
+			if (retryAfterMs == null) {
+				for (const name of ['retry-after', 'x-ratelimit-reset-after']) {
+					const raw = get(name);
+					const ms = rateLimitMsFromSeconds(raw);
+					if (ms != null) { retryAfterMs = ms; break; }
+					if (typeof raw === 'string') {
+						const at = Date.parse(raw);
+						if (Number.isFinite(at)) {
+							retryAfterMs = Math.min(3_600_000, Math.max(0, at - Date.now()));
+							break;
+						}
 					}
 				}
 			}
@@ -331,6 +348,7 @@ export function discordRateLimitInfo(error: unknown): DiscordRateLimitInfo | nul
 		}
 		if (seen.size > 16) break;
 	}
+	if (retryAfterMs != null) return {retryAfterMs, global};
 	// A bare 429 with no wait value: still a rate limit, with a
 	// conservative floor so the next start is not immediate.
 	return looksRateLimited ? {retryAfterMs: 1_000, global} : null;
@@ -384,6 +402,13 @@ export interface SerializedLoadGateOptions<T> {
 	 * wait, or is answered with onRateLimited when the wait is
 	 * longer than maxRateLimitWaitMs). */
 	retryAfterMs?: (data: T) => number | null | undefined;
+	/** True when the settled result's 429 is a Discord GLOBAL
+	 * rate limit: its retry_after is a not-before for EVERY key
+	 * in this gate, not just the key that hit it. Without this a
+	 * global 429 on one channel let the next channel issue REST
+	 * inside the global wait (discord.js queues it underneath,
+	 * so it surfaced as a hang/zombie instead of a named wait). */
+	retryAfterGlobal?: (data: T) => boolean;
 	/** Longest 429 wait an explicit fetch will queue through.
 	 * Beyond it the waiter is answered at once with
 	 * onRateLimited (explicit reason + remaining wait) instead
@@ -494,6 +519,10 @@ export class SerializedLoadGate<T> {
 	private failures = new Map<string, {count: number; at: number; notBefore: number}>();
 	private zombies = 0;
 	private epoch = 0;
+	/** Global-429 not-before shared by every key (see
+	 * retryAfterGlobal) + how many global waits were recorded. */
+	private globalNotBefore = 0;
+	private globalRateLimitEvents = 0;
 	private readonly now: () => number;
 
 	constructor(private options: SerializedLoadGateOptions<T>) {
@@ -503,6 +532,38 @@ export class SerializedLoadGate<T> {
 	/** Abandoned loads still running underneath (diagnostics/tests). */
 	get zombieCount(): number {
 		return this.zombies;
+	}
+
+	/** Global 429 waits recorded (diagnostics/tests). */
+	get globalRateLimitCount(): number {
+		return this.globalRateLimitEvents;
+	}
+
+	/** Remaining global-429 wait in ms (0 = none). */
+	globalRateLimitRemainingMs(): number {
+		return Math.max(0, this.globalNotBefore - this.now());
+	}
+
+	/** Record a global 429 learned outside this gate (DM send /
+	 * member hops): the wait binds history loads too. Counted
+	 * once per episode; re-recording the same wait (probe +
+	 * terminal, loader result + caller note) does not inflate. */
+	noteGlobalRateLimit(retryAfterMs: number): void {
+		if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return;
+		this.recordGlobalNotBefore(retryAfterMs);
+	}
+
+	private recordGlobalNotBefore(retryAfterMs: number): void {
+		const now = this.now();
+		const notBefore = now + Math.min(3_600_000, Math.ceil(retryAfterMs));
+		if (this.globalNotBefore <= now || notBefore > this.globalNotBefore + 1_000) {
+			this.globalRateLimitEvents += 1;
+		}
+		this.globalNotBefore = Math.max(this.globalNotBefore, notBefore);
+	}
+
+	private rateNotBefore(key: string): number {
+		return Math.max(this.failures.get(key)?.notBefore ?? 0, this.globalNotBefore);
 	}
 
 	isPending(key: string): boolean {
@@ -643,7 +704,7 @@ export class SerializedLoadGate<T> {
 		// retry_after wait, not a bare timeout: the fetch was
 		// not issued inside retry_after, and the retry guidance
 		// is "wait this long", which a timeout text cannot say.
-		const rateWaitMs = (this.failures.get(key)?.notBefore ?? 0) - this.now();
+		const rateWaitMs = this.rateNotBefore(key) - this.now();
 		if (rateWaitMs > 0 && this.options.onRateLimited != null) {
 			this.answerWaiter(waiter, this.options.onRateLimited(rateWaitMs), null);
 		} else {
@@ -695,6 +756,7 @@ export class SerializedLoadGate<T> {
 		// session.
 		this.epoch += 1;
 		this.failures.clear();
+		this.globalNotBefore = 0;
 		for (const state of states) this.dropState(state);
 	}
 
@@ -743,7 +805,7 @@ export class SerializedLoadGate<T> {
 					now;
 		// retry_after is a hard not-before for every caller,
 		// explicit included; only the generic backoff is bypassed.
-		const rateDelay = failure == null ? 0 : failure.notBefore - now;
+		const rateDelay = this.rateNotBefore(key) - now;
 		const delay = Math.max(backoffDelay, rateDelay);
 		if (rateDelay > 0 && this.options.onRateLimited != null) {
 			const maxWait = normalizeCacheLimit(this.options.maxRateLimitWaitMs, 60_000, 0, 3_600_000);
@@ -868,7 +930,7 @@ export class SerializedLoadGate<T> {
 			if (!running.discardFailure && running.epoch === this.epoch && data != null) {
 				const retryAfterMs = this.options.retryAfterMs?.(data);
 				if (retryAfterMs != null && retryAfterMs > 0) {
-					this.recordFailure(key, retryAfterMs, false);
+					this.recordFailure(key, retryAfterMs, false, this.options.retryAfterGlobal?.(data) === true);
 				}
 			}
 			return;
@@ -887,7 +949,7 @@ export class SerializedLoadGate<T> {
 				// A waiter timeout already recorded this failure;
 				// do not double-count it, but still learn the 429
 				// not-before the timeout could not know.
-				this.recordFailure(key, retryAfterMs, !running.timedOut);
+				this.recordFailure(key, retryAfterMs, !running.timedOut, this.options.retryAfterGlobal?.(data) === true);
 			} else if (!running.timedOut) {
 				this.failures.delete(key);
 			}
@@ -906,9 +968,13 @@ export class SerializedLoadGate<T> {
 		key: string,
 		retryAfterMs?: number | null,
 		countFailure = true,
+		global = false,
 	): void {
 		const previous = this.failures.get(key);
 		const now = this.now();
+		if (global && retryAfterMs != null && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+			this.recordGlobalNotBefore(retryAfterMs);
+		}
 		const notBefore =
 			retryAfterMs != null && Number.isFinite(retryAfterMs) && retryAfterMs > 0
 				? Math.max(previous?.notBefore ?? 0, now + Math.min(3_600_000, Math.ceil(retryAfterMs)))
