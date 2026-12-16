@@ -202,7 +202,16 @@ jobs:
               echo "::error::smoke $label produced no startup proof file; sandboxed startup is NOT proven."
               # Diagnostic only, never proof: name the stopped hop
               # and show app logs under data/.
-              cat "/tmp/fluxer-smoke/$label.proof.json.diagnostic.json" 2>/dev/null || true
+              echo "--- /tmp/fluxer-smoke (listing) ---"
+              ls -la /tmp/fluxer-smoke 2>/dev/null || true
+              for evidence in "/tmp/fluxer-smoke/$label.proof.json" "/tmp/fluxer-smoke/$label.proof.json.diagnostic.json" "/tmp/fluxer-smoke/$label.proof.json.diagnostic.json.tmp" "/tmp/fluxer-smoke/$label.proof.json.breadcrumb.log"; do
+                if [ -e "$evidence" ]; then
+                  echo "--- $evidence $(stat -c 'Length=%s LastWriteTime=%y' "$evidence" 2>/dev/null) ---"
+                  cat "$evidence"; echo
+                else
+                  echo "--- $evidence MISSING ---"
+                fi
+              done
               find data -name '*.log' -exec sh -c 'echo "--- $1 (tail) ---"; tail -n 200 "$1"' _ {} \; 2>/dev/null || true
               return 1
             fi
