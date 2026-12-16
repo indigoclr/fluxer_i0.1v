@@ -280,12 +280,31 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `1de7f988` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `0db3407e` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
   Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
   HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗修正（対象HEAD `0db3407e` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.48は両archとも
+  Build unpacked appを通過し、Package portable ZIPで
+  `RendererSourceShaMismatchError`（renderer刻印
+  `37871899914e73d02f71994207c364d57fcf0b2b` に対し期待値
+  証明済みbranch tip `34cc4c43fe4f058d34a6b11a967edc49c1b50158`）
+  で失敗した。原因は `workflow_dispatch` の `GITHUB_SHA` が
+  チェックアウトした `inputs.sha` ではなくworkflowのある
+  mainブランチのコミットを指し、renderer刻印・証明アンカーが
+  それを優先していたこと。sourceShaアンカーは明示
+  `SOURCE_SHA`／`FLUXER_SOURCE_SHA`、無ければチェックアウトの
+  HEADとし、`GITHUB_SHA` はアンカーに使わない（build-desktop／
+  build／rspack刻印／package-portable／release-check共通）。
+  両workflowのビルド段は証明済みbranch tipを `SOURCE_SHA`
+  として渡し、package側 `--source-sha` と同一SHAを刻印する。
+  不一致は今後も名前付き失敗とし、証明を弱めない。
+  実機全門未了で、テスト緑を実機保証と書かない。HEAD表記は
+  §0.5「現在の状態」冒頭の1行を正とする。
 
 - Windows CI失敗修正（対象HEAD `1de7f988` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.47は両archとも
