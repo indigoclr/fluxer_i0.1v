@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import {describe, expect, it} from 'vitest';
+import {runSequentialStartupImports, STARTUP_IMPORT_HEARTBEAT_MS} from './StartupImportDiagnostics';
+
+function harness() {
+	const lines: string[] = [];
+	const errors: string[] = [];
+	let clock = 1000;
+	let heartbeatCallback: (() => void) | null = null;
+	let heartbeatMs: number | null = null;
+	let cleared = false;
+	return {
+		lines,
+		errors,
+		advance: (ms: number) => {
+			clock += ms;
+		},
+		fireHeartbeat: () => heartbeatCallback?.(),
+		get heartbeatMs() {
+			return heartbeatMs;
+		},
+		get cleared() {
+			return cleared;
+		},
+		options: {
+			log: (message: string) => lines.push(message),
+			errorLog: (message: string) => errors.push(message),
+			now: () => clock,
+			setIntervalFn: (callback: () => void, ms: number) => {
+				heartbeatCallback = callback;
+				heartbeatMs = ms;
+				return 'heartbeat-handle';
+			},
+			clearIntervalFn: () => {
+				cleared = true;
+			},
+		},
+	};
+}
+
+describe('runSequentialStartupImports', () => {
+	it('loads steps strictly one at a time and marks start/done with elapsed ms', async () => {
+		const h = harness();
+		const order: string[] = [];
+		let releaseFirst: () => void = () => {};
+		const first = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const run = runSequentialStartupImports(
+			[
+				{
+					name: 'first',
+					load: async () => {
+						order.push('first-start');
+						await first;
+						order.push('first-end');
+					},
+				},
+				{
+					name: 'second',
+					load: async () => {
+						order.push('second-start');
+					},
+				},
+			],
+			h.options,
+		);
+		await Promise.resolve();
+		expect(order).toEqual(['first-start']);
+		h.advance(120);
+		releaseFirst();
+		await run;
+		expect(order).toEqual(['first-start', 'first-end', 'second-start']);
+		expect(h.lines).toEqual([
+			'[startup-stage] import-start:first elapsedMs=0',
+			'[startup-stage] import-done:first elapsedMs=120 durationMs=120',
+			'[startup-stage] import-start:second elapsedMs=120',
+			'[startup-stage] import-done:second elapsedMs=120 durationMs=0',
+		]);
+		expect(h.cleared).toBe(true);
+	});
+
+	it('heartbeats every 5s naming the pending import, then clears on settle', async () => {
+		const h = harness();
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const run = runSequentialStartupImports(
+			[
+				{name: 'done-first', load: async () => {}},
+				{name: 'stuck', load: () => gate},
+			],
+			h.options,
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(h.heartbeatMs).toBe(STARTUP_IMPORT_HEARTBEAT_MS);
+		expect(STARTUP_IMPORT_HEARTBEAT_MS).toBe(5000);
+		h.advance(5000);
+		h.fireHeartbeat();
+		h.advance(5000);
+		h.fireHeartbeat();
+		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=5000 completed=1/2');
+		expect(h.lines).toContain('[startup-stage] import-heartbeat pending=stuck elapsedMs=10000 completed=1/2');
+		expect(h.cleared).toBe(false);
+		release();
+		await run;
+		expect(h.cleared).toBe(true);
+	});
+
+	it('names a rejected import, stops later steps, and rethrows', async () => {
+		const h = harness();
+		const order: string[] = [];
+		await expect(
+			runSequentialStartupImports(
+				[
+					{
+						name: 'broken',
+						load: async () => {
+							order.push('broken');
+							throw new Error('evaluation failed');
+						},
+					},
+					{
+						name: 'never',
+						load: async () => {
+							order.push('never');
+						},
+					},
+				],
+				h.options,
+			),
+		).rejects.toThrow('evaluation failed');
+		expect(order).toEqual(['broken']);
+		expect(h.errors).toEqual(['[startup-stage] import-rejected:broken: evaluation failed elapsedMs=0']);
+		expect(h.cleared).toBe(true);
+	});
+});
