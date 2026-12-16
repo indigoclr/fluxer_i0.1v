@@ -71,7 +71,10 @@ import {
 	mapDiscordHistoryMessages,
 	pcmPeakDb,
 	queueReceivedPcm,
-	receivePlcFramesToInsert,
+	discordSpeakingUserIds,
+	discordUserIsSpeaking,
+	isReceiveResubscribeCurrent,
+	receiveStreamFailureCount,
 	RtpReorderBuffer,
 	rtpSeqDiff,
 	RECEIVE_REORDER_WINDOW_MS,
@@ -414,6 +417,8 @@ describe('Discord voice buffering', () => {
 	});
 	it('receive frames from one speaker stay sequential, never overlapped', () => {
 		vi.useFakeTimers();
+		const keepaliveBefore = getDiscordBotState().receiveSilenceKeepaliveFrames;
+		const sinkBefore = getDiscordBotState().receiveSinkFrames;
 		const out: Array<Float32Array> = [];
 		setDiscordReceivePcmSink((samples) => { out.push(samples); });
 		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
@@ -435,8 +440,20 @@ describe('Discord voice buffering', () => {
 		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay of last frames
 		expect(out[2]![0]).toBeLessThan(0.5);
 		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true); // silence tail
+		// Silence keepalive: the 20 ms timeline continues as
+		// silence so the renderer ring stays primed between
+		// utterances instead of draining and re-priming (a
+		// prebuffer of silence) on the next speech onset.
 		vi.advanceTimersByTime(100);
-		expect(out).toHaveLength(7); // then the timer stops
+		expect(out).toHaveLength(12);
+		expect(out.slice(7).every((chunk) => chunk.every((v) => v === 0))).toBe(true);
+		expect(getDiscordBotState().receiveSilenceKeepaliveFrames)
+			.toBeGreaterThan(keepaliveBefore);
+		// Keepalive silence never counts as sink/proof frames:
+		// only the 2 real + 3 PLC + 2 silence-tail frames did.
+		// (user-b's tail overlaps user-a's, same 7 ticks.)
+		expect(getDiscordBotState().receiveSinkFrames).toBe(sinkBefore + 7);
+		setDiscordReceiving(false); // stop the keepalive tick
 	});
 	it('late receive tick repays schedule debt as one burst chunk', () => {
 		// Pure schedule math: on-time/short-late ticks emit one
@@ -628,15 +645,50 @@ describe('Discord voice buffering', () => {
 		expect(resync.packets).toEqual([pkt(5000)]);
 		expect(resync.lost).toBe(0);
 	});
-	it('PLC insertion is capped and stale loss inserts nothing', () => {
-		expect(receivePlcFramesToInsert(1, 0)).toBe(1);
-		expect(receivePlcFramesToInsert(3, 100)).toBe(3);
-		expect(receivePlcFramesToInsert(50, 0)).toBe(5);
-		expect(receivePlcFramesToInsert(3, 10_000)).toBe(0);
-		expect(receivePlcFramesToInsert(0, 0)).toBe(0);
-		const state = getDiscordBotState();
-		expect(state.receivedLostPackets).toBe(0);
-		expect(state.receivedPlcFrames).toBe(0);
+	it('reorder flush re-arms when a second gap remains behind the first', () => {
+		const buffer = new RtpReorderBuffer();
+		const pkt = (seq: number) => Buffer.from([seq]);
+		buffer.push(10, pkt(10), 0);
+		buffer.push(12, pkt(12), 20); // 11 missing
+		buffer.push(14, pkt(14), 40); // 13 also missing
+		expect(buffer.flushDueInMs(20)).toBe(RECEIVE_REORDER_WINDOW_MS);
+		// First flush releases 12 and declares 11 lost; 14 stays
+		// buffered behind the second gap, with a fresh due time
+		// for the re-armed flush timer (previously it waited
+		// for a later arrival that might never come).
+		const first = buffer.flushExpired(20 + RECEIVE_REORDER_WINDOW_MS);
+		expect(first.lost).toBe(1);
+		expect(first.packets).toEqual([pkt(12)]);
+		expect(buffer.hasGap).toBe(true);
+		expect(buffer.flushDueInMs(100)).toBe(RECEIVE_REORDER_WINDOW_MS);
+		expect(buffer.flushExpired(179).packets).toEqual([]);
+		const second = buffer.flushExpired(180);
+		expect(second.lost).toBe(1); // seq 13
+		expect(second.packets).toEqual([pkt(14)]);
+		expect(buffer.hasGap).toBe(false);
+		expect(buffer.flushDueInMs(180)).toBeNull();
+	});
+	it('already-speaking users read from speaking.users (SpeakingMap shape)', () => {
+		// @discordjs/voice SpeakingMap: users is a Map, the map
+		// object itself has no keys() — the old read found nobody.
+		const speaking = {users: new Map([['user-a', 1000], ['user-b', 2000]])};
+		expect(discordSpeakingUserIds(speaking)).toEqual(['user-a', 'user-b']);
+		expect(discordUserIsSpeaking(speaking, 'user-a')).toBe(true);
+		expect(discordUserIsSpeaking(speaking, 'user-c')).toBe(false);
+		// Compat fallbacks and hostile shapes never throw.
+		expect(discordSpeakingUserIds({keys: () => ['user-c']})).toEqual(['user-c']);
+		expect(discordSpeakingUserIds({users: new Set(['user-d'])})).toEqual(['user-d']);
+		expect(discordSpeakingUserIds(null)).toEqual([]);
+		expect(discordSpeakingUserIds(undefined)).toEqual([]);
+		expect(discordSpeakingUserIds({})).toEqual([]);
+		expect(discordSpeakingUserIds({users: {keys: () => { throw new Error('x'); }}}))
+			.toEqual([]);
+	});
+	it('resubscribe timer is bound to its join + receive generation', () => {
+		expect(isReceiveResubscribeCurrent(3, 5, 3, 5, true)).toBe(true);
+		expect(isReceiveResubscribeCurrent(3, 5, 4, 5, true)).toBe(false); // rejoined
+		expect(isReceiveResubscribeCurrent(3, 5, 3, 6, true)).toBe(false); // receiving cycled
+		expect(isReceiveResubscribeCurrent(3, 5, 3, 5, false)).toBe(false); // stopped
 	});
 	it('speak permission loss is a named send blocker', () => {
 		const base = {botSelfMute: false, botSelfDeaf: false, botServerMute: false, botServerDeaf: false};
@@ -680,18 +732,52 @@ describe('receive stream error queue retention', () => {
 		// Not receiving in this suite: no resubscribe is scheduled,
 		// but failure bookkeeping still tracks consecutive errors.
 		expect(noteReceiveStreamFailure('user-backoff', true)).toBeNull();
-		noteReceiveStreamData('user-backoff');
+		// One packet does not reset the backoff any more.
+		noteReceiveStreamData('user-backoff', 10_000);
+		expect(receiveStreamFailureCount('user-backoff')).toBe(1);
 		expect(noteReceiveStreamFailure('user-backoff', false)).toBeNull();
+	});
+	it('backoff resets only after 1 s of continuous data; end-while-speaking counts', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		setDiscordReceivePcmSink(() => undefined);
+		const before = getDiscordBotState();
+		// Clean end, not speaking: normal utterance end, no failure.
+		expect(noteReceiveStreamFailure('user-end', false, false)).toBeNull();
+		expect(receiveStreamFailureCount('user-end')).toBe(0);
+		// Clean end while still speaking: premature, backoff applies.
+		expect(noteReceiveStreamFailure('user-end', false, true)).toBeNull(); // not receiving
+		expect(receiveStreamFailureCount('user-end')).toBe(1);
+		expect(noteReceiveStreamFailure('user-end', true)).toBeNull();
+		expect(receiveStreamFailureCount('user-end')).toBe(2);
+		const after = getDiscordBotState();
+		expect(after.receiveStreamEnds).toBe(before.receiveStreamEnds + 2);
+		expect(after.receiveStreamErrors).toBe(before.receiveStreamErrors + 1);
+		// Continuous data: a >250 ms gap restarts the 1 s clock,
+		// so reset lands 1 s after the gap, not after first data.
+		noteReceiveStreamData('user-end', 20_000);
+		noteReceiveStreamData('user-end', 20_500); // gap: restart
+		for (const atMs of [20_700, 20_900, 21_100, 21_300]) {
+			noteReceiveStreamData('user-end', atMs);
+		}
+		expect(receiveStreamFailureCount('user-end')).toBe(2); // 800 ms continuous
+		noteReceiveStreamData('user-end', 21_500); // 1 s continuous
+		expect(receiveStreamFailureCount('user-end')).toBe(0);
 	});
 	it('per-speaker queue is bounded drop-oldest', () => {
 		vi.useFakeTimers();
 		setDiscordReceiving(false);
 		setDiscordReceivePcmSink(() => undefined);
+		const droppedBefore = getDiscordBotState().receiveQueueDroppedSamples;
 		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
 		for (let i = 0; i < 40; i++) queueReceivedPcm('user-cap', frame(i / 100));
-		// 15-frame cap (300 ms), never 40 frames of backlog.
+		// 15-frame cap (300 ms), never 40 frames of backlog, and
+		// the 25 dropped frames are counted in samples.
 		expect(receiveSpeakerQueuedSamples('user-cap')).toBe(15 * 960 * 2);
+		expect(getDiscordBotState().receiveQueueDroppedSamples)
+			.toBe(droppedBefore + 25 * 960 * 2);
 		vi.advanceTimersByTime(1000);
+		setDiscordReceiving(false);
 	});
 });
 
@@ -1400,6 +1486,34 @@ describe('receive playback proof', () => {
 			setDiscordReceivePcmSink(null);
 			vi.useRealTimers();
 		}
+	});
+	it('renderer pending-drop/underrun/reprime counters baseline then delta', () => {
+		leaveDiscordVoice(); // proof + renderer counters reset
+		// First report is baseline only (previous join's totals).
+		noteDiscordReceivePlaybackReport({
+			frames: 500,
+			contextState: 'running',
+			error: null,
+			pendingDroppedFrames: 10,
+			workletUnderrunFrames: 1000,
+			workletReprimes: 3,
+		});
+		let state = getDiscordBotState();
+		expect(state.receivePendingDroppedFrames).toBe(0);
+		expect(state.receiveWorkletUnderrunFrames).toBe(0);
+		expect(state.receiveWorkletReprimes).toBe(0);
+		noteDiscordReceivePlaybackReport({
+			frames: 502,
+			contextState: 'running',
+			error: null,
+			pendingDroppedFrames: 15,
+			workletUnderrunFrames: 1480,
+			workletReprimes: 4,
+		});
+		state = getDiscordBotState();
+		expect(state.receivePendingDroppedFrames).toBe(5);
+		expect(state.receiveWorkletUnderrunFrames).toBe(480);
+		expect(state.receiveWorkletReprimes).toBe(1);
 	});
 });
 
