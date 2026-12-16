@@ -153,8 +153,12 @@ function migratePluginSlot(slot: Vst3PluginSlot): Vst3PluginSlot {
 		const kind = slot.builtinKind;
 		return {
 			...base,
-			// Gate 3 rename: old built-in labels become
-			// iEQ/iGATE/iCOMP/iLIMIT; custom names are preserved.
+			// Gate 3 rename: old saved labels (legacy strings
+			// below, kept only to recognise them, never
+			// displayed) become the unified display names
+			// (BUILTIN_PLUGIN_DISPLAY_NAMES); custom saved
+			// names are preserved in the profile, while the
+			// displayed name is always the unified one.
 			name:
 				base.name.length > 0 &&
 				![
@@ -395,6 +399,12 @@ function sanitizeShareInputSelection(raw: unknown): Record<string, unknown> | nu
 		group: canonical.inputGroup,
 		inputKind: canonical.inputKind,
 		name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : raw.id,
+		// Endpoint identity survives sanitization: dropping it
+		// let a Stereo Mix designation behind a generic name
+		// reach the separation proof as an anonymous capture.
+		...(typeof raw.deviceName === 'string' && raw.deviceName !== ''
+			? {deviceName: raw.deviceName}
+			: {}),
 		deviceId: typeof raw.deviceId === 'string' && raw.deviceId !== '' ? raw.deviceId : null,
 		targetProcessId:
 			typeof raw.targetProcessId === 'number' && Number.isInteger(raw.targetProcessId) && raw.targetProcessId > 0
@@ -1069,10 +1079,22 @@ export function migrateStudioProfile(raw: unknown): StudioProfile {
 	for (const key of DEAD_SETTINGS_KEYS) delete cleanSettings[key];
 	// Mixer presets were abolished (2026-12-15): no UI, save, load
 	// or list. Saved mixerPresets data is preserved exactly as
-	// stored — never truncated, scrubbed or rewritten — and is
-	// neither displayed nor wired.
+	// stored — never truncated or rewritten — and is neither
+	// displayed nor wired. The one exception is shape: an entry
+	// that is not {name: string, stripsJson: string} cannot be a
+	// saved preset at all (hand-edited/corrupt profile), and
+	// keeping it would hand every profile consumer a value that
+	// violates the declared type. Valid entries keep every key,
+	// including unknown ones, and the count is never capped.
 	cleanSettings.mixerPresets = Array.isArray(cleanSettings.mixerPresets)
-		? [...cleanSettings.mixerPresets]
+		? cleanSettings.mixerPresets.filter(
+				(entry): entry is {name: string; stripsJson: string} =>
+					entry != null &&
+					typeof entry === 'object' &&
+					!Array.isArray(entry) &&
+					typeof (entry as {name?: unknown}).name === 'string' &&
+					typeof (entry as {stripsJson?: unknown}).stripsJson === 'string',
+			)
 		: [];
 	// Core settings type/range hardening: a hand-edited or partially
 	// written profile must not hand the engine/UI a string gain, an
