@@ -1531,3 +1531,5 @@
 - 2026-12-16 Windows 2026.1216.58（run 49738092888、対象HEAD `52709545`）診断ビルド失敗: x64成功337,948,495 bytes、arm64はInstanceSnapshotStore／RuntimeConfig／RuntimeDocumentBranding完了後、RestTransport import-start elapsedMs=35で停止しheartbeatゼロ＝同期評価ブロックの停止依存がRestTransportと名指し完了、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。RestTransportの値import依存15件を現import順に逐次eagerマーカー（開始・完了・経過ms、heartbeat継続）で二分する診断を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止依存1件名指し、または全15件完了でRestTransport本体と確定→根本修正。実機全門未了。
 
 - 2026-12-16 Windows 2026.1216.59（run 49741728197、対象HEAD `40c4ae60`）診断ビルド失敗: 両archともRestTransport/lingui-core-macro段で停止しheartbeatゼロ。macroはコンパイル時変換で実行時importが決着しない診断人工物と確定し、高・実信号1（arm64 RestTransport同期停止未解消）＋中高・証明診断1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。macro段除去（他14件順序不変）とmacro／型のみ／コンパイル時変換除外の機械検査を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回でRestTransport本体判定→根本修正。実機全門未了。
+
+- 2026-12-16 Windows 2026.1216.60（run 49746600770、対象HEAD `780b1ce4`）診断ビルド失敗: x64成功337,950,481 bytes、arm64はRestTransport値import14件全完了後、本体import-startで停止しheartbeatゼロ＝本体トップレベル停止と確定、高・実信号1、監査未通過。通常ビルド／アップロード停止・診断ビルドのみ。本体内部マーカー（body-start／class-defined／http-generated／body-end）でコンパイル・codeCache生成とトップレベル実行を分離する診断を未コミット分として実装中。次は対応表付き再監査→診断ビルド1回で停止1点名指し→根本修正。実機全門未了。
