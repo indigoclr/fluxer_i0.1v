@@ -11,12 +11,74 @@ import '@app/app/globals.css';
 import '@app/features/theme/styles/generated/color-system.css';
 import '@app/features/theme/styles/generated/message-layout.css';
 import '@app/features/theme/styles/preflight.css';
+import {runSequentialStartupImports} from '@app/app/StartupImportDiagnostics';
 
 // Startup-stage records (see indexMain): this line proves the entry
-// chunk itself evaluated; the catch names an import-graph rejection
-// that would otherwise be silent before indexMain's entry stage.
+// chunk itself evaluated; the sequential eager markers below name
+// which of indexMain's 16 direct imports stops settling (Windows
+// arm64, 2026.1216.56: index-entry printed, every asset 200, then
+// the indexMain import neither settled nor rejected). The list
+// mirrors indexMain's static import order, so evaluation order is
+// unchanged; indexMain itself is the final step and its static
+// imports are already evaluated by then. The catch names an
+// import-graph rejection that would otherwise be silent before
+// indexMain's entry stage.
 console.info('[startup-stage] index-entry');
-void import(/* webpackMode: "eager" */ '@app/indexMain').catch((error: unknown) => {
+void runSequentialStartupImports([
+	{name: 'ZodJitless', load: () => import(/* webpackMode: "eager" */ '@fluxer/schema/src/ZodJitless')},
+	{name: 'AbortSignalPolyfill', load: () => import(/* webpackMode: "eager" */ '@app/app/AbortSignalPolyfill')},
+	{
+		name: 'DomainMigrationPreMount',
+		load: () =>
+			import(
+				/* webpackMode: "eager" */ '@app/features/app/domain_migration/DomainMigrationPreMount'
+			),
+	},
+	{
+		name: 'RuntimeConfigEffects',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/app/state/RuntimeConfigEffects'),
+	},
+	{
+		name: 'AccountHandoffCapture',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/auth/state/AccountHandoffCapture'),
+	},
+	{name: 'BootFrameGate', load: () => import(/* webpackMode: "eager" */ '@app/features/boot_state/BootFrameGate')},
+	{
+		name: 'ImageRetention',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/messaging/utils/ImageRetention'),
+	},
+	{
+		name: 'AppStorageBootstrap',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/state/AppStorageBootstrap'),
+	},
+	{
+		name: 'ProtectedWebStorage',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/state/ProtectedWebStorage'),
+	},
+	{name: 'AppLogger', load: () => import(/* webpackMode: "eager" */ '@app/features/platform/utils/AppLogger')},
+	{
+		name: 'ChunkIntegrityRecovery',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/utils/ChunkIntegrityRecovery'),
+	},
+	{
+		name: 'LazyModuleLoader',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/utils/LazyModuleLoader'),
+	},
+	{
+		name: 'UnhandledRejectionReporter',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/platform/utils/UnhandledRejectionReporter'),
+	},
+	{
+		name: 'CustomCssOff',
+		load: () => import(/* webpackMode: "eager" */ '@app/features/theme_settings/state/CustomCssOff'),
+	},
+	{
+		name: 'PasskeyConstants',
+		load: () => import(/* webpackMode: "eager" */ '@fluxer/constants/src/PasskeyConstants'),
+	},
+	{name: 'mobx', load: () => import(/* webpackMode: "eager" */ 'mobx')},
+	{name: 'indexMain', load: () => import(/* webpackMode: "eager" */ '@app/indexMain')},
+]).catch((error: unknown) => {
 	console.error(
 		`[startup-stage] indexMain-import-rejected: ${error instanceof Error ? error.message : String(error)}`,
 	);
