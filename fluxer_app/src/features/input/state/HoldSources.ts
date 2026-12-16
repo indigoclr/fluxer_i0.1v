@@ -34,7 +34,23 @@ export class HoldSources {
 		switch (action) {
 			case 'voice_push_to_talk':
 			case 'voice_push_to_talk_priority': {
-				if (!this.pttSources.delete(sourceId)) return;
+				if (!this.pttSources.delete(sourceId)) {
+					// Release of a press this page lifetime never
+					// saw (PTT held across renderer reload): with
+					// no tracked source held, the release is proof
+					// the key is up and must close the gate, not
+					// be discarded leaving it open fixed. A tracked
+					// source still held keeps the gate open.
+					if (this.pttSources.size === 0) {
+						this.prioritySources.delete(sourceId);
+						this.clearReleaseTimer();
+						this.releaseTimer = setTimeout(() => {
+							this.releaseTimer = null;
+							onReleased?.();
+						}, this.getReleaseDelay());
+					}
+					return;
+				}
 				this.prioritySources.delete(sourceId);
 				if (this.pttSources.size > 0) return;
 				this.clearReleaseTimer();
@@ -45,7 +61,11 @@ export class HoldSources {
 				return;
 			}
 			case 'voice_push_to_mute':
-				if (this.removeSource(this.ptmSources, sourceId)) onReleased?.();
+				// Same reload rule as PTT: an unseen press's
+				// release with nothing tracked held still lands.
+				if (this.removeSource(this.ptmSources, sourceId) || this.ptmSources.size === 0) {
+					onReleased?.();
+				}
 				return;
 		}
 	}
