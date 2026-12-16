@@ -15,6 +15,18 @@ use std::sync::{Arc, Mutex};
 
 pub type EventSink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Capture generation stamp: every spawned capture gets a
+/// fresh monotonic generation; its events carry it, and
+/// events arriving after stop was requested (old generation)
+/// are discarded AND counted, never silently dropped or
+/// landed on the replacement sharing the source name.
+static CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DISCARDED_CAPTURE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn discarded_capture_events() -> u64 {
+    DISCARDED_CAPTURE_EVENTS.load(Ordering::SeqCst)
+}
+
 /// Latency budget (2026-12-14 redesign): every queue on the send
 /// path has a bounded standing fill, trimmed oldest-first, so a
 /// stall (plugin load, editor open, scheduler hiccup) can never
@@ -384,21 +396,115 @@ impl CaptureKind {
 
 pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
+    /// The capture thread actually spawned. A spawn-failed
+    /// handle (thread None) is finished by definition, but
+    /// reaping it proves no stop: counting it in the reaped
+    /// (join-evidence) counter fabricated stop proof for a
+    /// capture that never ran.
+    was_started: bool,
+    /// Serializes event emission against request_stop: the
+    /// retiring sink checks `stop` and emits under this gate,
+    /// and request_stop sets `stop` under it, so an event
+    /// checked before the stop request cannot land after the
+    /// replacement capture's first event (the check-then-emit
+    /// race let a retiring generation's error/recovered
+    /// overtake its successor on the shared source name).
+    event_gate: Arc<Mutex<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Lock the event gate without panicking on poison: a capture
+/// thread that panicked while emitting poisoned the gate, and
+/// request_stop's unwrap then panicked the audio loop itself,
+/// killing Master PCM and every stop report behind it. The
+/// gate guards only check+emit ordering, so recovering the
+/// inner value is safe.
+fn lock_event_gate(gate: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl CaptureHandle {
-    /// False when the capture thread could not even spawn:
-    /// capture is not established (the spawn failure was
-    /// already reported as an error event with this source).
+    /// False when the capture thread could not even spawn, and
+    /// false once it has finished (panic / unsupported platform /
+    /// fatal exit): a stored JoinHandle alone is not a live
+    /// capture. Reporting a dead thread as established made
+    /// audioShareCaptureLive / direct-live claim a share that
+    /// was only pulling silence from an orphaned ring.
     pub fn started(&self) -> bool {
-        self.thread.is_some()
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
-    pub fn stop(mut self) {
+
+    /// True when no capture thread is running any more (never
+    /// spawned, or finished). Joining then cannot block.
+    /// The capture thread actually spawned (join evidence
+    /// in reap counts only these).
+    pub fn was_started(&self) -> bool {
+        self.was_started
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+    }
+
+    /// Ask the capture thread to stop WITHOUT joining it. The
+    /// audio loop must never block on a wedged capture thread
+    /// (WASAPI / pactl hang): that froze Master PCM and every
+    /// suppression report behind an unbounded join, so the stop
+    /// was neither proven nor reported. Callers retire the
+    /// handle and count the stop only when is_finished() (the
+    /// join in reap) proves the thread actually ended.
+    pub fn request_stop(&self) {
+        // Under the event gate: once this returns, no event
+        // from this generation can still be in flight to the
+        // sink, so the replacement capture owns the source
+        // name from here on.
+        let _gate = lock_event_gate(&self.event_gate);
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Join a finished thread (never blocks: callers check
+    /// is_finished first, or accept the block at shutdown).
+    pub fn reap(mut self) {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// Test handle for a capture thread that never spawned.
+    #[cfg(test)]
+    pub fn for_test_not_started() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            was_started: false,
+            event_gate: Arc::new(Mutex::new(())),
+            thread: None,
+        }
+    }
+
+    /// Test handle: thread runs until the returned flag is
+    /// set (or exits at once when `finished`).
+    #[cfg(test)]
+    pub fn for_test(finished: bool) -> (Self, Arc<AtomicBool>) {
+        let release = Arc::new(AtomicBool::new(finished));
+        let release_thread = release.clone();
+        let thread = std::thread::spawn(move || {
+            while !release_thread.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        (
+            Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                was_started: true,
+                event_gate: Arc::new(Mutex::new(())),
+                thread: Some(thread),
+            },
+            release,
+        )
     }
 }
 
@@ -408,6 +514,42 @@ impl CaptureHandle {
 /// source id for the additional input, "audio-share" for the
 /// designated direct share. A generic label here would make
 /// capture errors unattributable in the UI.
+/// Event sink for one capture generation: once stop is
+/// requested the capture is retiring, and its late
+/// error/recovered events must not land on the replacement
+/// capture sharing the same source name (an old device's
+/// error latching Master no-send over the new device, or an
+/// old recovery clearing the new device's fault). Events
+/// emitted before the stop request keep pipe order.
+fn retiring_event_sink(
+    events: EventSink,
+    stop: Arc<AtomicBool>,
+    event_gate: Arc<Mutex<()>>,
+    generation: u64,
+) -> EventSink {
+    Arc::new(move |mut value| {
+        // Check + emit under the gate request_stop sets `stop`
+        // under: an event that passed the check is fully
+        // emitted before the stop request can return, so it
+        // can never overtake the replacement capture's events.
+        let _gate = lock_event_gate(&event_gate);
+        if stop.load(Ordering::SeqCst) {
+            // Old-generation event: discarded and counted as
+            // retiring evidence, never landed on the
+            // replacement capture.
+            DISCARDED_CAPTURE_EVENTS.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "captureGeneration".to_string(),
+                serde_json::json!(generation),
+            );
+        }
+        events(value);
+    })
+}
+
 pub fn spawn_capture(
     kind: CaptureKind,
     ring: Arc<Ring>,
@@ -416,6 +558,9 @@ pub fn spawn_capture(
 ) -> CaptureHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
+    let event_gate = Arc::new(Mutex::new(()));
+    let generation = CAPTURE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let events = retiring_event_sink(events, stop.clone(), event_gate.clone(), generation);
     let spawn_events = events.clone();
     let spawn_source = source_name.clone();
     let thread = std::thread::Builder::new()
@@ -448,12 +593,114 @@ pub fn spawn_capture(
             }));
         })
         .ok();
-    CaptureHandle { stop, thread }
+    CaptureHandle {
+        stop,
+        was_started: thread.is_some(),
+        event_gate,
+        thread,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_capture_thread_is_not_started_and_reaps_without_blocking() {
+        // A thread that already exited is not a live capture,
+        // however long its handle is stored.
+        let handle = CaptureHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            was_started: true,
+            event_gate: Arc::new(Mutex::new(())),
+            thread: Some(std::thread::spawn(|| {})),
+        };
+        while !handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!handle.started());
+        handle.reap();
+        // request_stop only flags: a wedged thread stays
+        // not-finished (stop unproven) until it actually ends.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = CaptureHandle {
+            stop,
+            was_started: true,
+            event_gate: Arc::new(Mutex::new(())),
+            thread: Some(std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            })),
+        };
+        assert!(handle.started());
+        handle.request_stop();
+        while !handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!handle.started());
+        handle.reap();
+    }
+
+    #[test]
+    fn poisoned_event_gate_does_not_panic_request_stop_or_sink() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let event_gate = Arc::new(Mutex::new(()));
+        let gate = event_gate.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            panic!("poison the gate");
+        })
+        .join();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let sink = retiring_event_sink(
+            Arc::new(move |value| seen_sink.lock().unwrap().push(value)),
+            stop.clone(),
+            event_gate.clone(),
+            7,
+        );
+        sink(serde_json::json!({"type": "error"}));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let handle = CaptureHandle {
+            stop: stop.clone(),
+            was_started: false,
+            event_gate,
+            thread: None,
+        };
+        handle.request_stop();
+        sink(serde_json::json!({"type": "error"}));
+        assert_eq!(seen.lock().unwrap().len(), 1, "retiring event dropped");
+    }
+
+    #[test]
+    fn retiring_capture_events_are_dropped_after_stop_request() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_sink = seen.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let event_gate = Arc::new(Mutex::new(()));
+        let sink = retiring_event_sink(
+            Arc::new(move |value| seen_sink.lock().unwrap().push(value)),
+            stop.clone(),
+            event_gate.clone(),
+            7,
+        );
+        let discarded_before = discarded_capture_events();
+        sink(serde_json::json!({"type": "error", "source": "voice-mic"}));
+        // Live-generation events carry the generation stamp.
+        assert_eq!(seen.lock().unwrap()[0]["captureGeneration"], 7);
+        {
+            let _gate = lock_event_gate(&event_gate);
+            stop.store(true, Ordering::SeqCst);
+        }
+        // Retiring generation: late error/recovered dropped
+        // and counted as discarded old-generation evidence.
+        sink(serde_json::json!({"type": "error", "source": "voice-mic"}));
+        sink(serde_json::json!({"type": "capture-recovered", "source": "voice-mic"}));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(discarded_capture_events() - discarded_before, 2);
+    }
 
     #[test]
     fn trim_bounds_standing_latency_keeping_newest() {
@@ -661,6 +908,25 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub fn list_audio_json() -> serde_json::Value {
     capture_linux::list_audio_json()
+}
+
+/// Current default render endpoint id, in the same id space as
+/// enumerated render candidates. None when it cannot be proven;
+/// callers must treat that as "separation unproven", never as
+/// "different from the designated output".
+pub fn default_render_endpoint_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::capture_windows::default_render_endpoint_id()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        capture_linux::default_render_endpoint_id()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Live Linux process table from /proc, for process-loopback
