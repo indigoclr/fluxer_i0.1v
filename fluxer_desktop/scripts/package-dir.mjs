@@ -45,6 +45,7 @@
  */
 
 import {spawnSync} from 'node:child_process';
+import * as fs from 'node:fs';
 import {createRequire} from 'node:module';
 import * as path from 'node:path';
 
@@ -169,6 +170,46 @@ export function resolvePackageTarget(argv, env = {}, host = {platform: process.p
 	};
 }
 
+/**
+ * Locate electron-builder's cli.js in the pnpm workspace layout.
+ *
+ * electron-builder 27's package.json `exports` map exposes only `.`
+ * and `./internal`, so `require.resolve('electron-builder/package.json')`
+ * throws ERR_PACKAGE_PATH_NOT_EXPORTED even when the package is
+ * installed (Windows 2026.1216.46 failed here on both archs, after
+ * the renderer proof and build.mjs had passed). Resolve the cli.js
+ * file itself instead: pnpm links the dependency into
+ * fluxer_desktop/node_modules/electron-builder (a symlink on POSIX,
+ * a junction on Windows), and the exported main entry
+ * (dist/index.js) resolves through that link to the real package
+ * root in the workspace store, whose cli.js sits two levels up.
+ * Running cli.js with Node directly keeps avoiding the Windows
+ * .cmd shim and its quoting.
+ */
+export function resolveElectronBuilderCli(
+	rootDir = ROOT_DIR,
+	{existsSync = fs.existsSync, resolveMain = () => require.resolve('electron-builder')} = {},
+) {
+	const candidates = [
+		path.join(rootDir, 'node_modules', 'electron-builder', 'cli.js'),
+		path.join(rootDir, '..', 'node_modules', 'electron-builder', 'cli.js'),
+	];
+	try {
+		// dist/index.js -> package root -> cli.js
+		candidates.push(path.join(path.dirname(path.dirname(resolveMain())), 'cli.js'));
+	} catch {
+		// Not resolvable as a module; the direct paths above are the
+		// remaining evidence, and the error below names all of them.
+	}
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) return candidate;
+	}
+	throw new Error(
+		'electron-builder is not installed; run pnpm install first. ' +
+			`Looked for cli.js at: ${candidates.join(', ')}`,
+	);
+}
+
 function runStep(label, command, args) {
 	console.log(`[package:dir] ${label}: ${command} ${args.join(' ')}`);
 	const result = spawnSync(command, args, {cwd: ROOT_DIR, stdio: 'inherit', env: process.env});
@@ -229,9 +270,9 @@ function main() {
 
 	let electronBuilderCli;
 	try {
-		electronBuilderCli = path.join(path.dirname(require.resolve('electron-builder/package.json')), 'cli.js');
-	} catch {
-		console.error('[package:dir] electron-builder is not installed; run pnpm install first.');
+		electronBuilderCli = resolveElectronBuilderCli();
+	} catch (error) {
+		console.error(`[package:dir] ${error.message}`);
 		process.exit(1);
 	}
 	runStep('electron-builder', process.execPath, [
