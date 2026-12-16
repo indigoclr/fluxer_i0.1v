@@ -185,6 +185,19 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		]);
 	});
 
+	it('keeps the eager-compile preamble out of the desktop bundle', () => {
+		// 2026.1216.61: arm64 stopped before RestTransport body-start
+		// printed, so evaluation never began; compilation/code-cache
+		// generation is the blocking side. Of the three coexisting
+		// factors (bypassHeatCheck, protocol codeCache privilege,
+		// eager-compile preamble) only the preamble forces V8 to
+		// compile every function in the chunk before evaluation;
+		// the other two merely permit cache generation. Removing
+		// the preamble is the structural fix; this check keeps it out.
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		expect(rspackSource).not.toContain('allFunctionsCalledOnLoad');
+	});
+
 	it('keeps the 14 RestTransport value-import steps in static import order', () => {
 		expect(stepNames.filter((name) => name.startsWith('RestTransport/'))).toEqual([
 			'RestTransport/AccountRestriction',
