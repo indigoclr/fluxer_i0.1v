@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {describe, test} from 'node:test';
 
-import {resolvePackageTarget} from './package-dir.mjs';
+import {resolveElectronBuilderCli, resolvePackageTarget} from './package-dir.mjs';
 
 // The studio engine must be built for the package's platform/arch,
 // derived from the same electron-builder selectors the config reads,
@@ -125,5 +128,89 @@ describe('resolvePackageTarget', () => {
 			}).allowMissingStudioEngine,
 			true,
 		);
+	});
+});
+
+// electron-builder 27's exports map does not expose ./package.json,
+// so resolving that subpath throws ERR_PACKAGE_PATH_NOT_EXPORTED even
+// in a correct pnpm install (Windows 2026.1216.46, both archs). The
+// cli.js file itself must be found through the pnpm link layout.
+describe('resolveElectronBuilderCli', () => {
+	function fixtureRoot() {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'package-dir-'));
+		const packageDir = path.join(root, 'node_modules', 'electron-builder');
+		fs.mkdirSync(path.join(packageDir, 'dist'), {recursive: true});
+		// Same exports shape as electron-builder 27.0.0-alpha.8:
+		// no ./package.json subpath.
+		fs.writeFileSync(
+			path.join(packageDir, 'package.json'),
+			JSON.stringify({
+				name: 'electron-builder',
+				type: 'module',
+				main: './dist/index.js',
+				exports: {'.': {import: './dist/index.js', require: './dist/index.js'}},
+				bin: {'electron-builder': './cli.js'},
+			}),
+		);
+		fs.writeFileSync(path.join(packageDir, 'dist', 'index.js'), 'export {};');
+		fs.writeFileSync(path.join(packageDir, 'cli.js'), '#!/usr/bin/env node\n');
+		return {root, packageDir};
+	}
+
+	test('finds cli.js through the pnpm node_modules link layout', () => {
+		const {root, packageDir} = fixtureRoot();
+		try {
+			assert.equal(
+				resolveElectronBuilderCli(root, {
+					resolveMain: () => {
+						throw new Error('ERR_PACKAGE_PATH_NOT_EXPORTED');
+					},
+				}),
+				path.join(packageDir, 'cli.js'),
+			);
+		} finally {
+			fs.rmSync(root, {recursive: true, force: true});
+		}
+	});
+
+	test('falls back to the exported main entry in the workspace store', () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'package-dir-'));
+		const storePackage = path.join(
+			root,
+			'store',
+			'electron-builder@27.0.0-alpha.8',
+			'node_modules',
+			'electron-builder',
+		);
+		fs.mkdirSync(path.join(storePackage, 'dist'), {recursive: true});
+		fs.writeFileSync(path.join(storePackage, 'dist', 'index.js'), 'export {};');
+		fs.writeFileSync(path.join(storePackage, 'cli.js'), '#!/usr/bin/env node\n');
+		try {
+			assert.equal(
+				resolveElectronBuilderCli(path.join(root, 'fluxer_desktop'), {
+					resolveMain: () => path.join(storePackage, 'dist', 'index.js'),
+				}),
+				path.join(storePackage, 'cli.js'),
+			);
+		} finally {
+			fs.rmSync(root, {recursive: true, force: true});
+		}
+	});
+
+	test('missing installation fails by name with the paths tried', () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'package-dir-'));
+		try {
+			assert.throws(
+				() =>
+					resolveElectronBuilderCli(root, {
+						resolveMain: () => {
+							throw new Error('Cannot find module');
+						},
+					}),
+				/electron-builder is not installed.*cli\.js/,
+			);
+		} finally {
+			fs.rmSync(root, {recursive: true, force: true});
+		}
 	});
 });
