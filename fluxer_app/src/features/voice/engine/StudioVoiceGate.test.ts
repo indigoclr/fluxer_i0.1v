@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {afterEach, describe, expect, it} from 'vitest';
 import {
+	applyStudioVoiceGateAckSnapshot,
 	computeStudioVoiceGateState,
 	getStudioVoiceGateAckState,
 	isExplicitStudioVoiceMuted,
 	onStudioVoiceGateAckChange,
+	onStudioVoiceGateDesiredChange,
 	reportMasterSendBlocked,
+	retryStudioVoiceGateAck,
+	reportStudioPlaybackRoute,
 	reportStudioVoiceGate,
 	setExplicitStudioVoiceMuted,
 	studioVoiceGateAckMatches,
@@ -80,6 +84,7 @@ describe('reportStudioVoiceGate (gate ack)', () => {
 			voiceSendMuted: activity.voiceSendMuted,
 			pushToTalkGated: activity.pushToTalkGated,
 			masterSendBlocked: activity.masterSendBlocked,
+			playbackRoute: activity.playbackRoute,
 		},
 	});
 	const fast = {timeoutMs: 50, maxAttempts: 2, retryDelayMs: () => 1};
@@ -100,8 +105,10 @@ describe('reportStudioVoiceGate (gate ack)', () => {
 			source: 'voice',
 			voiceSendMuted: true,
 			pushToTalkGated: false,
-			masterSendBlocked: false,
 		});
+		// masterSendBlocked is still unknown in this page
+		// lifetime: omitted, never the reload initial value.
+		expect(reports[0]).not.toHaveProperty('masterSendBlocked');
 		expect(typeof reports[0]?.gateSeq).toBe('number');
 		expect(getStudioVoiceGateAckState().failed).toBe(false);
 		expect(getStudioVoiceGateAckState().lastAckAtMs).not.toBeNull();
@@ -197,11 +204,256 @@ describe('reportStudioVoiceGate (gate ack)', () => {
 		expect(studioVoiceGateAckMatches({}, sent)).toBe(false);
 		expect(studioVoiceGateAckMatches({gateAck: {ok: true, ...sent, voiceSendMuted: false}}, sent)).toBe(false);
 		expect(studioVoiceGateAckMatches({gateAck: {ok: true, ...sent}}, sent)).toBe(true);
+		// Playback route rides the same ack: a missing/mismatched
+		// route echo proves nothing about the route.
+		const sentRoute = {...sent, playbackRoute: 'explicit' as const};
+		expect(studioVoiceGateAckMatches({gateAck: {ok: true, ...sent}}, sentRoute)).toBe(false);
+		expect(
+			studioVoiceGateAckMatches({gateAck: {ok: true, ...sent, playbackRoute: 'default'}}, sentRoute),
+		).toBe(false);
+		expect(studioVoiceGateAckMatches({gateAck: {ok: true, ...sentRoute}}, sentRoute)).toBe(true);
+	});
+
+	it('fail-closed latch self-recovers via throttled re-report, no toggle needed', async () => {
+		const t0 = 10_000_000;
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async () => ({gateAck: {ok: false, error: 'engine ack timeout'}}),
+			},
+		};
+		await expect(
+			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, fast),
+		).resolves.toBe(false);
+		expect(getStudioVoiceGateAckState().failed).toBe(true);
+		// Engine recovers: the periodic re-report acks and clears.
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => ackEcho(activity),
+			},
+		};
+		await expect(retryStudioVoiceGateAck(t0, fast)).resolves.toBe(true);
+		expect(getStudioVoiceGateAckState().failed).toBe(false);
+		// Acked state: re-report is a no-op.
+		expect(retryStudioVoiceGateAck(t0 + 60_000, fast)).toBeNull();
+		// Fail again: inside the retry interval it stays latched
+		// without spamming reports, then recovers after it.
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async () => ({gateAck: {ok: false, error: 'engine ack timeout'}}),
+			},
+		};
+		await expect(
+			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, fast),
+		).resolves.toBe(false);
+		expect(retryStudioVoiceGateAck(t0 + 1_000, fast)).toBeNull();
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => ackEcho(activity),
+			},
+		};
+		await expect(retryStudioVoiceGateAck(t0 + 6_000, fast)).resolves.toBe(true);
+		expect(getStudioVoiceGateAckState().failed).toBe(false);
+	});
+
+	it('gate churn cannot extend the proof epoch: identical coalesces, alternating expires', async () => {
+		let calls = 0;
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async () => {
+					calls += 1;
+					throw new Error('ipc gone');
+				},
+			},
+		};
+		const options = {timeoutMs: 40, maxAttempts: 2, retryDelayMs: () => 5};
+		const startedAt = Date.now();
+		const waits = [
+			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, options),
+		];
+		// Identical churn joins the in-flight proof.
+		waits.push(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, options));
+		for (let i = 0; i < 6; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			waits.push(
+				reportStudioVoiceGate({voiceSendMuted: i % 2 === 0, pushToTalkGated: false}, options),
+			);
+		}
+		await Promise.all(waits);
+		// Epoch budget is ~85ms from the first report; churn
+		// must not defer transport-unproven past it.
+		expect(Date.now() - startedAt).toBeLessThan(400);
+		const state = getStudioVoiceGateAckState();
+		expect(state.transportUnproven).toBe(true);
+		expect(state.counters.coalescedReports).toBeGreaterThanOrEqual(1);
+		expect(state.counters.deadlineExpirations).toBeGreaterThanOrEqual(1);
+		expect(calls).toBeGreaterThan(0);
 	});
 
 	it('is contained when the desktop bridge is absent', async () => {
 		await expect(
 			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: true}),
 		).resolves.toBe(true);
+	});
+});
+
+describe('gate ack latch single owner (main snapshot mirror)', () => {
+	afterEach(() => {
+		delete (globalThis as Record<string, unknown>).window;
+	});
+	const fast = {timeoutMs: 50, maxAttempts: 3, retryDelayMs: () => 1};
+	const snapshot = (failed: boolean, attempts: number, desired = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false}) => ({
+		failed,
+		desired,
+		lastEngineAckAtMs: failed ? null : 1234,
+		lastError: failed ? 'engine ack timeout' : null,
+		counters: {attempts, successes: attempts, failures: failed ? 1 : 0, recoveries: 0, superseded: 0},
+	});
+
+	it('owner-latched snapshot fails closed at once: no renderer retry-count decision, counters mirrored', async () => {
+		let calls = 0;
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => {
+					calls += 1;
+					return {
+						gateAck: {
+							ok: true,
+							engineAcked: false,
+							error: null,
+							voiceSendMuted: activity.voiceSendMuted,
+							pushToTalkGated: activity.pushToTalkGated,
+							masterSendBlocked: activity.masterSendBlocked,
+							failed: true,
+							snapshot: snapshot(true, 100),
+						},
+					};
+				},
+			},
+		};
+		// Even an ok echo does not claim applied while the
+		// owner latch is set (stopped engine + latched), and
+		// immediate retries stop: owner recovery owns it.
+		await expect(
+			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, fast),
+		).resolves.toBe(false);
+		expect(calls).toBe(1);
+		const state = getStudioVoiceGateAckState();
+		expect(state.failed).toBe(true);
+		expect(state.ownerFailed).toBe(true);
+		expect(state.transportUnproven).toBe(false);
+		expect(state.ownerCounters?.attempts).toBe(100);
+		expect(state.counters.failures).toBeGreaterThan(0);
+	});
+
+	it('stale owner snapshot is discarded; newer recovery snapshot clears the mirror', () => {
+		expect(applyStudioVoiceGateAckSnapshot(snapshot(false, 99))).toBe(false);
+		expect(getStudioVoiceGateAckState().failed).toBe(true);
+		const recoveriesBefore = getStudioVoiceGateAckState().counters.recoveries;
+		expect(applyStudioVoiceGateAckSnapshot(snapshot(false, 101))).toBe(true);
+		const state = getStudioVoiceGateAckState();
+		expect(state.failed).toBe(false);
+		expect(state.ownerFailed).toBe(false);
+		expect(state.ownerCounters?.attempts).toBe(101);
+		expect(state.counters.recoveries).toBe(recoveriesBefore + 1);
+	});
+
+	it('IPC transport failure is renderer-owned unproven; only a desired-matching owner snapshot clears it', async () => {
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async () => {
+					throw new Error('ipc gone');
+				},
+			},
+		};
+		await expect(
+			reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false}, fast),
+		).resolves.toBe(false);
+		let state = getStudioVoiceGateAckState();
+		expect(state.failed).toBe(true);
+		expect(state.ownerFailed).toBe(false);
+		expect(state.transportUnproven).toBe(true);
+		// Snapshot for a different desired gate proves nothing
+		// about our report: still explicit no-send.
+		expect(applyStudioVoiceGateAckSnapshot(snapshot(false, 102))).toBe(true);
+		expect(getStudioVoiceGateAckState().transportUnproven).toBe(true);
+		expect(
+			applyStudioVoiceGateAckSnapshot(
+				snapshot(false, 103, {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: false}),
+			),
+		).toBe(true);
+		state = getStudioVoiceGateAckState();
+		expect(state.failed).toBe(false);
+		expect(state.transportUnproven).toBe(false);
+	});
+});
+
+describe('playback route report (audio-share separation proof input)', () => {
+	afterEach(() => {
+		delete (globalThis as Record<string, unknown>).window;
+	});
+	it('rides gate reports and re-reports on route change only', async () => {
+		const reports: Array<Record<string, unknown>> = [];
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => {
+					reports.push(activity);
+					return {
+						gateAck: {
+							ok: true,
+							voiceSendMuted: activity.voiceSendMuted,
+							pushToTalkGated: activity.pushToTalkGated,
+							masterSendBlocked: activity.masterSendBlocked,
+							playbackRoute: activity.playbackRoute,
+						},
+					};
+				},
+			},
+		};
+		await reportStudioVoiceGate({
+			voiceSendMuted: false,
+			pushToTalkGated: false,
+			playbackRoute: 'default',
+		});
+		expect(reports.at(-1)).toMatchObject({source: 'voice', playbackRoute: 'default'});
+		// Playback moved to an explicit device during the share:
+		// the owner re-judges from this report.
+		await reportStudioPlaybackRoute('explicit');
+		expect(reports.at(-1)).toMatchObject({source: 'voice', playbackRoute: 'explicit'});
+		const count = reports.length;
+		await reportStudioPlaybackRoute('explicit');
+		expect(reports).toHaveLength(count);
+		await reportStudioPlaybackRoute('default');
+		expect(reports.at(-1)).toMatchObject({playbackRoute: 'default'});
+	});
+});
+
+describe('desired-gate transitions (churn evidence)', () => {
+	it('notifies close/open synchronously and counts PTT taps', async () => {
+		await reportMasterSendBlocked(false);
+		await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+		const before = getStudioVoiceGateAckState().counters;
+		const seen: Array<boolean> = [];
+		const unsubscribe = onStudioVoiceGateDesiredChange((desired) => {
+			seen.push(desired.voiceSendMuted || desired.pushToTalkGated || desired.masterSendBlocked);
+		});
+		try {
+			// Short taps: each flip is noted on the desired
+			// change itself, before any ack round-trip, so
+			// lifecycle re-arm/re-proof cannot miss them
+			// between polling ticks.
+			const openReport = reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
+			expect(seen).toEqual([false]);
+			await openReport;
+			await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: true});
+			await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
+			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+			expect(seen).toEqual([false, true, false, true]);
+			const after = getStudioVoiceGateAckState().counters;
+			expect(after.gateTransitions - before.gateTransitions).toBe(4);
+			expect(after.gateOpens - before.gateOpens).toBe(2);
+			expect(after.gateCloses - before.gateCloses).toBe(2);
+		} finally {
+			unsubscribe();
+		}
 	});
 });
