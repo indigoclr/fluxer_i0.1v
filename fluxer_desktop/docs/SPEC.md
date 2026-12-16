@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.49〜.51で3回連続失敗し三回詰まり裁定（2026-12-16 13:43 JST）で診断回収をartifact化したが、.52はworkflowテストのCRLF不一致で停止し、読込直後の改行正規化修正が対象HEAD `78dea455` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.53で診断artifact回収に成功し停止段階をrendererConfirmed未到達と名指し、confirm棄却理由のメインログ名指しと証明モード時のレンダラ段階console転送が対象HEAD `589ef3d3` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
@@ -1242,6 +1242,7 @@ HEAD `091c429f`、Linux CI最新成功427,106,599 bytes（ZIP二重化解消）�
 - 変更履歴全文の単一記録は `~/workspace/fluxer-portable/CHANGE-HISTORY.md`（2026-12-16 13:20 JST裁定で移管）。要件変更は要件書、設計変更は仕様書を正とし、他方は索引行のみとする。
 - 2026-12-16 CI診断回収のartifact化（設計変更、本書が正）: arm64起動証明3回連続失敗（.49〜.51）の三回詰まり裁定により、両workflowは証明ステップ後に `if: always()` でbreadcrumb／diagnostic／stdout／stderr／proof／attempt-manifest（実行コマンド・開始終了時刻・終了コード）をワークスペース配下へ回収し、絶対パス・バイト数・中身をCIログとジョブサマリへ二重出力したうえで `if-no-files-found: error` の診断artifactとしてアップロードする。artifact自体が空・欠落なら停止段階は「回収ステップ」と名指しする。表示はWrite-Host（Get-Content -LiteralPath -Raw -Encoding UTF8）でコンソール直行とし、関数内素Get-Contentの戻り値捕捉（診断不可視・Test-StartupProof合否汚染）を禁止してpwsh fixtureで固定する。証明定義は緩和せず、arm64未証明の間は診断ビルドのみ可。
 - 2026-12-16 workflowテスト改行正規化（設計変更、本書が正）: Windows CRLFチェックアウトでstartup-proof-workflow.test.mjsのLF前提regexが不一致となり.52がJS unit tests段で停止したため、workflow読込直後にCRLF→LF正規化し全assertと関数抽出を正規化済み文字列で実行する。regex自体は緩めず、合成CRLF入力の回帰テストで固定する。workflow／テキスト読込テストは改行正規化を規約とする。
+- 2026-12-16 rendererConfirmed診断（設計変更、本書が正）: .53診断artifactでarm64停止段階がrendererConfirmed未到達と確定したため、confirmLaunchの棄却理由（untrusted sender document／live main window不在／senderがmain window webContentsでない／sender frame origin不一致）をメインログへ名指しし無言returnを廃止する。証明モード（FLUXER_STARTUP_PROOF_FILE指定時）はレンダラconsoleをメインログへ転送し、レンダラは起動段階（entry／boot-frame-settled／domain-migration-done／storage-start／storage-done／runApp-start／runApp-done／confirm-preload-absent／confirm-call／confirm-resolved／confirm-rejected／bootstrap-error）をconsoleへ記録する。preload不在はrunApp解決後のconfirm-preload-absentで区別する。confirmLaunchはrunApp解決後のままで前倒しせず、証明の意味は変えない。
 - 索引: Discord-Fluxer bridge（削除・置換済み）
 - 索引: ショートカットキー登録（全OS共通、2026-12-14標準割当全面削除）
 - 索引: 最終統合（2026-12-14深夜。履歴。マスターインサート等の旧設計は§0.5により置換済み）
