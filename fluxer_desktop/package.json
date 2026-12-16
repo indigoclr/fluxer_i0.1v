@@ -13,7 +13,7 @@
 		"build:studio-engine": "node scripts/build-studio-engine.mjs",
 		"generate:windows-badges": "electron scripts/generate-windows-badges.mjs",
 		"package:dir": "node scripts/package-dir.mjs",
-		"test": "node --test scripts/build.test.mjs scripts/package-dir.test.mjs && vitest run",
+		"test": "node --test scripts/build.test.mjs scripts/package-dir.test.mjs scripts/startup-proof-workflow.test.mjs && vitest run",
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
