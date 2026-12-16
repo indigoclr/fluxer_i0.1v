@@ -1059,6 +1059,13 @@ export default () => {
 						// init-end without body-start means it follows
 						// the class/helper/http half. Never a shipped
 						// fix; the structural fix removes both splits.
+						restTransportInitMsgBisect: {
+							test: /[\\/]features[\\/]platform[\\/]transport[\\/]RestTransportInitMsg\.ts$/,
+							name: 'rest-transport-init-msg-bisect',
+							priority: 73,
+							enforce: true,
+							chunks: (chunk) => isMainRuntimeChunk(chunk) && chunk.canBeInitial(),
+						},
 						restTransportInitBisect: {
 							test: /[\\/]features[\\/]platform[\\/]transport[\\/]RestTransportInit\.ts$/,
 							name: 'rest-transport-init-bisect',
