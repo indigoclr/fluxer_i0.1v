@@ -15,18 +15,24 @@ vi.mock('@app/features/voice/engine/ScreenSharePublicationMigration', () => ({
 }));
 import {
 	getAudioShareArrivalCounters,
+	noteAudioShareAudioPublished,
 	noteAudioShareEnded,
-	noteAudioSharePublished,
 	noteAudioShareSubscribed,
 	noteAudioShareTileRendered,
+	noteAudioShareVideoPublished,
 	resetAudioShareArrivalProofForTest,
 } from './AudioShareArrivalProof';
 import {
 	audioShareOnlyPublicationForTrackRef,
 	audioShareOnlyScreenShareTracks,
+	audioSharePresentationForTrackRef,
 	isAudioShareOnlyScreenShareTrackRef,
 } from './VoiceCallTrackPartition';
-import {isAudioShareOnlyPublications} from './mixer/AudioShareOutput';
+import {
+	isAudioShareOnlyPublications,
+	isAudioSharePlaceholderVideoPublication,
+	selectAudioSharePresentation,
+} from './mixer/AudioShareOutput';
 
 type FakePublication = {source: string; trackName?: string; trackSid?: string; isMuted?: boolean};
 
@@ -77,6 +83,32 @@ describe('audio-share-only screen-share presentation', () => {
 		expect(isAudioShareOnlyPublications([{source: 'microphone', trackName: 'Master'}])).toBe(false);
 	});
 
+	it('black placeholder video + share audio presents as audio share, not real share', () => {
+		const placeholderVideo: FakePublication = {
+			source: 'screen_share',
+			trackName: '音声共有: Speakers',
+			trackSid: 'share-video-1',
+			isMuted: false,
+		};
+		expect(isAudioSharePlaceholderVideoPublication(placeholderVideo)).toBe(true);
+		expect(isAudioSharePlaceholderVideoPublication({source: 'screen_share', trackName: 'screen'})).toBe(false);
+		expect(isAudioShareOnlyPublications([placeholderVideo, liveShareAudio])).toBe(true);
+		const presentation = selectAudioSharePresentation([placeholderVideo, liveShareAudio]);
+		expect(presentation?.audio.trackSid).toBe('share-audio-1');
+		expect(presentation?.video?.trackSid).toBe('share-video-1');
+		// Real video beside the placeholder wins: no duplicate.
+		expect(
+			selectAudioSharePresentation([
+				placeholderVideo,
+				{source: 'screen_share', trackName: 'screen', trackSid: 'real-1', isMuted: false},
+				liveShareAudio,
+			]),
+		).toBeNull();
+		// Placeholder alone without live audio is not a share.
+		expect(selectAudioSharePresentation([placeholderVideo])).toBeNull();
+		expect(selectAudioSharePresentation([placeholderVideo, {...liveShareAudio, isMuted: true}])).toBeNull();
+	});
+
 	it('muted video with live share audio still presents the card', () => {
 		expect(
 			isAudioShareOnlyPublications([
@@ -106,6 +138,29 @@ describe('audioShareOnlyScreenShareTracks placeholder synthesis', () => {
 		expect(audioShareOnlyScreenShareTracks([participant], existing)).toHaveLength(0);
 	});
 
+	it('black placeholder video track ref is the card; no synthesized duplicate', () => {
+		const placeholderVideo: FakePublication = {
+			source: 'screen_share',
+			trackName: '音声共有: Speakers',
+			trackSid: 'share-video-1',
+			isMuted: false,
+		};
+		const participant = fakeParticipant('user_1_conn1', [placeholderVideo, liveShareAudio]);
+		const trackRef = {participant, source: 'screen_share', publication: placeholderVideo} as never;
+		expect(isAudioShareOnlyScreenShareTrackRef(trackRef)).toBe(true);
+		expect(audioSharePresentationForTrackRef(trackRef)?.video?.trackSid).toBe('share-video-1');
+		expect(audioShareOnlyPublicationForTrackRef(trackRef)?.trackSid).toBe('share-audio-1');
+		// Already in the track list: synthesis adds nothing.
+		expect(audioShareOnlyScreenShareTracks([participant], [trackRef])).toHaveLength(0);
+		// A real video track ref never reads as audio share.
+		const realRef = {
+			participant,
+			source: 'screen_share',
+			publication: {source: 'screen_share', trackName: 'screen', trackSid: 'real-1', isMuted: false},
+		} as never;
+		expect(isAudioShareOnlyScreenShareTrackRef(realRef)).toBe(false);
+	});
+
 	it('no card for muted share audio or live video share', () => {
 		const muted = fakeParticipant('user_1_conn1', [{...liveShareAudio, isMuted: true}]);
 		expect(audioShareOnlyScreenShareTracks([muted], [])).toHaveLength(0);
@@ -122,26 +177,46 @@ describe('audio-share arrival proof counters', () => {
 		resetAudioShareArrivalProofForTest();
 	});
 
-	it('counts published, tile rendered and subscribed once per episode', () => {
-		expect(noteAudioSharePublished('user_1_conn1', 'share-audio-1')).toBe(true);
-		expect(noteAudioSharePublished('user_1_conn1', 'share-audio-1')).toBe(false);
+	it('counts video/audio published, tile rendered and subscribed once per episode', () => {
+		expect(noteAudioShareVideoPublished('user_1_conn1', 'share-video-1')).toBe(true);
+		expect(noteAudioShareVideoPublished('user_1_conn1', 'share-video-1')).toBe(false);
+		expect(noteAudioShareAudioPublished('user_1_conn1', 'share-audio-1')).toBe(true);
+		expect(noteAudioShareAudioPublished('user_1_conn1', 'share-audio-1')).toBe(false);
 		expect(noteAudioShareTileRendered('user_1_conn1', 'share-audio-1')).toBe(true);
 		expect(noteAudioShareTileRendered('user_1_conn1', 'share-audio-1')).toBe(false);
 		expect(noteAudioShareSubscribed('user_1_conn1', 'share-audio-1')).toBe(true);
 		expect(noteAudioShareSubscribed('user_1_conn1', 'share-audio-1')).toBe(false);
-		expect(getAudioShareArrivalCounters()).toEqual({published: 1, subscribed: 1, tileRendered: 1});
+		expect(getAudioShareArrivalCounters()).toEqual({
+			videoPublished: 1,
+			audioPublished: 1,
+			subscribed: 1,
+			tileRendered: 1,
+		});
+	});
+
+	it('audio without video stays distinguishable (sender placeholder hop)', () => {
+		noteAudioShareAudioPublished('user_1_conn1', 'share-audio-1');
+		expect(getAudioShareArrivalCounters()).toEqual({
+			videoPublished: 0,
+			audioPublished: 1,
+			subscribed: 0,
+			tileRendered: 0,
+		});
 	});
 
 	it('an ended share clears its episode so the next share counts again', () => {
-		noteAudioSharePublished('user_1_conn1', 'share-audio-1');
+		noteAudioShareVideoPublished('user_1_conn1', 'share-video-1');
+		noteAudioShareAudioPublished('user_1_conn1', 'share-audio-1');
 		noteAudioShareEnded('user_1_conn1');
-		expect(noteAudioSharePublished('user_1_conn1', 'share-audio-1')).toBe(true);
-		expect(getAudioShareArrivalCounters().published).toBe(2);
+		expect(noteAudioShareVideoPublished('user_1_conn1', 'share-video-1')).toBe(true);
+		expect(noteAudioShareAudioPublished('user_1_conn1', 'share-audio-1')).toBe(true);
+		expect(getAudioShareArrivalCounters().videoPublished).toBe(2);
+		expect(getAudioShareArrivalCounters().audioPublished).toBe(2);
 	});
 
 	it('distinct participants count separately', () => {
-		noteAudioSharePublished('user_1_conn1', 'a');
-		noteAudioSharePublished('user_2_conn2', 'b');
-		expect(getAudioShareArrivalCounters().published).toBe(2);
+		noteAudioShareAudioPublished('user_1_conn1', 'a');
+		noteAudioShareAudioPublished('user_2_conn2', 'b');
+		expect(getAudioShareArrivalCounters().audioPublished).toBe(2);
 	});
 });
