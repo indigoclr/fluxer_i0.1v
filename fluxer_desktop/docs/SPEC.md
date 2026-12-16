@@ -261,12 +261,30 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- **現行HEADの正はこの1行だけである: 対象HEAD `27e0e09b` に対する
+- **現行HEADの正はこの1行だけである: 対象HEAD `b841aeeb` に対する
   未コミット修正まで。Windows最新ビルド2026.1216.40（x64、
   337,683,793 bytes、HEAD `7bc707de`）成功、Linux最新ビルド
   2026.1216.40（332,986,507 bytes、HEAD `09e6eea1`）成功・CIスモーク証明通過、
   Windows共通影響・監査中高修正は未ビルド、実機全門未了。本文書の他の
   HEAD記載は履歴・監査対象であり現行HEADではない。**
+
+- Windows CI失敗修正（対象HEAD `b841aeeb` に対する未コミット修正、
+  未ビルド・実機未検証）: Windows 2026.1216.50（run 49713835722）は
+  x64成功（337,934,999 bytes）、arm64はSandboxed launch proofで
+  失敗し、診断ファイル・main.log・stdout/stderrはいずれも中身が
+  無かった（同一系統2回目）。監査有限クリア条件に従い最速
+  breadcrumbを実装した。LaunchEntryはBootstrap import前に
+  `FLUXER_STARTUP_PROOF_FILE` を直接読み、証明ファイル隣へ
+  entry／bootstrap-imported／storage-configured／app-ready／
+  windowReady／rendererConfirmed／proofRenderer／expiredの各段階を
+  同期追記する（getAppMetrics・logger・portable設定に非依存、
+  書込エラーはfd 2へ同期出力）。StartupProofの診断はmetrics取得を
+  別tryとし、例外でもmetricsError付きで診断を残し、書込失敗も
+  fd 2へ出す。両workflowは失敗時にproof／diagnostic／.tmp／
+  breadcrumbの有無・Length・LastWriteTime・生内容とroot一覧を
+  CIログへ表示する。証明定義は緩和しない。次ビルドで停止段階を
+  名指しして根本修正する。実機全門未了で、ビルド成功・テスト緑を
+  実機保証と書かない。HEAD表記は§0.5「現在の状態」冒頭の1行を正とする。
 
 - Windows CI失敗修正（対象HEAD `27e0e09b` に対する未コミット修正、
   未ビルド・実機未検証）: Windows 2026.1216.49（run 49710215273）は
