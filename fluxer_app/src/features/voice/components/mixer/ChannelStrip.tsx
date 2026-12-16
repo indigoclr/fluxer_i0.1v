@@ -52,6 +52,13 @@ export {
 } from '@app/features/voice/components/mixer/MixerHistory';
 import {numericReadoutDue, observeDynamicDisplay} from '@app/features/voice/studio/DynamicDisplayVisibility';
 import {
+	type MixerMeterSurface,
+	noteMixerLevelsReceived,
+	noteMixerMeterAccepted,
+	noteMixerMeterDroppedInvisible,
+	noteMixerMeterRendered,
+} from '@app/features/voice/components/mixer/MixerMeterProof';
+import {
 	BUILTIN_EDITOR_HEIGHT_PX,
 	BUILTIN_EDITOR_WIDTH_PX,
 	builtinEditorRank,
@@ -546,19 +553,22 @@ function VerticalFader({
 type MixerLevelsListener = (levels: MixerLevels) => void;
 const mixerLevelsListeners = new Set<MixerLevelsListener>();
 
-/** Validate + fan out one pushed levels payload. */
-export function publishMixerLevels(raw: unknown): void {
-	if (raw == null || typeof raw !== 'object') return;
+/** Validate + fan out one pushed levels payload. Returns false
+ * for a malformed payload so the receiving bank can count it in
+ * the per-surface meter proof instead of dropping it silently. */
+export function publishMixerLevels(raw: unknown): boolean {
+	if (raw == null || typeof raw !== 'object') return false;
 	const record = raw as Record<string, unknown>;
 	if (
 		typeof record.voiceDb !== 'number' ||
 		typeof record.liveLeftDb !== 'number' ||
 		typeof record.liveRightDb !== 'number'
 	) {
-		return;
+		return false;
 	}
 	const levels = record as unknown as MixerLevels;
 	for (const listener of mixerLevelsListeners) listener(levels);
+	return true;
 }
 
 function subscribeMixerLevels(listener: MixerLevelsListener): () => void {
@@ -585,6 +595,7 @@ function StripMeter({
 	peakHold,
 	label,
 	tapLabel,
+	surface,
 }: {
 	/** Slow-poll snapshot: aria text, channel count, fallback target. */
 	levelsDb: Array<number | null>;
@@ -594,6 +605,8 @@ function StripMeter({
 	label: string;
 	/** What the meter actually measures on this strip (MixerStripLabels). */
 	tapLabel: string;
+	/** Owning mixer surface, for the signal->display proof counters. */
+	surface: MixerMeterSurface;
 }) {
 	const rootRef = useRef<HTMLButtonElement | null>(null);
 	// Dynamic-display gate: invisible (minimized/background/stored/
@@ -718,6 +731,12 @@ function StripMeter({
 			}
 			if (peakHoldRef.current === '3s' && peaksRef.current[index] != null) moving = true;
 		}
+		// Proof hop: a visible draw frame actually executed, with
+		// the highest bar value it painted.
+		noteMixerMeterRendered(
+			surface,
+			channelCount > 0 ? Math.max(...shownRef.current.slice(0, channelCount)) : null,
+		);
 		if (changed) {
 			for (const index of expiredIndexes) paintPeakClip(index);
 			scheduleNumericTick();
@@ -725,7 +744,7 @@ function StripMeter({
 		if (moving && typeof requestAnimationFrame === 'function') {
 			rafRef.current = requestAnimationFrame(drawFrame);
 		}
-	}, [channelCount, paintPeakClip, scheduleNumericTick]);
+	}, [channelCount, paintPeakClip, scheduleNumericTick, surface]);
 
 	const kick = useCallback(() => {
 		if (!visibleRef.current) return;
@@ -741,8 +760,15 @@ function StripMeter({
 	// only) at ~10 fps, and only when clip toggles or the peak
 	// moves >= 0.5 dB.
 	const accept = useCallback(
-		(next: Array<number | null>) => {
-			if (!visibleRef.current) return;
+		(next: Array<number | null>, source: 'push' | 'poll') => {
+			if (!visibleRef.current) {
+				// Visibility gate refusal is counted, not silent:
+				// received-but-never-accepted while on screen is
+				// exactly the stuck-gate signature.
+				noteMixerMeterDroppedInvisible(surface);
+				return;
+			}
+			noteMixerMeterAccepted(surface, source);
 			const now = performance.now();
 			lastFeedAtRef.current = now;
 			targetRef.current = next;
@@ -771,7 +797,7 @@ function StripMeter({
 			if (changed) scheduleNumericTick();
 			kick();
 		},
-		[kick, paintPeakClip, scheduleNumericTick],
+		[kick, paintPeakClip, scheduleNumericTick, surface],
 	);
 
 	// Live push subscription (display-rate path).
@@ -780,7 +806,7 @@ function StripMeter({
 		if (!hasFeed) return;
 		return subscribeMixerLevels((levels) => {
 			const select = feedRef.current;
-			if (select != null) accept(select(levels));
+			if (select != null) accept(select(levels), 'push');
 		});
 	}, [accept, hasFeed]);
 
@@ -789,7 +815,7 @@ function StripMeter({
 	// never overwrites a fresher pushed frame.
 	useEffect(() => {
 		if (performance.now() - lastFeedAtRef.current < 500) return;
-		accept(levelsDb);
+		accept(levelsDb, 'poll');
 	}, [levelsDb, accept]);
 
 	// Channel-count change (mono <-> stereo): reset per-channel state.
@@ -2774,6 +2800,7 @@ export function ChannelStrip(props: ChannelStripProps) {
 						peakHold={props.peakHold}
 						label={props.name}
 						tapLabel={mixerMeterTapLabel(props.kind)}
+						surface={props.popoverSurface ?? 'call'}
 					/>
 				</div>
 
@@ -3314,11 +3341,17 @@ export function MixerStripBank<P extends MixerProfileLike>(props: MixerStripBank
 	// Live meter push: subscribe once per bank mount (mixer panel and
 	// settings tab alike); StripMeters fan out from the store at
 	// display rate. Unmount unsubscribes, hidden windows get no push.
+	// Every payload is counted under this bank's surface first, so
+	// "main never pushed here" vs "pushed but gate dropped it" is
+	// distinguishable in the meter proof readout.
+	const meterSurface: MixerMeterSurface = props.popoverSurface ?? 'call';
 	useEffect(() => {
 		const api = (window as unknown as {fluxerStudio?: {onLevels?: (cb: (levels: unknown) => void) => () => void}}).fluxerStudio;
 		if (api?.onLevels == null) return;
-		return api.onLevels((raw) => publishMixerLevels(raw));
-	}, []);
+		return api.onLevels((raw) => {
+			noteMixerLevelsReceived(meterSurface, publishMixerLevels(raw));
+		});
+	}, [meterSurface]);
 	useEffect(() => {
 		if (!pluginVisible) return;
 		const api = (window as unknown as {fluxerStudio?: {onEditorEvent?: (cb: (event: unknown) => void) => () => void}}).fluxerStudio;
