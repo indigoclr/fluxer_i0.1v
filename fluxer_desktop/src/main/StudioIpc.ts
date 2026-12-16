@@ -430,8 +430,19 @@ function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfil
 	// profile): engine configure/activity and the bridge broadcast
 	// would all dedupe, but only after stringifying the profile and
 	// bridge state. Surfaces re-report on polls/visibility echoes.
-	if (!changed && effectiveProfile === lastAppliedActivityProfile) {
+	// Exception: a live call/share whose engine is NOT running is
+	// exactly the renderer's 1 s self-recovery re-report; deduping
+	// it away meant recovery ticked forever without re-driving the
+	// one hop that was actually dead (engine spawn/activity).
+	const engineNeedsRedrive =
+		(lastActivity.inCall || lastActivity.liveSharing) && !studioEngine.isRunning();
+	if (!changed && effectiveProfile === lastAppliedActivityProfile && !engineNeedsRedrive) {
 		return lastActivity;
+	}
+	if (engineNeedsRedrive) {
+		logger.warn('Studio activity re-report re-driving stopped engine during live call/share', {
+			activity: lastActivity,
+		});
 	}
 	lastAppliedActivityProfile = effectiveProfile;
 	studioEngine.setActivity(lastActivity, effectiveProfile);
@@ -857,11 +868,15 @@ function bridgeState(): unknown {
 			publishSeparateTracks: FIXED_STUDIO_SETTINGS.publishSeparateTracks,
 			// Gate 1 synthesizes the canonical fixed-track ->
 			// Master route in the runtime projection, so Master
-			// is routed whenever a profile exists. A fixed-input
-			// capture failure is explicit no-send, never a silent
-			// standard mic (audio-share-only may still publish
-			// its direct share track).
-			masterRouted: cachedProfile != null && fixedTrackRoutedToMaster(),
+			// is routed by gate alone. Depending on cachedProfile
+			// made desired=false whenever bridge state was read
+			// before any profile/activity IPC landed (join race),
+			// latching no-publication until an unrelated profile
+			// event. A fixed-input capture failure is explicit
+			// no-send, never a silent standard mic
+			// (audio-share-only may still publish its direct
+			// share track); PCM absence still gates publish.
+			masterRouted: fixedTrackRoutedToMaster(),
 			fixedInputError: studioEngine.getFixedInputError(),
 			// Gate-ack latch owner snapshot (StudioEngine is the
 			// sole owner; renderer mirrors this, incl. after a
