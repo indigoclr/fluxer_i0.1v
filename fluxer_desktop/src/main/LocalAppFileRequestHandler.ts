@@ -38,8 +38,25 @@ export interface LocalAppIndexContext {
 }
 
 interface LocalAppFileRequestLogger {
+	readonly info?: (...args: Array<unknown>) => void;
 	readonly warn: (...args: Array<unknown>) => void;
 	readonly error: (...args: Array<unknown>) => void;
+}
+
+// A document (index) request is the one whose response gates the
+// renderer entry stage. 2026.1216.54 arm64 never printed entry, so
+// receipt, the boot-state/session waits inside the index response,
+// and the response status/duration are all recorded: a missing
+// receipt means navigation never reached the protocol, a receipt
+// without a response names the wait that never settled.
+function isDocumentRequest(request: Request): boolean {
+	if (request.mode === 'navigate' || request.destination === 'document') return true;
+	try {
+		const {pathname} = new URL(request.url);
+		return pathname === '/' || pathname.endsWith('/index.html');
+	} catch {
+		return false;
+	}
 }
 
 interface DesktopLocalAppFileRequestHandlerDependencies {
@@ -72,6 +89,42 @@ export class DesktopLocalAppFileRequestHandler {
 	}
 
 	async handle(request: Request, signal: AbortSignal): Promise<Response> {
+		const documentRequest = isDocumentRequest(request);
+		const receivedAt = Date.now();
+		if (documentRequest) {
+			this.logger.info?.('[local-app-index] request received', {
+				method: request.method,
+				url: request.url,
+				mode: request.mode,
+				destination: request.destination,
+			});
+		}
+		try {
+			const response = await this.handleRequest(request, signal);
+			if (documentRequest) {
+				this.logger.info?.('[local-app-index] response', {
+					method: request.method,
+					url: request.url,
+					status: response.status,
+					durationMs: Date.now() - receivedAt,
+				});
+			}
+			return response;
+		} catch (error) {
+			if (documentRequest) {
+				this.logger.error('[local-app-index] request failed', {
+					method: request.method,
+					url: request.url,
+					durationMs: Date.now() - receivedAt,
+					aborted: signal.aborted,
+					error,
+				});
+			}
+			throw error;
+		}
+	}
+
+	private async handleRequest(request: Request, signal: AbortSignal): Promise<Response> {
 		signal.throwIfAborted();
 		if (request.method !== GET_METHOD && request.method !== HEAD_METHOD) {
 			return new Response('Method not allowed', {
@@ -145,7 +198,23 @@ export class DesktopLocalAppFileRequestHandler {
 
 	private async buildIndexResponse({request, headers, file}: RewrittenLocalAppFileRequest): Promise<Response> {
 		const context = this.indexContext();
-		const [, bootSession] = await Promise.all([context.bootStatePrewarmed(), context.bootSession()]);
+		// Each wait is recorded as it settles: Promise.all alone
+		// cannot name which of bootStatePrewarmed / bootSession is
+		// still pending when the index response never arrives.
+		const waitStartedAt = Date.now();
+		const bootStatePrewarmed = context.bootStatePrewarmed().then(() => {
+			this.logger.info?.('[local-app-index] bootStatePrewarmed settled', {
+				durationMs: Date.now() - waitStartedAt,
+			});
+		});
+		const bootSessionWait = context.bootSession().then((bootSession) => {
+			this.logger.info?.('[local-app-index] bootSession settled', {
+				durationMs: Date.now() - waitStartedAt,
+				bootSession,
+			});
+			return bootSession;
+		});
+		const [, bootSession] = await Promise.all([bootStatePrewarmed, bootSessionWait]);
 		const nonce = randomLocalAppCSPNonce();
 		const html = rewriteLocalAppIndexHTML({
 			html: file.contents.toString('utf8'),
