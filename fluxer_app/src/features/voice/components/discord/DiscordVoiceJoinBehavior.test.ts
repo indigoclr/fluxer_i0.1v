@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {describe, expect, it} from 'vitest';
-import {resolveDiscordVoiceActivation, type DiscordVoiceActivationState} from './DiscordVoiceJoinBehavior';
+import {resolveDiscordVoiceActivation, resolveDiscordVoiceChatOpen, type DiscordVoiceActivationState} from './DiscordVoiceJoinBehavior';
 
 const state = (patch: Partial<DiscordVoiceActivationState> = {}): DiscordVoiceActivationState => ({
 	joined: false,
@@ -33,5 +33,21 @@ describe('resolveDiscordVoiceActivation (Fluxer voice channel behavior)', () => 
 		expect(resolveDiscordVoiceActivation('double', state({joined: true}))).toBe('open-joined');
 		expect(resolveDiscordVoiceActivation('primary', state({connecting: true}))).toBe('wait');
 		expect(resolveDiscordVoiceActivation('explicit', state({connecting: true}))).toBe('wait');
+	});
+});
+
+describe('resolveDiscordVoiceChatOpen (VC in-chat without joining)', () => {
+	it('opens chat without joining, wherever the Bot is', () => {
+		expect(resolveDiscordVoiceChatOpen('vc1', null)).toEqual({
+			chatChannelId: 'vc1', joinVoice: false, alreadyJoined: false,
+		});
+		// Connected elsewhere: opening another VC chat moves nothing.
+		expect(resolveDiscordVoiceChatOpen('vc1', 'vc2')).toEqual({
+			chatChannelId: 'vc1', joinVoice: false, alreadyJoined: false,
+		});
+		expect(resolveDiscordVoiceChatOpen('vc1', 'vc1')).toEqual({
+			chatChannelId: 'vc1', joinVoice: false, alreadyJoined: true,
+		});
+		expect(resolveDiscordVoiceChatOpen('', null)).toBeNull();
 	});
 });
