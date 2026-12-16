@@ -54,16 +54,16 @@
 }
 
 .screen {
-	--discord-surface: var(--background-primary);
+	--discord-surface: var(--background-secondary);
 	--discord-raised: var(--background-secondary);
-	--discord-rail: var(--background-tertiary);
-	--discord-header: var(--background-channel-header);
+	--discord-rail: var(--background-secondary);
+	--discord-header: var(--background-secondary-lighter);
 	--discord-selected: var(--background-modifier-selected);
 	--discord-input: var(--background-textarea);
 	--discord-border: var(--background-modifier-accent);
 	--discord-hover: var(--background-modifier-hover);
 	--discord-text: var(--text-primary);
-	--discord-muted: var(--text-secondary);
+	--discord-muted: var(--text-tertiary-muted);
 	--discord-ok: var(--status-online);
 	--discord-danger: var(--status-danger);
 	--discord-accent: var(--brand-primary, var(--accent-primary));
@@ -141,7 +141,6 @@
 	flex-direction: column;
 	gap: var(--spacing-3);
 	padding: var(--spacing-3) var(--spacing-4);
-	max-width: 72rem;
 	width: 100%;
 	box-sizing: border-box;
 	margin-inline: auto;
@@ -330,16 +329,6 @@
 	background: var(--brand-primary-pressed, var(--discord-accent));
 }
 
-.mixerButton {
-	display: inline-flex;
-	align-items: center;
-	padding: 0.4375rem 0.625rem;
-	border: 0.0625rem solid var(--discord-border);
-	border-radius: var(--radius-lg);
-	background: var(--discord-raised);
-	color: var(--discord-text);
-	cursor: pointer;
-}
 .mixerButtonActive { border-color: var(--discord-accent); color: var(--discord-accent); }
 .mixerButtonIcon { width: 1rem; height: 1rem; }
 
@@ -360,7 +349,7 @@
 @media (max-width: 56rem) { .sidebar { display: none; }}
 
 /* Fluxer design system base, Discord skeleton: member list right, user panel bottom-left. */
-.memberList { width: var(--layout-member-list-width, 16.5rem); flex: none; overflow-y: auto; padding: var(--spacing-2); border-inline-start: 0.0625rem solid var(--discord-border); background: var(--discord-raised); }
+.memberList { width: var(--layout-member-list-width, 16.5rem); flex: none; overflow-y: auto; padding: var(--spacing-2); border-inline-start: 0.0625rem solid var(--discord-border); background: var(--background-secondary-lighter); }
 .memberRow { display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.375rem 0.5rem; border: none; border-radius: var(--radius-md); background: none; color: var(--discord-muted); font: inherit; text-align: start; cursor: pointer; }
 .memberRow:hover { background: var(--surface-interactive-hover-bg, var(--discord-hover)); color: var(--discord-text); }
 .memberActive { background: var(--surface-interactive-selected-bg, var(--discord-selected)); color: var(--surface-interactive-selected-color, var(--discord-text)); }
@@ -397,8 +386,7 @@
 	.input,
 	.select,
 	.modeButton,
-	.backButton,
-	.mixerButton {
+	.backButton {
 		transition: none;
 	}}
 
@@ -408,7 +396,6 @@
 	.button,
 	.input,
 	.select,
-	.mixerButton,
 	.toast {
 		border-color: CanvasText;
 	}
@@ -456,17 +443,8 @@
 @media (prefers-reduced-motion: reduce) { .dmRow, .messageActions, .channelRow, .memberRow, .railIcon { transition: none; }}
 @media (forced-colors: active) { .composerInput, .contextMenu, .messageAction { border-color: CanvasText; }}
 
-/* Center panel stored by default: categorized channels take the width,
-   center keeps only its header/status strip until opened when needed. */
+/* Center chat is always expanded (no collapse state). */
 .centerContent { display: flex; flex-direction: column; gap: var(--spacing-3); min-width: 0; }
-.centerContent[hidden] { display: none; }
-.centerToggle { margin-inline-start: auto; flex: none; white-space: nowrap; }
-.layoutCenterCollapsed .sidebar { flex: 1 1 auto; width: auto; min-width: 15rem; }
-.bodyCollapsed { flex: 0 0 20rem; max-width: 20rem; margin-inline: 0; overflow: hidden; }
-.bodyCollapsed .channelHeader { flex-wrap: wrap; }
-@media (max-width: 56rem) {
-	.layoutCenterCollapsed .sidebar { min-width: 12rem; }
-	.bodyCollapsed { flex-basis: 14rem; max-width: 14rem; }}
 
 /* Fluxer channel grouping: category headers, unread, joined state.
    Rows use content-visibility so very large servers render cheaply
@@ -555,7 +533,6 @@
 @media (max-width: 64rem) { .memberList { display: none; }}
 @media (max-width: 56rem) {
 	.sidebar { display: flex; width: 11rem; }
-	.layoutCenterCollapsed .sidebar { min-width: 10rem; }
 	.body { padding-inline: var(--spacing-2); }
 	.settingsNav { width: 10rem; }}
 @media (prefers-reduced-motion: reduce) { .callControl, .jumpPill { transition: none; }}
@@ -563,17 +540,16 @@
 	.presenceDot, .callControl, .jumpPill, .dateDivider::before, .dateDivider::after { border-color: CanvasText; }
 	.avatarSpeaking, .tileSpeaking, .callControlActive { box-shadow: inset 0 0 0 0.125rem Highlight; }}
 
-/* Fixed-width badges/counts + instant center collapse (no layout
-   animation on the collapse path) + scrollbar space reserved on
+/* Fixed-width badges/counts + scrollbar space reserved on
    the composer textarea too. */
 .badge, .mentionBadge { flex: none; width: 1.75rem; box-sizing: border-box; padding-inline: 0; font-variant-numeric: tabular-nums; }
 .occupantCount { width: 1.5rem; text-align: end; font-variant-numeric: tabular-nums; }
-.layout, .layoutCenterCollapsed .sidebar, .body, .bodyCollapsed, .centerContent { transition: none; animation: none; }
+.layout, .body, .centerContent { transition: none; animation: none; }
 .composerInput { scrollbar-gutter: stable; }
 
 /* Discord embeds/attachments, Fluxer embed shape (ChannelEmbed:
    bordered card, 0.75rem padding, provider/title/description/fields). */
-.embedCard { display: flex; flex-direction: column; gap: 0.5rem; max-width: 32rem; margin-top: 0.25rem; padding: 0.75rem 0.75rem 0.875rem; border: 0.0625rem solid var(--discord-border); border-inline-start: 0.25rem solid var(--embed-accent, var(--discord-border)); border-radius: 0.5rem; background: var(--background-primary, var(--discord-surface)); font-size: 0.875rem; line-height: 1.5; overflow-wrap: anywhere; }
+.embedCard { display: flex; flex-direction: column; gap: 0.5rem; max-width: 32rem; margin-top: 0.25rem; padding: 0.75rem 0.75rem 0.875rem; border: 0.0625rem solid var(--discord-border); border-inline-start: 0.25rem solid var(--embed-accent, var(--discord-border)); border-radius: 0.5rem; background: var(--discord-surface); font-size: 0.875rem; line-height: 1.5; overflow-wrap: anywhere; }
 .embedAuthor { display: flex; align-items: center; gap: 0.5rem; font-size: 0.875rem; font-weight: 600; }
 .embedAuthorIcon { width: 1.5rem; height: 1.5rem; border-radius: var(--radius-full); object-fit: cover; flex: none; }
 .embedTitle { font-weight: 600; }
@@ -629,7 +605,17 @@
 @media (forced-colors: active) { .railBadge, .reactionChip, .threadLink, .emojiPicker, .roleChip { border-color: CanvasText; }}
 .replyRow { display: flex; align-items: center; gap: 0.375rem; color: var(--discord-muted); font-size: 0.8125rem; }
 .editedMark { margin-inline-start: 0.375rem; color: var(--discord-muted); font-size: 0.6875rem; }
-/* History fetch sits in the channel header (visible even while the
-   center is collapsed); the collapse button after it must not also
-   claim the auto margin. Colours are theme variables only. */
+/* History fetch sits in the channel header. Colours are
+   theme variables only. */
 .historyActions { margin-inline-start: auto; flex: none; display: inline-flex; align-items: center; gap: var(--spacing-2); white-space: nowrap; }
+
+/* Left-bottom user panel actions, in order: PTT, mixer, DM,
+   settings gear. DM list is a separate in-app window floating
+   above the panel, never a sidebar section. */
+.userPanelActions { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 0.125rem; flex: none; }
+.userPanelActions .userPanelGear { position: relative; margin-inline-start: 0; }
+.dmButtonBadge { position: absolute; right: -0.375rem; bottom: -0.375rem; min-width: 1.125rem; width: 1.75rem; box-sizing: border-box; padding: 0; border: 0.1875rem solid var(--discord-raised); border-radius: var(--radius-md); background: var(--status-danger); color: var(--text-on-brand-primary); font-size: 0.6875rem; font-weight: 600; line-height: 1.125rem; text-align: center; font-variant-numeric: tabular-nums; }
+.dmWindow { position: absolute; left: calc(var(--layout-guild-list-width) + var(--spacing-2)); bottom: var(--spacing-2); z-index: 1150; display: flex; flex-direction: column; width: min(20rem, calc(100vw - var(--layout-guild-list-width) - var(--spacing-4))); max-height: min(70%, 36rem); padding: var(--spacing-2); border: 0.0625rem solid var(--discord-border); border-radius: var(--radius-xl); background: var(--discord-surface); box-shadow: var(--shadow-lg); }
+.dmWindowHead { display: flex; align-items: center; justify-content: space-between; gap: var(--spacing-2); padding: 0.25rem 0.5rem var(--spacing-2); border-bottom: 0.0625rem solid var(--discord-border); }
+.dmWindowList { overflow-y: auto; min-height: 0; padding-top: var(--spacing-1); scrollbar-color: var(--scrollbar-thumb-bg) var(--scrollbar-track-bg); scrollbar-gutter: stable; }
+@media (forced-colors: active) { .dmWindow, .dmButtonBadge { border-color: CanvasText; }}
