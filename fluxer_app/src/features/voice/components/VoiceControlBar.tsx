@@ -28,7 +28,11 @@ import {
 	openScreenSharePickerModal,
 	preloadScreenSharePickerSources,
 } from '@app/features/voice/components/modals/ScreenSharePickerModal';
-import {isAudioShareOnlyPublications} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	isAudioShareOnlyPublications,
+	isAudioSharePlaceholderVideoPublication,
+	isScreenShareVideoSource,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {getStudioApi, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
@@ -165,20 +169,22 @@ const LOCAL_MEDIA_UPDATE_EVENTS: ReadonlyArray<RoomEvent> = [
 
 function getLiveKitLocalMediaState(room: Room): VoiceControlLocalMediaState {
 	const {localParticipant} = room;
+	const publications = [...localParticipant.trackPublications.values()].map((pub) => ({
+		source: pub.source,
+		trackName: pub.trackName,
+		isMuted: pub.isMuted,
+	}));
 	return {
 		localParticipant,
 		isCameraEnabled: localParticipant.isCameraEnabled,
-		isScreenShareEnabled: localParticipant.isScreenShareEnabled,
-		// Audio-only share publishes no video track, so
-		// isScreenShareEnabled stays false while it is live; the
-		// share button must still read ON and offer stop.
-		isAudioShareOnlyEnabled: isAudioShareOnlyPublications(
-			[...localParticipant.trackPublications.values()].map((pub) => ({
-				source: pub.source,
-				trackName: pub.trackName,
-				isMuted: pub.isMuted,
-			})),
+		// Real video share only: the audio share's black
+		// placeholder makes LiveKit's raw flag true, but the
+		// share button must offer audio-share stop, not the
+		// real-share stop that would kill the audio share.
+		isScreenShareEnabled: publications.some(
+			(pub) => isScreenShareVideoSource(pub.source) && !isAudioSharePlaceholderVideoPublication(pub),
 		),
+		isAudioShareOnlyEnabled: isAudioShareOnlyPublications(publications),
 		isConnected: true,
 	};
 }
@@ -453,7 +459,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 								}}
 								data-flx="voice.voice-control-bar.render-screen-share-menu.menu-item.stop-audio-share"
 							>
-								音声共有中（画面なし）— 停止
+								音声共有中（黒画面）— 停止
 							</MenuItem>
 						</MenuGroup>
 					)}
@@ -740,7 +746,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			? shareDirectState.mode === 'failed'
 				? '音声共有失敗（未送信）— クリックで停止'
 				: shareDirectState.mode === 'proven'
-					? '音声共有中（画面なし）— クリックで停止'
+					? '音声共有中（黒画面）— クリックで停止'
 					: shareDirectState.mode === 'suppressed'
 						? '音声共有抑止中（画面共有直接音声優先）— クリックで停止'
 						: '音声共有確認中… — クリックで停止'
