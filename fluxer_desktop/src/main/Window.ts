@@ -977,7 +977,14 @@ export function createWindow(options: CreateWindowOptions = {}): BrowserWindow {
 			}
 		}, 0);
 	}
-	if (shouldForwardRendererConsoleToMainLog(process.argv)) {
+	// Proof mode forwards the renderer console too: the startup-stage
+	// records the renderer emits are the only way to tell a stopped
+	// renderer bootstrap from a rejected confirmLaunch in CI
+	// artifacts (2026.1216.53 arm64 rendererConfirmed never landed).
+	if (
+		shouldForwardRendererConsoleToMainLog(process.argv) ||
+		(process.env.FLUXER_STARTUP_PROOF_FILE ?? '') !== ''
+	) {
 		webContents.on('console-message', (event, _legacyLevel, legacyMessage, legacyLine, legacySourceId) => {
 			const details = event as Electron.Event<Electron.WebContentsConsoleMessageEventParams>;
 			const level = details.level ?? 'info';
