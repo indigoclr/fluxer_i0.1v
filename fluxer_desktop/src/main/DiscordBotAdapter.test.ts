@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
 	botCanViewChannel,
 	discordChannelPermissionState,
@@ -11,6 +11,15 @@ import {
 	evaluateDiscordReceivePlayback,
 	noteDiscordReceivePlaybackReport,
 	performDiscordAction,
+	discordApiErrorCode,
+	DiscordDmSendError,
+	DiscordDmResolveError,
+	discordDmResolveErrorText,
+	fetchMemberResult,
+	resolveDiscordDmChannel,
+	discordDmChannelRecipientMatches,
+	sendDiscordDmToMember,
+	sendDiscordDmViaResolvedChannel,
 	sendDiscordMessage,
 	plainDiscordError,
 	shouldRefetchDiscordHistoryCache,
@@ -27,6 +36,12 @@ import {
 	disconnectDiscordBot,
 	discordChannelGuildMismatch,
 	discordSendBacklogDropBytes,
+	drainDiscordSendBacklog,
+	discordSendBacklogDrainOutcome,
+	discordSendResidualSettlement,
+	trimDiscordSendBacklog,
+	flushDiscordShareBacklog,
+	pushDiscordPcm,
 	discordSendPrimeBytes,
 	evaluateDiscordSendProof,
 	discordJoinRemainingMs,
@@ -48,9 +63,12 @@ import {
 	invalidateDiscordMessageCache,
 	invalidateMembers,
 	setDiscordMessageActivitySink,
+	discordCollectionValues,
+	validateDiscordHistoryFetch,
 	mapDiscordAttachments,
 	mapDiscordEmbeds,
 	mapDiscordReactions,
+	mapDiscordHistoryMessages,
 	pcmPeakDb,
 	queueReceivedPcm,
 	receivePlcFramesToInsert,
@@ -196,16 +214,62 @@ describe('Discord message embeds/attachments', () => {
 
 describe('Discord message reactions', () => {
 	it('maps reaction chips with count and own highlight, drops nameless', () => {
-		const reactions = mapDiscordReactions({values: function* () {
-			yield {emoji: {id: '123456789012345678', name: 'wave', animated: false}, count: 3, me: true};
-			yield {emoji: {id: null, name: '👍'}, count: 1, me: false};
-			yield {emoji: {name: null}, count: 9};
-		}} as never);
+		// Real discord.js shape: message.reactions is a
+		// ReactionManager (no .values()); the Collection is .cache.
+		// The old fake {values} shape masked the production throw
+		// "…values is not a function" that killed all history.
+		const reactions = mapDiscordReactions({cache: new Map([
+			['123456789012345678', {emoji: {id: '123456789012345678', name: 'wave', animated: false}, count: 3, me: true}],
+			['👍', {emoji: {id: null, name: '👍'}, count: 1, me: false}],
+			['x', {emoji: {name: null}, count: 9}],
+		])} as never);
 		expect(reactions).toEqual([
 			{emojiId: '123456789012345678', emojiName: 'wave', animated: false, count: 3, me: true},
 			{emojiId: null, emojiName: '👍', animated: false, count: 1, me: false},
 		]);
 		expect(mapDiscordReactions(undefined)).toEqual([]);
+	});
+	it('empty ReactionManager (every unreacted message) maps to no chips, never throws', () => {
+		expect(mapDiscordReactions({cache: new Map()} as never)).toEqual([]);
+		expect(mapDiscordReactions({} as never)).toEqual([]);
+	});
+});
+
+describe('discordCollectionValues (history shape boundary)', () => {
+	it('accepts Collection/Map, Manager, Array and plain-object shapes', () => {
+		expect(discordCollectionValues(new Map([['1', 'a'], ['2', 'b']]))).toEqual(['a', 'b']);
+		expect(discordCollectionValues({cache: new Map([['1', 'a']])})).toEqual(['a']);
+		expect(discordCollectionValues(['a', 'b'])).toEqual(['a', 'b']);
+		// Serialized across IPC/cache: prototype stripped to a
+		// plain id-keyed object.
+		expect(discordCollectionValues({'111': 'a', '222': 'b'})).toEqual(['a', 'b']);
+		expect(discordCollectionValues({values: function* () { yield 'a'; }})).toEqual(['a']);
+	});
+	it('unreadable shapes are null (failure), distinct from empty', () => {
+		expect(discordCollectionValues(null)).toBeNull();
+		expect(discordCollectionValues(undefined)).toBeNull();
+		expect(discordCollectionValues(42)).toBeNull();
+		class FakeMessage { id = '1'; }
+		expect(discordCollectionValues(new FakeMessage())).toBeNull();
+		expect(discordCollectionValues({values: () => { throw new Error('boom'); }})).toBeNull();
+		expect(discordCollectionValues(new Map())).toEqual([]);
+		expect(discordCollectionValues([])).toEqual([]);
+	});
+	it('history fetch boundary: valid shapes pass, empty is valid, unreadable is a named failure', () => {
+		const message = {id: '111', content: 'hi', reactions: {cache: new Map()}};
+		expect(validateDiscordHistoryFetch(new Map([['111', message]]))).toEqual([message]);
+		expect(validateDiscordHistoryFetch([message])).toEqual([message]);
+		expect(validateDiscordHistoryFetch({'111': message})).toEqual([message]);
+		expect(validateDiscordHistoryFetch(new Map())).toEqual([]);
+		expect(() => validateDiscordHistoryFetch(null)).toThrow('Discord履歴の形式を読み取れませんでした');
+		expect(() => validateDiscordHistoryFetch(42)).toThrow('Discord履歴の形式を読み取れませんでした');
+		expect(() => validateDiscordHistoryFetch([message, null])).toThrow('2件目の形式を読み取れませんでした');
+		expect(() => validateDiscordHistoryFetch([{content: 'no id'}])).toThrow('1件目の形式を読み取れませんでした');
+	});
+	it('sub-field mappers degrade unreadable shapes to [] instead of killing history', () => {
+		expect(mapDiscordAttachments({} as never)).toEqual([]);
+		expect(mapDiscordAttachments({'1': {name: 'a.png', url: 'https://cdn.example.com/a.png'}} as never))
+			.toEqual([{name: 'a.png', url: 'https://cdn.example.com/a.png', contentType: null, size: null}]);
 	});
 });
 
@@ -217,6 +281,103 @@ describe('Discord voice buffering', () => {
 		// 200 ms queued: walk down one 20 ms frame per push instead
 		// of chopping straight to the 80 ms target in one hole.
 		expect(discordSendBacklogDropBytes(DISCORD_SEND_FRAME_BYTES * 10)).toBe(DISCORD_SEND_FRAME_BYTES);
+	});
+	it('drains the whole queued share backlog on proof loss, counted', () => {
+		const chunks = [Buffer.alloc(960), Buffer.alloc(3840), Buffer.alloc(960)];
+		const stream = {read: () => chunks.shift() ?? null};
+		expect(drainDiscordSendBacklog(stream)).toBe(5760);
+		expect(chunks).toEqual([]);
+		expect(drainDiscordSendBacklog(stream)).toBe(0);
+		// No live send stream: flush is a counted no-op, and the
+		// state counter is readable (never undefined).
+		expect(flushDiscordShareBacklog()).toBe(0);
+		expect(getDiscordBotState().shareBacklogDroppedBytes).toBeGreaterThanOrEqual(0);
+		// Not sending: a share frame queues nothing and reports
+		// not-accepted, so no flag can charge the next
+		// episode's Master backlog to the share counter. The
+		// dropped share bytes still reach the share counter
+		// (2 samples s16 = 4 bytes) instead of vanishing.
+		const shareDroppedBefore = getDiscordBotState().shareBacklogDroppedBytes;
+		expect(pushDiscordPcm(new Float32Array([0.5, -0.5]), true)).toBe(false);
+		expect(getDiscordBotState().shareBacklogDroppedBytes).toBe(shareDroppedBefore + 4);
+		// A rejected Master-only frame charges nothing there.
+		expect(pushDiscordPcm(new Float32Array([0.5, -0.5]), false)).toBe(false);
+		expect(getDiscordBotState().shareBacklogDroppedBytes).toBe(shareDroppedBefore + 4);
+	});
+	it('over-cap backlog trim counts share bytes under the share counter', () => {
+		// 10 frames queued (200 ms): one frame trims per push,
+		// and while the backlog contains direct share the
+		// trimmed oldest bytes are share-dropped, not only
+		// generic dropped.
+		const makeStream = () => {
+			let queued = DISCORD_SEND_FRAME_BYTES * 10;
+			return {
+				get readableLength() { return queued; },
+				read: (size: number) => {
+					if (queued === 0) return null;
+					const n = Math.min(size, queued);
+					queued -= n;
+					return Buffer.alloc(n);
+				},
+			};
+		};
+		expect(trimDiscordSendBacklog(makeStream(), true)).toEqual({
+			dropped: DISCORD_SEND_FRAME_BYTES,
+			shareDropped: DISCORD_SEND_FRAME_BYTES,
+		});
+		expect(trimDiscordSendBacklog(makeStream(), false)).toEqual({
+			dropped: DISCORD_SEND_FRAME_BYTES,
+			shareDropped: 0,
+		});
+	});
+	it('residual backlog after a drain stays counted evidence until settled', () => {
+		// Drain read 1000 B but 3840 B survived (consumer race):
+		// the share flag must stay, the resource is dirty, and
+		// the residual amount is recorded so leave/destroyed
+		// can count it instead of nulling the handles and
+		// losing the share bytes from every counter.
+		expect(
+			discordSendBacklogDrainOutcome({dropped: 1000, residual: 3840, containsShare: true}),
+		).toEqual({
+			dropped: 1000,
+			shareDropped: 1000,
+			residualBytes: 3840,
+			clearShareFlag: false,
+			dirty: true,
+		});
+		// Proven-empty drain clears flag and residual record.
+		expect(
+			discordSendBacklogDrainOutcome({dropped: 3840, residual: 0, containsShare: true}),
+		).toEqual({
+			dropped: 3840,
+			shareDropped: 3840,
+			residualBytes: 0,
+			clearShareFlag: true,
+			dirty: false,
+		});
+		// Unknown residual (flush/residual read failed): flag
+		// and dirty stay, no residual amount is fabricated.
+		expect(
+			discordSendBacklogDrainOutcome({dropped: 0, residual: null, containsShare: true}),
+		).toEqual({
+			dropped: 0,
+			shareDropped: 0,
+			residualBytes: null,
+			clearShareFlag: false,
+			dirty: true,
+		});
+		// Settling a recorded residual at leave/destroyed
+		// counts it as dropped, under the share counter while
+		// the flag says the backlog contained direct share.
+		expect(discordSendResidualSettlement(3840, true)).toEqual({
+			dropped: 3840,
+			shareDropped: 3840,
+		});
+		expect(discordSendResidualSettlement(3840, false)).toEqual({
+			dropped: 3840,
+			shareDropped: 0,
+		});
+		expect(discordSendResidualSettlement(0, true)).toEqual({dropped: 0, shareDropped: 0});
 	});
 	it('send prime fills only the deficit below 60 ms', () => {
 		expect(discordSendPrimeBytes(0)).toBe(DISCORD_SEND_PRIME_BYTES);
@@ -707,6 +868,437 @@ describe('message send/edit deadline gate', () => {
 	});
 });
 
+describe('Bot DM send (dm-send hops)', () => {
+	// discord.js GuildMember.send is TextBasedChannel.send applied
+	// to the class: it dereferences `this` (this.createDM()).
+	// Extracting it unbound threw before any REST request, so DM
+	// failed for every recipient while bound channel.send worked.
+	function thisBoundMember(sent: Array<string>) {
+		return {
+			id: '123456789012345678',
+			dmChannel: {
+				id: '223456789012345678',
+				type: 1,
+				recipientId: '123456789012345678',
+				async send(this: {id: string}, content: string) {
+					if (this == null || this.id !== '223456789012345678') {
+						throw new TypeError("Cannot read properties of undefined (reading 'createDM')");
+					}
+					sent.push(content);
+					return {id: '323456789012345678'};
+				},
+			},
+			async createDM(this: {dmChannel: unknown}) {
+				if (this == null || this.dmChannel == null) {
+					throw new TypeError("Cannot read properties of undefined (reading 'user')");
+				}
+				return this.dmChannel;
+			},
+			async send(this: {createDM: () => Promise<{send: (c: string) => Promise<{id: string}>}>}, content: string) {
+				const dm = await this.createDM();
+				return dm.send(content);
+			},
+		};
+	}
+	it('sends via bound createDM + channel.send and returns the message id proof', async () => {
+		const sent: Array<string> = [];
+		const member = thisBoundMember(sent);
+		await expect(sendDiscordDmToMember(member as never, 'hello')).resolves.toEqual({
+			id: '323456789012345678',
+		});
+		expect(sent).toEqual(['hello']);
+	});
+	it('member.send without a provable DM channel is a named no-path failure, never sent', async () => {
+		// member.send hides the channel, so its recipient cannot be
+		// verified before the message leaves; real discord.js
+		// members always carry createDM, so this path must not send.
+		let sendCalls = 0;
+		const member = {
+			id: '123456789012345678',
+			async send() {
+				sendCalls += 1;
+				return {id: '423456789012345678'};
+			},
+		};
+		const error = await sendDiscordDmToMember(member as never, 'hi').catch(
+			(e: unknown) => e,
+		);
+		expect(error).toBeInstanceOf(DiscordDmSendError);
+		expect((error as DiscordDmSendError).stage).toBe('no-path');
+		expect(sendCalls).toBe(0);
+	});
+	it('wrong-recipient DM channel is refused before send (recipient-mismatch)', async () => {
+		let sendCalls = 0;
+		const member = {
+			id: '123456789012345678',
+			async createDM() {
+				return {
+					id: '223456789012345678',
+					type: 1,
+					recipientId: '999999999999999999',
+					async send() { sendCalls += 1; return {id: '323456789012345678'}; },
+				};
+			},
+		};
+		const error = await sendDiscordDmToMember(member as never, 'hi').catch(
+			(e: unknown) => e,
+		);
+		expect(error).toBeInstanceOf(DiscordDmSendError);
+		expect((error as DiscordDmSendError).stage).toBe('recipient-mismatch');
+		expect((error as DiscordDmSendError).code).toBeNull();
+		expect(sendCalls).toBe(0);
+	});
+	it('member/user identity mismatch is refused before createDM', async () => {
+		let createCalls = 0;
+		const wrongUser = {
+			id: '123456789012345678',
+			user: {id: '999999999999999999', async createDM() { createCalls += 1; return {}; }},
+		};
+		const userError = await sendDiscordDmToMember(wrongUser as never, 'hi').catch(
+			(e: unknown) => e,
+		);
+		expect((userError as DiscordDmSendError).stage).toBe('recipient-mismatch');
+		const member = {
+			id: '123456789012345678',
+			async createDM() { createCalls += 1; return {}; },
+		};
+		const expectedError = await sendDiscordDmToMember(
+			member as never, 'hi', '999999999999999999',
+		).catch((e: unknown) => e);
+		expect((expectedError as DiscordDmSendError).stage).toBe('recipient-mismatch');
+		expect(createCalls).toBe(0);
+	});
+	it('recipient proof: type/id/evidence/conflict/partial-getter rules', () => {
+		const userId = '123456789012345678';
+		expect(discordDmChannelRecipientMatches({id: '2', type: 1, recipientId: userId} as never, userId)).toBe(true);
+		expect(discordDmChannelRecipientMatches({id: '2', type: 1, recipient: {id: userId}} as never, userId)).toBe(true);
+		expect(discordDmChannelRecipientMatches({id: '2', type: 1, recipientIds: [userId]} as never, userId)).toBe(true);
+		expect(discordDmChannelRecipientMatches({id: '2', type: 1} as never, userId)).toBe(false);
+		expect(discordDmChannelRecipientMatches({id: '2', type: 0, recipientId: userId} as never, userId)).toBe(false);
+		expect(discordDmChannelRecipientMatches({id: '', type: 1, recipientId: userId} as never, userId)).toBe(false);
+		expect(discordDmChannelRecipientMatches(
+			{id: '2', type: 1, recipientId: '999999999999999999', recipient: {id: userId}} as never, userId,
+		)).toBe(false);
+		// discord.js partial DMChannel: recipientId getter throws
+		// without recipientIds; other evidence still proves it.
+		const partial = {id: '2', type: 1, recipientIds: [userId], get recipientId(): string { throw new TypeError('partial'); }};
+		expect(discordDmChannelRecipientMatches(partial as never, userId)).toBe(true);
+	});
+	it('closed-DM rejection (50007) surfaces named, never swallowed or retried', async () => {
+		let sendCalls = 0;
+		const member = {
+			id: '123456789012345678',
+			async createDM() {
+				return {
+					id: '223456789012345678',
+					type: 1,
+					recipientId: '123456789012345678',
+					async send() {
+						sendCalls += 1;
+						throw new Error('Cannot send messages to this user');
+					},
+				};
+			},
+			async send() {
+				sendCalls += 1;
+				return {id: 'should-not-happen'};
+			},
+		};
+		await expect(sendDiscordDmToMember(member as never, 'hi')).rejects.toThrow(
+			'Cannot send messages to this user',
+		);
+		expect(sendCalls).toBe(1);
+		expect(plainDiscordError(new Error('Cannot send messages to this user'))).toContain(
+			'DMを閉じている',
+		);
+	});
+	it('no DM path is a named failure, not a silent success', async () => {
+		await expect(
+			sendDiscordDmToMember({id: '123456789012345678'} as never, 'hi'),
+		).rejects.toThrow('DMチャンネルを開けませんでした');
+	});
+	it('50007 and 50278 are distinguished by REST code, not message prefix', () => {
+		const closed = Object.assign(new Error('Cannot send messages to this user'), {code: 50007});
+		const noMutual = Object.assign(
+			new Error('Cannot send messages to this user due to having no mutual guilds'),
+			{code: 50278},
+		);
+		expect(discordApiErrorCode(closed)).toBe(50007);
+		expect(discordApiErrorCode(noMutual)).toBe(50278);
+		expect(discordApiErrorCode(new Error('x'))).toBeNull();
+		expect(plainDiscordError(closed)).toContain('50007');
+		expect(plainDiscordError(closed)).toContain('DMを閉じている');
+		expect(plainDiscordError(noMutual)).toContain('50278');
+		expect(plainDiscordError(noMutual)).toContain('共通サーバーがありません');
+		expect(plainDiscordError(noMutual)).not.toContain('DMを閉じている');
+	});
+	it('failure carries the stopped hop and code (create-dm vs send)', async () => {
+		const createFails = {
+			id: '123456789012345678',
+			async createDM() {
+				throw Object.assign(new Error('Cannot send messages to this user'), {code: 50007});
+			},
+		};
+		const createError = await sendDiscordDmToMember(createFails as never, 'hi').catch(
+			(error: unknown) => error,
+		);
+		expect(createError).toBeInstanceOf(DiscordDmSendError);
+		expect((createError as DiscordDmSendError).stage).toBe('create-dm');
+		expect((createError as DiscordDmSendError).code).toBe(50007);
+		const sendFails = {
+			id: '123456789012345678',
+			async createDM() {
+				return {
+					id: '223456789012345678',
+					type: 1,
+					recipientId: '123456789012345678',
+					async send() {
+						throw Object.assign(
+							new Error('Cannot send messages to this user due to having no mutual guilds'),
+							{code: 50278},
+						);
+					},
+				};
+			},
+		};
+		const sendError = await sendDiscordDmToMember(sendFails as never, 'hi').catch(
+			(error: unknown) => error,
+		);
+		expect(sendError).toBeInstanceOf(DiscordDmSendError);
+		expect((sendError as DiscordDmSendError).stage).toBe('send');
+		expect((sendError as DiscordDmSendError).code).toBe(50278);
+		expect(plainDiscordError(sendError)).toContain('共通サーバーがありません');
+	});
+});
+
+describe('DM recipient resolution failures are named, coded, counted', () => {
+	const guildId = '111111111111111111';
+	const userId = '222222222222222222';
+	const coded = (message: string, code: number) => Object.assign(new Error(message), {code});
+	function fakeGuild(options: {
+		id?: string;
+		cachedMember?: unknown;
+		fetchMember?: () => Promise<unknown>;
+	}) {
+		const cache = new Map<string, unknown>();
+		if (options.cachedMember != null) cache.set(userId, options.cachedMember);
+		return {
+			id: options.id ?? guildId,
+			name: 'guild',
+			members: {
+				cache,
+				fetch: options.fetchMember ?? (async () => { throw coded('Unknown Member', 10007); }),
+			},
+			channels: {cache: new Map()},
+		};
+	}
+	function fakeClient(guilds: Array<unknown>, extra: Record<string, unknown> = {}) {
+		return {
+			guilds: {
+				cache: new Map(guilds.map((guild) => [(guild as {id: string}).id, guild])),
+				fetch: async () => { throw coded('Unknown Guild', 10004); },
+			},
+			channels: {cache: new Map()},
+			...extra,
+		};
+	}
+	const dmChannel = {id: '333333333333333333', type: 1, recipientId: userId};
+
+	it('createDM 50007 in the named guild is terminal named, not "not a member"', async () => {
+		const member = {
+			id: userId,
+			async createDM() { throw coded('Cannot send messages to this user', 50007); },
+		};
+		const client = fakeClient([fakeGuild({fetchMember: async () => member})]);
+		const before = getDiscordBotState();
+		const resolved = await resolveDiscordDmChannel(client as never, guildId, userId);
+		expect('error' in resolved).toBe(true);
+		const error = (resolved as {error: string}).error;
+		expect(error).toContain('50007');
+		expect(error).toContain('DMチャンネル作成で失敗');
+		expect(error).toContain('DMを閉じている');
+		expect(error).not.toContain('メンバーとして確認できません');
+		const after = getDiscordBotState();
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+		expect(after.dmResolveLastFailureStage).toBe('create-dm');
+		expect(after.dmResolveLastFailureCode).toBe(50007);
+		expect(after.dmResolveFailuresByCode['50007']).toBe((before.dmResolveFailuresByCode['50007'] ?? 0) + 1);
+		expect(Object.values(after.dmResolveFailuresByCode).reduce((a, b) => a + b, 0)).toBe(after.dmResolveFailures);
+		expect(after.error).toBe(error);
+	});
+
+	it('member fetch failure (50001) is distinct from proven non-member (10007)', async () => {
+		const denied = fakeClient([fakeGuild({
+			fetchMember: async () => { throw coded('Missing Access', 50001); },
+		})]);
+		const deniedResult = await resolveDiscordDmChannel(denied as never, guildId, userId);
+		expect('error' in deniedResult).toBe(true);
+		expect((deniedResult as {error: string}).error).toContain('メンバー取得で失敗');
+		expect((deniedResult as {error: string}).error).toContain('50001');
+		expect(getDiscordBotState().dmResolveLastFailureCode).toBe(50001);
+
+		const absent = fakeClient([fakeGuild({})]);
+		const absentResult = await resolveDiscordDmChannel(absent as never, guildId, userId);
+		expect('error' in absentResult).toBe(true);
+		expect((absentResult as {error: string}).error).toContain('メンバーではありません');
+		expect((absentResult as {error: string}).error).toContain('10007');
+		expect(getDiscordBotState().dmResolveLastFailureStage).toBe('member-fetch');
+		expect(getDiscordBotState().dmResolveLastFailureCode).toBe(10007);
+	});
+
+	it('guild fetch failure names the guild hop with its code', async () => {
+		const client = fakeClient([]);
+		const resolved = await resolveDiscordDmChannel(client as never, guildId, userId);
+		expect('error' in resolved).toBe(true);
+		expect((resolved as {error: string}).error).toContain('サーバー取得で失敗');
+		expect((resolved as {error: string}).error).toContain('10004');
+		expect(getDiscordBotState().dmResolveLastFailureStage).toBe('guild-fetch');
+	});
+
+	it('member without a DM path resolves the user; user failure is named (10013)', async () => {
+		const member = {id: userId};
+		const failing = fakeClient(
+			[fakeGuild({fetchMember: async () => member})],
+			{users: {fetch: async () => { throw coded('Unknown User', 10013); }}},
+		);
+		const failed = await resolveDiscordDmChannel(failing as never, guildId, userId);
+		expect('error' in failed).toBe(true);
+		expect((failed as {error: string}).error).toContain('ユーザー解決で失敗');
+		expect((failed as {error: string}).error).toContain('10013');
+		expect(getDiscordBotState().dmResolveLastFailureStage).toBe('user-resolve');
+
+		const before = getDiscordBotState();
+		const resolving = fakeClient(
+			[fakeGuild({fetchMember: async () => member})],
+			{users: {fetch: async () => ({id: userId, createDM: async () => dmChannel})}},
+		);
+		const resolved = await resolveDiscordDmChannel(resolving as never, guildId, userId);
+		expect(resolved).toEqual(dmChannel);
+		expect(getDiscordBotState().dmResolveSuccesses).toBe(before.dmResolveSuccesses + 1);
+	});
+
+	it('probe: hard member-fetch failure surfaces instead of generic no-shared-server', async () => {
+		const client = fakeClient([
+			fakeGuild({id: guildId, fetchMember: async () => { throw coded('Missing Access', 50001); }}),
+			fakeGuild({id: '444444444444444444'}),
+		]);
+		const before = getDiscordBotState();
+		const resolved = await resolveDiscordDmChannel(client as never, null, userId);
+		expect('error' in resolved).toBe(true);
+		expect((resolved as {error: string}).error).toContain('メンバー取得で失敗');
+		expect((resolved as {error: string}).error).toContain('50001');
+		expect((resolved as {error: string}).error).not.toContain('共通サーバーを確認できない');
+		const after = getDiscordBotState();
+		expect(after.dmResolveProbeFailures).toBe(before.dmResolveProbeFailures + 1);
+		expect(after.dmResolveProbeFailuresByCode['50001']).toBe((before.dmResolveProbeFailuresByCode['50001'] ?? 0) + 1);
+		expect(Object.values(after.dmResolveProbeFailuresByCode).reduce((a, b) => a + b, 0)).toBe(after.dmResolveProbeFailures);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+		expect(after.dmResolveFailuresByCode['50001']).toBe((before.dmResolveFailuresByCode['50001'] ?? 0) + 1);
+	});
+
+	it('probe: cached DM channel still resolves, probe failure counted not dropped', async () => {
+		const openDm = {id: '333333333333333333', type: 1, recipientId: userId};
+		const client = fakeClient(
+			[fakeGuild({fetchMember: async () => { throw coded('Missing Access', 50001); }})],
+			{channels: {cache: new Map([[openDm.id, openDm]])}},
+		);
+		const before = getDiscordBotState();
+		const resolved = await resolveDiscordDmChannel(client as never, null, userId);
+		expect(resolved).toEqual(openDm);
+		const after = getDiscordBotState();
+		expect(after.dmResolveProbeFailures).toBe(before.dmResolveProbeFailures + 1);
+		expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures);
+	});
+
+	it('probe: all 10007 is the distinct no-shared-server state', async () => {
+		const client = fakeClient([fakeGuild({})]);
+		const resolved = await resolveDiscordDmChannel(client as never, null, userId);
+		expect('error' in resolved).toBe(true);
+		expect((resolved as {error: string}).error).toContain('共通サーバーを確認できない');
+		expect(getDiscordBotState().dmResolveLastFailureCode).toBe(10007);
+	});
+
+	it('createDM returning a wrong/unprovable recipient is a named mismatch, not success', async () => {
+		for (const channel of [
+			{id: '333333333333333333', type: 1, recipientId: '999999999999999999'},
+			{id: '333333333333333333', type: 1},
+			{id: '333333333333333333', type: 0, recipientId: userId},
+		]) {
+			const member = {id: userId, async createDM() { return channel; }};
+			const client = fakeClient([fakeGuild({fetchMember: async () => member})]);
+			const before = getDiscordBotState();
+			const resolved = await resolveDiscordDmChannel(client as never, guildId, userId);
+			expect('error' in resolved).toBe(true);
+			expect((resolved as {error: string}).error).toContain('DM宛先照合で失敗');
+			const after = getDiscordBotState();
+			expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses);
+			expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+			expect(after.dmResolveFailuresByCode['none']).toBe((before.dmResolveFailuresByCode['none'] ?? 0) + 1);
+			expect(after.dmResolveLastFailureStage).toBe('recipient-mismatch');
+			expect(after.dmResolveLastFailureCode).toBeNull();
+		}
+	});
+
+	it('member whose user id differs is refused before createDM', async () => {
+		let createCalls = 0;
+		const member = {
+			id: userId,
+			user: {id: '999999999999999999', async createDM() { createCalls += 1; return dmChannel; }},
+		};
+		const client = fakeClient([fakeGuild({fetchMember: async () => member})]);
+		const resolved = await resolveDiscordDmChannel(client as never, guildId, userId);
+		expect('error' in resolved).toBe(true);
+		expect((resolved as {error: string}).error).toContain('DM宛先照合で失敗');
+		expect(createCalls).toBe(0);
+	});
+
+	it('fetchMemberResult distinguishes not-member, failure, cache hit, bad shape', async () => {
+		const absent = await fetchMemberResult(fakeGuild({}) as never, userId);
+		expect(absent.member).toBeNull();
+		expect(absent.notMember).toBe(true);
+		const denied = await fetchMemberResult(fakeGuild({
+			fetchMember: async () => { throw coded('Missing Access', 50001); },
+		}) as never, userId);
+		expect(denied.member).toBeNull();
+		expect(denied.notMember).toBe(false);
+		expect(discordApiErrorCode(denied.error)).toBe(50001);
+		let fetchCalls = 0;
+		const cached = await fetchMemberResult(fakeGuild({
+			cachedMember: {id: userId},
+			fetchMember: async () => { fetchCalls += 1; return {id: userId}; },
+		}) as never, userId);
+		expect(cached.member?.id).toBe(userId);
+		expect(fetchCalls).toBe(0);
+		// Cache entry keyed by userId but carrying another id must
+		// not be returned as this member; REST decides instead.
+		let mismatchFetchCalls = 0;
+		const mismatch = await fetchMemberResult(fakeGuild({
+			cachedMember: {id: '999999999999999999'},
+			fetchMember: async () => { mismatchFetchCalls += 1; return {id: userId}; },
+		}) as never, userId);
+		expect(mismatch.member?.id).toBe(userId);
+		expect(mismatchFetchCalls).toBe(1);
+		const malformed = await fetchMemberResult(fakeGuild({
+			fetchMember: async () => null,
+		}) as never, userId);
+		expect(malformed.member).toBeNull();
+		expect(malformed.notMember).toBe(false);
+	});
+
+	it('unmapped REST codes still display; resolve text names stage + code', () => {
+		expect(plainDiscordError(coded('Something odd', 59999))).toContain('Discordエラー 59999');
+		expect(plainDiscordError(coded('Missing Access', 50001))).toContain('50001');
+		const text = discordDmResolveErrorText(
+			new DiscordDmResolveError('create-dm', coded('Cannot send messages to this user due to having no mutual guilds', 50278)),
+		);
+		expect(text).toContain('50278');
+		expect(text).toContain('共通サーバーがありません');
+		expect(text).toContain('DMチャンネル作成で失敗');
+	});
+});
+
 describe('receive playback proof', () => {
 	const base = {
 		receiving: true,
@@ -808,5 +1400,265 @@ describe('receive playback proof', () => {
 			setDiscordReceivePcmSink(null);
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe('history sub-field degradation is named and counted, never silent empty', () => {
+	it('unreadable/dropped sub-fields degrade per message with a warning', () => {
+		class Unreadable { values() { throw new Error('boom'); } }
+		const good = {
+			id: '111111111111111111', content: 'hi', createdAt: new Date('2026-12-16T00:00:00Z'),
+			author: {id: '222222222222222222', username: 'a'},
+			reactions: {cache: new Map()}, embeds: [], attachments: new Map(), stickers: new Map(),
+		};
+		const degraded = {
+			id: '333333333333333333', content: 42, createdAt: new Date(Number.NaN),
+			author: null,
+			reactions: new Unreadable(),
+			embeds: [null, {title: 'x', image: {url: 'http://example.com/a.png'}}],
+			attachments: new Map([['1', {name: 'b', url: 'file:///etc/passwd'}]]),
+			stickers: new Map([['1', {name: null}]]),
+			thread: {name: 'no id'},
+			reference: {messageId: '444444444444444444'},
+			mentions: {repliedUser: null},
+		};
+		const mapped = mapDiscordHistoryMessages([good, degraded] as never, null);
+		expect(mapped.messages[0]!.degradedFields).toBeUndefined();
+		expect(mapped.messages[0]!.reactions).toEqual([]);
+		const fields = mapped.messages[1]!.degradedFields ?? [];
+		for (const field of ['reactions', 'attachments', 'embeds', 'stickers', 'thread', 'reply', 'author', 'content', 'createdAt']) {
+			expect(fields).toContain(field);
+		}
+		// The message still shows; only the unreadable parts degrade.
+		expect(mapped.messages[1]!.id).toBe('333333333333333333');
+		expect(mapped.messages[1]!.reactions).toEqual([]);
+		expect(mapped.messages[1]!.thread).toBeNull();
+		expect(mapped.degradedMessages).toBe(1);
+		expect(mapped.degradedByField.reactions).toBe(1);
+		expect(mapped.warning).toContain('履歴の一部を表示できませんでした');
+		expect(mapped.warning).toContain('リアクション');
+	});
+	it('genuinely empty sub-fields are not degradation', () => {
+		const mapped = mapDiscordHistoryMessages([{
+			id: '111111111111111111', content: '', createdAt: new Date(),
+			author: {id: '222222222222222222', username: 'a'},
+			reactions: {cache: new Map()}, embeds: [], attachments: new Map(), stickers: new Map(),
+		}] as never, null);
+		expect(mapped.degradedMessages).toBe(0);
+		expect(mapped.warning).toBeNull();
+		expect(mapped.messages[0]!.degradedFields).toBeUndefined();
+	});
+});
+
+describe('DM resolution global 429 + accounting terminals', () => {
+	const guildId = '111111111111111111';
+	const userId = '222222222222222222';
+	const global429 = () => Object.assign(new Error('You are being rate limited.'), {
+		status: 429, retryAfter: 30_000, rawError: {global: true, retry_after: 30},
+	});
+	function fakeGuild(id: string, fetchMember: () => Promise<unknown>) {
+		return {id, name: 'guild', members: {cache: new Map(), fetch: fetchMember}, channels: {cache: new Map()}};
+	}
+	it('probe stops at a global 429 instead of probing every guild, wait carried', async () => {
+		let probes = 0;
+		const guilds = [guildId, '444444444444444444', '555555555555555555'].map((id) =>
+			fakeGuild(id, async () => { probes += 1; throw global429(); }),
+		);
+		const client = {
+			guilds: {cache: new Map(guilds.map((g) => [g.id, g])), fetch: async () => { throw new Error('no'); }},
+			channels: {cache: new Map()},
+		};
+		const before = getDiscordBotState();
+		const resolved = await resolveDiscordDmChannel(client as never, null, userId);
+		expect('error' in resolved).toBe(true);
+		expect(probes).toBe(1); // global wait binds every route: no probe storm
+		if ('error' in resolved) {
+			expect(resolved.retryAfterMs).toBe(30_000);
+			expect(resolved.retryAfterGlobal).toBe(true);
+			expect(resolved.error).toContain('レート制限');
+		}
+		const after = getDiscordBotState();
+		// Exactly one attempt, exactly one terminal failure.
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+		expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses);
+		expect(after.dmResolveProbeFailures).toBe(before.dmResolveProbeFailures + 1);
+	});
+	it('createDM global 429 in the named guild carries retry_after + global', async () => {
+		const member = {id: userId, async createDM() { throw global429(); }};
+		const guild = fakeGuild(guildId, async () => member);
+		const client = {
+			guilds: {cache: new Map([[guildId, guild]]), fetch: async () => guild},
+			channels: {cache: new Map()},
+		};
+		const before = getDiscordBotState();
+		const resolved = await resolveDiscordDmChannel(client as never, guildId, userId);
+		expect('error' in resolved).toBe(true);
+		if ('error' in resolved) {
+			expect(resolved.retryAfterMs).toBe(30_000);
+			expect(resolved.retryAfterGlobal).toBe(true);
+		}
+		const after = getDiscordBotState();
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+		expect(after.dmResolveLastFailureStage).toBe('create-dm');
+	});
+});
+
+describe('global 429 propagation to send paths + notification DM send', () => {
+	const guildA = '111111111111111111';
+	const guildB = '444444444444444444';
+	const userId = '222222222222222222';
+	const global429 = () => Object.assign(new Error('You are being rate limited.'), {
+		status: 429, retryAfter: 30_000, rawError: {global: true, retry_after: 30},
+	});
+	beforeEach(() => { disconnectDiscordBot(); });
+	afterEach(() => { vi.useRealTimers(); disconnectDiscordBot(); });
+	function dmMember(sent: Array<string>, sendImpl?: () => Promise<{id: string}>) {
+		return {
+			id: userId,
+			async createDM() {
+				return {
+					id: '333333333333333333', type: 1, recipientId: userId,
+					async send(content: string) {
+						if (sendImpl) return sendImpl();
+						sent.push(content);
+						return {id: '555555555555555555'};
+					},
+				};
+			},
+		};
+	}
+	function guildWith(id: string, member: unknown, fetchMember?: () => Promise<unknown>) {
+		return {
+			id, name: 'guild',
+			members: {
+				cache: new Map(member == null ? [] : [[userId, member]]),
+				fetch: fetchMember ?? (async () => member),
+			},
+			channels: {cache: new Map()},
+		};
+	}
+	function clientWith(guilds: Array<ReturnType<typeof guildWith>>) {
+		return {
+			guilds: {
+				cache: new Map(guilds.map((g) => [g.id, g])),
+				fetch: async (id: string) => guilds.find((g) => g.id === id),
+			},
+			channels: {cache: new Map()},
+		};
+	}
+	// Send cooldown is module state: jump the clock past it.
+	let clockMs = Date.now();
+	function passCooldown(): void {
+		clockMs += 20_000;
+		vi.useFakeTimers();
+		vi.setSystemTime(clockMs);
+	}
+
+	it('notification DM (no guild) sends via shared-guild probe, one attempt one success', async () => {
+		passCooldown();
+		const sent: Array<string> = [];
+		const client = clientWith([guildWith(guildB, dmMember(sent))]);
+		const before = getDiscordBotState();
+		const result = await sendDiscordDmViaResolvedChannel(client as never, null, userId, 'hello');
+		expect(result.ok).toBe(true);
+		expect(sent).toEqual(['hello']);
+		const after = getDiscordBotState();
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures);
+	});
+
+	it('wrong-guild hint (10007) falls through to the shared guild instead of failing', async () => {
+		passCooldown();
+		const sent: Array<string> = [];
+		const notMember = Object.assign(new Error('Unknown Member'), {code: 10007});
+		const client = clientWith([
+			guildWith(guildA, null, async () => { throw notMember; }),
+			guildWith(guildB, dmMember(sent)),
+		]);
+		const before = getDiscordBotState();
+		const result = await sendDiscordDmViaResolvedChannel(client as never, guildA, userId, 'hi');
+		expect(result.ok).toBe(true);
+		expect(sent).toEqual(['hi']);
+		const after = getDiscordBotState();
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures);
+	});
+
+	it('DM send failure is exactly one terminal failure with its code', async () => {
+		passCooldown();
+		const closed = Object.assign(new Error('Cannot send messages to this user'), {code: 50007});
+		const member = {id: userId, async createDM() { throw closed; }};
+		const client = clientWith([guildWith(guildB, member)]);
+		const before = getDiscordBotState();
+		const result = await sendDiscordDmViaResolvedChannel(client as never, null, userId, 'hi');
+		expect(result.ok).toBe(false);
+		expect(result.error).toContain('50007');
+		const after = getDiscordBotState();
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts + 1);
+		expect(after.dmResolveFailures).toBe(before.dmResolveFailures + 1);
+		expect(after.dmResolveSuccesses).toBe(before.dmResolveSuccesses);
+	});
+
+	it('global 429 learned from DM resolution blocks channel/DM/edit/action sends before REST', async () => {
+		const guild = guildWith(guildA, null, async () => { throw global429(); });
+		const client = clientWith([guild]);
+		const resolved = await resolveDiscordDmChannel(client as never, null, userId);
+		expect('error' in resolved && resolved.retryAfterGlobal).toBe(true);
+		const before = getDiscordBotState();
+		expect(before.globalRateLimitRemainingMs).toBeGreaterThan(0);
+
+		const channelSend = await sendDiscordMessage('666666666666666666', 'hello');
+		expect(channelSend.ok).toBe(false);
+		expect(channelSend.error).toContain('全体レート制限');
+		expect(channelSend.error).toContain('送信は行われていません');
+		expect(channelSend.retryAfterGlobal).toBe(true);
+		expect(channelSend.retryAfterMs).toBeGreaterThan(0);
+
+		const dmSend = await performDiscordAction('dm-send', {userId, content: 'hello'});
+		expect(dmSend.ok).toBe(false);
+		expect(dmSend.error).toContain('全体レート制限');
+		expect(dmSend.retryAfterGlobal).toBe(true);
+
+		const edit = await performDiscordAction('message-edit', {
+			channelId: `dm:${userId}`, messageId: '777777777777777777', content: 'edited',
+		});
+		expect(edit.ok).toBe(false);
+		expect(edit.error).toContain('全体レート制限');
+
+		const kick = await performDiscordAction('member-kick', {guildId: guildA, memberId: userId});
+		expect(kick.ok).toBe(false);
+		expect(kick.error).toContain('全体レート制限');
+
+		const after = getDiscordBotState();
+		// Four blocked sends counted; no DM resolution attempt was
+		// spent inside the wait.
+		expect(after.globalRateLimitBlockedSends).toBe(before.globalRateLimitBlockedSends + 4);
+		expect(after.dmResolveAttempts).toBe(before.dmResolveAttempts);
+
+		disconnectDiscordBot();
+		expect(getDiscordBotState().globalRateLimitRemainingMs).toBe(0);
+		const afterClear = await sendDiscordMessage('666666666666666666', 'hello');
+		expect(afterClear.error).not.toContain('全体レート制限');
+	});
+
+	it('global 429 at the DM send hop propagates to channel sends', async () => {
+		passCooldown();
+		const sent: Array<string> = [];
+		const client = clientWith([guildWith(guildB, dmMember(sent, async () => { throw global429(); }))]);
+		const result = await sendDiscordDmViaResolvedChannel(client as never, null, userId, 'hi');
+		expect(result.ok).toBe(false);
+		expect(result.retryAfterGlobal).toBe(true);
+		expect(result.retryAfterMs).toBe(30_000);
+		const before = getDiscordBotState();
+		expect(before.globalRateLimitRemainingMs).toBeGreaterThan(0);
+		const channelSend = await sendDiscordMessage('666666666666666666', 'hello');
+		expect(channelSend.ok).toBe(false);
+		expect(channelSend.retryAfterGlobal).toBe(true);
+		expect(getDiscordBotState().globalRateLimitBlockedSends)
+			.toBe(before.globalRateLimitBlockedSends + 1);
 	});
 });
