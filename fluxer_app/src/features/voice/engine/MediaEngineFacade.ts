@@ -115,7 +115,7 @@ import {
 	stopWatchingStreamKey,
 } from '@app/features/voice/engine/VoiceStreamWatchState';
 import {asVoiceTrackSource, type VoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
-import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {isAudioSharePlaceholderPresenting, isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import {bindVoiceEngineV2AppAudioPreferencesSync} from '@app/features/voice/engine/v2/VoiceEngineV2AppAudioPreferencesSyncBinding';
 import {getCameraCaptureDimensions} from '@app/features/voice/engine/v2/VoiceEngineV2AppCameraResolutionPresets';
 import voiceEngineV2AppConnectionHostAdapter, {
@@ -2386,7 +2386,17 @@ class MediaEngineFacade extends Store {
 		audioDirect: boolean;
 	} {
 		const participant = this.room?.localParticipant;
-		const active = participant?.isScreenShareEnabled === true;
+		// Real share only: the audio share's black placeholder
+		// video also makes isScreenShareEnabled true, but it
+		// must not report liveSharing (that would suppress
+		// the very audio share presenting it).
+		const active =
+			participant != null &&
+			Array.from(participant.trackPublications.values()).some(
+				(publication) =>
+					asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShare &&
+					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
+			);
 		const audioDirect =
 			active &&
 			participant != null &&
@@ -3123,7 +3133,15 @@ class MediaEngineFacade extends Store {
 					getCameraCaptureDimensions(VoiceSettings.getCameraResolution()),
 				);
 			}
-			if (!room.localParticipant.isScreenShareEnabled) return;
+			if (
+				!Array.from(room.localParticipant.trackPublications.values()).some(
+					(publication) =>
+						asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShare &&
+						!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
+				)
+			) {
+				return;
+			}
 			await executeScreenShareOperation(() =>
 				pushActiveStreamSettings(
 					ActiveScreenShareSource.getShareContext() ?? 'display',
@@ -3158,7 +3176,13 @@ class MediaEngineFacade extends Store {
 			reason: 'voice room connected',
 			room,
 			restoreCamera: LocalVoiceState.getSelfVideo() && !participant.isCameraEnabled,
-			restoreStream: LocalVoiceState.getSelfStream() && !participant.isScreenShareEnabled,
+			// self_stream from the audio share's black
+			// placeholder is not a real share to restore:
+			// the bridge republishes placeholder+audio itself.
+			restoreStream:
+				LocalVoiceState.getSelfStream() &&
+				!participant.isScreenShareEnabled &&
+				!isAudioSharePlaceholderPresenting(),
 			screenShareSnapshot: pendingScreenShareReconnect,
 			toastWhenStreamNotRestored: false,
 			sendUpdateWhenStreamNotRestored: false,
