@@ -280,7 +280,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.54でレンダラentry未実行と確定し高・実信号1、メイン側ライフサイクル全記録・プロトコルindex受付/応答記録・期限切れ診断isLoading/現在URLが対象HEAD `3d62ea09` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows／Linuxとも2026.1216.40、arm64起動証明は.55でindex配信・finish-load後entry前停止（チャンク評価停止）と一意化し高・実信号1、証明モード全資産要求記録・NOT_FOUND常時警告・インラインnonceバンドル前マーカーとerror/unhandledrejection捕捉・void import catch段階記録が対象HEAD `5d1dcbdc` に対する未コミット分として進行中、証明定義緩和なし・arm64未証明の間は診断ビルドのみ、実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
