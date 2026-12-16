@@ -4,12 +4,15 @@ import {handleMediaPermissionBlocked} from '@app/features/permissions/system/com
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {isInsecureBrowserContext} from '@app/features/platform/utils/SecureContext';
 import {getElectronAPI, supportsDesktopScreenShareAudioCapture} from '@app/features/ui/utils/NativeUtils';
+import {
+	isAudioSharePlaceholderVideoPublication,
+	isScreenShareVideoSource,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import {resolveConfiguredScreenShareTarget} from '@app/features/voice/engine/voice_screen_share_manager/shared';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import {clearDesktopSourceIntent, setDesktopSourceIntent} from '@app/features/voice/state/DesktopSourceIntent';
-import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
 	filterRoutableLinuxAudioSources,
@@ -256,7 +259,16 @@ export async function stopActiveLinuxScreenShareAudioLink(): Promise<boolean> {
 }
 
 function didScreenShareStart(): boolean {
-	return Boolean(MediaEngine.room?.localParticipant?.isScreenShareEnabled || LocalVoiceState.getSelfStream());
+	// Real video only: the audio share's black placeholder
+	// (and its self_stream) must not read as a successful
+	// real share start after a cancelled/failed capture.
+	const participant = MediaEngine.room?.localParticipant;
+	if (!participant) return false;
+	return Array.from(participant.trackPublications.values()).some(
+		(publication) =>
+			isScreenShareVideoSource(publication.source) &&
+			!isAudioSharePlaceholderVideoPublication(publication),
+	);
 }
 
 function shouldIncludeAudioForShare(
