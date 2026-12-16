@@ -8,12 +8,13 @@ import {getStreamKey, parseStreamKey} from '@app/features/voice/components/Strea
 import {usePinnedTrackRef} from '@app/features/voice/components/usePinnedTrackRef';
 import {
 	getAudioShareArrivalCounters,
+	noteAudioShareAudioPublished,
 	noteAudioShareEnded,
-	noteAudioSharePublished,
+	noteAudioShareVideoPublished,
 } from '@app/features/voice/components/AudioShareArrivalProof';
 import {
-	audioShareOnlyPublicationForTrackRef,
 	audioShareOnlyScreenShareTracks,
+	audioSharePresentationForTrackRef,
 	dedupeScreenShareTracks,
 	isAudioShareOnlyScreenShareTrackRef,
 	splitVoiceCallRenderableTracks,
@@ -255,16 +256,20 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 	const {screenShareTracks, cameraTracksAll} = useMemo(() => {
 		const split = splitVoiceCallRenderableTracks(renderableTracks);
 		const activeScreenShareTracks = split.screenShareTracks.filter((tr) => {
+			// Audio share black placeholder video: the live
+			// publications themselves are the presentation
+			// signal, never gated on self_stream arriving
+			// first (that gate is what hid the share).
+			if (audioSharePresentationForTrackRef(tr) !== null) return true;
 			const connectionId = parseVoiceParticipantIdentity(tr.participant.identity).connectionId;
 			if (!connectionId) return true;
 			if (connectionId === localConnectionId) return localSelfStream;
 			const voiceState = connectionVoiceStates[connectionId];
 			return Boolean(voiceState?.self_stream && voiceState.channel_id === channel.id);
 		});
-		// Audio-only share: no video publication and self_stream
-		// is never set, so the filter above cannot see it. The
-		// share audio publication itself is the presentation
-		// signal: synthesize its screen-share tile (placeholder).
+		// Legacy audio-only share (no placeholder video track
+		// in the list): synthesize its screen-share tile from
+		// the live share audio publication.
 		const audioShareTracks = audioShareOnlyScreenShareTracks(participants, activeScreenShareTracks);
 		return {
 			screenShareTracks: [...activeScreenShareTracks, ...audioShareTracks],
@@ -344,22 +349,31 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			),
 		[screenShareTracks, virtualScreenShareTracks, screenSharePublicationMigrationVersion],
 	);
-	// Arrival proof, hop 1: a live audio-share publication was
-	// observed on this peer and synthesized its placeholder
-	// card. Counted once per share episode; disappearance
-	// clears the episode for the next share.
+	// Arrival proof, hops 1-2: live audio-share audio and
+	// black placeholder video publications observed on this
+	// peer. Counted once per share episode; disappearance
+	// clears the episode for the next share. audioPublished
+	// advancing while videoPublished stays zero names the
+	// sender placeholder hop, not this tile code.
 	const audioShareIdentitiesRef = useRef<ReadonlySet<string>>(new Set());
 	useEffect(() => {
 		const current = new Set<string>();
 		for (const trackRef of screenShareTracks) {
-			const publication = audioShareOnlyPublicationForTrackRef(trackRef);
-			if (!publication) continue;
+			const presentation = audioSharePresentationForTrackRef(trackRef);
+			if (!presentation) continue;
 			current.add(trackRef.participant.identity);
-			if (noteAudioSharePublished(trackRef.participant.identity, publication.trackSid)) {
-				logger.info('Audio-share publication observed; placeholder card synthesized', {
+			const audioCounted = noteAudioShareAudioPublished(
+				trackRef.participant.identity,
+				presentation.audio.trackSid,
+			);
+			const videoCounted =
+				presentation.video != null &&
+				noteAudioShareVideoPublished(trackRef.participant.identity, presentation.video.trackSid);
+			if (audioCounted || videoCounted) {
+				logger.info('Audio-share publications observed', {
 					participantIdentity: trackRef.participant.identity,
-					trackSid: publication.trackSid ?? null,
-					trackName: publication.trackName ?? null,
+					audioTrackSid: presentation.audio.trackSid ?? null,
+					videoTrackSid: presentation.video?.trackSid ?? null,
 					arrival: getAudioShareArrivalCounters(),
 				});
 			}
