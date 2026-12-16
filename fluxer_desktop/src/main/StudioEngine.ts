@@ -5180,7 +5180,23 @@ export class StudioEngine {
 			// VST3 editor windows and vendor popups, so hiding the
 			// spawn hid every editor (created but never visible). The
 			// engine is a GUI-subsystem binary, so no console appears.
-			child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false});
+			// A .cmd/.bat path can only arrive via the explicit
+			// FLUXER_STUDIO_ENGINE override (a wrapper script, e.g.
+			// the fake engine in tests); Node refuses to spawn batch
+			// files without a shell, so route exactly those through
+			// one. The packaged studio-engine.exe spawns directly.
+			if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binaryPath)) {
+				if (binaryPath.includes('"')) {
+					throw new Error(`batch engine path must not contain a quote: ${binaryPath}`);
+				}
+				child = spawn(`"${binaryPath}"`, [], {
+					stdio: ['pipe', 'pipe', 'pipe'],
+					windowsHide: false,
+					shell: true,
+				});
+			} else {
+				child = spawn(binaryPath, [], {stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false});
+			}
 		} catch (error) {
 			this.lastError = `studio-engine の起動に失敗しました: ${error instanceof Error ? error.message : String(error)}`;
 			this.gateAckCounters.spawnFailures += 1;
