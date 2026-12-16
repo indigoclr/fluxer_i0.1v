@@ -1965,10 +1965,10 @@ const ScreenSharePickerModalLoadedContent = observer(
 					</>
 					)}
 				<div className={styles.stateHeading} data-flx="voice.screen-share-picker-modal.studio.audio-share-heading">
-					音声共有（画面なし）
+					音声共有（黒画面）
 				</div>
 				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.audio-share-note">
-					上で選んだ音声を、画面なしの画面共有として直接共有します。
+					上で選んだ音声を、黒画面の画面共有として直接共有します。
 					{audioShareActive && audioShareDesignated != null
 						? `共有中: ${audioShareDesignated.name}`
 						: ''}
