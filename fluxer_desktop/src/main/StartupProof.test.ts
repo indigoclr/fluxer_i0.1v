@@ -7,6 +7,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 
 const mockState = vi.hoisted(() => ({
 	metrics: [] as Array<{type: string; sandboxed?: boolean}>,
+	metricsError: null as string | null,
 	proofWindows: [] as Array<{destroyed: boolean; options: unknown}>,
 	mainWindowCreated: null as ((window: unknown) => void) | null,
 	mainWindowReady: null as (() => void) | null,
@@ -16,7 +17,10 @@ const mockState = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({
 	app: {
-		getAppMetrics: () => mockState.metrics,
+		getAppMetrics: () => {
+			if (mockState.metricsError) throw new Error(mockState.metricsError);
+			return mockState.metrics;
+		},
 		once: (event: string, listener: () => void) => {
 			mockState.appOnce[event] = listener;
 		},
@@ -194,6 +198,7 @@ describe('armStartupProof (Windows path)', () => {
 		vi.useRealTimers();
 		Object.defineProperty(process, 'platform', {value: realPlatform});
 		mockState.metrics = [];
+		mockState.metricsError = null;
 		mockState.proofWindows = [];
 		mockState.mainWindowCreated = null;
 		mockState.mainWindowReady = null;
@@ -336,5 +341,29 @@ describe('armStartupProof (Windows path)', () => {
 			proofRenderer: true,
 			rendererSandboxed: true,
 		})).toEqual([]);
+	});
+
+	it('win32: getAppMetrics throwing still leaves a diagnostic and breadcrumb', async () => {
+		Object.defineProperty(process, 'platform', {value: 'win32'});
+		vi.useFakeTimers();
+		const proofFile = proofFilePath();
+		mockState.metricsError = 'metrics exploded';
+		armStartupProof({FLUXER_STARTUP_PROOF_FILE: proofFile});
+		fakeMainWindow();
+		mockState.mainWindowReady?.();
+		vi.advanceTimersByTime(61_000);
+		await flushLoad();
+		expect(fs.existsSync(proofFile)).toBe(false);
+		const diagnostic = JSON.parse(
+			fs.readFileSync(`${proofFile}.diagnostic.json`, 'utf8'),
+		) as Record<string, unknown>;
+		expect(diagnostic).toMatchObject({status: 'expired', metricsError: 'metrics exploded'});
+		expect(diagnostic.missingHops).toContain('rendererConfirmed');
+		const stages = fs
+			.readFileSync(`${proofFile}.breadcrumb.log`, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => (JSON.parse(line) as {stage: string}).stage);
+		expect(stages).toEqual(['windowReady', 'expired']);
 	});
 });
