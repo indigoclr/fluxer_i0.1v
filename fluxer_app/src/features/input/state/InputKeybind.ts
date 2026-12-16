@@ -1381,6 +1381,17 @@ class Keybind {
 		return this.transmitMode === 'voice_push_to_talk';
 	}
 
+	/**
+	 * True once persisted transmit mode / keybinds have
+	 * hydrated. Before that (renderer reload) the initial
+	 * values read as PTT inactive, so a gate report computed
+	 * from them is UNKNOWN, not "not gated": it must not
+	 * overwrite a PTT gate main still holds.
+	 */
+	isPushToTalkStateKnown(): boolean {
+		return this.initialized;
+	}
+
 	setPushToTalkHeld(held: boolean): void {
 		runInAction(() => {
 			this.pushToTalkHeld = held;
