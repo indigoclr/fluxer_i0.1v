@@ -42,6 +42,16 @@
  * FLUXER_ALLOW_MISSING_STUDIO_ENGINE=1 (the existing debug-only
  * opt-out beforePack honours) skips the engine build; release
  * packaging must never set it.
+ *
+ * --use-shared-renderer is forwarded to build.mjs (and stripped
+ * from the electron-builder argv): the renderer JS is
+ * arch-independent, but the lingui SWC macro transform does not
+ * run on the windows-11-arm CI runner (2026.1216.69 shipped an
+ * untransformed macro stub that rejected at import), so CI
+ * builds the renderer once on x64 (--shared-assets) and every
+ * arch packages that same proven dist/renderer. build.mjs
+ * re-proves it (version/sourceSha anchors, untransformed-macro
+ * guard) before packaging; nothing here skips that proof.
  */
 
 import {spawnSync} from 'node:child_process';
@@ -266,7 +276,11 @@ function main() {
 		]);
 	}
 
-	runStep('build desktop shell and renderer', process.execPath, [path.join(ROOT_DIR, 'scripts', 'build.mjs')]);
+	const useSharedRenderer = argv.includes('--use-shared-renderer');
+	runStep('build desktop shell and renderer', process.execPath, [
+		path.join(ROOT_DIR, 'scripts', 'build.mjs'),
+		...(useSharedRenderer ? ['--use-shared-renderer'] : []),
+	]);
 
 	let electronBuilderCli;
 	try {
@@ -280,7 +294,7 @@ function main() {
 		'--config',
 		'electron-builder.config.cjs',
 		'--dir',
-		...argv,
+		...argv.filter((argument) => argument !== '--use-shared-renderer'),
 		...(pinnedArch != null ? [`--${pinnedArch}`] : []),
 	]);
 }
