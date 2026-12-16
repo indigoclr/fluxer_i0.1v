@@ -4,7 +4,10 @@
  * Audio share designated output.
  *
  * Audio share means: share the designated output as a screen
- * share with no video (ScreenShareAudio track only). The
+ * share whose picture is a black placeholder video track
+ * (ScreenShare source, ~0 fps) beside the ScreenShareAudio
+ * track, so peers that require a ScreenShare video
+ * publication to present/watch a stream show the card. The
  * designated output is one app output (process loopback), one
  * IF/TotalMix loopback input pair carrying a DAW output, or one
  * output device (render loopback, 2026-12-16). A Stereo Mix
@@ -25,10 +28,12 @@
 export type AudioShareOutputGroup = 'capture' | 'render-loopback' | 'process-loopback';
 
 /**
- * Published track name marker for the audio-only share. Peers
- * use it to present the ScreenShareAudio-only publication as a
- * screen-share tile despite no video track (and to tell it
- * apart from a real share's audio / extra studio tracks).
+ * Published track name marker for the audio share. Both the
+ * ScreenShareAudio track and its black placeholder
+ * ScreenShare video track publish under this name; peers use
+ * it to tell the placeholder video apart from a real share's
+ * video (real video wins, never a duplicate card) and the
+ * share audio apart from a real share's audio.
  */
 export const AUDIO_SHARE_TRACK_NAME_PREFIX = '音声共有: ';
 export const AUDIO_SHARE_TRACK_FALLBACK_NAME = 'オーディオ共有';
@@ -65,53 +70,103 @@ export function isScreenShareAudioSource(source: unknown): boolean {
 	return SCREEN_SHARE_AUDIO_SOURCES.has(source);
 }
 
-/**
- * Audio-only share presentation: a live ScreenShareAudio
- * publication with no live screen-share video. Peers
- * synthesize a placeholder screen-share tile; a real video
- * share wins (no duplicate card).
- *
- * The track-name marker is a label, not the presentation
- * signal: gating the card on the exact published name made
- * the share invisible whenever the name did not survive the
- * publish path verbatim, while the source + liveness already
- * say everything the card needs. Every ScreenShareAudio
- * publisher in the app is either a real share's audio (video
- * present, wins above) or the direct audio share.
- */
-export function isAudioShareOnlyPublications(
-	publications: Iterable<AudioSharePublicationLike>,
-): boolean {
-	let hasAudioShare = false;
-	for (const publication of publications) {
-		if (publication.isMuted === true) continue;
-		if (isScreenShareVideoSource(publication.source)) return false;
-		if (isScreenShareAudioSource(publication.source)) hasAudioShare = true;
-	}
-	return hasAudioShare;
-}
-
-/** The live audio-share publication driving the placeholder
- * card, or null when a live video share wins / none is live. */
-export function selectAudioShareOnlyPublication(
-	publications: Iterable<AudioSharePublicationLike>,
-): AudioSharePublicationLike | null {
-	let audioShare: AudioSharePublicationLike | null = null;
-	for (const publication of publications) {
-		if (publication.isMuted === true) continue;
-		if (isScreenShareVideoSource(publication.source)) return null;
-		if (audioShare === null && isScreenShareAudioSource(publication.source)) {
-			audioShare = publication;
-		}
-	}
-	return audioShare;
-}
-
 export function isAudioShareTrackName(trackName: string | null | undefined): boolean {
 	return (
 		trackName === AUDIO_SHARE_TRACK_FALLBACK_NAME ||
 		(trackName?.startsWith(AUDIO_SHARE_TRACK_NAME_PREFIX) ?? false)
 	);
+}
+
+/**
+ * The black placeholder video publication of an audio share:
+ * ScreenShare source carrying the audio-share track-name
+ * marker. It exists only so peers present/watch the share as
+ * a stream; it is never a real screen share, so real-share
+ * controls, cleanup, restore and priority decisions must
+ * exclude it (a real share withdraws it before publishing).
+ */
+export function isAudioSharePlaceholderVideoPublication(
+	publication: AudioSharePublicationLike | null | undefined,
+): boolean {
+	return (
+		publication != null &&
+		isScreenShareVideoSource(publication.source) &&
+		isAudioShareTrackName(publication.trackName)
+	);
+}
+
+/** A live real screen-share video publication (placeholder
+ * black video excluded). Muted video is not presenting. */
+export function hasRealScreenShareVideoPublication(
+	publications: Iterable<AudioSharePublicationLike>,
+): boolean {
+	for (const publication of publications) {
+		if (publication.isMuted === true) continue;
+		if (
+			isScreenShareVideoSource(publication.source) &&
+			!isAudioSharePlaceholderVideoPublication(publication)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export interface AudioSharePresentation {
+	/** Live ScreenShareAudio publication of the share. */
+	readonly audio: AudioSharePublicationLike;
+	/** Live black placeholder ScreenShare video, or null for
+	 * a legacy audio-only publisher (card synthesized). */
+	readonly video: AudioSharePublicationLike | null;
+}
+
+/**
+ * Audio-share presentation: a live ScreenShareAudio
+ * publication with no live REAL screen-share video. The
+ * black placeholder video (marker name) is part of the
+ * presentation, not a competing real share; a real video
+ * share wins (no duplicate card, placeholder withdrawn).
+ *
+ * The audio track-name marker is a label, not the audio
+ * presentation signal: gating the card on the exact
+ * published audio name made the share invisible whenever
+ * the name did not survive the publish path verbatim, while
+ * source + liveness already say everything the card needs.
+ * Every ScreenShareAudio publisher in the app is either a
+ * real share's audio (real video present, wins above) or
+ * the direct audio share. The placeholder VIDEO is told
+ * apart from real video by its marker name, the one signal
+ * that separates two ScreenShare-source publications.
+ */
+export function selectAudioSharePresentation(
+	publications: Iterable<AudioSharePublicationLike>,
+): AudioSharePresentation | null {
+	let audio: AudioSharePublicationLike | null = null;
+	let video: AudioSharePublicationLike | null = null;
+	for (const publication of publications) {
+		if (publication.isMuted === true) continue;
+		if (isScreenShareVideoSource(publication.source)) {
+			if (!isAudioSharePlaceholderVideoPublication(publication)) return null;
+			video ??= publication;
+		} else if (audio === null && isScreenShareAudioSource(publication.source)) {
+			audio = publication;
+		}
+	}
+	return audio === null ? null : {audio, video};
+}
+
+export function isAudioShareOnlyPublications(
+	publications: Iterable<AudioSharePublicationLike>,
+): boolean {
+	return selectAudioSharePresentation(publications) !== null;
+}
+
+/** The live audio-share publication driving the card, or
+ * null when a live real video share wins / none is live. */
+export function selectAudioShareOnlyPublication(
+	publications: Iterable<AudioSharePublicationLike>,
+): AudioSharePublicationLike | null {
+	return selectAudioSharePresentation(publications)?.audio ?? null;
 }
 
 export interface AudioShareOutputSelection {
