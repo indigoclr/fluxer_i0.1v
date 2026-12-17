@@ -48,13 +48,7 @@ import {
 	type VoiceControlBarScreenShareLabel,
 } from '@app/features/voice/components/VoiceControlBarStateMachine';
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
-import {
-	formatVoiceInputLevelReasonCounters,
-	shouldShowVoiceInputLevelReason,
-	VOICE_INPUT_LEVEL_REASON_LABELS,
-	VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS,
-} from '@app/features/voice/components/VoiceInputLevelReason';
-import {useVoiceInputLevel} from '@app/features/voice/components/useVoiceInputLevel';
+import {PcmClaimRecoveryChip} from '@app/features/voice/components/PcmClaimRecoveryChip';
 import {
 	getStudioShareDirectState,
 	getStudioVoiceSendState,
@@ -65,7 +59,6 @@ import {
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
-	formatRegionCropDiagnostics,
 	getRegionCropDiagnostics,
 	regionCropBlackBadgeText,
 } from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
@@ -242,57 +235,17 @@ function useVoiceControlLocalMediaState(): VoiceControlLocalMediaState {
 }
 
 /**
- * Bottom-bar input-level reason: a level pinned at 0 names
- * its hop here (where the user looks), not only inside the
- * device menu. Shown after the reason persists past the
- * show-after delay so speech pauses do not flicker it;
- * suppressed while the explicit no-send chip already names
- * the failure. Unmeasured is its own label, never silence.
- */
-const VoiceInputLevelReasonChip: React.FC<{suppressed: boolean}> = ({suppressed}) => {
-	const {reason, reasonCounters} = useVoiceInputLevel({trackLevel: false, sampleIntervalMs: 250});
-	const [visible, setVisible] = useState(false);
-	useEffect(() => {
-		setVisible(false);
-		if (reason === 'audible') return undefined;
-		const sinceMs = Date.now();
-		const timer = setTimeout(() => {
-			setVisible(shouldShowVoiceInputLevelReason({reason, reasonSinceMs: sinceMs, nowMs: Date.now()}));
-		}, VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS);
-		return () => clearTimeout(timer);
-	}, [reason]);
-	if (suppressed || !visible) return null;
-	const label = VOICE_INPUT_LEVEL_REASON_LABELS[reason];
-	const countersText = formatVoiceInputLevelReasonCounters(reasonCounters);
-	return (
-		<Tooltip
-			text={`入力レベル: ${label}（${countersText}）`}
-			data-flx="voice.voice-control-bar.input-level-reason.tooltip"
-		>
-			<span
-				className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
-				role="status"
-				aria-label={`入力レベル: ${label}（${countersText}）`}
-				data-flx="voice.voice-control-bar.input-level-reason"
-			>
-				{label}
-			</span>
-		</Tooltip>
-	);
-};
-
-/**
  * Region-share black frame on the sender's always-visible
  * control bar (the mixer may be closed): receivers see black
  * while the share stays up, so the sender gets a named chip
  * once black is sustained. Isolated component: its 500 ms
  * poll re-renders only itself, and only when the state-only
  * badge text changes — volatile per-frame counters stay out
- * of state/material keys (title snapshot aside; live counters
- * are in 音声デバッグポップアップ).
+ * of state, tooltip and aria alike (04 ruling: reason name
+ * only; counters are in 音声デバッグ, 範囲共有 section).
  */
 const RegionCropBlackChip: React.FC = () => {
-	const [badge, setBadge] = useState<{text: string; title: string} | null>(null);
+	const [badge, setBadge] = useState<{text: string} | null>(null);
 	useEffect(() => {
 		const check = (): void => {
 			let diagnostics = null;
@@ -305,7 +258,7 @@ const RegionCropBlackChip: React.FC = () => {
 			setBadge((prev) => {
 				if (text == null) return prev == null ? prev : null;
 				if (prev?.text === text) return prev;
-				return {text, title: formatRegionCropDiagnostics(diagnostics)};
+				return {text};
 			});
 		};
 		check();
@@ -314,7 +267,7 @@ const RegionCropBlackChip: React.FC = () => {
 	}, []);
 	if (badge == null) return null;
 	return (
-		<Tooltip text={`${badge.text}: 相手には黒画面が届いています（${badge.title}）`} data-flx="voice.voice-control-bar.region-crop-black.tooltip">
+		<Tooltip text={`${badge.text}: 相手には黒画面が届いています`} data-flx="voice.voice-control-bar.region-crop-black.tooltip">
 			<span
 				className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
 				role="status"
@@ -326,6 +279,7 @@ const RegionCropBlackChip: React.FC = () => {
 		</Tooltip>
 	);
 };
+
 
 const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	const {i18n} = useLingui();
@@ -1132,12 +1086,9 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 				micControl
 			)}
 			{outputControl}
-			<VoiceInputLevelReasonChip
-				suppressed={studioSendState.mode === 'unavailable'}
-				data-flx="voice.voice-control-bar.input-level-reason-chip"
-			/>
 			{unavailableControl}
 			{shareFailedControl}
+			<PcmClaimRecoveryChip data-flx="voice.voice-control-bar.pcm-claim-recovery-chip" />
 			<RegionCropBlackChip data-flx="voice.voice-control-bar.region-crop-black-chip" />
 			{stageChannel && (
 				<StageRoleControls
