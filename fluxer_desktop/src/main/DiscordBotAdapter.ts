@@ -472,6 +472,14 @@ export interface DiscordBotState {
 	 * re-primes for Discord receive, reported over IPC. */
 	readonly receiveWorkletUnderrunFrames: number;
 	readonly receiveWorkletReprimes: number;
+	/** Renderer worklet ring discards for Discord receive,
+	 * reported over IPC: capacity-overflow frames, gradual
+	 * standing-trim frames, sanitized non-finite samples.
+	 * These used to stop at the renderer, so a ring eating
+	 * timeline was invisible in main's receive state. */
+	readonly receiveWorkletOverflowFrames: number;
+	readonly receiveWorkletTrimmedFrames: number;
+	readonly receiveWorkletNonFiniteSamples: number;
 	/** Silence keepalive frames emitted while receiving so the
 	 * renderer ring stays primed between utterances. Never
 	 * counted as sink/proof frames. */
@@ -542,6 +550,29 @@ export interface DiscordBotState {
 	 * reset on join and on every receiving enable, so the
 	 * arrival stage never inherits a previous episode. */
 	readonly receiveUnknownSsrcPackets: number;
+	/** Unknown-SSRC recovery: packets held briefly while the
+	 * SSRC->user mapping races the first RTP packets, packets
+	 * recovered (mapping arrived, held packets delivered in
+	 * order after a proactive subscribe), and packets whose
+	 * hold expired unmapped (also in receiveUnknownSsrcPackets).
+	 * Held = recovered + expired + currently held. */
+	readonly receiveUnknownSsrcHeldPackets: number;
+	readonly receiveUnknownSsrcRecoveredPackets: number;
+	readonly receiveUnknownSsrcExpiredPackets: number;
+	/** Opus in-band FEC for the last frame of a declared-loss
+	 * gap, used only when the decoder exposes a FEC decode
+	 * (opusscript 0.1.1 does not: decode(buffer) has no
+	 * decode_fec argument, so gaps count unavailable and PLC
+	 * concealment stands). Recovered = FEC PCM queued at the
+	 * exact gap position; plc = deferred frame fell back to
+	 * PLC (carrier never produced data / FEC failed);
+	 * failed = FEC decode threw or returned empty; skipped =
+	 * deferred frame dropped at teardown without concealment. */
+	readonly receiveFecRecoveredFrames: number;
+	readonly receiveFecUnavailableFrames: number;
+	readonly receiveFecPlcFrames: number;
+	readonly receiveFecFailedFrames: number;
+	readonly receiveFecSkippedFrames: number;
 	readonly receiveUnsubscribedPackets: number;
 	readonly receiveDecryptDroppedPackets: number;
 	readonly receiveSinkDroppedFrames: number;
@@ -1490,6 +1521,9 @@ function resetReceivePlaybackProof(): void {
 	receivePendingDroppedFrames = 0;
 	receiveWorkletUnderrunFrames = 0;
 	receiveWorkletReprimes = 0;
+	receiveWorkletOverflowFrames = 0;
+	receiveWorkletTrimmedFrames = 0;
+	receiveWorkletNonFiniteSamples = 0;
 	for (const key of Object.keys(receiveRendererCounterBaselines)) {
 		receiveRendererCounterBaselines[key] = null;
 	}
@@ -1559,6 +1593,18 @@ export function noteDiscordReceivePlaybackReport(report: unknown): void {
 	if (workletReprimes != null) {
 		receiveWorkletReprimes = Math.max(receiveWorkletReprimes, workletReprimes);
 	}
+	const workletOverflow = rendererDelta('workletOverflowFrames');
+	if (workletOverflow != null) {
+		receiveWorkletOverflowFrames = Math.max(receiveWorkletOverflowFrames, workletOverflow);
+	}
+	const workletTrimmed = rendererDelta('workletTrimmedFrames');
+	if (workletTrimmed != null) {
+		receiveWorkletTrimmedFrames = Math.max(receiveWorkletTrimmedFrames, workletTrimmed);
+	}
+	const workletNonFinite = rendererDelta('workletNonFiniteSamples');
+	if (workletNonFinite != null) {
+		receiveWorkletNonFiniteSamples = Math.max(receiveWorkletNonFiniteSamples, workletNonFinite);
+	}
 	if (typeof record.contextState === 'string' && record.contextState.length <= 32) {
 		receiveRendererContextState = record.contextState;
 	}
@@ -1593,6 +1639,9 @@ let receiveQueueDroppedSamples = 0;
 let receivePendingDroppedFrames = 0;
 let receiveWorkletUnderrunFrames = 0;
 let receiveWorkletReprimes = 0;
+let receiveWorkletOverflowFrames = 0;
+let receiveWorkletTrimmedFrames = 0;
+let receiveWorkletNonFiniteSamples = 0;
 let receiveSilenceKeepaliveFrames = 0;
 let receiveUdpPackets = 0;
 let receiveUdpReleasedPackets = 0;
@@ -1610,6 +1659,14 @@ let receiveStallForgivenFrames = 0;
 let receiveCatchupExtraFrames = 0;
 let receiveReorderStallFlushDeferred = 0;
 let receiveUnknownSsrcPackets = 0;
+let receiveUnknownSsrcHeldPackets = 0;
+let receiveUnknownSsrcRecoveredPackets = 0;
+let receiveUnknownSsrcExpiredPackets = 0;
+let receiveFecRecoveredFrames = 0;
+let receiveFecUnavailableFrames = 0;
+let receiveFecPlcFrames = 0;
+let receiveFecFailedFrames = 0;
+let receiveFecSkippedFrames = 0;
 let receiveUnsubscribedPackets = 0;
 let receiveDecryptDroppedPackets = 0;
 let receiveSinkDroppedFrames = 0;
@@ -1653,6 +1710,14 @@ export function resetReceiveHopCounters(): void {
 	receiveCatchupExtraFrames = 0;
 	receiveReorderStallFlushDeferred = 0;
 	receiveUnknownSsrcPackets = 0;
+	receiveUnknownSsrcHeldPackets = 0;
+	receiveUnknownSsrcRecoveredPackets = 0;
+	receiveUnknownSsrcExpiredPackets = 0;
+	receiveFecRecoveredFrames = 0;
+	receiveFecUnavailableFrames = 0;
+	receiveFecPlcFrames = 0;
+	receiveFecFailedFrames = 0;
+	receiveFecSkippedFrames = 0;
 	receiveUnsubscribedPackets = 0;
 	receiveDecryptDroppedPackets = 0;
 	receiveSinkDroppedFrames = 0;
@@ -1671,6 +1736,9 @@ const receiveRendererCounterBaselines: Record<string, number | null> = {
 	pendingDroppedFrames: null,
 	workletUnderrunFrames: null,
 	workletReprimes: null,
+	workletOverflowFrames: null,
+	workletTrimmedFrames: null,
+	workletNonFiniteSamples: null,
 };
 let receivePeakDb = -120;
 let botSelfMute = false;
@@ -1839,7 +1907,49 @@ export function setDiscordReceivePcmSink(
 
 interface OpusDecoderLike {
 	decode(packet: Buffer): Buffer;
+	/**
+	 * Optional in-band FEC decode (libopus opus_decode with
+	 * decode_fec=1): given the packet AFTER a lost frame,
+	 * returns the lost frame's PCM. opusscript 0.1.1 does
+	 * NOT expose it — its decode(buffer) wraps a 3-argument
+	 * _decode with no decode_fec parameter — so production
+	 * currently counts FEC unavailable per gap and PLC
+	 * concealment stands. A decoder that gains this method
+	 * is used automatically; never call decode() twice or
+	 * pass a flag the wrapper ignores and call it FEC.
+	 */
+	decodeFec?(packet: Buffer): Buffer;
 	delete(): void;
+}
+
+/** Whether this decoder can actually recover a lost frame
+ * from the next packet's in-band FEC. Capability is the
+ * method's presence, probed per decoder instance. */
+export function opusDecoderSupportsFec(
+	decoder: OpusDecoderLike | null | undefined,
+): boolean {
+	return decoder != null && typeof decoder.decodeFec === 'function';
+}
+
+export type OpusFecDecodeResult =
+	| {status: 'recovered'; pcm: Buffer}
+	| {status: 'failed'}
+	| {status: 'unsupported'};
+
+/** One FEC decode attempt. Empty output is a failure, not a
+ * recovered silence frame. Never throws. */
+export function tryDecodeOpusFec(
+	decoder: OpusDecoderLike | null | undefined,
+	packet: Buffer,
+): OpusFecDecodeResult {
+	if (!opusDecoderSupportsFec(decoder)) return {status: 'unsupported'};
+	try {
+		const pcm = decoder!.decodeFec!(packet);
+		if (pcm == null || pcm.length < 2) return {status: 'failed'};
+		return {status: 'recovered', pcm};
+	} catch {
+		return {status: 'failed'};
+	}
 }
 let opusDecoderCtor: (new (rate: number, channels: number) => OpusDecoderLike) | null = null;
 const receiveDecoders = new Map<string, OpusDecoderLike>();
@@ -2369,12 +2479,32 @@ export function receiveSpeakerQueuedSamples(userId: string): number {
  * decoded audio, so decodedPcmBytes/lastDecodedPcmAtMs (the
  * decode hop counters) do not move. Returns frames inserted.
  */
-export function queueReceiveLossConcealment(userId: string, lostFrames: number): number {
-	if (!Number.isFinite(lostFrames) || lostFrames <= 0) return 0;
+export interface ReceiveLossConcealmentPlan {
+	/** PLC frames inserted into the queue now. */
+	readonly inserted: number;
+	/** Frames the tick already bridged (credit offset). */
+	readonly credited: number;
+	/** Last lost frame held for FEC recovery from the next
+	 * packet (0 or 1); the caller must arm a FEC token so
+	 * the frame ends recovered, PLC, or skipped — never
+	 * silently missing from the timeline. */
+	readonly deferred: number;
+	/** Lost frames not covered by credit (inserted+deferred). */
+	readonly remaining: number;
+}
+
+export function planReceiveLossConcealment(
+	userId: string,
+	lostFrames: number,
+	deferLastFrameForFec: boolean,
+): ReceiveLossConcealmentPlan {
+	if (!Number.isFinite(lostFrames) || lostFrames <= 0) {
+		return {inserted: 0, credited: 0, deferred: 0, remaining: 0};
+	}
 	const lost = Math.floor(lostFrames);
 	if (discordBotDeafened()) {
 		receiveLossConcealmentSkippedFrames += lost;
-		return 0;
+		return {inserted: 0, credited: 0, deferred: 0, remaining: 0};
 	}
 	let speaker = receiveSpeakers.get(userId);
 	if (speaker == null) {
@@ -2399,7 +2529,12 @@ export function queueReceiveLossConcealment(userId: string, lostFrames: number):
 	}
 	const credited = Math.min(speaker.concealedCreditFrames, lost);
 	speaker.concealedCreditFrames -= credited;
-	const inserted = lost - credited;
+	const remaining = lost - credited;
+	// Only the LAST lost frame is recoverable from the next
+	// packet's in-band FEC; earlier frames conceal now, in
+	// order, so a FEC success lands at its exact position.
+	const deferred = deferLastFrameForFec && remaining > 0 ? 1 : 0;
+	const inserted = remaining - deferred;
 	if (inserted > 0) {
 		const concealment = new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
 		for (let step = 0; step < inserted; step++) {
@@ -2424,7 +2559,96 @@ export function queueReceiveLossConcealment(userId: string, lostFrames: number):
 		receiveKeepaliveArmed = true;
 		ensureReceiveTick();
 	}
-	return inserted;
+	return {inserted, credited, deferred, remaining};
+}
+
+export function queueReceiveLossConcealment(userId: string, lostFrames: number): number {
+	return planReceiveLossConcealment(userId, lostFrames, false).inserted;
+}
+
+/**
+ * Pending FEC recovery: one deferred last-lost frame per
+ * user, awaiting the next data packet (its FEC carrier).
+ * The library emits stream data synchronously from the UDP
+ * handler, so the carrier normally consumes the token inside
+ * the same deliver() that armed it. A token still pending at
+ * the next declared loss means the carrier never produced
+ * data (decrypt drop / stream death): it resolves to PLC
+ * before that loss is concealed, preserving queue order.
+ * The timer bounds the utterance-end case (no next packet).
+ */
+export const RECEIVE_FEC_TOKEN_TIMEOUT_MS = 120;
+const receiveFecTokens = new Map<string, ReturnType<typeof setTimeout> | null>();
+
+export function hasReceiveFecToken(userId: string): boolean {
+	return receiveFecTokens.has(userId);
+}
+
+export function armReceiveFecToken(userId: string): void {
+	// A second arm without resolution would orphan the first
+	// deferred frame; resolve it to PLC first (queue order:
+	// its gap precedes the new one).
+	if (receiveFecTokens.has(userId)) resolveReceiveFecToken(userId, null, null);
+	const timer = setTimeout(() => {
+		receiveFecTokens.delete(userId);
+		if (receiving) {
+			receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
+		} else {
+			receiveFecSkippedFrames += 1;
+		}
+	}, RECEIVE_FEC_TOKEN_TIMEOUT_MS);
+	timer.unref?.();
+	receiveFecTokens.set(userId, timer);
+}
+
+/**
+ * Resolve a pending FEC token. With the carrier packet and a
+ * FEC-capable decoder, recovered PCM queues at the gap
+ * position (before the carrier's own decode queues). Any
+ * other outcome queues the PLC frame instead, so the
+ * timeline length never depends on FEC success. Returns
+ * 'none' when no token was pending.
+ */
+export function resolveReceiveFecToken(
+	userId: string,
+	carrierPacket: Buffer | null,
+	decoder: OpusDecoderLike | null | undefined,
+): 'recovered' | 'plc' | 'none' {
+	const timer = receiveFecTokens.get(userId);
+	if (timer === undefined) return 'none';
+	if (timer != null) clearTimeout(timer);
+	receiveFecTokens.delete(userId);
+	if (carrierPacket != null && decoder != null) {
+		const fec = tryDecodeOpusFec(decoder, carrierPacket);
+		if (fec.status === 'recovered' && !discordBotDeafened()) {
+			const samples = new Float32Array(Math.floor(fec.pcm.length / 2));
+			for (let i = 0; i < samples.length; i++) {
+				samples[i] = fec.pcm.readInt16LE(i * 2) / 32768;
+			}
+			queueReceivedPcm(userId, samples);
+			receiveFecRecoveredFrames += 1;
+			return 'recovered';
+		}
+		if (fec.status === 'failed') receiveFecFailedFrames += 1;
+	}
+	receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
+	return 'plc';
+}
+
+/** Drop every pending token at teardown. Deferred frames
+ * are counted skipped, never concealed into a dead session;
+ * with conceal=true (reconnect epoch boundary, speakers and
+ * tick survive) they resolve to PLC instead. */
+export function clearReceiveFecTokens(conceal: boolean): void {
+	for (const [userId, timer] of [...receiveFecTokens.entries()]) {
+		if (timer != null) clearTimeout(timer);
+		receiveFecTokens.delete(userId);
+		if (conceal && receiving) {
+			receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
+		} else {
+			receiveFecSkippedFrames += 1;
+		}
+	}
 }
 
 /** Consecutive stream failures per user (resubscribe backoff). */
@@ -2909,6 +3133,127 @@ interface ReorderEntry {
 	timer: ReturnType<typeof setTimeout> | null;
 }
 const reorderBySsrc = new Map<number, ReorderEntry>();
+
+/**
+ * Unknown-SSRC recovery hold. The SSRC->user mapping is
+ * gateway state (voice-state / speaking updates) and can
+ * race the first RTP packets of an utterance: the library
+ * drops unmapped packets outright, and speaking-start —
+ * the subscribe trigger — never fires for them, so a raced
+ * onset lost the whole utterance, not just its first frame.
+ * Released packets with no mapping are held briefly
+ * (bounded per SSRC and in SSRC count); when the mapping
+ * appears they deliver in order after a proactive
+ * subscribe, and declared loss in front of them conceals
+ * at its position. A mapping that never arrives expires
+ * the hold: packets count unknown+expired, loss counts
+ * skipped — the old drop, now named and bounded in time.
+ */
+export const RECEIVE_UNKNOWN_SSRC_HOLD_MS = 300;
+export const RECEIVE_UNKNOWN_SSRC_HOLD_POLL_MS = 50;
+export const RECEIVE_UNKNOWN_SSRC_HOLD_CAP_PACKETS = 20; // 400 ms at 50 pps
+export const RECEIVE_UNKNOWN_SSRC_HOLD_CAP_SSRCS = 32;
+
+export interface UnknownSsrcHoldEntry {
+	packets: Array<Buffer>;
+	lost: number;
+	firstHeldAtMs: number;
+	/** Packets dropped past the per-SSRC cap while held. */
+	overflowDropped: number;
+}
+
+export class ReceiveUnknownSsrcHold {
+	private readonly bySsrc = new Map<number, UnknownSsrcHoldEntry>();
+
+	get size(): number {
+		return this.bySsrc.size;
+	}
+
+	has(ssrc: number): boolean {
+		return this.bySsrc.has(ssrc);
+	}
+
+	/** Hold released packets; returns packets accepted and
+	 * packets dropped (cap overflow / SSRC-cap refusal).
+	 * Dropped packets are the caller's to count expired. */
+	push(
+		ssrc: number,
+		packets: ReadonlyArray<Buffer>,
+		lost: number,
+		nowMs: number,
+	): {accepted: number; dropped: number} {
+		let entry = this.bySsrc.get(ssrc);
+		if (entry == null) {
+			if (this.bySsrc.size >= RECEIVE_UNKNOWN_SSRC_HOLD_CAP_SSRCS) {
+				return {accepted: 0, dropped: packets.length};
+			}
+			entry = {packets: [], lost: 0, firstHeldAtMs: nowMs, overflowDropped: 0};
+			this.bySsrc.set(ssrc, entry);
+		}
+		entry.lost += Math.max(0, Math.floor(lost));
+		let accepted = 0;
+		for (const packet of packets) {
+			if (entry.packets.length >= RECEIVE_UNKNOWN_SSRC_HOLD_CAP_PACKETS) {
+				entry.overflowDropped += 1;
+			} else {
+				entry.packets.push(packet);
+				accepted += 1;
+			}
+		}
+		return {accepted, dropped: packets.length - accepted};
+	}
+
+	/**
+	 * One recovery check: mapping present -> take the entry
+	 * for in-order delivery; hold expired -> take it for
+	 * counted drop; otherwise keep holding. Taking removes
+	 * the entry exactly once.
+	 */
+	poll(
+		ssrc: number,
+		userId: string | null | undefined,
+		nowMs: number,
+	): {action: 'deliver' | 'expired' | 'held' | 'none'; entry: UnknownSsrcHoldEntry | null} {
+		const entry = this.bySsrc.get(ssrc);
+		if (entry == null) return {action: 'none', entry: null};
+		if (userId != null) {
+			this.bySsrc.delete(ssrc);
+			return {action: 'deliver', entry};
+		}
+		if (nowMs - entry.firstHeldAtMs >= RECEIVE_UNKNOWN_SSRC_HOLD_MS) {
+			this.bySsrc.delete(ssrc);
+			return {action: 'expired', entry};
+		}
+		return {action: 'held', entry: null};
+	}
+
+	/** Remove and return every entry (teardown/reconnect). */
+	drainAll(): Array<UnknownSsrcHoldEntry> {
+		const entries = [...this.bySsrc.values()];
+		this.bySsrc.clear();
+		return entries;
+	}
+}
+
+const receiveUnknownSsrcHold = new ReceiveUnknownSsrcHold();
+const receiveUnknownSsrcHoldTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+/** Count a hold entry as expired-unmapped (teardown,
+ * reconnect epoch, hold timeout share this accounting). */
+function expireUnknownSsrcHoldEntry(entry: UnknownSsrcHoldEntry): void {
+	const dropped = entry.packets.length + entry.overflowDropped;
+	receiveUnknownSsrcPackets += dropped;
+	receiveUnknownSsrcExpiredPackets += dropped;
+	receiveLossConcealmentSkippedFrames += entry.lost;
+}
+
+function clearUnknownSsrcHolds(): void {
+	for (const timer of receiveUnknownSsrcHoldTimers.values()) clearTimeout(timer);
+	receiveUnknownSsrcHoldTimers.clear();
+	for (const entry of receiveUnknownSsrcHold.drainAll()) {
+		expireUnknownSsrcHoldEntry(entry);
+	}
+}
 /** Last decoded-packet time per user (data-continuity clock). */
 const lastReceiveDataAtMs = new Map<string, number>();
 const lastReceiveResubscribeAtMs = new Map<string, number>();
@@ -2928,6 +3273,11 @@ export function clearReceiveReorderForReconnect(): void {
 		receiveReorderDroppedPackets += entry.buffer.bufferedCount;
 	}
 	reorderBySsrc.clear();
+	// Held unknown-SSRC packets are old-epoch too: delivering
+	// them under new transport keys decrypt-fails. FEC tokens
+	// resolve to PLC (speakers/tick survive a reconnect).
+	clearUnknownSsrcHolds();
+	clearReceiveFecTokens(true);
 	receiveReorderReconnectClears += 1;
 }
 
@@ -2937,6 +3287,8 @@ function clearReceiveReorder(): void {
 		receiveReorderDroppedPackets += entry.buffer.bufferedCount;
 	}
 	reorderBySsrc.clear();
+	clearUnknownSsrcHolds();
+	clearReceiveFecTokens(false);
 	lastReceiveDataAtMs.clear();
 	lastReceiveResubscribeAtMs.clear();
 	receiveStreamFailures.clear();
@@ -2963,31 +3315,30 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 	if (marked[RECEIVE_REORDER_WRAPPED] === true) return true;
 	marked[RECEIVE_REORDER_WRAPPED] = true;
 	const original = receiver.onUdpMessage.bind(receiver);
-	const deliver = (ssrc: number, release: RtpRelease): void => {
-		receivedLostPackets += release.lost;
-		receivedReorderedPackets += release.reordered;
-		receivedLatePackets += release.droppedLate;
-		receiveReorderResyncs += release.resynced;
-		if (release.lost > 0) {
-			// B4: conceal the declared loss at its exact queue
-			// position before the packets behind it decode and
-			// queue. Skipped concealment (unknown SSRC->user,
-			// not receiving) is counted, never silent.
-			const userId = receiver.ssrcMap?.get(ssrc)?.userId;
-			if (userId != null && receiving) {
-				try {
-					queueReceiveLossConcealment(userId, release.lost);
-				} catch {
-					receiveLossConcealmentSkippedFrames += release.lost;
-					receiveDeliverErrors += 1;
-				}
-			} else {
-				receiveLossConcealmentSkippedFrames += release.lost;
-			}
+	// B4 + FEC: conceal declared loss at its exact queue
+	// position before the packets behind it decode. With a
+	// FEC-capable decoder the last lost frame defers to the
+	// next packet's in-band FEC (token); without one (the
+	// opusscript reality) the gap counts FEC-unavailable and
+	// PLC concealment stands in full.
+	const concealLoss = (userId: string, lost: number): void => {
+		try {
+			// A token still pending here means its carrier
+			// never produced data; resolve to PLC before this
+			// gap so queue order is preserved.
+			resolveReceiveFecToken(userId, null, null);
+			const fecCapable = opusDecoderSupportsFec(receiveDecoders.get(userId));
+			const plan = planReceiveLossConcealment(userId, lost, fecCapable);
+			if (plan.deferred > 0) armReceiveFecToken(userId);
+			else if (!fecCapable && plan.remaining > 0) receiveFecUnavailableFrames += 1;
+		} catch {
+			receiveLossConcealmentSkippedFrames += lost;
+			receiveDeliverErrors += 1;
 		}
-		const releaseUserId = receiver.ssrcMap?.get(ssrc)?.userId;
-		for (const packet of release.packets) {
-			const hadStream = releaseUserId != null && receiveStreams.has(releaseUserId);
+	};
+	const deliverPackets = (userId: string | null | undefined, packets: ReadonlyArray<Buffer>): void => {
+		for (const packet of packets) {
+			const hadStream = userId != null && receiveStreams.has(userId);
 			const dataBefore = receivedPackets;
 			try {
 				original(packet);
@@ -2997,7 +3348,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				// discarded packets as released).
 				receiveUdpReleasedPackets += 1;
 				const hop = classifyReceiveReleaseHop({
-					userId: releaseUserId,
+					userId,
 					hadStream,
 					receiving,
 					dataAdvanced: receivedPackets > dataBefore,
@@ -3017,6 +3368,105 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				receiveDeliverErrors += 1;
 			}
 		}
+	};
+	// Unknown-SSRC recovery flush: mapping arrived. Subscribe
+	// first (speaking-start never fired for held packets, so
+	// without this the first held packet drops unsubscribed),
+	// conceal loss declared in front of the hold, then deliver
+	// in original order.
+	const flushUnknownSsrcHold = (ssrc: number, userId: string): void => {
+		const {action, entry} = receiveUnknownSsrcHold.poll(ssrc, userId, Date.now());
+		if (action !== 'deliver' || entry == null) return;
+		const timer = receiveUnknownSsrcHoldTimers.get(ssrc);
+		if (timer != null) clearTimeout(timer);
+		receiveUnknownSsrcHoldTimers.delete(ssrc);
+		if (entry.overflowDropped > 0) {
+			receiveUnknownSsrcPackets += entry.overflowDropped;
+			receiveUnknownSsrcExpiredPackets += entry.overflowDropped;
+		}
+		if (!receiveSubscribeRetryPending.has(userId)) subscribeReceiveUser?.(userId);
+		if (entry.lost > 0) concealLoss(userId, entry.lost);
+		receiveUnknownSsrcRecoveredPackets += entry.packets.length;
+		deliverPackets(userId, entry.packets);
+	};
+	const armUnknownSsrcHoldPoll = (ssrc: number): void => {
+		if (receiveUnknownSsrcHoldTimers.has(ssrc)) return;
+		const timer = setTimeout(() => {
+			receiveUnknownSsrcHoldTimers.delete(ssrc);
+			if (!receiving) {
+				const {entry} = receiveUnknownSsrcHold.poll(
+					ssrc,
+					null,
+					Number.MAX_SAFE_INTEGER,
+				);
+				if (entry != null) expireUnknownSsrcHoldEntry(entry);
+				return;
+			}
+			const userId = receiver.ssrcMap?.get(ssrc)?.userId;
+			if (userId != null) {
+				flushUnknownSsrcHold(ssrc, userId);
+				return;
+			}
+			const {action, entry} = receiveUnknownSsrcHold.poll(ssrc, null, Date.now());
+			if (action === 'expired' && entry != null) expireUnknownSsrcHoldEntry(entry);
+			else if (action === 'held') armUnknownSsrcHoldPoll(ssrc);
+		}, RECEIVE_UNKNOWN_SSRC_HOLD_POLL_MS);
+		timer.unref?.();
+		receiveUnknownSsrcHoldTimers.set(ssrc, timer);
+	};
+	const deliver = (ssrc: number, release: RtpRelease): void => {
+		receivedLostPackets += release.lost;
+		receivedReorderedPackets += release.reordered;
+		receivedLatePackets += release.droppedLate;
+		receiveReorderResyncs += release.resynced;
+		const releaseUserId = receiver.ssrcMap?.get(ssrc)?.userId;
+		if (releaseUserId == null && receiving) {
+			// Hold instead of handing to the library to drop:
+			// the mapping may land within the hold window.
+			const {accepted, dropped} = receiveUnknownSsrcHold.push(
+				ssrc,
+				release.packets,
+				release.lost,
+				Date.now(),
+			);
+			if (!(dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc))) {
+				// Held counts every packet taken into the hold
+				// path, including cap-overflow drops counted
+				// expired at flush: held = recovered + expired
+				// + currently held.
+				receiveUnknownSsrcHeldPackets += release.packets.length;
+			}
+			if (dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc)) {
+				// SSRC-cap refusal: nothing held, count the
+				// old drop immediately.
+				receiveUnknownSsrcPackets += dropped;
+				receiveUnknownSsrcExpiredPackets += dropped;
+				receiveLossConcealmentSkippedFrames += release.lost;
+			} else {
+				armUnknownSsrcHoldPoll(ssrc);
+			}
+			return;
+		}
+		if (releaseUserId != null && receiving) {
+			// Held packets precede this release in sequence.
+			if (receiveUnknownSsrcHold.has(ssrc)) flushUnknownSsrcHold(ssrc, releaseUserId);
+			// Known speaker without a stream (speaking-start
+			// race): subscribe now instead of dropping this
+			// packet unsubscribed and waiting for the edge.
+			// Retry-pending guard: a failing subscribe must
+			// back off, not re-attempt at packet rate.
+			if (!receiveStreams.has(releaseUserId) && !receiveSubscribeRetryPending.has(releaseUserId)) {
+				subscribeReceiveUser?.(releaseUserId);
+			}
+		}
+		if (release.lost > 0) {
+			if (releaseUserId != null && receiving) {
+				concealLoss(releaseUserId, release.lost);
+			} else {
+				receiveLossConcealmentSkippedFrames += release.lost;
+			}
+		}
+		deliverPackets(releaseUserId, release.packets);
 	};
 	// Flush timer with re-arm: after a flush, a remaining gap
 	// (second missing sequence behind the released run) gets a
@@ -4036,6 +4486,9 @@ export function getDiscordBotState(): DiscordBotState {
 		receivePendingDroppedFrames,
 		receiveWorkletUnderrunFrames,
 		receiveWorkletReprimes,
+		receiveWorkletOverflowFrames,
+		receiveWorkletTrimmedFrames,
+		receiveWorkletNonFiniteSamples,
 		receiveSilenceKeepaliveFrames,
 		receivePeakDb: Math.round(receivePeakDb * 10) / 10,
 		receiveUdpPackets,
@@ -4055,6 +4508,14 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveReorderStallFlushDeferred,
 		receiveUdpSsrcs: receiveUdpSsrcSet.size,
 		receiveUnknownSsrcPackets,
+		receiveUnknownSsrcHeldPackets,
+		receiveUnknownSsrcRecoveredPackets,
+		receiveUnknownSsrcExpiredPackets,
+		receiveFecRecoveredFrames,
+		receiveFecUnavailableFrames,
+		receiveFecPlcFrames,
+		receiveFecFailedFrames,
+		receiveFecSkippedFrames,
 		receiveUnsubscribedPackets,
 		receiveDecryptDroppedPackets,
 		receiveSinkDroppedFrames,
@@ -5641,11 +6102,20 @@ export async function joinDiscordVoice(
 					receivedPackets += 1;
 					noteReceiveStreamData(userId);
 					if (decoder == null) {
+						// A deferred FEC frame falls back to PLC
+						// even when this packet cannot decode.
+						resolveReceiveFecToken(userId, null, null);
 						noteReceiveSinkFailure(
 							'Discord受信音声のデコーダ（opusscript）が無いため再生できません。',
 						);
 						return;
 					}
+					// In-band FEC: this packet carries recovery
+					// data for the deferred last-lost frame.
+					// Resolve before decoding it so recovered
+					// PCM queues at the exact gap position.
+					// No token (the opusscript norm) = no-op.
+					resolveReceiveFecToken(userId, chunk, decoder);
 					try {
 						// Single PLC layer: no Opus PLC insertion here.
 						// Declared-lost frames were already concealed
@@ -5677,6 +6147,10 @@ export async function joinDiscordVoice(
 				const releaseStream = (): boolean => {
 					if (receiveStreams.get(userId) !== userStream) return false;
 					receiveStreams.delete(userId);
+					// The FEC carrier will never arrive on this
+					// stream; PLC-bridge the deferred frame so
+					// the retained queue keeps its timeline.
+					if (receiving) resolveReceiveFecToken(userId, null, null);
 					if (decoder != null && receiveDecoders.get(userId) === decoder) {
 						receiveDecoders.delete(userId);
 						try { decoder.delete(); } catch { /* already gone */ }
