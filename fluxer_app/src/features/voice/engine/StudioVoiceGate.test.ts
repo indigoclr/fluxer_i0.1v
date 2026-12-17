@@ -268,22 +268,39 @@ describe('reportStudioVoiceGate (gate ack)', () => {
 			},
 		};
 		const options = {timeoutMs: 40, maxAttempts: 2, retryDelayMs: () => 5};
-		const startedAt = Date.now();
 		const waits = [
 			reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, options),
 		];
 		// Identical churn joins the in-flight proof.
 		waits.push(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, options));
-		for (let i = 0; i < 6; i++) {
+		// Proof by latch order, not wall-clock elapsed (same
+		// discipline as the desktop gate-churn test): keep
+		// alternating churn (20 ms apart) until the
+		// transport-unproven latch is observed. The epoch
+		// anchored by the first report expires ~85 ms after
+		// it, so the latch must appear after roughly 85/20 = 5
+		// churns; CPU load stretches each sleep and the epoch
+		// timer together, so load can only lower the churn
+		// count at latch, never raise it past the bound below
+		// (a sleep cannot return early). If churn extended
+		// the epoch, the latch could never appear while churn
+		// continues and the loop would run to its cap
+		// unlatched. The old elapsed assert (<400 ms) measured
+		// scheduler speed instead.
+		let latchedAtChurn: number | null = null;
+		for (let i = 0; i < 24; i++) {
 			await new Promise((resolve) => setTimeout(resolve, 20));
+			if (getStudioVoiceGateAckState().transportUnproven) {
+				latchedAtChurn = i;
+				break;
+			}
 			waits.push(
 				reportStudioVoiceGate({voiceSendMuted: i % 2 === 0, pushToTalkGated: false}, options),
 			);
 		}
+		expect(latchedAtChurn).not.toBeNull();
+		expect(latchedAtChurn).toBeLessThanOrEqual(12);
 		await Promise.all(waits);
-		// Epoch budget is ~85ms from the first report; churn
-		// must not defer transport-unproven past it.
-		expect(Date.now() - startedAt).toBeLessThan(400);
 		const state = getStudioVoiceGateAckState();
 		expect(state.transportUnproven).toBe(true);
 		expect(state.counters.coalescedReports).toBeGreaterThanOrEqual(1);
@@ -386,6 +403,59 @@ describe('gate ack latch single owner (main snapshot mirror)', () => {
 		state = getStudioVoiceGateAckState();
 		expect(state.failed).toBe(false);
 		expect(state.transportUnproven).toBe(false);
+	});
+
+	it('acked comes only from lastEngineAck: desired/echo/absent/malformed never fabricate it', async () => {
+		const open = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false};
+		const closed = {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: false};
+		// Real engine ack, still closed while desired opened:
+		// acked reads closed, never desired-open.
+		expect(
+			applyStudioVoiceGateAckSnapshot({...snapshot(false, 104), lastEngineAck: closed}),
+		).toBe(true);
+		expect(getStudioVoiceGateAckState().acked).toMatchObject(closed);
+		expect(getStudioVoiceGateAckState().ackedMonoMs).not.toBeNull();
+		// Snapshot without lastEngineAck (older main), desired
+		// open and not failed: no fallback — acked clears.
+		expect(applyStudioVoiceGateAckSnapshot(snapshot(false, 105))).toBe(true);
+		expect(getStudioVoiceGateAckState().acked).toBeNull();
+		expect(getStudioVoiceGateAckState().ackedMonoMs).toBeNull();
+		// Real acked-open stands...
+		expect(
+			applyStudioVoiceGateAckSnapshot({...snapshot(false, 106), lastEngineAck: open}),
+		).toBe(true);
+		expect(getStudioVoiceGateAckState().acked).toMatchObject(open);
+		// ...until a malformed lastEngineAck proves nothing.
+		expect(
+			applyStudioVoiceGateAckSnapshot({...snapshot(false, 107), lastEngineAck: 'open'}),
+		).toBe(true);
+		expect(getStudioVoiceGateAckState().acked).toBeNull();
+		// IPC echo without a snapshot is not an engine ack
+		// either: the report succeeds, acked stays null.
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => ({
+					gateAck: {
+						ok: true,
+						engineAcked: true,
+						error: null,
+						voiceSendMuted: activity.voiceSendMuted,
+						pushToTalkGated: activity.pushToTalkGated,
+						masterSendBlocked: activity.masterSendBlocked,
+						playbackRoute: activity.playbackRoute,
+					},
+				}),
+			},
+		};
+		try {
+			await expect(
+				reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false}, fast),
+			).resolves.toBe(true);
+			expect(getStudioVoiceGateAckState().acked).toBeNull();
+			expect(getStudioVoiceGateAckState().ackedMonoMs).toBeNull();
+		} finally {
+			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false}, fast);
+		}
 	});
 });
 
