@@ -61,6 +61,9 @@ export interface PcmTargetClaimResult {
 	readonly targetWebContentsId: number | null;
 	readonly targetKind: PcmTargetClaimKind | null;
 	readonly destinations: PcmHubDestinations;
+	/** Same denial already replied this episode: activity
+	 * reports re-assert claims, so the caller logs once. */
+	readonly denialRepeated: boolean;
 }
 
 export interface PcmHubDestination {
@@ -103,7 +106,7 @@ export interface PcmTargetClaimSnapshot {
 		readonly voiceReleases: number;
 		readonly discordReleases: number;
 		readonly micTestReleases: number;
-		/** Non-claimant registrations against a held destination. */
+		/** Non-claimant windows registered without a destination (once per window/episode, not per read). */
 		readonly targetStealsPrevented: number;
 		readonly windowDestroyedClears: number;
 		/** Claims while another kind held a different bus (hub live). */
@@ -139,6 +142,13 @@ export class PcmTargetClaim {
 		'mic-test': 0,
 	};
 	private targetStealsPrevented = 0;
+	/** Windows already counted as non-claimant registrations:
+	 * bridge-state reads register the caller every time, so
+	 * counting each read made the counter a poll count, not a
+	 * steal-attempt count. Cleared when the window claims or
+	 * is destroyed, so a later episode counts again. */
+	private readonly nonClaimantCountedIds = new Set<number>();
+	private readonly denialSignatures = new Set<string>();
 	private windowDestroyedClears = 0;
 	private simultaneousBusClaims = 0;
 
@@ -175,10 +185,12 @@ export class PcmTargetClaim {
 	private result(
 		claimed: boolean,
 		reason: PcmTargetClaimResult['reason'],
+		denialRepeated = false,
 	): PcmTargetClaimResult {
 		return {
 			claimed,
 			reason,
+			denialRepeated,
 			targetWebContentsId: this.targetWebContentsId,
 			targetKind: this.targetKind,
 			destinations: this.destinations(),
@@ -189,8 +201,20 @@ export class PcmTargetClaim {
 		if (this.targetWebContentsId !== previousId) this.targetClaims += 1;
 	}
 
+	private denial(
+		kind: PcmTargetClaimKind,
+		webContentsId: number,
+		reason: PcmTargetClaimResult['reason'],
+	): PcmTargetClaimResult {
+		const key = `${kind}:${webContentsId}:${reason}`;
+		const repeated = this.denialSignatures.has(key);
+		this.denialSignatures.add(key);
+		return this.result(false, reason, repeated);
+	}
+
 	/** Claim a kind for a voice / discord / mic-test owner. */
 	public claim(kind: PcmTargetClaimKind, webContentsId: number): PcmTargetClaimResult {
+		this.nonClaimantCountedIds.delete(webContentsId);
 		const previousBus1Id = this.targetWebContentsId;
 		const previousBus1Kind = this.targetKind;
 		const owner = this.claimantIds[kind];
@@ -201,9 +225,25 @@ export class PcmTargetClaim {
 				this.standbyIds[kind] = webContentsId;
 				this.sameKindClaimsDenied += 1;
 			}
-			return this.result(false, 'pcm-target-same-kind-owner');
+			return this.denial(kind, webContentsId, 'pcm-target-same-kind-owner');
 		}
 		if (owner === webContentsId) {
+			// Re-claim must repeat the live truth, not a blanket
+			// success: a mic test denied bus 1 by another window's
+			// voice claim (or preempted by one) stays the kind's
+			// claimant, so the old reply told a re-asserting
+			// settings window it was the destination while voice
+			// held bus 1. Counters do not move per re-claim: the
+			// denial / preemption was counted when it happened.
+			if (kind === 'mic-test') {
+				const voiceId = this.claimantIds.voice;
+				if (voiceId != null && voiceId !== webContentsId) {
+					return this.denial(kind, webContentsId, 'pcm-target-voice-priority');
+				}
+				if (voiceId === webContentsId) {
+					return this.result(true, 'pcm-target-same-window-voice');
+				}
+			}
 			return this.result(true, 'pcm-target-claimed');
 		}
 		this.claimantIds[kind] = webContentsId;
@@ -222,7 +262,7 @@ export class PcmTargetClaim {
 			const voiceId = this.claimantIds.voice;
 			if (voiceId != null && voiceId !== webContentsId) {
 				this.micTestClaimsDeniedVoicePriority += 1;
-				return this.result(false, 'pcm-target-voice-priority');
+				return this.denial(kind, webContentsId, 'pcm-target-voice-priority');
 			}
 			if (voiceId === webContentsId) {
 				return this.result(true, 'pcm-target-same-window-voice');
@@ -245,6 +285,7 @@ export class PcmTargetClaim {
 	 * releases its own claim; owner release promotes standby.
 	 */
 	public release(kind: PcmTargetClaimKind, webContentsId: number): boolean {
+		this.denialSignatures.clear();
 		if (this.standbyIds[kind] === webContentsId) {
 			this.standbyIds[kind] = null;
 			return true;
@@ -269,25 +310,41 @@ export class PcmTargetClaim {
 	 * no standby resurrects a finished episode.
 	 */
 	public releaseKind(kind: PcmTargetClaimKind): boolean {
+		this.denialSignatures.clear();
 		if (this.claimantIds[kind] == null && this.standbyIds[kind] == null) return false;
 		const previousBus1Id = this.targetWebContentsId;
+		const wasBus1Kind = this.targetKind;
 		this.claimantIds[kind] = null;
 		this.standbyIds[kind] = null;
 		this.releases[kind] += 1;
+		// Same hop evidence as owner release / destruction: a
+		// global voice episode end that hands bus 1 back to the
+		// mic test is a restoration, not an uncounted reroute.
+		if (kind === 'voice' && wasBus1Kind === 'voice' && this.targetKind === 'mic-test') {
+			this.micTestRestoredAfterVoice += 1;
+		}
 		this.noteBus1Change(previousBus1Id);
 		return true;
 	}
 
 	/** A non-claimant window registered; it never takes a bus. */
 	public noteNonClaimantRegistration(webContentsId: number): void {
-		const held = [1, 2, 252].some(
-			(bus) => this.destinationFor(bus as PcmHubBus).webContentsId === webContentsId,
+		// Claimant or standby, not only live destination: a mic
+		// test preempted on bus 1 and a same-kind standby hold a
+		// real claim, and their bridge-state reads were counted
+		// as prevented steals, fabricating contention evidence.
+		const held = KINDS.some(
+			(kind) => this.claimantIds[kind] === webContentsId || this.standbyIds[kind] === webContentsId,
 		);
-		if (!held) this.targetStealsPrevented += 1;
+		if (held || this.nonClaimantCountedIds.has(webContentsId)) return;
+		this.nonClaimantCountedIds.add(webContentsId);
+		this.targetStealsPrevented += 1;
 	}
 
 	/** Window gone: clear only its own claims, promote standbys. */
 	public windowDestroyed(webContentsId: number): boolean {
+		this.denialSignatures.clear();
+		this.nonClaimantCountedIds.delete(webContentsId);
 		const previousBus1Id = this.targetWebContentsId;
 		const previousBus1Kind = this.targetKind;
 		let cleared = false;
