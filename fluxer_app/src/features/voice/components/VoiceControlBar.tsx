@@ -289,7 +289,7 @@ const VoiceInputLevelReasonChip: React.FC<{suppressed: boolean}> = ({suppressed}
  * poll re-renders only itself, and only when the state-only
  * badge text changes — volatile per-frame counters stay out
  * of state/material keys (title snapshot aside; live counters
- * are in 設定＞スタジオ＞音声ブリッジ診断).
+ * are in 音声デバッグポップアップ).
  */
 const RegionCropBlackChip: React.FC = () => {
 	const [badge, setBadge] = useState<{text: string; title: string} | null>(null);
