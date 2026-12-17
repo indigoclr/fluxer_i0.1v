@@ -4443,6 +4443,17 @@ let notificationSeq = 0;
 const DISCORD_NOTIFICATION_LEDGER_FILE = 'discord-notifications.json';
 const DISCORD_NOTIFICATION_LEDGER_CAP = 50;
 const DISCORD_CATCHUP_CHANNEL_CAP = 200;
+// Watermarks/DM channels were the only unbounded ledger maps:
+// every channel the Bot ever saw a message in (and every DM
+// author) stayed in memory and in the JSON file forever, and
+// each save re-serialized all of them; catch-up also fetched
+// every remembered DM channel with no cap. LRU caps keep the
+// most recently active locations; an evicted channel simply
+// re-seeds its baseline at the next catch-up (its logged-out
+// span goes unjudged), so evictions are counted and surfaced,
+// never silent.
+const DISCORD_NOTIFICATION_WATERMARK_CAP = 1000;
+const DISCORD_NOTIFICATION_DM_CHANNEL_CAP = 200;
 const DISCORD_CATCHUP_FETCH_LIMIT = 20;
 let notificationLedgerLoaded = false;
 /** Why the on-disk ledger is still unknown, or null. While
@@ -4469,8 +4480,38 @@ const notificationLedgerDiagnostics = {
 	catchupNotices: 0, catchupFailures: 0, catchupSeededChannels: 0,
 	catchupSkippedCapChannels: 0, catchupTruncatedChannels: 0,
 	catchupPossiblyTruncatedChannels: 0, catchupSkippedLedgerUnloaded: 0,
-	sinkExceptions: 0,
+	sinkExceptions: 0, watermarkEvictions: 0, dmChannelEvictions: 0,
 };
+/** LRU-bounded ledger write: re-setting a key makes it newest;
+ * overflow evicts oldest-first and counts each eviction. */
+function setNotificationLedgerEntry(
+	map: Map<string, string>,
+	key: string,
+	value: string,
+	cap: number,
+	counter: 'watermarkEvictions' | 'dmChannelEvictions',
+): void {
+	map.delete(key);
+	map.set(key, value);
+	while (map.size > cap) {
+		const oldest = map.keys().next().value as string;
+		map.delete(oldest);
+		notificationLedgerDiagnostics[counter] += 1;
+		notificationLedgerDirty = true;
+	}
+}
+function setNotificationWatermark(channelId: string, messageId: string): void {
+	setNotificationLedgerEntry(
+		notificationWatermarks, channelId, messageId,
+		DISCORD_NOTIFICATION_WATERMARK_CAP, 'watermarkEvictions',
+	);
+}
+function setNotificationDmChannel(authorId: string, channelId: string): void {
+	setNotificationLedgerEntry(
+		notificationDmChannels, authorId, channelId,
+		DISCORD_NOTIFICATION_DM_CHANNEL_CAP, 'dmChannelEvictions',
+	);
+}
 export function discordNotificationLedgerDiagnostics(): Readonly<typeof notificationLedgerDiagnostics> {
 	return {...notificationLedgerDiagnostics};
 }
@@ -4570,7 +4611,7 @@ function mergeNotificationLedger(parsed: Record<string, unknown>): void {
 			for (const [channelId, messageId] of Object.entries(parsed.watermarks as Record<string, unknown>)) {
 				if (isSnowflakeId(channelId) && isSnowflakeId(messageId) &&
 					discordSnowflakeAfter(messageId, notificationWatermarks.get(channelId))) {
-					notificationWatermarks.set(channelId, messageId);
+					setNotificationWatermark(channelId, messageId);
 				}
 			}
 		}
@@ -4586,7 +4627,7 @@ function mergeNotificationLedger(parsed: Record<string, unknown>): void {
 		for (const [authorId, channelId] of Object.entries(parsed.dmChannels as Record<string, unknown>)) {
 			if (isSnowflakeId(authorId) && isSnowflakeId(channelId) &&
 				!notificationDmChannels.has(authorId)) {
-				notificationDmChannels.set(authorId, channelId);
+				setNotificationDmChannel(authorId, channelId);
 			}
 		}
 	}
@@ -4793,7 +4834,7 @@ function noteNotificationWatermark(channelId: string | null | undefined, message
 	// (live notices dedupe by message id).
 	if (notificationLedgerLoadFailure != null) return;
 	if (discordSnowflakeAfter(messageId, notificationWatermarks.get(channelId))) {
-		notificationWatermarks.set(channelId, messageId);
+		setNotificationWatermark(channelId, messageId);
 		notificationLedgerDirty = true;
 	}
 }
@@ -6208,7 +6249,7 @@ export async function runDiscordNotificationCatchup(active: ClientLike): Promise
 		if (watermark == null) {
 			// Baseline seed only.
 			if (isSnowflakeId(lastMessageId)) {
-				notificationWatermarks.set(channel.id, lastMessageId);
+				setNotificationWatermark(channel.id, lastMessageId);
 				notificationLedgerDiagnostics.catchupSeededChannels += 1;
 				notificationLedgerDirty = true;
 			}
@@ -6268,7 +6309,7 @@ export async function runDiscordNotificationCatchup(active: ClientLike): Promise
 				});
 			}
 			if (next != null && discordSnowflakeAfter(next, watermark)) {
-				notificationWatermarks.set(channel.id, next);
+				setNotificationWatermark(channel.id, next);
 				notificationLedgerDirty = true;
 			}
 		} catch (error) {
@@ -6379,7 +6420,7 @@ function registerGatewayHandlers(active: ClientLike): void {
 			if (isSnowflakeId(message.author.id) && isSnowflakeId(dmChannelId)) {
 				loadNotificationLedger();
 				if (notificationDmChannels.get(message.author.id) !== dmChannelId) {
-					notificationDmChannels.set(message.author.id, dmChannelId);
+					setNotificationDmChannel(message.author.id, dmChannelId);
 					saveNotificationLedger();
 				}
 			}
@@ -6440,7 +6481,19 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 	active.on('guildMemberUpdate', invalidateFor('members') as never);
 	// presenceUpdate: status is overlaid live per listing, nothing to invalidate.
 	active.on('channelCreate', invalidateFor('channels') as never);
-	active.on('channelDelete', invalidateFor('channels') as never);
+	// A deleted channel/thread can never receive again: drop
+	// its watermark instead of retaining it (and re-saving it)
+	// for the life of the ledger. Load first so an unloaded
+	// disk copy cannot resurrect it on merge.
+	const onChannelDeleted = (channel: {guild?: {id?: string}; guildId?: string; id?: string}): void => {
+		invalidateFor('channels')(channel);
+		if (isSnowflakeId(channel?.id)) {
+			loadNotificationLedger();
+			if (notificationWatermarks.delete(channel.id)) saveNotificationLedger();
+		}
+	};
+	active.on('channelDelete', onChannelDeleted as never);
+	active.on('threadDelete', onChannelDeleted as never);
 	active.on('channelUpdate', invalidateFor('channels') as never);
 	active.on('guildUpdate', (() => discordCache.invalidate('guilds')) as never);
 	active.on('guildDelete', ((guild: {id?: string}) => {
