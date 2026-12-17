@@ -124,4 +124,31 @@ describe("settings render stability gate", () => {
 		clipped.builtinGr[0].clip = true;
 		expect(mixerLevelsMaterialKey(clipped)).not.toBe(mixerLevelsMaterialKey(levels(-20.1)));
 	});
+
+	it("free-text ids/reasons cannot collide across field boundaries", () => {
+		// Delimiter-joined keys made ["a,b"] identical to
+		// ["a","b"], suppressing a material change until the
+		// volatile cadence. Structure keeps every row distinct.
+		expect(engineMaterialKey({ loadingSlotIds: ["a,b"] }))
+			.not.toBe(engineMaterialKey({ loadingSlotIds: ["a", "b"] }));
+		expect(engineMaterialKey({ slotFaults: [{ slotId: "a:b", reason: "c" }] }))
+			.not.toBe(engineMaterialKey({ slotFaults: [{ slotId: "a", reason: "b:c" }] }));
+		expect(engineMaterialKey({ lastError: "x|y", fixedInputError: "" }))
+			.not.toBe(engineMaterialKey({ lastError: "x", fixedInputError: "y|" }));
+		const levels = (sourceId: string, state: string) => ({
+			voiceDb: -20, liveLeftDb: -20, liveRightDb: -20,
+			sources: [{ sourceId, state, leftDb: -20, rightDb: -20 }],
+		});
+		expect(mixerLevelsMaterialKey(levels("a:b", "c")))
+			.not.toBe(mixerLevelsMaterialKey(levels("a", "b:c")));
+		// Identical state still suppresses (がたつき guard intact).
+		expect(engineMaterialKey({ loadingSlotIds: ["a", "b"] }))
+			.toBe(engineMaterialKey({ loadingSlotIds: ["a", "b"] }));
+	});
+
+	it("a backwards wall clock makes volatile diagnostics due at once", () => {
+		expect(volatileRefreshDue(1_000_000, 500_000)).toBe(true);
+		expect(volatileRefreshDue(1_000_000, 1_000_000 + VOLATILE_REFRESH_MS - 1)).toBe(false);
+		expect(volatileRefreshDue(1_000_000, 1_000_000 + VOLATILE_REFRESH_MS)).toBe(true);
+	});
 });
