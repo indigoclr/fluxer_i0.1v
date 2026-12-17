@@ -1244,7 +1244,7 @@ describe('diagnostics read / mixer poll ownership wiring', () => {
 		const diagnostics = readFileSync(
 			new URL('../../ui/action_menu/items/AudioDebugMenuSection.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		// Internal debug lives in the 音声デバッグ popup only:
 		// read counters persist across popup close, a hung read
 		// left by an unmount still counts its named timeout, and
@@ -1256,7 +1256,7 @@ describe('diagnostics read / mixer poll ownership wiring', () => {
 		const panel = readFileSync(
 			new URL('../components/mixer/StudioMixerPanel.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		// Poll in-flight/generation live in the counters ref
 		// (component lifetime), not in the visibility effect
 		// whose hide/show spawned concurrent polls.
