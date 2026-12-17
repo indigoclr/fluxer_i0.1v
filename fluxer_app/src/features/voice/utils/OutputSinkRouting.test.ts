@@ -184,7 +184,10 @@ describe('resolveStoredOutputSinkId (enumeration failure must not pin the stale 
 });
 
 describe('stale-sink wiring (Discord receive / Monitor / mic test)', () => {
-	const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
+	// CRLF-normalize: the negative assertion below embeds a
+	// literal newline, so on a CRLF checkout it would never
+	// match and pass vacuously (06 empty-run finding).
+	const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 	it('StudioLocalMonitor resolves the effective sink and re-resolves on poll', () => {
 		const source = read('../studio/StudioLocalMonitor.ts');
