@@ -114,6 +114,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordDisconnect: 'fluxer-studio:discord-disconnect',
 	discordLogin: 'fluxer-studio:discord-login',
 	discordState: 'fluxer-studio:discord-state',
+	discordDebugState: 'fluxer-studio:discord-debug-state',
 	discordGuilds: 'fluxer-studio:discord-guilds',
 	discordChannels: 'fluxer-studio:discord-channels',
 	discordMembers: 'fluxer-studio:discord-members',
@@ -2794,6 +2795,11 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return state;
 	});
+	// Audio-debug read: state only, with none of the
+	// discordState poll's PCM-claim self-recovery side effect
+	// and none of discordStatus's secret decrypt. Opening a
+	// debug menu must never move a claim or touch auth.
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordDebugState, () => getDiscordBotState());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordGuilds, async () => listDiscordGuilds());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordChannels, async (_event, guildId: unknown) =>
 		listDiscordChannels(guildId),
