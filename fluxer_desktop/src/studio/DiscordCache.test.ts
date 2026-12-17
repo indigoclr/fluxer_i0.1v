@@ -366,6 +366,23 @@ describe('SwrCache freshness proof (stale is never a new fetch)',()=>{
   const refreshed=await cache.getWithFreshness('messages:c1:20',10000,loader);
   expect(refreshed).toEqual({data:2,fetchedAt:20000,fromCache:true,stale:false});
  });
+ it('wall-clock steps do not move freshness age (monotonic decision, wall stamp)',async()=>{
+  let wall=100000;let mono=5000;
+  const cache=new SwrCache<number>(()=>wall,256,()=>false,()=>mono);let loads=0;
+  const loader=async()=>{loads++;return loads;};
+  const landed=await cache.getWithFreshness('messages:wall:20',10000,loader);
+  expect(landed).toEqual({data:1,fetchedAt:100000,fromCache:false,stale:false});
+  // Wall jumps forward an hour, mono age is 1 s: still fresh.
+  wall+=3600000;mono+=1000;
+  const fresh=await cache.getWithFreshness('messages:wall:20',10000,loader);
+  expect(fresh).toEqual({data:1,fetchedAt:100000,fromCache:true,stale:false});
+  expect(loads).toBe(1);
+  // Wall steps back past landing, mono age past TTL: stale,
+  // never fresh-forever; stamp stays the original wall time.
+  wall=0;mono+=20000;
+  const stale=await cache.getWithFreshness('messages:wall:20',10000,loader);
+  expect(stale).toEqual({data:1,fetchedAt:100000,fromCache:true,stale:true});
+ });
  it('expire() makes the fetch time unknown instead of inventing one',async()=>{
   let now=1000;const cache=new SwrCache<number>(()=>now);
   await cache.get('messages:c2:20',60000,async()=>1);
