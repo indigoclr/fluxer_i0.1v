@@ -97,3 +97,43 @@ export async function withdrawAudioSharePlaceholderVideo(): Promise<void> {
 export function isAudioSharePlaceholderPresenting(): boolean {
 	return audioSharePlaceholderOwner?.isPresenting() === true;
 }
+
+/**
+ * Gateway self_stream sync seam for the audio share.
+ *
+ * A real screen share does TWO things: publish LiveKit tracks
+ * AND force-sync `self_stream=true` to the gateway
+ * (applyScreenShareState(..., sendUpdate=true, forceSync=true)
+ * in the screen-share rituals). Peers — stock Fluxer above
+ * all — gate the LIVE badge / screen-share card on that voice
+ * state, not on the LiveKit publication alone. The audio
+ * share only published tracks and relied on the
+ * LocalTrackPublished handler, whose sync is eaten by the
+ * media-state suppression flag armed on every
+ * disconnect/reset (and dropped outright when the connection
+ * context is not ready yet, with no retry). Result: tracks
+ * published, no self_stream, no card on the peer.
+ *
+ * The engine side registers the real force-sync here (kept in
+ * this seam module so the bridge does not import the voice
+ * engine); the bridge calls it on placeholder publish, retries
+ * from its reconcile until the handler reports the sync was
+ * actually sent, and syncs false on withdraw when no real
+ * share owns the stream. Returns true only when a handler was
+ * registered AND it sent the update.
+ */
+export type AudioShareSelfStreamSync = (enabled: boolean) => boolean;
+
+let audioShareSelfStreamSync: AudioShareSelfStreamSync | null = null;
+
+export function registerAudioShareSelfStreamSync(sync: AudioShareSelfStreamSync | null): void {
+	audioShareSelfStreamSync = sync;
+}
+
+export function syncAudioShareSelfStream(enabled: boolean): boolean {
+	try {
+		return audioShareSelfStreamSync?.(enabled) === true;
+	} catch {
+		return false;
+	}
+}
