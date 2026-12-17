@@ -54,6 +54,7 @@ import {
 	getStudioVoiceSendState,
 	onStudioShareDirectChange,
 	onStudioVoiceSendChange,
+	retryStudioVoiceSendExplicit,
 	type StudioShareDirectState,
 	type StudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
@@ -646,8 +647,14 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 					: studioSendState.reason.startsWith('master-sender-')
 						? '送信不可（無送信）: Master OUTの送信（sender送出）を確認できません。再試行しています'
 						: studioSendState.reason === 'master-worklet-content-silent' ||
-							  studioSendState.reason === 'master-worklet-not-drawing'
+							  studioSendState.reason === 'master-worklet-not-drawing' ||
+							    studioSendState.reason === 'master-worklet-not-rendering' ||
+							    studioSendState.reason === 'master-worklet-rendered-silent' ||
+							    studioSendState.reason === 'master-worklet-counters-reset' ||
+							    studioSendState.reason === 'master-destination-track-muted'
 							? '送信不可（無送信）: Master OUTが描画されていません（worklet無音）。再試行しています'
+							: studioSendState.reason === 'master-content-residue-silent'
+								? '送信不可（無送信）: Master OUTが微小信号のみで無音扱いです（入力／ルーティングを確認してください）'
 							: studioSendState.reason === 'master-content-silent'
 								? '送信不可（無送信）: Master OUTが無音です（入力を確認してください）。再試行しています'
 								: studioSendState.reason === 'studio-pcm-jitter-invalid' ||
@@ -674,17 +681,56 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 																	  studioSendState.reason === 'bridge-restarting'
 																	? '送信確認中（無送信）: Master OUTの送信を確認しています'
 																	: '送信不可（無送信）: 音声エンジン／Master OUTが未準備です';
+	// 04 ruling form: ！＋短い理由 (full reason in tooltip/
+	// aria, no counters/proof notation) and one-click
+	// recovery only. Counters live in 音声デバッグ.
+	const unavailableShort =
+		studioSendState.reason === 'fixed-input-capture-failed'
+			? '！入力取得不可'
+			: studioSendState.reason === 'standard-mic-unresolved'
+				? '！入力未特定'
+				: studioSendState.reason === 'master-content-silent' ||
+					  studioSendState.reason === 'master-content-residue-silent'
+					? '！Master無音'
+					: studioSendState.reason === 'studio-pcm-rate-invalid' ||
+						  studioSendState.reason === 'master-context-sample-rate-mismatch'
+						? '！レート不正'
+						: studioSendState.reason.includes('jitter-invalid')
+							? '！間隔不正'
+							: studioSendState.reason === 'studio-pcm-stopped' ||
+								  studioSendState.reason === 'studio-pcm-timeout'
+								? '！PCM未着'
+								: studioSendState.reason.startsWith('master-worklet-') ||
+									  studioSendState.reason === 'master-destination-track-muted'
+									? '！出力段無音'
+									: studioSendState.reason.startsWith('master-sender-')
+										? '！送出未確認'
+										: studioSendState.reason.startsWith('master-context-')
+											? '！音声停止'
+											: studioSendState.reason === 'master-activation-proving' ||
+												  studioSendState.reason === 'bridge-restarting' ||
+												  studioSendState.reason.includes('unmeasured')
+												? '！送信確認中'
+												: studioSendState.reason === 'gate-ack-failed'
+													? '！ゲート未確認'
+													: studioSendState.reason === 'master-not-routed'
+														? '！未接続'
+														: '！送信不可';
 	const unavailableControl =
 		studioSendState.mode === 'unavailable' ? (
-			<Tooltip text={unavailableText} data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable">
-				<span
+			<Tooltip
+				text={`${unavailableText}。クリックで再試行`}
+				data-flx="voice.voice-control-bar.voice-control-bar-inner.tooltip.unavailable"
+			>
+				<button
+					type="button"
 					className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
-					role="status"
-					aria-label={unavailableText}
+					aria-label={`${unavailableText}。クリックで再試行`}
 					data-flx="voice.voice-control-bar.voice-control-bar-inner.status.unavailable"
+					onClick={() => retryStudioVoiceSendExplicit()}
 				>
-					無送信
-				</span>
+					{unavailableShort}
+				</button>
 			</Tooltip>
 		) : null;
 	const controlState = transitionVoiceControlBarState({
