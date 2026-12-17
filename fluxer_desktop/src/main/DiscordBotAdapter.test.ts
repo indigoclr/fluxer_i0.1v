@@ -1191,6 +1191,38 @@ describe('notification ledger load failure + catch-up page order (round17 residu
 		expect(saved.notices.map((notice: {messageId: string}) => notice.messageId)).toEqual([snow(2)]);
 		expect(saved.dmChannels).toEqual({'400000000000000001': '300000000000000002'});
 	});
+	it('oversized on-disk watermarks/DM channels load LRU-capped, evictions counted, newest kept', () => {
+		const {file} = ledgerFile();
+		const channelId = (i: number): string => String(300000000000000000n + BigInt(i));
+		const authorId = (i: number): string => String(400000000000000000n + BigInt(i));
+		fs.writeFileSync(file, JSON.stringify({
+			version: 1,
+			notices: [],
+			watermarks: Object.fromEntries(
+				Array.from({length: 1005}, (_, i) => [channelId(i), snow(5)]),
+			),
+			knownGuildIds: [],
+			dmChannels: Object.fromEntries(
+				Array.from({length: 205}, (_, i) => [authorId(i), channelId(i)]),
+			),
+		}), 'utf8');
+		resetDiscordNotificationLedgerForTests(file);
+		const before = discordNotificationLedgerDiagnostics();
+		expect(getDiscordNotifications()).toEqual([]);
+		// A save persists the capped maps, not the oversized file.
+		emitMention(1);
+		const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+		expect(Object.keys(saved.watermarks)).toHaveLength(1000);
+		expect(Object.keys(saved.dmChannels)).toHaveLength(200);
+		// Oldest evicted, newest retained.
+		expect(saved.watermarks[channelId(0)]).toBeUndefined();
+		expect(saved.watermarks[channelId(1004)]).toBe(snow(5));
+		expect(saved.dmChannels[authorId(0)]).toBeUndefined();
+		expect(saved.dmChannels[authorId(204)]).toBe(channelId(204));
+		const after = discordNotificationLedgerDiagnostics();
+		expect(after.watermarkEvictions - before.watermarkEvictions).toBe(5);
+		expect(after.dmChannelEvictions - before.dmChannelEvictions).toBe(5);
+	});
 	it('catch-up is skipped, counted, while the ledger is unloaded (no baseline seeded over unread)', async () => {
 		const {file} = ledgerFile();
 		fs.mkdirSync(file);
