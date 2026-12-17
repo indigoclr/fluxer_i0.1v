@@ -83,7 +83,12 @@ export function observeDynamicDisplay(
 	};
 	const intersection = typeof IntersectionObserver === 'function'
 		? new IntersectionObserver((entries) => {
-				intersecting = entries[0]?.isIntersecting !== false;
+				// One callback can carry several queued records for
+				// the same element (scrolled out and back within a
+				// frame); entries[0] is the OLDEST, so reading it
+				// latched the gate to a state that had already
+				// passed until the next intersection change.
+				intersecting = entries[entries.length - 1]?.isIntersecting !== false;
 				update();
 			})
 		: null;
