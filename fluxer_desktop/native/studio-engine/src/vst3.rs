@@ -705,9 +705,13 @@ pub fn controller_cid_valid(cid: &[u8; 16]) -> bool {
 /// window. Some plug-ins report left/top offsets or absurd sizes
 /// before attached; never trust them raw.
 pub fn editor_view_size(left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32) {
+    // Vendor-controlled rect: saturate the subtraction so an
+    // extreme rect (left=i32::MIN, right=i32::MAX) clamps to the
+    // maximum instead of wrapping to a negative width that
+    // clamps to the minimum (or panicking in debug builds).
     (
-        (right - left).clamp(200, 2400),
-        (bottom - top).clamp(150, 1600),
+        right.saturating_sub(left).clamp(200, 2400),
+        bottom.saturating_sub(top).clamp(150, 1600),
     )
 }
 
@@ -730,6 +734,72 @@ pub fn clamp_editor_position(
         x.clamp(virtual_left - width + 100, max_x.max(virtual_left)),
         y.clamp(virtual_top, max_y.max(virtual_top)),
     )
+}
+
+/// Steinberg ProcessContext layout (SDK 3.8 ivstprocesscontext.h),
+/// including the SDK's own "continous" typo. Shared by the Windows
+/// and Linux hosts so the transport they report cannot drift apart
+/// (the Windows host previously reported barPositionMusic stuck at
+/// 0.0 while the Linux host floored it to the bar start).
+#[repr(C)]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) struct ProcessContext {
+    pub(crate) state: u32,
+    pub(crate) sample_rate: f64,
+    pub(crate) project_time_samples: i64,
+    pub(crate) system_time: i64,
+    pub(crate) continous_time_samples: f64,
+    pub(crate) project_time_music: f64,
+    pub(crate) bar_position_music: f64,
+    pub(crate) cycle_start_music: f64,
+    pub(crate) cycle_end_music: f64,
+    pub(crate) tempo: f64,
+    pub(crate) time_sig_numerator: i32,
+    pub(crate) time_sig_denominator: i32,
+    pub(crate) chord_key_note: u8,
+    pub(crate) chord_root_note: u8,
+    pub(crate) chord_mask: i16,
+    pub(crate) smpte_offset_subframes: i32,
+    pub(crate) frame_rate_fps: u32,
+    pub(crate) frame_rate_flags: u32,
+    pub(crate) samples_to_next_clock: i32,
+}
+
+/// The transport both hosts report: always playing at a fixed
+/// 120 BPM in 4/4 (there is no DAW timeline to follow), with
+/// project time advancing by the samples actually processed.
+/// At 120 BPM one quarter note is 0.5 s = 24_000 samples at
+/// 48 kHz, so projectTimeMusic (quarter notes) is
+/// samples / 24_000 and barPositionMusic is that floored to the
+/// 4-quarter bar. Reporting a bar position stuck at 0 while
+/// project time advances makes bar-synced plug-ins retrigger
+/// every block, so the floored value is computed here.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) fn process_context_at(process_samples: i64) -> ProcessContext {
+    let project_time_music = process_samples as f64 / 24_000.0;
+    ProcessContext {
+        // kPlaying | kProjectTimeMusicValid | kTempoValid
+        // | kBarPositionValid | kTimeSigValid
+        state: (1 << 1) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13),
+        sample_rate: 48_000.0,
+        project_time_samples: process_samples,
+        system_time: 0,
+        continous_time_samples: process_samples as f64,
+        project_time_music,
+        bar_position_music: (project_time_music / 4.0).floor() * 4.0,
+        cycle_start_music: 0.0,
+        cycle_end_music: 0.0,
+        tempo: 120.0,
+        time_sig_numerator: 4,
+        time_sig_denominator: 4,
+        chord_key_note: 0,
+        chord_root_note: 0,
+        chord_mask: 0,
+        smpte_offset_subframes: 0,
+        frame_rate_fps: 30,
+        frame_rate_flags: 0,
+        samples_to_next_clock: 0,
+    }
 }
 
 /// COM/OLE STA guard for threads that load plug-ins or own editor
@@ -762,6 +832,60 @@ mod tests {
             ClassInfo { cid: guid_bytes(0x55555555, 0x6666, 0x7777, [0x88; 8]), category: "Audio Module Class".into(), name: "Synth Comp".into() },
             ClassInfo { cid: guid_bytes(0x99999999, 0xAAAA, 0xBBBB, [0xCC; 8]), category: "Component Controller Class".into(), name: "Synth EQ Controller".into() },
         ]
+    }
+
+    #[test]
+    fn process_context_bar_position_floors_to_bar_start() {
+        // 48 kHz, 120 BPM, 4/4: one quarter = 24_000 samples,
+        // one bar = 96_000 samples. Both hosts share this
+        // construction, so these values are the Windows and
+        // Linux transport alike.
+        let cases = [
+            (0, 0.0, 0.0),
+            (24_000, 1.0, 0.0),
+            (95_999, 95_999.0 / 24_000.0, 0.0),
+            (96_000, 4.0, 4.0),
+            (96_000 + 12_000, 4.5, 4.0),
+            (191_999, 191_999.0 / 24_000.0, 4.0),
+            (192_000, 8.0, 8.0),
+            // One hour in: 172_800_000 samples = 7_200 quarters,
+            // exactly on a bar line.
+            (172_800_000, 7_200.0, 7_200.0),
+            (172_800_000 + 24_000, 7_201.0, 7_200.0),
+        ];
+        for (samples, music, bar) in cases {
+            let context = process_context_at(samples);
+            assert_eq!(context.project_time_samples, samples);
+            assert_eq!(context.continous_time_samples, samples as f64);
+            assert_eq!(context.project_time_music, music, "samples={samples}");
+            assert_eq!(context.bar_position_music, bar, "samples={samples}");
+        }
+    }
+
+    #[test]
+    fn process_context_fixed_transport_fields() {
+        let context = process_context_at(96_000);
+        // kPlaying | kProjectTimeMusicValid | kTempoValid
+        // | kBarPositionValid | kTimeSigValid; no cycle, chord,
+        // SMPTE or clock validity is claimed.
+        assert_eq!(
+            context.state,
+            (1 << 1) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13)
+        );
+        assert_eq!(context.sample_rate, 48_000.0);
+        assert_eq!(context.system_time, 0);
+        assert_eq!(context.cycle_start_music, 0.0);
+        assert_eq!(context.cycle_end_music, 0.0);
+        assert_eq!(context.tempo, 120.0);
+        assert_eq!(context.time_sig_numerator, 4);
+        assert_eq!(context.time_sig_denominator, 4);
+        assert_eq!(context.chord_key_note, 0);
+        assert_eq!(context.chord_root_note, 0);
+        assert_eq!(context.chord_mask, 0);
+        assert_eq!(context.smpte_offset_subframes, 0);
+        assert_eq!(context.frame_rate_fps, 30);
+        assert_eq!(context.frame_rate_flags, 0);
+        assert_eq!(context.samples_to_next_clock, 0);
     }
 
     #[test]
@@ -807,6 +931,17 @@ mod tests {
         assert_eq!(editor_view_size(100, 50, 900, 650), (800, 600));
         assert_eq!(editor_view_size(0, 0, 0, 0), (200, 150));
         assert_eq!(editor_view_size(0, 0, 99999, 99999), (2400, 1600));
+        // Vendor-controlled rect extremes must saturate, not wrap
+        // (release) or panic (debug): a huge rect is a huge window
+        // request and clamps to the maximum, never the minimum.
+        assert_eq!(
+            editor_view_size(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (2400, 1600)
+        );
+        assert_eq!(
+            editor_view_size(i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            (200, 150)
+        );
         // Stale off-screen position clamps back into the virtual screen.
         assert_eq!(
             clamp_editor_position(5000, -3000, 800, 0, 0, 1920, 1080),
