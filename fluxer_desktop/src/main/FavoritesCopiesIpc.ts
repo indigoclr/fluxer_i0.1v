@@ -91,14 +91,29 @@ function post(message: CopierInbound): void {
 	ensureChild().postMessage(message);
 }
 
+const MAX_STATUS_WAITERS = 64;
+
 function nextStatus(): Promise<FavoritesCopiesStatus> {
+	if (statusWaiters.length >= MAX_STATUS_WAITERS) return Promise.resolve(lastStatus);
 	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve(lastStatus), REPLY_TIMEOUT_MS);
-		statusWaiters.push((status) => {
+		const waiter = (status: FavoritesCopiesStatus): void => {
 			clearTimeout(timer);
 			resolve(status);
-		});
+		};
+		const timer = setTimeout(() => {
+			// Remove the waiter on timeout: retaining it would leak
+			// one closure per configure/retry for as long as the
+			// copier child never posts a status.
+			const index = statusWaiters.indexOf(waiter);
+			if (index >= 0) statusWaiters.splice(index, 1);
+			resolve(lastStatus);
+		}, REPLY_TIMEOUT_MS);
+		statusWaiters.push(waiter);
 	});
+}
+
+export function favoritesCopiesStatusWaiterCountForTests(): number {
+	return statusWaiters.length;
 }
 
 function request(message: Extract<CopierInbound, {requestId: string}>): Promise<CopierOutbound | null> {
