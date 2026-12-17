@@ -5,6 +5,7 @@ import {
 	engineMaterialKey,
 	getSettingsRenderCounters,
 	mixerLevelsMaterialKey,
+	mixerPanelStatusMaterialKey,
 	noteSettingsPoll,
 	powerMaterialKey,
 	resetSettingsRenderCountersForTest,
@@ -150,5 +151,66 @@ describe("settings render stability gate", () => {
 		expect(volatileRefreshDue(1_000_000, 500_000)).toBe(true);
 		expect(volatileRefreshDue(1_000_000, 1_000_000 + VOLATILE_REFRESH_MS - 1)).toBe(false);
 		expect(volatileRefreshDue(1_000_000, 1_000_000 + VOLATILE_REFRESH_MS)).toBe(true);
+	});
+
+	it("live gate/clip state is volatile, not material", () => {
+		// gateOpen follows speech pauses and clip is a per-block
+		// snapshot: including either made the 1 Hz settings poll
+		// apply (re-render the whole tab) on essentially every
+		// poll while talking with a gate inserted. The live
+		// strip draws both from the push feed; the poll snapshot
+		// still refreshes on the volatile cadence.
+		const open = runningStatus(1);
+		const closed = runningStatus(1);
+		closed.levels.builtinGr[0].gateOpen = false;
+		closed.levels.builtinGr[0].clip = true;
+		expect(engineMaterialKey(closed)).toBe(engineMaterialKey(open));
+		const levels = (gateOpen: boolean) => ({
+			voiceDb: -20, liveLeftDb: -20, liveRightDb: -20,
+			builtinGr: [{ slotId: "gate", grDb: -1, clip: false, gateOpen }],
+		});
+		expect(mixerLevelsMaterialKey(levels(false))).toBe(mixerLevelsMaterialKey(levels(true)));
+	});
+
+	it("mixer panel key excludes volatile counters, ages and measured latency", () => {
+		const status = (volatile: number) => ({
+			running: true, ready: true, version: "1.0", restartCount: 0,
+			desiredRunning: true, stopReason: null, monitorMode: true,
+			lastError: null, fixedInputError: null,
+			silenceWarning: null, silenceWarnings: [], slotFaults: [],
+			loadingSlotIds: [], activeSources: ["settings"],
+			levels: { captureRingMs: volatile, tickLateMs: volatile / 7 },
+			latency: { totalMs: 12.4, path: { estimatedLiveMs: 30 + volatile, compensationMs: 5.2 } },
+			suppression: {
+				screenShareDirect: true, audioShareWantedState: "wanted",
+				audioShareWantedSeq: volatile, audioShareSuppressed: true,
+				audioShareDirectLive: true, suppressedSourceIds: ["mic"],
+				suppressedPeakDb: -20 + volatile, suppressedEpisodePeakDb: -10,
+				audioShareProofShareable: true, audioShareProofCode: "ok",
+				audioShareProofReason: "", audioShareProofEvaluations: volatile,
+				audioShareProofAgeMs: volatile * 250, suppressionAgeMs: volatile * 250,
+				audioShareNotEvaluatedAgeMs: volatile, suppressionReportSeq: volatile,
+				suppressionVerdict: "signal-proven", suppressionReason: "",
+				suppressedRoutes: 1, overlapExcluded: true,
+				retiringCaptureCount: 0, retiringCaptureSource: null,
+				retiringNoSendSources: [], suppressionStale: false,
+				audioShareCaptureLive: true, audioShareCaptureStopping: false,
+				shareDirectPcmDroppedEvents: volatile,
+			},
+		});
+		// 250 ms panel poll: ages/counters/peaks move every poll;
+		// the old delimiter key applied setStatus at 4 Hz.
+		expect(mixerPanelStatusMaterialKey(status(1), false))
+			.toBe(mixerPanelStatusMaterialKey(status(9), false));
+		// Material verdict flip and report expiry still apply at once.
+		const flipped = status(1);
+		flipped.suppression.suppressionVerdict = "unproven";
+		expect(mixerPanelStatusMaterialKey(flipped, false))
+			.not.toBe(mixerPanelStatusMaterialKey(status(1), false));
+		expect(mixerPanelStatusMaterialKey(status(1), true))
+			.not.toBe(mixerPanelStatusMaterialKey(status(1), false));
+		// Free text cannot collide across boundaries.
+		expect(mixerPanelStatusMaterialKey({ loadingSlotIds: ["a,b"] }, false))
+			.not.toBe(mixerPanelStatusMaterialKey({ loadingSlotIds: ["a", "b"] }, false));
 	});
 });
