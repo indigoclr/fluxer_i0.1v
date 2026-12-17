@@ -491,10 +491,116 @@ const STUDIO_BRIDGE_LOCAL_ACTIVATION_BLOCKS: ReadonlySet<string> = new Set([
 	'studio-pcm-rate-unmeasured',
 ]);
 
+/** Send-active failure reasons a fresh bridge can clear.
+ * Upstream content silence/residue and adapter timeouts
+ * are NOT local: restarting there amplifies the loop
+ * (proof fail -> restart -> unmeasured -> proof fail). */
+export function isStudioBridgeLocalSendFailureReason(
+	reason: string | null | undefined,
+): boolean {
+	if (reason == null) return false;
+	return (
+		reason.startsWith('master-context-') ||
+		reason.startsWith('studio-pcm-rate-') ||
+		reason.startsWith('master-worklet-') ||
+		reason.startsWith('master-sender-') ||
+		reason === 'master-unmute-failed'
+	);
+}
+
+/** Capped exponential restart spacing: 15s,30s,60s,120s. */
+export function studioForceBridgeRestartIntervalMs(restartCount: number): number {
+	return Math.min(120_000, STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS * 2 ** Math.max(0, restartCount));
+}
+
 export function isStudioBridgeLocalActivationBlockReason(
 	reason: string | null | undefined,
 ): boolean {
 	return reason != null && STUDIO_BRIDGE_LOCAL_ACTIVATION_BLOCKS.has(reason);
+}
+
+/** Evidence that one unpublished tick is a bridge-local
+ * fault period: Master routed to publish, gate open (silence
+ * not intended), PCM fresh (upstream delivering), no
+ * external activation block (a named local block is the
+ * wedge itself, not external), and no non-local send-active
+ * failure latched. Anything else — not routed, gate closed,
+ * PCM absent/stale/unknown, gate-ack / mic-sync / fixed-input
+ * / claim / stop-in-flight blocks, upstream-content or
+ * adapter-timeout failures — is a period a fresh bridge
+ * cannot clear. */
+export interface StudioUnpublishedTickEvidence {
+	readonly bridgeWanted: boolean;
+	readonly masterPublished: boolean | null;
+	readonly publishMaster?: boolean;
+	readonly masterPcmFresh?: boolean | null;
+	readonly masterGateClosed?: boolean;
+	readonly activationBlockReason?: string | null;
+	readonly sendActiveFailureCount?: number;
+	readonly sendActiveFailureReason?: string | null;
+}
+
+export function isStudioUnpublishedTickEligible(
+	input: StudioUnpublishedTickEvidence,
+): boolean {
+	if (!input.bridgeWanted || input.masterPublished !== false) return false;
+	if (input.publishMaster !== true) return false;
+	if (input.masterGateClosed !== false) return false;
+	if (input.masterPcmFresh !== true) return false;
+	if (
+		input.activationBlockReason != null &&
+		!isStudioBridgeLocalActivationBlockReason(input.activationBlockReason)
+	) {
+		return false;
+	}
+	if (
+		(input.sendActiveFailureCount ?? 0) > 0 &&
+		!isStudioBridgeLocalSendFailureReason(input.sendActiveFailureReason)
+	) {
+		return false;
+	}
+	return true;
+}
+
+/** Next consecutive-unpublished tick count. Only eligible
+ * local-fault ticks accumulate; an ineligible tick resets
+ * the count instead of merely pausing it, so a long
+ * external/intended-silence period (muted, PCM absent, gate
+ * ack failed, …) can never pre-charge the escalation and
+ * fire a forced restart on the first eligible tick — the
+ * sustained evidence must be sustained *eligible* evidence,
+ * exactly like the published-but-not-ready counter. */
+export function nextStudioUnpublishedTicks(
+	previousTicks: number,
+	input: StudioUnpublishedTickEvidence,
+): number {
+	return isStudioUnpublishedTickEligible(input) ? previousTicks + 1 : 0;
+}
+
+/** Unpublished-tick accumulation bound to one bridge handle
+ * identity. The evidence is about *this* bridge's publish
+ * wedge, so a replacement handle (forced restart, settings /
+ * participant / key change, any stop+start between two 1 s
+ * self-recovery ticks) must start from zero and accumulate
+ * only its own eligible ticks: inheriting the predecessor's
+ * count let a fresh bridge be force-restarted on its first
+ * eligible tick (or as soon as the restart backoff expired)
+ * with no sustained evidence against it. A null handle never
+ * accumulates. */
+export interface StudioUnpublishedTickState<THandle> {
+	readonly handle: THandle | null;
+	readonly ticks: number;
+}
+
+export function nextStudioUnpublishedTickState<THandle>(
+	previous: StudioUnpublishedTickState<THandle>,
+	handle: THandle | null,
+	input: StudioUnpublishedTickEvidence,
+): StudioUnpublishedTickState<THandle> {
+	if (handle == null || !isStudioUnpublishedTickEligible(input)) {
+		return {handle, ticks: 0};
+	}
+	return {handle, ticks: previous.handle === handle ? previous.ticks + 1 : 1};
 }
 
 export function shouldStudioForceBridgeRestart(input: {
@@ -517,15 +623,40 @@ export function shouldStudioForceBridgeRestart(input: {
 	readonly sendActiveFailureCount?: number;
 	readonly sendActiveFailureReason?: string | null;
 	readonly activationBlockReason?: string | null;
+	readonly forceRestartCount?: number;
 }): boolean {
 	if (!input.hasParticipant || !input.hasHandle || !input.bridgeWanted) return false;
 	if (
 		input.msSinceLastForceRestart != null &&
-		input.msSinceLastForceRestart < STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS
+		input.msSinceLastForceRestart <
+			studioForceBridgeRestartIntervalMs(input.forceRestartCount ?? 0)
 	) {
 		return false;
 	}
 	if (input.masterPublished === false) {
+		// Local faults only, same rule as the published
+		// branch below. Sustained no-publication alone does
+		// not prove a bridge-local wedge: upstream silence /
+		// residue (PCM absent or stale, content-silent
+		// failure), intended silence (gate closed), an
+		// external activation block (gate ack, mic sync,
+		// fixed-input, claim refusal, stop in flight) or a
+		// non-local send failure (adapter timeout, upstream
+		// content) must never restart-churn the bridge —
+		// a fresh bridge cannot clear any of them and the
+		// restart only re-enters the same state. The local
+		// evidence is: Master routed to publish, gate open,
+		// PCM fresh (upstream is delivering), no external
+		// block, and no non-local failure latched; then a
+		// sustained missing publication is this bridge's
+		// own publish wedge. Not routed to publish at all
+		// is intentional: never churn. Backoff spacing
+		// above (15s doubling to the 120s cap) is unchanged.
+		// The tick counter accumulates only over this same
+		// eligible evidence (nextStudioUnpublishedTicks), so
+		// the bound below is sustained eligible time, never
+		// pre-charged by an ineligible period.
+		if (!isStudioUnpublishedTickEligible(input)) return false;
 		return input.consecutiveUnpublishedTicks >= STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS;
 	}
 	// Published-but-dead Master: a muted/wedged publication
@@ -547,12 +678,14 @@ export function shouldStudioForceBridgeRestart(input: {
 	) {
 		return false;
 	}
-	if (
-		(input.sendActiveFailureCount ?? 0) > 0 &&
-		input.sendActiveFailureReason === 'voice-send-listener-timeout'
-	) {
-		return false;
-	}
+	// Local faults only: a named local block or local
+	// send-active failure. Null/unknown/upstream reasons
+	// never force a restart.
+	const localFault =
+		isStudioBridgeLocalActivationBlockReason(input.activationBlockReason) ||
+		((input.sendActiveFailureCount ?? 0) > 0 &&
+			isStudioBridgeLocalSendFailureReason(input.sendActiveFailureReason));
+	if (!localFault) return false;
 	const ticks = input.consecutivePublishedNotReadyTicks ?? 0;
 	if (ticks >= STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS) return true;
 	return (
@@ -960,16 +1093,19 @@ let handleParticipant: LocalParticipant | null = null;
 let generation = 0;
 let unsubscribeState: (() => void) | null = null;
 /** Self-recovery escalation state: consecutive unpublished
- * ticks, last forced restart, and the pending force flag the
- * next reconcile consumes (same-key handle is stopped and a
- * fresh bridge started instead of reusing the wedged one). */
-let consecutiveUnpublishedTicks = 0;
+ * ticks (bound to the handle they were observed against, so
+ * a replacement bridge never inherits them), last forced
+ * restart, and the pending force flag the next reconcile
+ * consumes (same-key handle is stopped and a fresh bridge
+ * started instead of reusing the wedged one). */
+let unpublishedTickState: StudioUnpublishedTickState<StudioBridgeHandle> = {handle: null, ticks: 0};
 /** Consecutive published-but-not-ready ticks against one
  * handle (reset on handle change so a fresh bridge never
  * inherits its predecessor's escalation evidence). */
 let consecutivePublishedNotReadyTicks = 0;
 let publishedNotReadyHandle: StudioBridgeHandle | null = null;
 let lastForceBridgeRestartAtMs = 0;
+let forceBridgeRestartCount = 0;
 let forceBridgeRestartPending = false;
 // Reconciles are serialized AND coalesced by one owner: at
 // most one reconcile runs and at most one more is pending,
@@ -1033,6 +1169,7 @@ export function notifyStudioChannelBitrateCap(capBps: number | null): void {
  */
 export interface StudioBridgeReconcileCounters {
 	readonly requested: number;
+	readonly materialSkipped?: number;
 	readonly coalesced: number;
 	readonly started: number;
 	readonly completed: number;
@@ -1105,6 +1242,7 @@ export interface StudioBridgeReconcileCounters {
 
 const reconcileCounters = {
 	requested: 0,
+	materialSkipped: 0,
 	coalesced: 0,
 	started: 0,
 	completed: 0,
@@ -1173,6 +1311,20 @@ export interface StudioMasterActivationCounters {
 	 * worklet counter reset or stale stats report: recovery
 	 * evidence, distinct from a stall failure. */
 	readonly proofRebaselines?: number;
+	/** attempts = proofs + failures + aborts + inProgress.
+	 * Failures/aborts here are IN-attempt only; failures
+	 * after a proof (gate-open, sender stall/abnormal)
+	 * count outside, never breaking the equation. */
+	readonly inProgress?: number;
+	readonly failuresByReason?: Readonly<Record<string, number>>;
+	readonly outsideFailures?: number;
+	readonly outsideFailuresByReason?: Readonly<Record<string, number>>;
+	/** Aborts of an already-active/proven send (designation
+	 * flip, suppression, orphan stop) are outside-attempt:
+	 * they must not enter the attempts equation. */
+	readonly outsideAborts?: number;
+	readonly outsideAbortsByReason?: Readonly<Record<string, number>>;
+	readonly abortsByReason?: Readonly<Record<string, number>>;
 }
 
 export interface StudioVoiceSendState {
@@ -1206,8 +1358,17 @@ export interface StudioVoiceSendState {
 	readonly pcmRateHz?: number | null;
 	readonly pcmSilentFrames?: number;
 	readonly pcmNonSilentFrames?: number;
+	readonly pcmAudibleFrames?: number;
+	readonly pcmPeak?: number;
+	readonly pcmRecentPeak?: number;
+	readonly pcmPeakBuckets?: ReadonlyArray<number>;
+	readonly fedAudibleFrames?: number;
+	readonly fedPeak?: number;
+	readonly fedPeakBuckets?: ReadonlyArray<number>;
 	readonly workletDrawnFrames?: number | null;
 	readonly workletDrawnNonSilentFrames?: number | null;
+	readonly workletDrawnAudibleFrames?: number | null;
+	readonly workletDrawnPeak?: number | null;
 	/** Rendered-output hop: frames written to the worklet
 	 * output, audible rendered frames, rendered peak. */
 	readonly workletRenderedFrames?: number | null;
@@ -1244,6 +1405,12 @@ let voiceSendState: StudioVoiceSendState = {mode: 'inactive', reason: 'not-conne
 /** Engine PCM arrived for the current handle: Master can send. */
 let masterReady = false;
 const activationCounters = {
+	failuresByReason: {} as Record<string, number>,
+	outsideFailures: 0,
+	outsideFailuresByReason: {} as Record<string, number>,
+	abortsByReason: {} as Record<string, number>,
+	outsideAborts: 0,
+	outsideAbortsByReason: {} as Record<string, number>,
 	attempts: 0,
 	proofs: 0,
 	failures: 0,
@@ -1255,8 +1422,54 @@ const activationCounters = {
 	proofRebaselines: 0,
 };
 
+function activationCountersSnapshot(
+	counters: typeof activationCounters,
+): StudioMasterActivationCounters {
+	return {
+		...counters,
+		failuresByReason: {...counters.failuresByReason},
+		outsideFailuresByReason: {...counters.outsideFailuresByReason},
+		abortsByReason: {...counters.abortsByReason},
+		outsideAbortsByReason: {...counters.outsideAbortsByReason},
+		// Raw difference, never clamped: a negative value is
+		// evidence the equation broke, not a tidy zero.
+		inProgress: counters.attempts - counters.proofs - counters.failures - counters.aborts,
+	};
+}
+
+function noteActivationFailure(
+	counters: typeof activationCounters,
+	reason: string,
+	outside = false,
+): void {
+	if (outside) {
+		counters.outsideFailures += 1;
+		counters.outsideFailuresByReason[reason] =
+			(counters.outsideFailuresByReason[reason] ?? 0) + 1;
+	} else {
+		counters.failures += 1;
+		counters.failuresByReason[reason] =
+			(counters.failuresByReason[reason] ?? 0) + 1;
+	}
+}
+
+function noteActivationAbort(
+	counters: typeof activationCounters,
+	reason: string,
+	outside = false,
+): void {
+	if (outside) {
+		counters.outsideAborts += 1;
+		counters.outsideAbortsByReason[reason] =
+			(counters.outsideAbortsByReason[reason] ?? 0) + 1;
+	} else {
+		counters.aborts += 1;
+		counters.abortsByReason[reason] = (counters.abortsByReason[reason] ?? 0) + 1;
+	}
+}
+
 export function getStudioMasterActivationCounters(): StudioMasterActivationCounters {
-	return {...activationCounters};
+	return activationCountersSnapshot(activationCounters);
 }
 
 /** Gate-open audible re-proof evidence: a claim proven
@@ -1559,6 +1772,13 @@ export interface StudioShareDirectState {
 	readonly contextSampleRate?: number | null;
 	readonly pcmSilentFrames?: number;
 	readonly pcmNonSilentFrames?: number;
+	readonly pcmAudibleFrames?: number;
+	readonly pcmPeak?: number;
+	readonly pcmRecentPeak?: number;
+	readonly pcmPeakBuckets?: ReadonlyArray<number>;
+	readonly fedAudibleFrames?: number;
+	readonly fedPeak?: number;
+	readonly fedPeakBuckets?: ReadonlyArray<number>;
 	readonly pcmNonFiniteSamples?: number;
 	/** Bus-2 jitter/rate + worklet evidence (external). */
 	readonly pcmRateValid?: boolean | null;
@@ -1569,6 +1789,8 @@ export interface StudioShareDirectState {
 	readonly pcmLastGapMs?: number;
 	readonly workletDrawnFrames?: number | null;
 	readonly workletDrawnNonSilentFrames?: number | null;
+	readonly workletDrawnAudibleFrames?: number | null;
+	readonly workletDrawnPeak?: number | null;
 	readonly workletRenderedFrames?: number | null;
 	readonly workletRenderedAudibleFrames?: number | null;
 	readonly workletRenderedPeak?: number | null;
@@ -1686,6 +1908,12 @@ export function evaluateStudioShareDirectProof(input: StudioShareDirectProofInpu
 }
 
 const shareActivationCounters = {
+	failuresByReason: {} as Record<string, number>,
+	outsideFailures: 0,
+	outsideFailuresByReason: {} as Record<string, number>,
+	abortsByReason: {} as Record<string, number>,
+	outsideAborts: 0,
+	outsideAbortsByReason: {} as Record<string, number>,
 	attempts: 0,
 	proofs: 0,
 	failures: 0,
@@ -1704,7 +1932,7 @@ let shareDirectState: StudioShareDirectState = {
 	senderLocalEgressPacketsSent: null,
 	proofAtMs: null,
 	pcmFrames: 0,
-	activationCounters: {...shareActivationCounters},
+	activationCounters: activationCountersSnapshot(shareActivationCounters),
 	pcmRateHz: null,
 	contextSampleRate: null,
 };
@@ -1718,7 +1946,7 @@ export function getStudioShareDirectState(): StudioShareDirectState {
  * the published share snapshot (which freezes exactly when
  * its proof timer stalls). Diagnostics only. */
 export function getStudioShareActivationCounters(): StudioMasterActivationCounters {
-	return {...shareActivationCounters};
+	return activationCountersSnapshot(shareActivationCounters);
 }
 
 /** Fresh publish counters from the live bridge handle, or
@@ -1892,7 +2120,7 @@ function publishShareDirectProof(nowMs: number): void {
 		// PCM; the bridge likewise unpublishes + resets its
 		// publish-proof episode for bus 2 only.
 		if (shareActive || shareActivateInFlight) {
-			shareActivationCounters.aborts += 1;
+			noteActivationAbort(shareActivationCounters, 'share-designation-changed', !shareActivateInFlight);
 			deactivateShareDirect('share-designation-changed');
 		}
 		shareBaselineProof = null;
@@ -1970,11 +2198,18 @@ function publishShareDirectProof(nowMs: number): void {
 		senderLocalEgressPacketsSent: shareLastProof?.localEgressPacketsSent ?? null,
 		proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
 		pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
-		activationCounters: {...shareActivationCounters},
+		activationCounters: activationCountersSnapshot(shareActivationCounters),
 		pcmRateHz: content?.measuredRateHz ?? null,
 		contextSampleRate,
 		pcmSilentFrames: content?.silentFrames ?? 0,
 		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		pcmAudibleFrames: content?.audibleFrames ?? 0,
+		pcmPeak: content?.peak ?? 0,
+		pcmRecentPeak: content?.recentPeak ?? 0,
+		pcmPeakBuckets: content?.peakBuckets ?? [],
+		fedAudibleFrames: handle?.shareDirectFedContentCounters?.().audibleFrames ?? 0,
+		fedPeak: handle?.shareDirectFedContentCounters?.().peak ?? 0,
+		fedPeakBuckets: handle?.shareDirectFedContentCounters?.().peakBuckets ?? [],
 		pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
 		pcmRateValid: content?.rateValid ?? null,
 		pcmJitterValid: content?.jitterValid ?? null,
@@ -1984,6 +2219,8 @@ function publishShareDirectProof(nowMs: number): void {
 		pcmLastGapMs: content?.lastGapMs ?? 0,
 		workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+		workletDrawnAudibleFrames: shareWorklet?.drawnAudibleFrames ?? null,
+		workletDrawnPeak: shareWorklet?.drawnPeak ?? null,
 		workletRenderedFrames: shareWorklet?.renderedFrames ?? null,
 		workletRenderedAudibleFrames: shareWorklet?.renderedAudibleFrames ?? null,
 		workletRenderedPeak: shareWorklet?.renderedPeak ?? null,
@@ -1998,7 +2235,7 @@ function publishShareDirectProof(nowMs: number): void {
 	// this share is a double-publish risk: explicit share
 	// no-send until its bounded stop retry lands.
 	if (orphanedHandles.size > 0 && (shareActive || shareActivateInFlight)) {
-		shareActivationCounters.aborts += 1;
+		noteActivationAbort(shareActivationCounters, 'bridge-stop-failed', !shareActivateInFlight);
 		deactivateShareDirect('bridge-stop-failed');
 		setShareDirectState({
 			mode: wanted && !suppressed ? 'failed' : decision.mode,
@@ -2007,11 +2244,18 @@ function publishShareDirectProof(nowMs: number): void {
 			senderLocalEgressPacketsSent: shareLastProof?.localEgressPacketsSent ?? null,
 			proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
 			pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
-			activationCounters: {...shareActivationCounters},
+			activationCounters: activationCountersSnapshot(shareActivationCounters),
 			pcmRateHz: content?.measuredRateHz ?? null,
 			contextSampleRate,
 			pcmSilentFrames: content?.silentFrames ?? 0,
 			pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+			pcmAudibleFrames: content?.audibleFrames ?? 0,
+			pcmPeak: content?.peak ?? 0,
+			pcmRecentPeak: content?.recentPeak ?? 0,
+			pcmPeakBuckets: content?.peakBuckets ?? [],
+			fedAudibleFrames: handle?.shareDirectFedContentCounters?.().audibleFrames ?? 0,
+			fedPeak: handle?.shareDirectFedContentCounters?.().peak ?? 0,
+			fedPeakBuckets: handle?.shareDirectFedContentCounters?.().peakBuckets ?? [],
 			pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
 			pcmRateValid: content?.rateValid ?? null,
 			pcmJitterValid: content?.jitterValid ?? null,
@@ -2021,6 +2265,8 @@ function publishShareDirectProof(nowMs: number): void {
 			pcmLastGapMs: content?.lastGapMs ?? 0,
 			workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
 			workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+			workletDrawnAudibleFrames: shareWorklet?.drawnAudibleFrames ?? null,
+			workletDrawnPeak: shareWorklet?.drawnPeak ?? null,
 			workletRenderedFrames: shareWorklet?.renderedFrames ?? null,
 			workletRenderedAudibleFrames: shareWorklet?.renderedAudibleFrames ?? null,
 			workletRenderedPeak: shareWorklet?.renderedPeak ?? null,
@@ -2038,7 +2284,7 @@ function publishShareDirectProof(nowMs: number): void {
 	// silence/wrong content) and retry activation with
 	// backoff. PCM-stopped recovers as soon as frames resume.
 	if (decision.mode === 'failed' && shareActive) {
-		shareActivationCounters.failures += 1;
+		noteActivationFailure(shareActivationCounters, decision.reason, true);
 		shareFailureCount += 1;
 		shareRetryAtMs =
 			nowMs + (decision.reason === 'share-pcm-stopped' ? 0 : studioSendActiveRetryDelayMs(shareFailureCount));
@@ -2047,7 +2293,11 @@ function publishShareDirectProof(nowMs: number): void {
 	}
 	if (!wanted || suppressed) {
 		if (shareActive || shareActivateInFlight) {
-			shareActivationCounters.aborts += 1;
+			noteActivationAbort(
+				shareActivationCounters,
+				suppressed ? 'screen-share-direct-priority' : 'not-wanted',
+				!shareActivateInFlight,
+			);
 			deactivateShareDirect(suppressed ? 'screen-share-direct-priority' : 'not-wanted');
 		}
 		return;
@@ -2094,7 +2344,7 @@ function publishShareDirectProof(nowMs: number): void {
 			})
 			.catch((error: unknown) => {
 				if (handle !== activating || activateGeneration !== shareActivateGeneration) return;
-				shareActivationCounters.failures += 1;
+				noteActivationFailure(shareActivationCounters, 'share-activation-failed');
 				shareFailureCount += 1;
 				shareRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(shareFailureCount);
 				console.warn('[studio] direct share activation failed; explicit no-send', error);
@@ -2364,13 +2614,26 @@ function masterCounterFields(): Partial<StudioVoiceSendState> {
 		typeof handle?.masterWorkletCounters === 'function'
 			? handle.masterWorkletCounters()
 			: (lastSenderProof?.worklet ?? null);
+	const fed =
+		typeof handle?.masterFedContentCounters === 'function'
+			? handle.masterFedContentCounters()
+			: null;
 	return {
+		fedAudibleFrames: fed?.audibleFrames ?? 0,
+		fedPeak: fed?.peak ?? 0,
+		fedPeakBuckets: fed?.peakBuckets ?? [],
 		pcmFrames: content?.frames ?? 0,
 		pcmRateHz: content?.measuredRateHz ?? null,
 		pcmSilentFrames: content?.silentFrames ?? 0,
 		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		pcmAudibleFrames: content?.audibleFrames ?? 0,
+		pcmPeak: content?.peak ?? 0,
+		pcmRecentPeak: content?.recentPeak ?? 0,
+		pcmPeakBuckets: content?.peakBuckets ?? [],
 		workletDrawnFrames: worklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+		workletDrawnAudibleFrames: worklet?.drawnAudibleFrames ?? null,
+		workletDrawnPeak: worklet?.drawnPeak ?? null,
 		workletRenderedFrames: worklet?.renderedFrames ?? null,
 		workletRenderedAudibleFrames: worklet?.renderedAudibleFrames ?? null,
 		workletRenderedPeak: worklet?.renderedPeak ?? null,
@@ -2493,6 +2756,76 @@ function masterGateClosed(): boolean {
 	return desired.voiceSendMuted || desired.pushToTalkGated || desired.masterSendBlocked;
 }
 
+/** Acked gate actually open in the engine. Desired-open
+ * alone must not start the re-proof deadline: the engine
+ * is still gated until the ack round-trip lands, and the
+ * silent PCM in between accumulated mismatch and failed
+ * a healthy send closed. */
+function masterGateAckedOpen(): boolean {
+	const state = getStudioVoiceGateAckState();
+	const acked = state.acked;
+	return (
+		!state.failed &&
+		acked != null &&
+		!acked.voiceSendMuted &&
+		!acked.pushToTalkGated &&
+		!acked.masterSendBlocked
+	);
+}
+
+/**
+ * Send guard vs the voice gate (StudioVoiceGate), pure
+ * and exported for tests. The activation/unmute guard
+ * used to consult only the gate-ack FAILURE latch, so it
+ * passed while the engine gate was still closed (desired
+ * open, lastEngineAck closed) or never acked at all:
+ * activation unmuted and sender proof then demanded
+ * audible content the closed engine gate could not
+ * deliver, failing a healthy bridge closed and feeding
+ * the restart loop. Now: desired-open requires a real
+ * acked-open engine gate; acked-closed blocks as
+ * 'voice-gate-closed' and no real ack blocks as
+ * 'voice-gate-unacked' (both counted by the guard's
+ * gate-refusal accounting). Desired-closed is intended
+ * silence: the silent-path claim stays allowed and the
+ * engine/feed gates keep it silent, so it is not a
+ * guard refusal.
+ */
+export function studioVoiceGateSendGuardReason(input: {
+	readonly desired: {
+		readonly voiceSendMuted: boolean;
+		readonly pushToTalkGated: boolean;
+		readonly masterSendBlocked: boolean;
+	};
+	readonly acked: {
+		readonly voiceSendMuted: boolean;
+		readonly pushToTalkGated: boolean;
+		readonly masterSendBlocked: boolean;
+	} | null;
+	readonly failed: boolean;
+}): 'gate-ack-failed' | 'voice-gate-closed' | 'voice-gate-unacked' | null {
+	if (input.failed) return 'gate-ack-failed';
+	const desiredClosed =
+		input.desired.voiceSendMuted ||
+		input.desired.pushToTalkGated ||
+		input.desired.masterSendBlocked;
+	if (desiredClosed) return null;
+	if (input.acked == null) return 'voice-gate-unacked';
+	const ackedClosed =
+		input.acked.voiceSendMuted || input.acked.pushToTalkGated || input.acked.masterSendBlocked;
+	return ackedClosed ? 'voice-gate-closed' : null;
+}
+
+/** Current voice-gate send-guard refusal, if any. */
+function voiceGateSendGuardReason(): string | null {
+	const state = getStudioVoiceGateAckState();
+	return studioVoiceGateSendGuardReason({
+		desired: state.desired,
+		acked: state.acked,
+		failed: state.failed,
+	});
+}
+
 /** Audible drawn Master content proven for this claim. A
  * claim proven while the gate was closed must re-prove
  * audible DRAWN content within the deadline once the gate
@@ -2511,6 +2844,8 @@ export const STUDIO_GATE_OPEN_WORKLET_FRESH_MS = 750;
 
 export interface StudioGateOpenProofBaseline {
 	readonly pcmNonSilentFrames: number;
+	readonly pcmAudibleFrames?: number;
+	readonly workletDrawnAudibleFrames?: number | null;
 	/** Total PCM frames at baseline: quiet-but-live proof
 	 * needs frames (silent ones included) advancing. */
 	readonly pcmFrames?: number;
@@ -2531,6 +2866,7 @@ export interface StudioGateOpenProofBaseline {
 
 export type StudioGateOpenProofReason =
 	| 'master-content-silent'
+	| 'master-content-residue-silent'
 	| 'master-worklet-not-drawing'
 	| 'master-worklet-content-silent'
 	| 'master-worklet-not-rendering'
@@ -2559,6 +2895,7 @@ export function evaluateStudioGateOpenAudibleProof(
 	baseline: StudioGateOpenProofBaseline,
 	current: {
 		readonly pcmNonSilentFrames: number | null;
+		readonly pcmAudibleFrames?: number | null;
 		readonly pcmFrames?: number | null;
 		readonly worklet: StudioWorkletProofCounters | null;
 		/** Wall read stamp (fallback base only). */
@@ -2585,8 +2922,21 @@ export function evaluateStudioGateOpenAudibleProof(
 	) {
 		return {proven: false, quietAlive: false, reason: 'master-worklet-counters-reset'};
 	}
-	const pcmNonSilentAdvanced =
-		current.pcmNonSilentFrames != null && current.pcmNonSilentFrames > baseline.pcmNonSilentFrames;
+	// Audible basis unified: residue-only PCM (non-silent
+	// but below -80 dBFS) never proves; it names itself.
+	// Missing audible counters are unproven, never a
+	// non-silent fallback.
+	const pcmAudibleAdvanced =
+		current.pcmAudibleFrames != null &&
+		baseline.pcmAudibleFrames != null &&
+		current.pcmAudibleFrames > baseline.pcmAudibleFrames;
+	const pcmNonSilentAdvanced = pcmAudibleAdvanced;
+	const pcmResidueOnly =
+		current.pcmAudibleFrames != null &&
+		baseline.pcmAudibleFrames != null &&
+		!pcmAudibleAdvanced &&
+		current.pcmNonSilentFrames != null &&
+		current.pcmNonSilentFrames > baseline.pcmNonSilentFrames;
 	const workletDrawing =
 		baseline.workletDrawnFrames != null &&
 		baseline.workletDrawnNonSilentFrames != null &&
@@ -2617,8 +2967,9 @@ export function evaluateStudioGateOpenAudibleProof(
 	}
 	const drawnNonSilentAdvanced =
 		current.worklet != null &&
-		baseline.workletDrawnNonSilentFrames != null &&
-		current.worklet.drawnNonSilentFrames > baseline.workletDrawnNonSilentFrames;
+		baseline.workletDrawnAudibleFrames != null &&
+		current.worklet.drawnAudibleFrames != null &&
+		current.worklet.drawnAudibleFrames > baseline.workletDrawnAudibleFrames;
 	const renderedAudibleAdvanced =
 		current.worklet != null &&
 		baseline.workletRenderedAudibleFrames != null &&
@@ -2646,6 +2997,9 @@ export function evaluateStudioGateOpenAudibleProof(
 	// stays pending against this same baseline.
 	const pcmFramesAdvanced =
 		current.pcmFrames != null && baseline.pcmFrames != null && current.pcmFrames > baseline.pcmFrames;
+	if (pcmResidueOnly) {
+		return {proven: false, quietAlive: true, reason: 'master-content-residue-silent'};
+	}
 	if (pcmFramesAdvanced) {
 		return {proven: false, quietAlive: true, reason: null};
 	}
@@ -2723,9 +3077,11 @@ function captureGateOpenBaseline(started: StudioBridgeHandle): StudioGateOpenPro
 				: null;
 	return {
 		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
+		pcmAudibleFrames: content?.audibleFrames ?? 0,
 		pcmFrames: content?.frames ?? 0,
 		workletDrawnFrames: worklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+		workletDrawnAudibleFrames: worklet?.drawnAudibleFrames ?? null,
 		workletRenderedFrames: worklet?.renderedFrames ?? null,
 		workletRenderedAudibleFrames: worklet?.renderedAudibleFrames ?? null,
 		contextCurrentTimeSec:
@@ -2759,6 +3115,11 @@ function masterActivationBlockReasonInner(
 	// publish. Explicit no-send until its bounded stop
 	// retry lands; the orphan owner re-reconciles then.
 	if (orphanedHandles.size > 0) return 'bridge-stop-failed';
+	// Voice gate itself, not only its ack-failure latch:
+	// desired-open with an acked-closed / unacked engine
+	// gate is a guard refusal (counted by the wrapper).
+	const voiceGateBlock = voiceGateSendGuardReason();
+	if (voiceGateBlock != null) return voiceGateBlock;
 	if (gateAckFailed()) return 'gate-ack-failed';
 	if (latestState?.settings.fixedInputError != null) {
 		return 'fixed-input-capture-failed';
@@ -2843,7 +3204,7 @@ function cancelMasterActivation(reason: string): void {
 	// cancellation bumps the epoch, the in-flight entry's
 	// epoch no longer matches and later cancels don't recount.
 	if (wasProving && activateInFlight?.epoch === activationEpoch) {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, reason);
 	}
 	activationEpoch += 1;
 	masterReady = false;
@@ -2878,6 +3239,30 @@ function resetSendActiveFailure(): void {
 	sendActiveFailureCount = 0;
 	sendActiveFailureReason = 'master-unmute-failed';
 	sendActiveRetryAtMs = 0;
+}
+
+/**
+ * One-click explicit recovery from the no-send chip:
+ * clears the activation backoff latch and re-drives
+ * activation (or reconcile when no handle yet) now
+ * instead of waiting out backoff/watchdog. This never
+ * bypasses a consumer-disqualified claim refusal — that
+ * recovery is the claim badge's main-side operation —
+ * and proof still decides the claim. Returns whether a
+ * retry was actually driven.
+ */
+export function retryStudioVoiceSendExplicit(): boolean {
+	if (participant == null || consumerDisqualifiedClaimRefused) return false;
+	resetSendActiveFailure();
+	if (handle != null && handle !== retiredHandle && !orphanedHandles.has(handle) && handle.publishMaster) {
+		void activateStudioVoice(handle, generation);
+		return true;
+	}
+	if (latestState != null) {
+		void reconcile(latestState);
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -2959,6 +3344,23 @@ async function applySendActiveOnce(
 		// never touch the failure latch.
 		countZombieDiscard();
 		return false;
+	}
+	if (active) {
+		// Send-guard backstop at the unmute choke point:
+		// reconcile's claimed-Master re-unmute does not pass
+		// the activation guard, so a desired-open send
+		// whose engine voice gate is acked-closed / unacked
+		// must refuse here too — counted, explicit no-send,
+		// no unmute issued, no failure-latch backoff (the
+		// watchdog reactivates once a real ack opens).
+		const voiceGateBlock = voiceGateSendGuardReason();
+		if (voiceGateBlock != null) {
+			countGateRefusal(voiceGateBlock);
+			masterReady = false;
+			unavailableReason = voiceGateBlock;
+			await publishSendMode(true, unavailableReason, episode);
+			return false;
+		}
 	}
 	if (active && sendActiveFailureHandle != null && sendActiveFailureHandle !== started) {
 		// Republished bridge: fresh publication, fresh retries.
@@ -3368,7 +3770,10 @@ async function activateStudioVoiceOnce(
 		// Fail closed named, backoff, watchdog retries —
 		// the bounded delivery releases this activation
 		// instead of stalling it (and the chain) forever.
-		activationCounters.failures += 1;
+		// In-attempt: attempts was already counted above and
+		// this failure resolves that attempt (unlike claim
+		// delivery failure after a proof, which is outside).
+		noteActivationFailure(activationCounters, 'voice-send-listener-timeout');
 		sendActiveFailureHandle = started;
 		sendActiveFailureCount += 1;
 		sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
@@ -3387,7 +3792,7 @@ async function activateStudioVoiceOnce(
 		// unless this activation was cancelled meanwhile
 		// (then the cancelling reason owns the state).
 		if (!activationStale(started, gen, epoch, episode)) {
-			activationCounters.failures += 1;
+			noteActivationFailure(activationCounters, unavailableReason);
 			await publishSendMode(true, unavailableReason, episode);
 		}
 		return;
@@ -3406,7 +3811,7 @@ async function activateStudioVoiceOnce(
 	// Master behind an explicit no-send.
 	const postUnmuteBlock = masterActivationBlockReason(started, {requirePcmFresh: true});
 	if (postUnmuteBlock != null) {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, postUnmuteBlock);
 		masterReady = false;
 		unavailableReason = postUnmuteBlock;
 		await applySendActive(started, false, gen, epoch, episode);
@@ -3423,7 +3828,7 @@ async function activateStudioVoiceOnce(
 		return;
 	}
 	if (result.status === 'aborted') {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, result.reason);
 		masterReady = false;
 		unavailableReason = result.reason;
 		await applySendActive(started, false, gen, epoch, episode);
@@ -3433,7 +3838,7 @@ async function activateStudioVoiceOnce(
 		return;
 	}
 	if (result.status === 'unproven') {
-		activationCounters.failures += 1;
+		noteActivationFailure(activationCounters, result.reason);
 		console.warn('[studio] Master sender proof failed; explicit no-send, will retry', {
 			reason: result.reason,
 			proof: lastSenderProof,
@@ -3459,7 +3864,7 @@ async function activateStudioVoiceOnce(
 	}
 	const finalBlock = masterActivationBlockReason(started, {requirePcmFresh: true});
 	if (finalBlock != null) {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, finalBlock);
 		masterReady = false;
 		unavailableReason = finalBlock;
 		await applySendActive(started, false, gen, epoch, episode);
@@ -3468,8 +3873,6 @@ async function activateStudioVoiceOnce(
 		}
 		return;
 	}
-	activationCounters.proofs += 1;
-	activationCounters.lastProofAtMs = Date.now();
 	masterAudibleProven = result.audible;
 	// A silent/quiet claim does not erase accumulated
 	// gate-open mismatch evidence from churn before the
@@ -3477,7 +3880,13 @@ async function activateStudioVoiceOnce(
 	resetMasterGateOpenBaselines();
 	if (result.audible) clearMasterGateOpenAccumulation();
 	masterReady = true;
+	forceBridgeRestartCount = 0;
 	unavailableReason = started.voiceSend;
+	// Sender proof resolves the attempt; claim delivery
+	// failure afterwards is an outside-attempt failure,
+	// never proof+in-attempt-failure double counting.
+	activationCounters.proofs += 1;
+	activationCounters.lastProofAtMs = Date.now();
 	const claimDelivered = await publishSendMode(true, started.voiceSend, episode);
 	if (!claimDelivered && !activationStale(started, gen, epoch, episode)) {
 		// Sender proof landed but the media adapter never
@@ -3485,7 +3894,7 @@ async function activateStudioVoiceOnce(
 		// standard-mic removal is unproven: drop the claim
 		// to named explicit no-send with backoff instead of
 		// claiming Master over a possibly-live second send.
-		activationCounters.failures += 1;
+		noteActivationFailure(activationCounters, 'voice-send-listener-timeout', true);
 		sendActiveFailureHandle = started;
 		sendActiveFailureCount += 1;
 		sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
@@ -3525,6 +3934,15 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 		masterGateClosedBaseline = captureGateOpenBaseline(started);
 		return false;
 	}
+	if (!masterGateAckedOpen()) {
+		// Desired open, engine not yet acked open: keep
+		// refreshing the closed baseline so measurement
+		// starts at acked-open, not desired-open.
+		foldMasterGateMismatch(nowMs);
+		masterGateOpenBaseline = null;
+		masterGateClosedBaseline = captureGateOpenBaseline(started);
+		return false;
+	}
 	if (masterGateOpenSinceMs == null) masterGateOpenSinceMs = nowMs;
 	if (masterGateOpenBaseline == null) {
 		masterGateOpenBaseline = masterGateClosedBaseline ?? captureGateOpenBaseline(started);
@@ -3549,12 +3967,14 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 			...baseline,
 			workletDrawnFrames: worklet.drawnFrames,
 			workletDrawnNonSilentFrames: worklet.drawnNonSilentFrames,
+			workletDrawnAudibleFrames: worklet.drawnAudibleFrames ?? null,
 			workletRenderedFrames: worklet.renderedFrames,
 			workletRenderedAudibleFrames: worklet.renderedAudibleFrames,
 		};
 	}
 	const evaluation = evaluateStudioGateOpenAudibleProof(masterGateOpenBaseline, {
 		pcmNonSilentFrames: content?.nonSilentFrames ?? null,
+		pcmAudibleFrames: content?.audibleFrames ?? null,
 		pcmFrames: content?.frames ?? null,
 		worklet,
 		nowMs: Date.now(),
@@ -3595,6 +4015,9 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 		// quiet tick does not erase a broken-hop history,
 		// it only stops the clock while content is silent.
 		foldMasterGateMismatch(nowMs);
+		if (evaluation.reason != null) {
+			gateOpenProofCounters.lastFailureReason = evaluation.reason;
+		}
 		if (!masterGateQuietAliveCounted) {
 			masterGateQuietAliveCounted = true;
 			gateOpenProofCounters.quietAlive += 1;
@@ -3609,7 +4032,7 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 		masterGateOpenAccumulatedMs + (nowMs - masterGateMismatchSinceMs) >= STUDIO_MASTER_GATE_OPEN_PROOF_MS
 	) {
 		const reason = evaluation.reason;
-		activationCounters.failures += 1;
+		noteActivationFailure(activationCounters, reason, true);
 		gateOpenProofCounters.failures += 1;
 		gateOpenProofCounters.lastFailureReason = reason;
 		sendActiveFailureHandle = started;
@@ -3640,7 +4063,7 @@ function noteMasterGateTransition(): void {
 	const nowMs = monoNowMs();
 	if (masterGateWasClosed == null) {
 		masterGateWasClosed = gateClosedNow;
-		if (!gateClosedNow && masterGateOpenSinceMs == null) masterGateOpenSinceMs = nowMs;
+		// acked-open starts measurement in evaluate; desired alone does not.
 		if (gateClosedNow && handle != null && handle !== retiredHandle) {
 			masterGateClosedBaseline = captureGateOpenBaseline(handle);
 		}
@@ -3663,8 +4086,10 @@ function noteMasterGateTransition(): void {
 		if (started != null) masterGateClosedBaseline = captureGateOpenBaseline(started);
 	} else {
 		gateOpenProofCounters.gateOpens += 1;
-		masterGateOpenSinceMs = nowMs;
-		masterGateOpenBaseline = masterGateClosedBaseline;
+		// Open-since/baseline start at acked-open in
+		// evaluateMasterGateOpenProof, not desired-open.
+		masterGateOpenSinceMs = null;
+		masterGateOpenBaseline = null;
 		masterGateQuietAliveCounted = false;
 		if (started != null && participant != null && started.publishMaster) {
 			gateOpenProofCounters.reproofAttempts += 1;
@@ -3752,7 +4177,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 				proof: lastSenderProof,
 				activationCounters: getStudioMasterActivationCounters(),
 			});
-			activationCounters.failures += 1;
+			noteActivationFailure(activationCounters, 'master-sender-stalled', true);
 			sendActiveFailureHandle = started;
 			sendActiveFailureCount += 1;
 			sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
@@ -3798,7 +4223,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 							proof,
 							activationCounters: getStudioMasterActivationCounters(),
 						});
-						activationCounters.failures += 1;
+						noteActivationFailure(activationCounters, failReason, true);
 						sendActiveFailureHandle = started;
 						sendActiveFailureCount += 1;
 						sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
@@ -4166,6 +4591,11 @@ async function stopCurrentHandle(gen: number, episode: number | null = null): Pr
 		handle = null;
 		handleKey = null;
 		handleParticipant = null;
+		// The stopped handle's unpublished evidence dies
+		// with it; a replacement starts from zero.
+		if (unpublishedTickState.handle === current) {
+			unpublishedTickState = {handle: null, ticks: 0};
+		}
 	}
 	if (retiredHandle === current) retiredHandle = null;
 	return true;
@@ -4271,7 +4701,7 @@ async function reconcileNow(episode: number): Promise<void> {
 			await publishSendMode(true, unavailableReason, episode);
 		}
 		if (shareActive || shareActivateInFlight) {
-			shareActivationCounters.aborts += 1;
+			noteActivationAbort(shareActivationCounters, 'bridge-stop-failed', !shareActivateInFlight);
 			deactivateShareDirect('bridge-stop-failed');
 		}
 		scheduleRetry(gen);
@@ -4317,7 +4747,7 @@ async function reconcileNow(episode: number): Promise<void> {
 			} catch (error) {
 				if (discardZombie(episode)) return;
 				console.warn('[studio] bridge settings flip failed; share explicit no-send, retrying', error);
-				shareActivationCounters.failures += 1;
+				noteActivationFailure(shareActivationCounters, 'bridge-update-failed', true);
 				deactivateShareDirect('bridge-update-failed');
 				scheduleRetry(gen);
 			}
@@ -4473,6 +4903,9 @@ async function reconcileNow(episode: number): Promise<void> {
 		handle = started;
 		handleKey = key;
 		handleParticipant = target;
+		// Fresh handle, fresh escalation evidence: never
+		// inherit the predecessor's unpublished ticks.
+		unpublishedTickState = {handle: started, ticks: 0};
 		clearStartRetry();
 		startRetryAttempts = 0;
 		// Flips that arrived while starting apply per track;
@@ -4490,7 +4923,7 @@ async function reconcileNow(episode: number): Promise<void> {
 					return;
 				}
 				console.warn('[studio] bridge settings flip after start failed', error);
-				shareActivationCounters.failures += 1;
+				noteActivationFailure(shareActivationCounters, 'bridge-update-failed', true);
 				scheduleRetry(gen);
 			});
 		}
@@ -4577,6 +5010,23 @@ async function reconcileNow(episode: number): Promise<void> {
 	}
 }
 
+/** Material key of bridge state: counters/ages/seq churn
+ * excluded. Counter-only pushes drove reconcile into the
+ * thousands (main load <-> reconcile storm loop); only
+ * material changes reconcile. Exported for tests. */
+export function studioBridgeStateMaterialKey(state: StudioBridgeState | null): string {
+	if (state == null) return 'null';
+	return JSON.stringify(state, (key, value) =>
+		/(counters|Counters|AgeMs|AtMs|Events|Evaluations|ReportSeq|proofAgeMs|suppressedPeakDb|suppressedEpisodePeakDb|lastEngineAckAtMs)$/.test(key)
+			? undefined
+			: value,
+	);
+}
+
+let lastReconcileMaterialKey: string | null = null;
+let lastCompletedReconcileMaterialKey: string | null = null;
+let identicalReconcilePushStreak = 0;
+
 function reconcile(state: StudioBridgeState | null): Promise<void> {
 	latestState = state;
 	// Owner latch snapshot rides bridge state: a reloaded
@@ -4606,11 +5056,25 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 			cancelMasterActivation('master-not-routed');
 		}
 		if (state.settings.screenShareAudioDirect === true && (shareActive || shareActivateInFlight)) {
-			shareActivationCounters.aborts += 1;
+			noteActivationAbort(shareActivationCounters, 'screen-share-direct-priority', !shareActivateInFlight);
 			deactivateShareDirect('screen-share-direct-priority');
 		}
 	}
 	reconcileCounters.requested += 1;
+	const materialKey = studioBridgeStateMaterialKey(state);
+	if (
+		materialKey === lastCompletedReconcileMaterialKey &&
+		identicalReconcilePushStreak < 50 &&
+		masterReady &&
+		!reconcileRunning &&
+		!forceBridgeRestartPending &&
+		(handle != null || !bridgeWanted(state))
+	) {
+		identicalReconcilePushStreak += 1;
+		reconcileCounters.materialSkipped += 1;
+		return Promise.resolve();
+	}
+	lastReconcileMaterialKey = materialKey;
 	if (reconcileRunning) {
 		// Coalesce: one pending reconcile against the
 		// latest state replaces any earlier pending one.
@@ -4697,13 +5161,13 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 						reconcileCounters.deadlineExpiries += 1;
 						reconcileEpisode += 1;
 						if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
-							activationCounters.aborts += 1;
+							noteActivationAbort(activationCounters, 'bridge-reconcile-stalled');
 						}
 						activationEpoch += 1;
 						senderProbeGeneration += 1;
 						senderProbeInFlight = false;
 						if (shareActivateInFlight) {
-							shareActivationCounters.aborts += 1;
+							noteActivationAbort(shareActivationCounters, 'bridge-reconcile-stalled');
 							deactivateShareDirect('bridge-reconcile-stalled');
 						} else {
 							shareProbeGeneration += 1;
@@ -4730,6 +5194,9 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 						if (!reconcilePending) scheduleRetry(generation);
 					} else if (outcome === 'completed') {
 						reconcileCounters.completed += 1;
+						lastCompletedReconcileMaterialKey =
+							studioBridgeStateMaterialKey(latestState);
+						identicalReconcilePushStreak = 0;
 					} else {
 						// A reconcile failure must never wedge the
 						// owner: counted, logged, and the latest
@@ -4815,12 +5282,13 @@ export function notifyStudioRoomConnected(
 	lastClaimVerdict = null;
 	consumerDisqualifiedClaimRefused = false;
 	ensureSelfRecoveryTimer();
-	consecutiveUnpublishedTicks = 0;
+	unpublishedTickState = {handle: null, ticks: 0};
 	consecutivePublishedNotReadyTicks = 0;
 	publishedNotReadyHandle = null;
 	forceBridgeRestartPending = false;
 	const previousParticipant = participant;
 	participant = localParticipant;
+	lastCompletedReconcileMaterialKey = null;
 	// Rejoin/hot-swap clears the old binding: a silent orphan
 	// of the previous transport must not block this one.
 	if (previousParticipant !== localParticipant) releaseSilentOrphans(true);
@@ -4835,7 +5303,7 @@ export function notifyStudioRoomConnected(
 	// restart/proof. Re-proof on this participant is the
 	// only way back to a Master claim.
 	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, 'room-connected');
 	}
 	activationEpoch += 1;
 	masterReady = false;
@@ -4859,7 +5327,7 @@ export function notifyStudioRoomConnected(
 		senderLocalEgressPacketsSent: null,
 		proofAtMs: null,
 		pcmFrames: 0,
-		activationCounters: {...shareActivationCounters},
+		activationCounters: activationCountersSnapshot(shareActivationCounters),
 		pcmRateHz: null,
 		contextSampleRate: null,
 	});
@@ -4966,20 +5434,25 @@ export function ensureStudioRoomConnected(
 
 export function notifyStudioRoomDisconnected(): void {
 	consumerDisqualifiedClaimRefused = false;
+	// Restart backoff is per call episode: a new call must
+	// not inherit the previous call's 30-120 s spacing.
+	forceBridgeRestartCount = 0;
+	lastForceBridgeRestartAtMs = 0;
 	if (selfRecoveryTimer != null) clearInterval(selfRecoveryTimer);
 	selfRecoveryTimer = null;
 	// A refetch abandoned by disconnect must not block the
 	// next join's self-recovery until its deadline.
 	selfRecoveryRefetchInFlight = false;
-	consecutiveUnpublishedTicks = 0;
+	unpublishedTickState = {handle: null, ticks: 0};
 	consecutivePublishedNotReadyTicks = 0;
 	publishedNotReadyHandle = null;
 	forceBridgeRestartPending = false;
 	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
-		activationCounters.aborts += 1;
+		noteActivationAbort(activationCounters, 'room-disconnected');
 	}
 	activationEpoch += 1;
 	participant = null;
+	lastCompletedReconcileMaterialKey = null;
 	channelBitrateCapBps = null;
 	shareWantedSinceMs = 0;
 	shareBaselineProof = null;
@@ -4995,7 +5468,7 @@ export function notifyStudioRoomDisconnected(): void {
 		senderLocalEgressPacketsSent: null,
 		proofAtMs: null,
 		pcmFrames: 0,
-		activationCounters: {...shareActivationCounters},
+		activationCounters: activationCountersSnapshot(shareActivationCounters),
 		pcmRateHz: null,
 		contextSampleRate: null,
 	});
@@ -5161,7 +5634,7 @@ function ensureSelfRecoveryTimer(): void {
 				lastClaimVerdict = null;
 			} else {
 				hopCounters.selfRecoverySuppressedConsumerDisqualifiedTicks += 1;
-				consecutiveUnpublishedTicks = 0;
+				unpublishedTickState = {handle: null, ticks: 0};
 				consecutivePublishedNotReadyTicks = 0;
 				return;
 			}
@@ -5201,6 +5674,29 @@ function ensureSelfRecoveryTimer(): void {
 		if (publishedNotReadyQualifying) {
 			hopCounters.publishedNotReadySelfRecoveryTicks += 1;
 		}
+		// Unpublished tracking, same discipline: only ticks
+		// in an eligible local-fault period (routed, gate
+		// open, PCM fresh, no external block, no non-local
+		// failure) accumulate; every ineligible tick resets
+		// the count. Counting every unpublished tick let a
+		// long muted / PCM-absent / gate-ack-failed period
+		// pre-charge the bound, so the first eligible tick
+		// forced a restart with no sustained eligible
+		// evidence behind it. The count is bound to the
+		// current handle identity: a bridge replaced
+		// between ticks (forced restart, settings /
+		// participant / key change) starts from zero
+		// instead of inheriting its predecessor's ticks.
+		unpublishedTickState = nextStudioUnpublishedTickState(unpublishedTickState, handle, {
+			bridgeWanted: wanted,
+			masterPublished,
+			publishMaster: handle?.publishMaster === true,
+			masterPcmFresh,
+			masterGateClosed: gateClosed,
+			activationBlockReason,
+			sendActiveFailureCount: failureCount,
+			sendActiveFailureReason: failureCount > 0 ? sendActiveFailureReason : null,
+		});
 		// Escalation: sustained no-publication despite replayed
 		// intents, or a sustained published-but-not-ready
 		// Master, means a hop is wedged (bridge/context/
@@ -5215,7 +5711,7 @@ function ensureSelfRecoveryTimer(): void {
 					hasHandle: handle != null,
 					bridgeWanted: wanted,
 					masterPublished,
-					consecutiveUnpublishedTicks,
+					consecutiveUnpublishedTicks: unpublishedTickState.ticks,
 					msSinceLastForceRestart:
 						lastForceBridgeRestartAtMs > 0 ? monoNowMs() - lastForceBridgeRestartAtMs : null,
 					masterReady,
@@ -5226,11 +5722,17 @@ function ensureSelfRecoveryTimer(): void {
 					sendActiveFailureCount: failureCount,
 					sendActiveFailureReason: failureCount > 0 ? sendActiveFailureReason : null,
 					activationBlockReason,
+					// Capped exponential backoff spacing
+					// (15s→30s→60s→120s) actually wired:
+					// without the count every restart
+					// re-armed at the 15 s floor.
+					forceRestartCount: forceBridgeRestartCount,
 				})
 			) {
 				return;
 			}
 			lastForceBridgeRestartAtMs = monoNowMs();
+			forceBridgeRestartCount += 1;
 			forceBridgeRestartPending = true;
 			hopCounters.forceBridgeRestarts += 1;
 			if (masterPublished === true) {
@@ -5242,7 +5744,7 @@ function ensureSelfRecoveryTimer(): void {
 					? '[studio] sustained published-but-not-ready Master; forcing fresh bridge restart'
 					: '[studio] sustained no-publication; forcing fresh bridge restart',
 				{
-					consecutiveUnpublishedTicks,
+					consecutiveUnpublishedTicks: unpublishedTickState.ticks,
 					consecutivePublishedNotReadyTicks,
 					sendActiveFailureCount: failureCount,
 					sendActiveFailureReason: failureCount > 0 ? sendActiveFailureReason : null,
@@ -5254,6 +5756,14 @@ function ensureSelfRecoveryTimer(): void {
 				},
 			);
 			consecutivePublishedNotReadyTicks = 0;
+			// The escalation evidence is consumed by this
+			// restart: neither the replacement handle nor a
+			// retained handle whose stop fails may re-fire
+			// on the old count once the backoff expires —
+			// a fresh sustained eligible run is required
+			// (the 15 s-doubling-to-120 s spacing dominates
+			// the tick bound, so this adds no delay).
+			unpublishedTickState = {handle: null, ticks: 0};
 			if (latestState != null) void reconcile(latestState);
 		};
 		if (
@@ -5265,7 +5775,9 @@ function ensureSelfRecoveryTimer(): void {
 				masterPcmFresh,
 			})
 		) {
-			consecutiveUnpublishedTicks = 0;
+			// Unpublished ticks were already reset above:
+			// this branch is published/unknown, never an
+			// eligible unpublished tick.
 			// Published + PCM fresh is not self-recovery
 			// (no activity/refetch churn), but it can still
 			// escalate: that was the wedged-forever gap.
@@ -5276,7 +5788,8 @@ function ensureSelfRecoveryTimer(): void {
 		if (masterPublished === true && masterPcmFresh === false) {
 			hopCounters.pcmStaleSelfRecoveryTicks += 1;
 		}
-		consecutiveUnpublishedTicks = masterPublished === false ? consecutiveUnpublishedTicks + 1 : 0;
+		// (Unpublished tick accumulation happens above,
+		// gated on local-fault eligibility.)
 		// Claim believed held (granted, or unverified on old
 		// main) but no consumer handle / no fresh PCM: the
 		// claim-activity-consumer triple disagrees. Name it
