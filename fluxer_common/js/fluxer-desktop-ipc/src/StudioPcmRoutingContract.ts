@@ -21,10 +21,14 @@
  */
 
 export type StudioPcmClaimKind = 'voice' | 'discord' | 'mic-test';
+/** Destination kinds: claim kinds plus the non-claim Monitor
+ * fallback (bus 1 only, below voice/mic-test; Monitor alone
+ * is audible without a claim, and it can never steal). */
+export type StudioPcmDestinationKind = StudioPcmClaimKind | 'monitor';
 
 export interface StudioPcmHubDestination {
 	readonly webContentsId: number | null;
-	readonly kind: StudioPcmClaimKind | null;
+	readonly kind: StudioPcmDestinationKind | null;
 }
 
 export const STUDIO_PCM_CLAIM_COUNTER_KEYS = [
@@ -43,6 +47,7 @@ export const STUDIO_PCM_CLAIM_COUNTER_KEYS = [
 	'targetStealsPrevented',
 	'windowDestroyedClears',
 	'simultaneousBusClaims',
+	'monitorRegistrations',
 ] as const;
 export type StudioPcmClaimCounters = Record<
 	(typeof STUDIO_PCM_CLAIM_COUNTER_KEYS)[number],
@@ -67,8 +72,13 @@ export type StudioPcmCreditCounters = Record<
 >;
 
 /** Flat cumulative frame counters on the snapshot. Forwarded
- * means accepted for a live destination window; a credit-gate
- * drop after that hop is counted under pcmCredit, not here. */
+ * means the IPC send to the destination window succeeded
+ * (webContents.send returned) — nothing more. It does NOT
+ * mean a renderer consumer accepted the frame: acceptance is
+ * the separate truthful preload ack (subscriber returned
+ * true; counted main-side as consumer-accepted, outside this
+ * wire shape). A credit-gate drop before the send is counted
+ * under pcmCredit, not here. */
 export const STUDIO_PCM_ROUTING_COUNTER_KEYS = [
 	'forwardedFrames',
 	'droppedNoTargetFrames',
@@ -77,6 +87,7 @@ export const STUDIO_PCM_ROUTING_COUNTER_KEYS = [
 	'bus1ForwardedFrames',
 	'bus1ForwardedVoiceTargetFrames',
 	'bus1ForwardedMicTestTargetFrames',
+	'bus1ForwardedMonitorTargetFrames',
 	'bus1DroppedNoTargetFrames',
 	'bus1DroppedNoTargetWhileMicTestFrames',
 	'bus1DroppedActivityGateFrames',
@@ -117,7 +128,7 @@ export interface StudioPcmRoutingSnapshot
 	extends Record<(typeof STUDIO_PCM_ROUTING_COUNTER_KEYS)[number], number> {
 	/** Bus-1 destination (compat fields). */
 	readonly targetWebContentsId: number | null;
-	readonly targetKind: StudioPcmClaimKind | null;
+	readonly targetKind: StudioPcmDestinationKind | null;
 	readonly destinations: {
 		readonly bus1: StudioPcmHubDestination;
 		readonly bus2: StudioPcmHubDestination;
@@ -129,6 +140,8 @@ export interface StudioPcmRoutingSnapshot
 	readonly voiceStandbyId: number | null;
 	readonly discordStandbyId: number | null;
 	readonly micTestStandbyId: number | null;
+	/** First registered non-claim Monitor window (bus-1 fallback), or null. */
+	readonly monitorDestinationId: number | null;
 	readonly counters: StudioPcmClaimCounters;
 	readonly activityOwners: StudioPcmActivityOwners;
 	readonly pcmCredit: StudioPcmCreditCounters;
@@ -162,17 +175,21 @@ function idOrNull(raw: unknown): number | null | undefined {
 	return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
 }
 
-function kindOrNull(raw: unknown): StudioPcmClaimKind | null | undefined {
+function kindOrNull(raw: unknown): StudioPcmDestinationKind | null | undefined {
 	if (raw === null) return null;
-	return raw === 'voice' || raw === 'discord' || raw === 'mic-test' ? raw : undefined;
+	return raw === 'voice' || raw === 'discord' || raw === 'mic-test' || raw === 'monitor'
+		? raw
+		: undefined;
 }
 
 /** Kinds the hub can actually route per bus (PcmTargetClaim
  * BUS_KINDS): a Discord window on bus 1/2 or a mic test on
  * bus 252 cannot come from the hub and must not render as a
  * live route. */
-const BUS_KINDS: Readonly<Record<'bus1' | 'bus2' | 'bus252', ReadonlyArray<StudioPcmClaimKind>>> = {
-	bus1: ['voice', 'mic-test'],
+const BUS_KINDS: Readonly<
+	Record<'bus1' | 'bus2' | 'bus252', ReadonlyArray<StudioPcmDestinationKind>>
+> = {
+	bus1: ['voice', 'mic-test', 'monitor'],
 	bus2: ['voice'],
 	bus252: ['discord', 'voice'],
 };
@@ -234,6 +251,7 @@ export function parseStudioPcmRoutingSnapshot(
 		voiceStandbyId: idOrNull(record.voiceStandbyId),
 		discordStandbyId: idOrNull(record.discordStandbyId),
 		micTestStandbyId: idOrNull(record.micTestStandbyId),
+		monitorDestinationId: idOrNull(record.monitorDestinationId),
 		voiceOwnerWindowId: idOrNull(ownersRecord.voiceOwnerWindowId),
 		micTestOwnerWindowId: idOrNull(ownersRecord.micTestOwnerWindowId),
 	};
@@ -268,6 +286,7 @@ export function parseStudioPcmRoutingSnapshot(
 		voiceStandbyId: ids.voiceStandbyId ?? null,
 		discordStandbyId: ids.discordStandbyId ?? null,
 		micTestStandbyId: ids.micTestStandbyId ?? null,
+		monitorDestinationId: ids.monitorDestinationId ?? null,
 		counters,
 		activityOwners: {
 			voiceOwnerWindowId: ids.voiceOwnerWindowId ?? null,
