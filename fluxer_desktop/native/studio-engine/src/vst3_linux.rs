@@ -34,13 +34,16 @@
 //! does not drift by the title-bar size. A window manager
 //! without EWMH support ignores the always-on-top request.
 //!
-//! Editor caveat: this host does not implement IPlugFrame/IRunLoop,
-//! so plugins that rely on the host run loop for timers or file
-//! descriptors (some JUCE-based editors on Linux) may show an editor
-//! that does not repaint or respond fully. Audio processing does not
-//! depend on the editor. On a Wayland-only session without XWayland
-//! (no DISPLAY), open_editor returns an honest error instead of
-//! pretending to attach.
+//! The editor view gets an IPlugFrame that also answers IRunLoop
+//! queries: plug-in resizeView resizes the X window with onSize in
+//! the same callstack (queued to the pump from other threads), and
+//! registered timers/file descriptors are serviced by the editor
+//! pump (caps 64 each; missed timer beats are skipped, not burst).
+//! IRunLoop is provided through the frame only, not the host
+//! context, so a plug-in without an open editor gets no run loop.
+//! Audio processing does not depend on the editor. On a
+//! Wayland-only session without XWayland (no DISPLAY), open_editor
+//! returns an honest error instead of pretending to attach.
 
 #![cfg(target_os = "linux")]
 #![allow(non_snake_case, dead_code)]
@@ -3962,7 +3965,7 @@ fn editor_thread_main(
             return;
         }
     };
-    let (view, window, wm_delete, mut applied_always_on_top) = {
+    let (view, window, wm_delete, mut applied_always_on_top, frame) = {
         let Ok(mut guard) = shared.lock() else {
             report_editor_failed(&slot_id, "ui-thread", "editor state lock poisoned");
             x11.close();
@@ -4067,6 +4070,12 @@ fn editor_thread_main(
             let initial_always_on_top =
                 desired_always_on_top.load(std::sync::atomic::Ordering::SeqCst);
             x11.set_initial_always_on_top(window, initial_always_on_top);
+            // IPlugFrame/IRunLoop before attached(): the plug-in
+            // may query IRunLoop from the frame in setFrame and
+            // may call resizeView from inside attached().
+            let frame = plug_frame(view);
+            frame_set_window(frame, x11.display, window, x11.resize_window, x11.flush, width as i32, height as i32);
+            let _ = (view_vtable.set_frame)(view, frame);
             let _ = (x11.map_window)(x11.display, window);
             let _ = (x11.flush)(x11.display);
             // The parent handed to attached() is the X11 window id
@@ -4082,23 +4091,30 @@ fn editor_thread_main(
                     "attached",
                     &format!("IPlugView::attached result={attached_result}"),
                 );
+                let _ = (view_vtable.set_frame)(view, std::ptr::null_mut());
+                frame_clear_window(frame);
+                frame_teardown_handlers(frame as *mut PlugFrame);
+                release(frame);
                 let _ = (x11.destroy_window)(x11.display, window);
                 let _ = (x11.flush)(x11.display);
                 release(view);
                 x11.close();
                 return;
             }
+            // A resizeView from inside attached() already resized
+            // the window; report that size, not the pre-attach one.
+            let (width, height) = frame_current_size(frame);
             let mut size = ViewRect {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: width,
+                bottom: height,
             };
             let _ = (view_vtable.on_size)(view, &mut size);
             guard.view = view;
             guard.editor_window = Some(window);
             guard.editor_open = true;
-            (view, window, wm_delete, initial_always_on_top)
+            (view, window, wm_delete, initial_always_on_top, frame)
         }
     };
     eprintln!("{}", serde_json::json!({
@@ -4108,9 +4124,10 @@ fn editor_thread_main(
     // Event pump on the thread that created the window. Poll with a
     // short sleep so Drop can request close via the atomic flag
     // without touching Xlib from another thread (Xlib is not
-    // thread-safe here; XInitThreads is not called). No IPlugFrame/
-    // IRunLoop is provided, so plugin timers/file descriptors that
-    // expect the host run loop are not serviced (see module docs).
+    // thread-safe here; XInitThreads is not called). The same
+    // pump services the plug-in's IRunLoop timers/file
+    // descriptors and any resizeView queued from another thread,
+    // so editor callbacks always run on this thread.
     let mut event = [0u8; 192]; // sizeof(XEvent) on LP64
     'pump: loop {
         if close_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4128,9 +4145,19 @@ fn editor_thread_main(
             applied_always_on_top = wanted_always_on_top;
             x11.request_always_on_top(window, applied_always_on_top);
         }
+        unsafe {
+            frame_service_run_loop(frame);
+            if let Some((width, height)) = frame_take_resize_request(frame) {
+                let _ = (x11.resize_window)(x11.display, window, width as u32, height as u32);
+                let _ = (x11.flush)(x11.display);
+                let view_vtable = &**(view as *const *const IPlugViewVTable);
+                let mut rect = ViewRect { left: 0, top: 0, right: width, bottom: height };
+                let _ = (view_vtable.on_size)(view, &mut rect);
+            }
+        }
         let pending = unsafe { (x11.pending)(x11.display) };
         if pending <= 0 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(unsafe { frame_pump_sleep(frame) });
             continue;
         }
         unsafe {
@@ -4152,6 +4179,7 @@ fn editor_thread_main(
                 let height = i32::from_ne_bytes(event[60..64].try_into().expect("4 bytes"));
                 if width > 0 && height > 0 {
                     unsafe {
+                        frame_note_configure(frame, width, height);
                         let view_vtable = &**(view as *const *const IPlugViewVTable);
                         let mut rect =
                             ViewRect { left: 0, top: 0, right: width, bottom: height };
@@ -4178,9 +4206,16 @@ fn editor_thread_main(
             if !guard.view.is_null() {
                 let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
                 let _ = (view_vtable.removed)(guard.view);
+                let _ = (view_vtable.set_frame)(guard.view, std::ptr::null_mut());
                 release(guard.view);
                 guard.view = std::ptr::null_mut();
             }
+            // Frame outlives the view detach; its handlers are
+            // released here even if the plug-in never
+            // unregistered them.
+            frame_clear_window(frame);
+            frame_teardown_handlers(frame as *mut PlugFrame);
+            release(frame);
             guard.editor_window = None;
             guard.editor_open = false;
             let _ = (x11.destroy_window)(x11.display, window);
@@ -5986,6 +6021,373 @@ mod tests {
             assert_eq!(handler_release(handler), 1);
             assert_eq!(stream_release(stream), 0);
             assert_eq!(handler_release(handler), 0);
+        }
+    }
+
+    // --- IPlugFrame / IRunLoop mocks ---
+
+    #[repr(C)]
+    struct MockRunLoopHandler {
+        timer_vtable: *const ITimerHandlerVTable,
+        ref_count: std::sync::atomic::AtomicU32,
+        timer_calls: std::sync::atomic::AtomicU32,
+        fd_calls: std::sync::atomic::AtomicU32,
+        last_fd: std::sync::atomic::AtomicI32,
+        // When set, onTimer unregisters itself (reentrancy probe).
+        frame: std::sync::atomic::AtomicUsize,
+        unregister_self: std::sync::atomic::AtomicBool,
+    }
+    unsafe extern "C" fn mock_handler_qi(
+        this: *mut c_void,
+        _iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        *out = this;
+        mock_handler_add_ref(this);
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_handler_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockRunLoopHandler))
+            .ref_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    unsafe extern "C" fn mock_handler_release(this: *mut c_void) -> u32 {
+        let handler = &*(this as *const MockRunLoopHandler);
+        let previous = handler
+            .ref_count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if previous == 1 {
+            drop(Box::from_raw(this as *mut MockRunLoopHandler));
+            0
+        } else {
+            previous - 1
+        }
+    }
+    unsafe extern "C" fn mock_on_timer(this: *mut c_void) {
+        let handler = &*(this as *const MockRunLoopHandler);
+        handler
+            .timer_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if handler
+            .unregister_self
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let frame = handler.frame.load(std::sync::atomic::Ordering::SeqCst) as *mut c_void;
+            if !frame.is_null() {
+                let mut runloop: *mut c_void = std::ptr::null_mut();
+                if frame_qi(frame, &iid_irun_loop(), &mut runloop) == K_RESULT_OK {
+                    let vtable = &**(runloop as *const *const IRunLoopVTable);
+                    (vtable.unregister_timer)(runloop, this);
+                    release(runloop);
+                }
+            }
+        }
+    }
+    static MOCK_TIMER_VTABLE: ITimerHandlerVTable = ITimerHandlerVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_handler_qi,
+            add_ref: mock_handler_add_ref,
+            release: mock_handler_release,
+        },
+        on_timer: mock_on_timer,
+    };
+    #[repr(C)]
+    struct MockFdHandler {
+        fd_vtable: *const IEventHandlerVTable,
+        // Same offset as MockRunLoopHandler::ref_count so the
+        // shared mock add/release operate on it.
+        ref_count: std::sync::atomic::AtomicU32,
+        fd_calls: std::sync::atomic::AtomicU32,
+        last_fd: std::sync::atomic::AtomicI32,
+    }
+    unsafe extern "C" fn mock_on_fd_is_set(this: *mut c_void, fd: c_int) {
+        let handler = &*(this as *const MockFdHandler);
+        handler
+            .fd_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        handler
+            .last_fd
+            .store(fd, std::sync::atomic::Ordering::SeqCst);
+    }
+    static MOCK_FD_VTABLE: IEventHandlerVTable = IEventHandlerVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_handler_qi,
+            add_ref: mock_handler_add_ref,
+            release: mock_handler_release,
+        },
+        on_fd_is_set: mock_on_fd_is_set,
+    };
+    fn mock_timer_handler() -> *mut MockRunLoopHandler {
+        Box::into_raw(Box::new(MockRunLoopHandler {
+            timer_vtable: &MOCK_TIMER_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            timer_calls: std::sync::atomic::AtomicU32::new(0),
+            fd_calls: std::sync::atomic::AtomicU32::new(0),
+            last_fd: std::sync::atomic::AtomicI32::new(-1),
+            frame: std::sync::atomic::AtomicUsize::new(0),
+            unregister_self: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    #[test]
+    fn plug_frame_qi_identity_and_runloop_offset() {
+        unsafe {
+            let frame = plug_frame(std::ptr::null_mut());
+            let mut unknown: *mut c_void = std::ptr::null_mut();
+            let mut plug_frame_ptr: *mut c_void = std::ptr::null_mut();
+            let mut runloop: *mut c_void = std::ptr::null_mut();
+            let mut other: *mut c_void = std::ptr::null_mut();
+            assert_eq!(frame_qi(frame, &iid_funknown(), &mut unknown), K_RESULT_OK);
+            assert_eq!(frame_qi(frame, &iid_iplug_frame(), &mut plug_frame_ptr), K_RESULT_OK);
+            assert_eq!(frame_qi(frame, &iid_irun_loop(), &mut runloop), K_RESULT_OK);
+            // COM identity: FUnknown and IPlugFrame are the base,
+            // IRunLoop is the second vtable slot.
+            assert_eq!(unknown, frame);
+            assert_eq!(plug_frame_ptr, frame);
+            assert_ne!(runloop, frame);
+            assert_eq!(
+                runloop as usize - frame as usize,
+                std::mem::size_of::<*const IPlugFrameVTable>()
+            );
+            // QI from the run-loop pointer returns the same trio.
+            let mut back: *mut c_void = std::ptr::null_mut();
+            assert_eq!(runloop_qi(runloop, &iid_iplug_frame(), &mut back), K_RESULT_OK);
+            assert_eq!(back, frame);
+            release(back);
+            assert_eq!(frame_qi(frame, &iid_iplug_view(), &mut other), -1);
+            assert!(other.is_null());
+            assert_eq!(frame_qi(frame, std::ptr::null(), &mut other), K_INVALID_ARGUMENT);
+            // 1 (creation) + 3 QI + 0 net back = release 4 times.
+            release(unknown);
+            release(plug_frame_ptr);
+            release(runloop);
+            assert_eq!(frame_release(frame), 0);
+        }
+    }
+
+    #[test]
+    fn runloop_timer_register_service_unregister_refcounts() {
+        unsafe {
+            let frame = plug_frame(std::ptr::null_mut());
+            let mut runloop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(frame_qi(frame, &iid_irun_loop(), &mut runloop), K_RESULT_OK);
+            let vtable = &**(runloop as *const *const IRunLoopVTable);
+            let handler = mock_timer_handler();
+            let handler_ptr = handler as *mut c_void;
+            // Invalid registrations are named failures.
+            assert_eq!((vtable.register_timer)(runloop, std::ptr::null_mut(), 10), K_INVALID_ARGUMENT);
+            assert_eq!((vtable.register_event_handler)(runloop, handler_ptr, -1), K_INVALID_ARGUMENT);
+            // Register: registry takes one reference.
+            assert_eq!((vtable.register_timer)(runloop, handler_ptr, 5), K_RESULT_OK);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // Re-register updates interval, no extra reference.
+            assert_eq!((vtable.register_timer)(runloop, handler_ptr, 5), K_RESULT_OK);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // Not due yet: no call. After the interval: one call,
+            // and a stall does not burst catch-up calls.
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).timer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).timer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).timer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // Unregister releases the registry reference; a second
+            // unregister is a named false, not a double release.
+            assert_eq!((vtable.unregister_timer)(runloop, handler_ptr), K_RESULT_OK);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!((vtable.unregister_timer)(runloop, handler_ptr), K_RESULT_FALSE);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            release(handler_ptr);
+            release(runloop);
+            assert_eq!(frame_release(frame), 0);
+        }
+    }
+
+    #[test]
+    fn runloop_timer_self_unregister_and_teardown_release() {
+        unsafe {
+            let frame = plug_frame(std::ptr::null_mut());
+            let mut runloop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(frame_qi(frame, &iid_irun_loop(), &mut runloop), K_RESULT_OK);
+            let vtable = &**(runloop as *const *const IRunLoopVTable);
+            // Self-unregistering timer: fires once, registry
+            // reference released from inside its own callback.
+            let handler = mock_timer_handler();
+            (*handler).frame.store(frame as usize, std::sync::atomic::Ordering::SeqCst);
+            (*handler).unregister_self.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!((vtable.register_timer)(runloop, handler as *mut c_void, 1), K_RESULT_OK);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).timer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).timer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            release(handler as *mut c_void);
+            // Forgotten handler: teardown releases the registry
+            // reference even without unregister.
+            let forgotten = mock_timer_handler();
+            assert_eq!((vtable.register_timer)(runloop, forgotten as *mut c_void, 1000), K_RESULT_OK);
+            assert_eq!((*forgotten).ref_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+            frame_teardown_handlers(frame as *mut PlugFrame);
+            assert_eq!((*forgotten).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // Idempotent: second teardown releases nothing more.
+            frame_teardown_handlers(frame as *mut PlugFrame);
+            assert_eq!((*forgotten).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            release(forgotten as *mut c_void);
+            release(runloop);
+            assert_eq!(frame_release(frame), 0);
+        }
+    }
+
+    #[test]
+    fn runloop_fd_handler_fires_on_readable_pipe() {
+        unsafe {
+            let mut pipe_fds = [0 as c_int; 2];
+            extern "C" {
+                fn pipe(fds: *mut c_int) -> c_int;
+                fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+                fn close(fd: c_int) -> c_int;
+            }
+            assert_eq!(pipe(pipe_fds.as_mut_ptr()), 0);
+            let frame = plug_frame(std::ptr::null_mut());
+            let mut runloop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(frame_qi(frame, &iid_irun_loop(), &mut runloop), K_RESULT_OK);
+            let vtable = &**(runloop as *const *const IRunLoopVTable);
+            let handler = Box::into_raw(Box::new(MockFdHandler {
+                fd_vtable: &MOCK_FD_VTABLE,
+                ref_count: std::sync::atomic::AtomicU32::new(1),
+                fd_calls: std::sync::atomic::AtomicU32::new(0),
+                last_fd: std::sync::atomic::AtomicI32::new(-1),
+            }));
+            let handler_ptr = handler as *mut c_void;
+            assert_eq!(
+                (vtable.register_event_handler)(runloop, handler_ptr, pipe_fds[0]),
+                K_RESULT_OK
+            );
+            // Duplicate handler+fd: no extra reference, one entry.
+            assert_eq!(
+                (vtable.register_event_handler)(runloop, handler_ptr, pipe_fds[0]),
+                K_RESULT_OK
+            );
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // Nothing written: no callback. One byte: exactly the
+            // registered fd is reported.
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).fd_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(write(pipe_fds[1], b"x".as_ptr() as *const c_void, 1), 1);
+            frame_service_run_loop(frame);
+            assert_eq!((*handler).fd_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!((*handler).last_fd.load(std::sync::atomic::Ordering::SeqCst), pipe_fds[0]);
+            assert_eq!((vtable.unregister_event_handler)(runloop, handler_ptr), K_RESULT_OK);
+            assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
+            drop(Box::from_raw(handler));
+            release(runloop);
+            assert_eq!(frame_release(frame), 0);
+        }
+    }
+
+    #[test]
+    fn runloop_registry_caps_are_named_failures() {
+        unsafe {
+            let frame = plug_frame(std::ptr::null_mut());
+            let mut runloop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(frame_qi(frame, &iid_irun_loop(), &mut runloop), K_RESULT_OK);
+            let vtable = &**(runloop as *const *const IRunLoopVTable);
+            let mut handlers = Vec::new();
+            for _ in 0..RUN_LOOP_MAX_TIMERS {
+                let handler = mock_timer_handler();
+                assert_eq!((vtable.register_timer)(runloop, handler as *mut c_void, 1000), K_RESULT_OK);
+                handlers.push(handler);
+            }
+            let excess = mock_timer_handler();
+            assert_eq!(
+                (vtable.register_timer)(runloop, excess as *mut c_void, 1000),
+                K_RESULT_FALSE
+            );
+            // The rejected handler kept only the test's reference.
+            assert_eq!((*excess).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+            release(excess as *mut c_void);
+            frame_teardown_handlers(frame as *mut PlugFrame);
+            for handler in handlers {
+                assert_eq!((*handler).ref_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+                release(handler as *mut c_void);
+            }
+            release(runloop);
+            assert_eq!(frame_release(frame), 0);
+        }
+    }
+
+    static FAKE_RESIZE_CALLS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    static FAKE_RESIZE_SIZE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    unsafe extern "C" fn fake_resize_window(
+        _display: *mut c_void,
+        _window: u64,
+        width: u32,
+        height: u32,
+    ) -> c_int {
+        FAKE_RESIZE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FAKE_RESIZE_SIZE.store(
+            ((width as u64) << 32) | height as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        1
+    }
+    unsafe extern "C" fn fake_flush(_display: *mut c_void) -> c_int {
+        1
+    }
+
+    #[test]
+    fn plug_frame_resize_clamps_and_queues_off_thread() {
+        unsafe {
+            FAKE_RESIZE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let frame = plug_frame(std::ptr::null_mut());
+            frame_set_window(
+                frame,
+                std::ptr::null_mut(),
+                42,
+                fake_resize_window,
+                fake_flush,
+                800,
+                600,
+            );
+            // Editor thread (this one): extreme vendor rect clamps
+            // to the hosted maximum and resizes immediately.
+            let mut rect = ViewRect { left: i32::MIN, top: 0, right: i32::MAX, bottom: 10 };
+            assert_eq!(frame_resize_view(frame, std::ptr::null_mut(), &mut rect), K_RESULT_OK);
+            assert_eq!(FAKE_RESIZE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                FAKE_RESIZE_SIZE.load(std::sync::atomic::Ordering::SeqCst),
+                ((2400u64) << 32) | 150
+            );
+            assert_eq!(frame_current_size(frame), (2400, 150));
+            assert_eq!(frame_take_resize_request(frame), None);
+            // Null rect is a named failure, no resize.
+            assert_eq!(
+                frame_resize_view(frame, std::ptr::null_mut(), std::ptr::null_mut()),
+                K_INVALID_ARGUMENT
+            );
+            assert_eq!(FAKE_RESIZE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // Another thread: queued latest-intent only, Xlib is
+            // not touched off the editor thread.
+            let frame_addr = frame as usize;
+            let worker = std::thread::spawn(move || {
+                let frame = frame_addr as *mut c_void;
+                let mut rect = ViewRect { left: 0, top: 0, right: 1024, bottom: 768 };
+                frame_resize_view(frame, std::ptr::null_mut(), &mut rect)
+            });
+            assert_eq!(worker.join().expect("worker"), K_RESULT_OK);
+            assert_eq!(FAKE_RESIZE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(frame_take_resize_request(frame), Some((1024, 768)));
+            assert_eq!(frame_current_size(frame), (1024, 768));
+            frame_clear_window(frame);
+            assert_eq!(frame_release(frame), 0);
         }
     }
 
