@@ -11,7 +11,7 @@
  * forwarded to, per bus, so no claimant can absorb another
  * bus's circuit:
  *
- *   bus 1   Master OUT      voice > mic-test
+ *   bus 1   Master OUT      voice > mic-test > monitor (non-claim)
  *   bus 2   direct share    voice
  *   bus 252 Discord receive discord > voice (fallback player)
  *
@@ -31,6 +31,18 @@
  * Non-claimant registrations (settings/DM/aux/bridgeState)
  * never claim; attempts are counted. No title-guess fallback.
  *
+ * Monitor alone is the one non-claim destination: a window
+ * with the mixer/settings Monitor surface open registers as
+ * a bus-1 fallback so localMonitor-flagged Master frames are
+ * audible with no call/mic-test claim. It is NOT a claim: it
+ * never decides bus 2/252, never displaces voice/mic-test
+ * (voice priority is absolute, share-only still needs its
+ * voice claim + proof), a second Monitor window never steals
+ * the first, and StudioIpc forwards to it only frames flagged
+ * localMonitor, so publish/share PCM cannot be absorbed by
+ * it. When voice/mic-test ends, the still-registered Monitor
+ * window is the bus-1 destination again (voice return).
+ *
  * Processing order (Fluxer priority) lives in StudioIpc:
  * bus 1/2 forward synchronously, the Discord send tap is
  * deferred one microtask, so within any engine chunk the
@@ -39,6 +51,9 @@
  */
 
 export type PcmTargetClaimKind = 'voice' | 'discord' | 'mic-test';
+/** Destination kinds: the claim kinds plus the non-claim
+ * Monitor fallback (bus 1 only, lowest priority). */
+export type PcmHubDestinationKind = PcmTargetClaimKind | 'monitor';
 export type PcmHubBus = 1 | 2 | 252;
 
 const BUS_KINDS: Readonly<Record<PcmHubBus, ReadonlyArray<PcmTargetClaimKind>>> = {
@@ -59,16 +74,34 @@ export interface PcmTargetClaimResult {
 		| 'pcm-target-same-window-voice';
 	/** Bus-1 destination (compat: the Fluxer Master circuit). */
 	readonly targetWebContentsId: number | null;
-	readonly targetKind: PcmTargetClaimKind | null;
+	readonly targetKind: PcmHubDestinationKind | null;
 	readonly destinations: PcmHubDestinations;
 	/** Same denial already replied this episode: activity
 	 * reports re-assert claims, so the caller logs once. */
 	readonly denialRepeated: boolean;
+	/** H-1: the refusal is returned to the claimant, not only
+	 * logged in main. Who holds the kind, who waits, and
+	 * whether THIS window is the standby, so a denied window
+	 * can show named no-send instead of assuming it publishes.
+	 * Ids are opaque small webContents ints (no titles/names). */
+	readonly kind: PcmTargetClaimKind;
+	readonly requestedWebContentsId: number;
+	readonly ownerWebContentsId: number | null;
+	readonly standbyWebContentsId: number | null;
+	readonly standby: boolean;
+}
+
+export interface PcmTargetClaimStatus {
+	readonly kind: PcmTargetClaimKind;
+	readonly ownerWebContentsId: number | null;
+	readonly standbyWebContentsId: number | null;
+	readonly isOwner: boolean;
+	readonly isStandby: boolean;
 }
 
 export interface PcmHubDestination {
 	readonly webContentsId: number | null;
-	readonly kind: PcmTargetClaimKind | null;
+	readonly kind: PcmHubDestinationKind | null;
 }
 export interface PcmHubDestinations {
 	readonly bus1: PcmHubDestination;
@@ -79,7 +112,7 @@ export interface PcmHubDestinations {
 export interface PcmTargetClaimSnapshot {
 	/** Bus-1 destination (compat fields). */
 	readonly targetWebContentsId: number | null;
-	readonly targetKind: PcmTargetClaimKind | null;
+	readonly targetKind: PcmHubDestinationKind | null;
 	readonly destinations: PcmHubDestinations;
 	readonly voiceClaimantId: number | null;
 	readonly discordClaimantId: number | null;
@@ -87,6 +120,8 @@ export interface PcmTargetClaimSnapshot {
 	readonly voiceStandbyId: number | null;
 	readonly discordStandbyId: number | null;
 	readonly micTestStandbyId: number | null;
+	/** First registered non-claim Monitor window (bus-1 fallback), or null. */
+	readonly monitorDestinationId: number | null;
 	readonly counters: {
 		/** Bus-1 destination identity changes. */
 		readonly targetClaims: number;
@@ -111,6 +146,8 @@ export interface PcmTargetClaimSnapshot {
 		readonly windowDestroyedClears: number;
 		/** Claims while another kind held a different bus (hub live). */
 		readonly simultaneousBusClaims: number;
+		/** Non-claim Monitor fallback registrations (per window+source episode). */
+		readonly monitorRegistrations: number;
 	};
 }
 
@@ -151,13 +188,105 @@ export class PcmTargetClaim {
 	private readonly denialSignatures = new Set<string>();
 	private windowDestroyedClears = 0;
 	private simultaneousBusClaims = 0;
+	/** Ordered non-claim Monitor registrations, keyed
+	 * `${source}:${windowId}` (mixer panel and settings
+	 * embedded mixer in one window are two surfaces; closing
+	 * one must not unregister the other). First window wins;
+	 * later windows wait without stealing. */
+	private readonly monitorRegistrationsByKey = new Map<string, number>();
+	/** Window priority order (first window wins). Per-surface
+	 * keys alone would demote a window whose mixer surface
+	 * closes while its settings surface (registered later,
+	 * behind another window) is still open. */
+	private readonly monitorWindowOrder: Array<number> = [];
+	private monitorRegistrations = 0;
+	private leaseExpiries = 0;
+	private leaseExpiryPromotions = 0;
+	private forcedReElections = 0;
+	private staleClaimClears = 0;
+
+	/** First registered Monitor window, or null. Registration
+	 * order is the no-steal rule: a later Monitor window only
+	 * becomes the fallback when every earlier one closes. */
+	public get monitorDestinationId(): number | null {
+		for (const id of this.monitorWindowOrder) {
+			if ([...this.monitorRegistrationsByKey.values()].includes(id)) return id;
+		}
+		return null;
+	}
+
+	private pruneMonitorWindowOrder(webContentsId: number): void {
+		if ([...this.monitorRegistrationsByKey.values()].includes(webContentsId)) return;
+		const index = this.monitorWindowOrder.indexOf(webContentsId);
+		if (index >= 0) this.monitorWindowOrder.splice(index, 1);
+	}
 
 	public destinationFor(bus: PcmHubBus): PcmHubDestination {
 		for (const kind of BUS_KINDS[bus]) {
 			const id = this.claimantIds[kind];
 			if (id != null) return {webContentsId: id, kind};
 		}
+		if (bus === 1) {
+			const monitorId = this.monitorDestinationId;
+			if (monitorId != null) return {webContentsId: monitorId, kind: 'monitor'};
+		}
 		return {webContentsId: null, kind: null};
+	}
+
+	/**
+	 * Register a Monitor surface (mixer panel / settings
+	 * embedded mixer) as the non-claim bus-1 fallback. Never
+	 * a claim: voice/mic-test keep bus 1, bus 2/252 are
+	 * untouched, and a second Monitor window does not steal
+	 * the first. Returns true when this window is now the
+	 * live bus-1 destination (Monitor alone arrival).
+	 */
+	public registerMonitorDestination(webContentsId: number, source = 'mixer'): boolean {
+		const key = `${source}:${webContentsId}`;
+		if (!this.monitorRegistrationsByKey.has(key)) {
+			const previousBus1Id = this.targetWebContentsId;
+			this.monitorRegistrationsByKey.set(key, webContentsId);
+			if (!this.monitorWindowOrder.includes(webContentsId)) {
+				this.monitorWindowOrder.push(webContentsId);
+			}
+			this.monitorRegistrations += 1;
+			this.nonClaimantCountedIds.delete(webContentsId);
+			this.noteBus1Change(previousBus1Id);
+		}
+		const destination = this.destinationFor(1);
+		return destination.kind === 'monitor' && destination.webContentsId === webContentsId;
+	}
+
+	/** Monitor surface closed: drop only that source's
+	 * registration; the next registered window (if any)
+	 * becomes the fallback. Returns true when a registration
+	 * was removed. */
+	public unregisterMonitorDestination(webContentsId: number, source = 'mixer'): boolean {
+		const key = `${source}:${webContentsId}`;
+		if (!this.monitorRegistrationsByKey.has(key)) return false;
+		const previousBus1Id = this.targetWebContentsId;
+		this.monitorRegistrationsByKey.delete(key);
+		this.pruneMonitorWindowOrder(webContentsId);
+		this.noteBus1Change(previousBus1Id);
+		return true;
+	}
+
+	/** Window gone / reloaded / renderer dead: every Monitor
+	 * surface of that window is gone with it. */
+	public clearMonitorDestinations(webContentsId: number): boolean {
+		let removed = false;
+		const previousBus1Id = this.targetWebContentsId;
+		for (const [key, id] of [...this.monitorRegistrationsByKey]) {
+			if (id === webContentsId) {
+				this.monitorRegistrationsByKey.delete(key);
+				removed = true;
+			}
+		}
+		if (removed) {
+			this.pruneMonitorWindowOrder(webContentsId);
+			this.noteBus1Change(previousBus1Id);
+		}
+		return removed;
 	}
 
 	public destinations(): PcmHubDestinations {
@@ -169,7 +298,7 @@ export class PcmTargetClaim {
 	}
 
 	/** Bus-1 destination kind (compat). */
-	public get targetKind(): PcmTargetClaimKind | null {
+	public get targetKind(): PcmHubDestinationKind | null {
 		return this.destinationFor(1).kind;
 	}
 
@@ -183,6 +312,8 @@ export class PcmTargetClaim {
 	}
 
 	private result(
+		kind: PcmTargetClaimKind,
+		webContentsId: number,
 		claimed: boolean,
 		reason: PcmTargetClaimResult['reason'],
 		denialRepeated = false,
@@ -194,6 +325,42 @@ export class PcmTargetClaim {
 			targetWebContentsId: this.targetWebContentsId,
 			targetKind: this.targetKind,
 			destinations: this.destinations(),
+			kind,
+			requestedWebContentsId: webContentsId,
+			ownerWebContentsId: this.claimantIds[kind],
+			standbyWebContentsId: this.standbyIds[kind],
+			standby: this.standbyIds[kind] === webContentsId,
+		};
+	}
+
+	public standbyId(kind: PcmTargetClaimKind): number | null {
+		return this.standbyIds[kind];
+	}
+
+	/** Read-only claim status for a window (no claim side effect). */
+	public status(kind: PcmTargetClaimKind, webContentsId: number): PcmTargetClaimStatus {
+		return {
+			kind,
+			ownerWebContentsId: this.claimantIds[kind],
+			standbyWebContentsId: this.standbyIds[kind],
+			isOwner: this.claimantIds[kind] === webContentsId,
+			isStandby: this.standbyIds[kind] === webContentsId,
+		};
+	}
+
+	/** Lease / re-election evidence, kept out of snapshot().counters
+	 * (that shape is the shared renderer wire contract). */
+	public expiryCounters(): {
+		leaseExpiries: number;
+		leaseExpiryPromotions: number;
+		forcedReElections: number;
+		staleClaimClears: number;
+	} {
+		return {
+			leaseExpiries: this.leaseExpiries,
+			leaseExpiryPromotions: this.leaseExpiryPromotions,
+			forcedReElections: this.forcedReElections,
+			staleClaimClears: this.staleClaimClears,
 		};
 	}
 
@@ -209,7 +376,7 @@ export class PcmTargetClaim {
 		const key = `${kind}:${webContentsId}:${reason}`;
 		const repeated = this.denialSignatures.has(key);
 		this.denialSignatures.add(key);
-		return this.result(false, reason, repeated);
+		return this.result(kind, webContentsId, false, reason, repeated);
 	}
 
 	/** Claim a kind for a voice / discord / mic-test owner. */
@@ -241,10 +408,10 @@ export class PcmTargetClaim {
 					return this.denial(kind, webContentsId, 'pcm-target-voice-priority');
 				}
 				if (voiceId === webContentsId) {
-					return this.result(true, 'pcm-target-same-window-voice');
+					return this.result(kind, webContentsId, true, 'pcm-target-same-window-voice');
 				}
 			}
-			return this.result(true, 'pcm-target-claimed');
+			return this.result(kind, webContentsId, true, 'pcm-target-claimed');
 		}
 		this.claimantIds[kind] = webContentsId;
 		if (this.standbyIds[kind] === webContentsId) this.standbyIds[kind] = null;
@@ -265,10 +432,10 @@ export class PcmTargetClaim {
 				return this.denial(kind, webContentsId, 'pcm-target-voice-priority');
 			}
 			if (voiceId === webContentsId) {
-				return this.result(true, 'pcm-target-same-window-voice');
+				return this.result(kind, webContentsId, true, 'pcm-target-same-window-voice');
 			}
 		}
-		return this.result(true, 'pcm-target-claimed');
+		return this.result(kind, webContentsId, true, 'pcm-target-claimed');
 	}
 
 	private promoteStandby(kind: PcmTargetClaimKind): void {
@@ -333,9 +500,10 @@ export class PcmTargetClaim {
 		// test preempted on bus 1 and a same-kind standby hold a
 		// real claim, and their bridge-state reads were counted
 		// as prevented steals, fabricating contention evidence.
-		const held = KINDS.some(
-			(kind) => this.claimantIds[kind] === webContentsId || this.standbyIds[kind] === webContentsId,
-		);
+		const held =
+			KINDS.some(
+				(kind) => this.claimantIds[kind] === webContentsId || this.standbyIds[kind] === webContentsId,
+			) || [...this.monitorRegistrationsByKey.values()].includes(webContentsId);
 		if (held || this.nonClaimantCountedIds.has(webContentsId)) return;
 		this.nonClaimantCountedIds.add(webContentsId);
 		this.targetStealsPrevented += 1;
@@ -348,6 +516,13 @@ export class PcmTargetClaim {
 		const previousBus1Id = this.targetWebContentsId;
 		const previousBus1Kind = this.targetKind;
 		let cleared = false;
+		for (const [key, id] of [...this.monitorRegistrationsByKey]) {
+			if (id === webContentsId) {
+				this.monitorRegistrationsByKey.delete(key);
+				cleared = true;
+			}
+		}
+		this.pruneMonitorWindowOrder(webContentsId);
 		for (const kind of KINDS) {
 			if (this.standbyIds[kind] === webContentsId) {
 				this.standbyIds[kind] = null;
@@ -368,6 +543,87 @@ export class PcmTargetClaim {
 		return true;
 	}
 
+	/**
+	 * H-1 consumer-lease expiry for ONE kind: the holder proved
+	 * it is not consuming (no acks, no subscriber, every
+	 * subscriber threw/rejected, or explicit acceptance stopped).
+	 * Clear only that kind and promote its standby, so a stale,
+	 * reloaded or never-started consumer cannot silence the bus
+	 * for the whole episode. The expired window is NOT kept as
+	 * standby: it must re-claim through a fresh activity/join
+	 * report, which is denied to standby while the promoted
+	 * owner holds the kind. Returns the promoted id, if any.
+	 */
+	public expireKind(kind: PcmTargetClaimKind, webContentsId: number): number | null {
+		if (this.claimantIds[kind] !== webContentsId) return null;
+		this.denialSignatures.clear();
+		const previousBus1Id = this.targetWebContentsId;
+		const wasBus1Kind = this.targetKind;
+		this.claimantIds[kind] = null;
+		this.leaseExpiries += 1;
+		this.promoteStandby(kind);
+		if (this.claimantIds[kind] != null) this.leaseExpiryPromotions += 1;
+		if (kind === 'voice' && wasBus1Kind === 'voice' && this.targetKind === 'mic-test') {
+			this.micTestRestoredAfterVoice += 1;
+		}
+		this.noteBus1Change(previousBus1Id);
+		return this.claimantIds[kind];
+	}
+
+	/** Window-level lease expiry (acks stopped entirely, or no
+	 * bus was consumed): expire every kind it holds, promoting
+	 * each standby. Standby entries of the dead window are
+	 * dropped too, so it cannot be promoted back in. */
+	public expireWindow(webContentsId: number): boolean {
+		let changed = false;
+		for (const kind of KINDS) {
+			if (this.standbyIds[kind] === webContentsId) {
+				this.standbyIds[kind] = null;
+				changed = true;
+			}
+			if (this.claimantIds[kind] === webContentsId) {
+				this.expireKind(kind, webContentsId);
+				changed = true;
+			}
+		}
+		return changed;
+	}
+
+	/**
+	 * H-3 binding repair: activity ownership is the authority
+	 * for voice / mic-test, so when the live activity owner is
+	 * not the claimant (and is not consumer-disqualified, which
+	 * the lease owner checks first) the claim is re-elected to
+	 * the activity owner. The displaced holder becomes standby
+	 * rather than vanishing, unless a standby already waits.
+	 */
+	public forceClaim(kind: PcmTargetClaimKind, webContentsId: number): boolean {
+		if (this.claimantIds[kind] === webContentsId) return false;
+		this.denialSignatures.clear();
+		const previousBus1Id = this.targetWebContentsId;
+		const displaced = this.claimantIds[kind];
+		if (this.standbyIds[kind] === webContentsId) this.standbyIds[kind] = null;
+		this.claimantIds[kind] = webContentsId;
+		if (displaced != null && this.standbyIds[kind] == null) {
+			this.standbyIds[kind] = displaced;
+		}
+		this.claims[kind] += 1;
+		this.forcedReElections += 1;
+		this.noteBus1Change(previousBus1Id);
+		return true;
+	}
+
+	/** Claim held with no live activity past its deadline
+	 * (stale standby promoted after leave, lost reload):
+	 * clear claimant and standby, counted apart from lease
+	 * expiry so the two mechanisms stay distinguishable. */
+	public clearStaleKind(kind: PcmTargetClaimKind): boolean {
+		if (this.claimantIds[kind] == null && this.standbyIds[kind] == null) return false;
+		this.staleClaimClears += 1;
+		this.releaseKind(kind);
+		return true;
+	}
+
 	public snapshot(): PcmTargetClaimSnapshot {
 		return {
 			targetWebContentsId: this.targetWebContentsId,
@@ -379,6 +635,7 @@ export class PcmTargetClaim {
 			voiceStandbyId: this.standbyIds.voice,
 			discordStandbyId: this.standbyIds.discord,
 			micTestStandbyId: this.standbyIds['mic-test'],
+			monitorDestinationId: this.monitorDestinationId,
 			counters: {
 				targetClaims: this.targetClaims,
 				voiceClaims: this.claims.voice,
@@ -395,7 +652,83 @@ export class PcmTargetClaim {
 				targetStealsPrevented: this.targetStealsPrevented,
 				windowDestroyedClears: this.windowDestroyedClears,
 				simultaneousBusClaims: this.simultaneousBusClaims,
+				monitorRegistrations: this.monitorRegistrations,
 			},
+		};
+	}
+}
+
+/**
+ * Share-only (liveSharing without inCall) voice-claim ownership
+ * (04 ruling: share-only requires claim + proof; Monitor alone
+ * never claims, it is only the non-claim bus-1 fallback).
+ * Bus 1/2 destinations are the voice kind, and
+ * the engine already treats liveSharing as voice-live, but no
+ * entry ever claimed for a share-only window, so its frames
+ * dropped no-target. The screen-lease owner claims voice only
+ * when no voice claimant exists (a live call in another window
+ * is never stolen/standby-displaced); the claim is remembered
+ * as share-acquired so share end / lease expiry releases only
+ * it, and a later inCall from the same window converts it to a
+ * plain voice claim. Proof is untouched: bus-2 separation
+ * proof and publish gates still decide sounding.
+ */
+export class ShareOnlyVoiceClaim {
+	private windowId: number | null = null;
+	private claims = 0;
+	private releases = 0;
+	private deniedLiveVoice = 0;
+
+	public get ownerWindowId(): number | null {
+		return this.windowId;
+	}
+
+	/** Screen lease accepted liveSharing=true for this window.
+	 * Returns true when the caller should claim voice now. */
+	public noteLiveSharing(windowId: number, voiceClaimantId: number | null, inCall: boolean): boolean {
+		if (voiceClaimantId === windowId) {
+			// Call ended but share continues: adopt the live
+			// claim as share-acquired so share end releases it.
+			this.windowId = inCall ? null : windowId;
+			return false;
+		}
+		if (inCall) return false;
+		if (voiceClaimantId != null) {
+			this.deniedLiveVoice += 1;
+			return false;
+		}
+		this.windowId = windowId;
+		this.claims += 1;
+		return true;
+	}
+
+	/** inCall=true from a window: its claim is plain voice now. */
+	public noteInCall(windowId: number): void {
+		if (this.windowId === windowId) this.windowId = null;
+	}
+
+	/** True while a voice leave must NOT release: the same
+	 * window is still live-sharing on the share claim. */
+	public holdsDespiteLeave(windowId: number, liveSharing: boolean): boolean {
+		return liveSharing && this.windowId === windowId;
+	}
+
+	/** Share ended / lease expired / window gone. Returns the
+	 * window whose voice claim the caller should release. */
+	public noteShareEnded(windowId?: number): number | null {
+		if (this.windowId == null || (windowId != null && windowId !== this.windowId)) return null;
+		const released = this.windowId;
+		this.windowId = null;
+		this.releases += 1;
+		return released;
+	}
+
+	public counters(): {shareOnlyClaims: number; shareOnlyReleases: number; shareOnlyDeniedLiveVoice: number; shareOnlyOwnerWindowId: number | null} {
+		return {
+			shareOnlyClaims: this.claims,
+			shareOnlyReleases: this.releases,
+			shareOnlyDeniedLiveVoice: this.deniedLiveVoice,
+			shareOnlyOwnerWindowId: this.windowId,
 		};
 	}
 }
