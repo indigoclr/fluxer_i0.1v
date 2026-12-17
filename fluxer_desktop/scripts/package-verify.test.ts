@@ -10,6 +10,20 @@ import {fileURLToPath} from 'node:url';
 import * as zlib from 'node:zlib';
 import {afterEach, describe, expect, it} from 'vitest';
 
+// Bounded python3 child: every fixture zip is built by a
+// python3 subprocess, which previously had no deadline at
+// all (inner budget infinite, above the default 5 s test
+// timeout). Each child is capped at 4 s and killed with
+// ETIMEDOUT by name instead of hanging the suite. The
+// calls are sequential within a test, so the outer budget
+// must cover the CUMULATIVE inner total (06 re-audit: the
+// worst test runs 7 children = 28 s > the 5 s default):
+// every test that spawns python3 carries an explicit
+// outer of max(15 s, calls x 4 s + 10 s margin).
+function python3Sync(args: Array<string>): void {
+	execFileSync('python3', args, {timeout: 4_000, killSignal: 'SIGTERM'});
+}
+
 const require = createRequire(import.meta.url);
 const {
 	DISCORD_RUNTIME_PACKAGES,
@@ -258,7 +272,7 @@ function zipOf(
 	prefix: string,
 	modeOverrides: Record<string, number> = {},
 ): void {
-	execFileSync('python3', [
+	python3Sync([
 		'-c',
 		[
 			'import os, stat, zipfile',
@@ -391,7 +405,7 @@ describe('package verification (release gate)', () => {
 			}),
 		).not.toThrow();
 		const zipPath = path.join(path.dirname(app), 'Fluxer-Portable-win-x64.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import os, zipfile',
@@ -414,7 +428,7 @@ describe('package verification (release gate)', () => {
 		).not.toThrow();
 		// A ZIP without .portable/data/docs must fail.
 		const badZip = path.join(path.dirname(app), 'bad.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			`import zipfile\nwith zipfile.ZipFile(${JSON.stringify(badZip)}, 'w') as z: z.writestr('Fluxer.exe', 'x')`,
 		]);
@@ -427,7 +441,7 @@ describe('package verification (release gate)', () => {
 			}),
 		).toThrow(/must wrap the app/);
 		const dupZip = path.join(path.dirname(app), 'dup.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			`import warnings, zipfile\nwarnings.filterwarnings('ignore')\nwith zipfile.ZipFile(${JSON.stringify(dupZip)}, 'w') as z:\n    z.writestr('Fluxer.exe', 'x')\n    z.writestr('Fluxer.exe', 'y')`,
 		]);
@@ -439,7 +453,7 @@ describe('package verification (release gate)', () => {
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).toThrow(/duplicate entries/);
-	});
+	}, 22_000);
 
 	it('reads GLIBC version needs from ELF and enforces the ZIP ceiling', () => {
 		expect(elfGlibcRequirements(elfWithGlibc(['GLIBC_2.34', 'GLIBC_2.39'])).map((v) => v.name)).toEqual([
@@ -476,7 +490,7 @@ describe('package verification (release gate)', () => {
 		const emptyZip = path.join(root, 'empty.zip');
 		zipOf(emptyDir, emptyZip, '');
 		expect(() => verifyPortableZipGlibc(emptyZip)).toThrow(/no ELF/);
-	});
+	}, 26_000);
 
 	it('requires Linux launcher/AppArmor/metadata and checks SHA + stock disclosure', () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-linux-'));
@@ -624,7 +638,7 @@ describe('package verification (release gate)', () => {
 		).toThrow(/chrome_crashpad_handler is not executable/);
 		fs.chmodSync(path.join(app, 'chrome_crashpad_handler'), 0o755);
 		expect(() => verifyPackagedAppDir(app, options)).not.toThrow();
-	});
+	}, 22_000);
 });
 
 describe('package verification (Windows ZIP shape)', () => {
@@ -672,7 +686,7 @@ describe('package verification (Windows ZIP shape)', () => {
 		// CI launch proof extracts), .NET Framework writes backslash
 		// entry names, and external attributes carry DOS bits in the
 		// low byte with no Unix mode.
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import os, zipfile',
@@ -702,12 +716,12 @@ describe('package verification (Windows ZIP shape)', () => {
 				expectedElectronKind: 'unknown',
 			}),
 		).not.toThrow();
-	});
+	}, 15_000);
 
 	it('rejects case-only duplicate entries on win32 and Windows symlink escapes', () => {
 		const app = stagedWinPortable();
 		const caseDupZip = path.join(path.dirname(app), 'case-dup.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -736,7 +750,7 @@ describe('package verification (Windows ZIP shape)', () => {
 		).toThrow(/must wrap the app/);
 		for (const target of ['C:\\\\evil\\\\payload', '..\\\\..\\\\evil', '\\\\\\\\host\\\\share\\\\evil']) {
 			const linkZip = path.join(path.dirname(app), 'link.zip');
-			execFileSync('python3', [
+			python3Sync([
 				'-c',
 				[
 					'import zipfile',
@@ -756,7 +770,7 @@ describe('package verification (Windows ZIP shape)', () => {
 				}),
 			).toThrow(/escapes the package/);
 		}
-	});
+	}, 26_000);
 
 	it('rejects Unicode Path extras, disk-start and masked-header flags extractors would follow', () => {
 		const app = stagedWinPortable();
@@ -769,7 +783,7 @@ describe('package verification (Windows ZIP shape)', () => {
 			localVersion = 20,
 			centralVersion = 20,
 		) => {
-			execFileSync('python3', [
+			python3Sync([
 				'-c',
 				[
 					'import binascii, struct',
@@ -833,12 +847,12 @@ describe('package verification (Windows ZIP shape)', () => {
 		const futureZip = path.join(path.dirname(app), 'future-version.zip');
 		craft(futureZip, null, 0, 0, 0, 63, 63);
 		expect(() => verifyPortableZip(futureZip, options)).toThrow(/needs extractor version 63/);
-	});
+	}, 38_000);
 
 	it('ignores EOCD signature bytes inside the archive comment', () => {
 		const app = stagedWinPortable();
 		const zipPath = path.join(path.dirname(app), 'commented.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import os, zipfile',
@@ -860,7 +874,7 @@ describe('package verification (Windows ZIP shape)', () => {
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).not.toThrow();
-	});
+	}, 15_000);
 });
 
 describe('package verification (full ZIP reconciliation, data, native arch)', () => {
@@ -919,7 +933,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 		// An extra entry that was never staged/verified must fail,
 		// even though every required entry is present and correct.
 		const extraZip = path.join(path.dirname(app), 'extra.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -951,7 +965,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 
 		// Entry names escaping the extraction folder fail outright.
 		const traversalZip = path.join(path.dirname(app), 'traversal.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			`import zipfile\nwith zipfile.ZipFile(${JSON.stringify(traversalZip)}, 'w') as z: z.writestr('../evil.exe', b'x')`,
 		]);
@@ -963,7 +977,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).toThrow(/escapes the package/);
-	});
+	}, 30_000);
 
 	it('rejects an archive-root ZIP layout and metadata name/version mismatches', () => {
 		const app = stagedWinPortable();
@@ -988,13 +1002,13 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 		expect(() => verifyPortableZip(renamedZip, {...zipOptions(app), expectedVersion: '2026.1216.40'})).toThrow(
 			/BUILD-METADATA\.json name is Fluxer-Portable-win-arm64/,
 		);
-	});
+	}, 22_000);
 
 	it('reconciles symlinks as links, not as copies of their target', () => {
 		const app = stagedWinPortable();
 		fs.symlinkSync('Fluxer.exe', path.join(app, 'legacy-link'));
 		const zipWithLink = (zipPath: string, asLink: boolean) =>
-			execFileSync('python3', [
+			python3Sync([
 				'-c',
 				[
 					'import os, zipfile',
@@ -1023,7 +1037,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 		const copyZip = path.join(path.dirname(app), 'link-copy.zip');
 		zipWithLink(copyZip, false);
 		expect(() => verifyPortableZip(copyZip, zipOptions(app))).toThrow(/legacy-link/);
-	});
+	}, 18_000);
 
 	it('rejects user data under data/ in the ZIP and staged folder', () => {
 		const app = stagedWinPortable();
@@ -1069,7 +1083,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).toThrow(/data\/\.keep placeholder must be empty/);
-	});
+	}, 15_000);
 
 	it('arch-checks every native binary, not only exe and studio-engine', () => {
 		const app = stagedWinPortable();
@@ -1120,7 +1134,7 @@ describe('package verification (full ZIP reconciliation, data, native arch)', ()
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).not.toThrow();
-	});
+	}, 15_000);
 
 	it('arch-checks extensionless helpers and natives inside app.asar', () => {
 		const app = stagedWinPortable();
@@ -1266,7 +1280,7 @@ describe('packaged renderer proof (BUILD_VERSION anchor at packaging)', () => {
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).not.toThrow();
-	});
+	}, 15_000);
 
 	it('refuses packaging without the anchor, by name, in dir and ZIP', () => {
 		const app = stagedWinPortable();
@@ -1279,7 +1293,7 @@ describe('packaged renderer proof (BUILD_VERSION anchor at packaging)', () => {
 		expect(() =>
 			verifyPortableZip(zipPath, {name: 'Fluxer-Portable-win-x64', platform: 'win32', arch: 'x64', stagedDir: app}),
 		).toThrow(/RendererVersionAnchorMissingError/);
-	});
+	}, 15_000);
 
 	it('rejects a stale renderer from a previous release in an existing unpacked folder', () => {
 		const app = stagedWinPortable();
@@ -1300,7 +1314,7 @@ describe('packaged renderer proof (BUILD_VERSION anchor at packaging)', () => {
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).toThrow(/RendererVersionMismatchError/);
-	});
+	}, 15_000);
 
 	it('rejects a web renderer, a swapped chunk and a stale extra file', () => {
 		const app = stagedWinPortable();
@@ -1327,7 +1341,7 @@ describe('packaged renderer proof (BUILD_VERSION anchor at packaging)', () => {
 		// Renderer file deleted from the unpacked tree.
 		fs.rmSync(path.join(rendererDir, 'version.json'));
 		expect(() => verifyPackagedAppDir(app, options)).toThrow(/RendererOutputIncompleteError.*version\.json/s);
-	});
+	}, 15_000);
 	it('rejects proof bypasses and proves the renderer directory (beforePack source)', () => {
 		const app = stagedWinPortable();
 		const rendererDir = path.join(app, 'resources', 'app.asar.unpacked', 'dist', 'renderer');
@@ -1478,7 +1492,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const zipPath = path.join(path.dirname(app), 'packed.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-win-x64/');
 		expect(() => verifyPortableZip(zipPath, zipOptions(app))).toThrow(/packed in app\.asar but not unpacked/);
-	});
+	}, 15_000);
 
 	it('rejects a missing or stale shell beside a proven renderer', () => {
 		const missingShell = stagedWinPortable({omitShell: true});
@@ -1492,7 +1506,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const zipPath = path.join(path.dirname(staleShell), 'stale-shell.zip');
 		zipOf(staleShell, zipPath, 'Fluxer-Portable-win-x64/');
 		expect(() => verifyPortableZip(zipPath, zipOptions(staleShell))).toThrow(/PackagedShellVersionMismatchError/);
-	});
+	}, 15_000);
 
 	it('rejects ZIP bytes that lie about their central-directory CRC', () => {
 		const app = stagedWinPortable();
@@ -1520,7 +1534,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const lyingZip = path.join(path.dirname(app), 'lying.zip');
 		fs.writeFileSync(lyingZip, bytes);
 		expect(() => verifyPortableZip(lyingZip, zipOptions(app))).toThrow(/LICENSE|CRC|differing/);
-	});
+	}, 18_000);
 
 	it('rejects an asar whose pickle header fields disagree with Electron', () => {
 		const app = stagedWinPortable();
@@ -1627,7 +1641,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const app = stagedWinPortable();
 		const zipPath = path.join(path.dirname(app), 'smuggle.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-win-x64/');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -1640,7 +1654,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const {stagedDir: _stagedDir, ...withoutStaged} = zipOptions(app);
 		expect(() => verifyPortableZip(zipPath, withoutStaged)).toThrow(/trailing dot or space/);
 		expect(() => verifyPortableZip(zipPath, zipOptions(app))).toThrow(/trailing dot or space/);
-	});
+	}, 18_000);
 
 	it('rejects extra HTML documents and Windows-stripped names in the renderer directory', () => {
 		const app = stagedWinPortable();
@@ -1694,7 +1708,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		expect(zipProof.engineDigest).toBe(proof.engineDigest);
 		expect(zipProof.reconciledFileCount).toBe(proof.treeFileCount);
 		expect(zipProof.entryCount).toBeGreaterThanOrEqual(proof.treeFileCount);
-	});
+	}, 15_000);
 
 	it('rejects splash leaks, absolute shell imports and wrong asar integrity blocks', () => {
 		const options = {platform: 'win32', arch: 'x64', expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA};
@@ -1719,7 +1733,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const app = stagedWinPortable();
 		const zipPath = path.join(path.dirname(app), 'ancestor.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-win-x64/');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -1736,7 +1750,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		fs.writeFileSync(orphanZip, Buffer.concat([Buffer.from('junk'), fs.readFileSync(orphanZip)]));
 		expect(() => verifyPortableZip(orphanZip, zipOptions(app))).toThrow(/local|central directory/);
 		const backslashZip = path.join(path.dirname(app), 'backslash.zip');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			`import zipfile\nwith zipfile.ZipFile(${JSON.stringify(backslashZip)}, 'w') as z: z.writestr('Fluxer-Portable-linux-x64\\\\fluxer', 'x')`,
 		]);
@@ -1748,7 +1762,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 				expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA,
 			}),
 		).toThrow(/backslash/);
-	});
+	}, 26_000);
 
 	it('rejects a symlinked executable beside a proven renderer', () => {
 		const app = stagedWinPortable();
@@ -1795,7 +1809,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		const app = stagedWinPortable();
 		const zipPath = path.join(path.dirname(app), 'local-lie.zip');
 		zipOf(app, zipPath, 'Fluxer-Portable-win-x64/');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -1812,7 +1826,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		// A fifo mode entry extracts as neither file nor dir.
 		const fifoZip = path.join(path.dirname(app), 'fifo.zip');
 		zipOf(app, fifoZip, 'Fluxer-Portable-win-x64/');
-		execFileSync('python3', [
+		python3Sync([
 			'-c',
 			[
 				'import zipfile',
@@ -1831,7 +1845,7 @@ describe('asar/unpacked, shell and ZIP byte proof', () => {
 		fs.writeFileSync(path.join(app, 'fluxer-launcher.sh'), 'two\n');
 		const after = verifyPackagedAppDir(app, options) as {portableStageDigest: string};
 		expect(after.portableStageDigest).not.toBe(before.portableStageDigest);
-	});
+	}, 26_000);
 
 	it('resolves shell imports to real targets and scans splash extra documents', () => {
 		const options = {platform: 'win32', arch: 'x64', expectedRendererVersion: RENDERER_VERSION, expectedSourceSha: RENDERER_SOURCE_SHA};
