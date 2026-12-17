@@ -51,9 +51,9 @@ export interface AudioSharePlaceholderVideo {
 
 /**
  * Create the black placeholder track. Throws a named error
- * when canvas capture is unavailable: the caller must fail
- * the share activation closed (explicit no-send) rather
- * than publish audio peers cannot present.
+ * when canvas capture is unavailable; per the 04 ruling the
+ * caller counts/retries the card and never stops proven
+ * share audio for it (audio fail-closed, card fail-open).
  */
 export function createAudioSharePlaceholderVideo(
 	createCanvas: () => HTMLCanvasElement = () => document.createElement('canvas'),
