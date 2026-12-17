@@ -9,7 +9,15 @@ import {
 	type StandardMicTestMonitor,
 } from '@app/features/user/components/modals/tabs/hooks/StandardMicTestMonitor';
 import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
-import type {MicTestUnavailableReason} from '@app/features/user/components/modals/tabs/hooks/MicTestUnavailableReason';
+import {
+	micTestGateClosedWording,
+	type MicTestUnavailableReason,
+} from '@app/features/user/components/modals/tabs/hooks/MicTestUnavailableReason';
+import {
+	getStudioVoiceGateKnownState,
+	onStudioVoiceGateAckChange,
+	onStudioVoiceGateDesiredChange,
+} from '@app/features/voice/engine/StudioVoiceGate';
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {getStandardMicSyncState, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
@@ -43,6 +51,10 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const [sendUnavailable, setSendUnavailable] = useState(false);
 	const [unavailableReason, setUnavailableReason] =
 		useState<MicTestUnavailableReason | null>(null);
+	// Known-closed voice gate warning: the return stays
+	// audible while a live send would be silent (engine gate
+	// applies only to send_live), so name that divergence.
+	const [gateWarning, setGateWarning] = useState<string | null>(null);
 	const [level, setLevel] = useState(0);
 	const [peakLevel, setPeakLevel] = useState(0);
 	const finalMonitorRef = useRef<FinalOutputMonitor | StandardMicTestMonitor | null>(null);
@@ -251,6 +263,25 @@ export const useMicTest = (settings: MicTestSettings) => {
 		}
 	}, [captureSignature, settings, updateLevel, stop, micExplicitlyDenied]);
 	useEffect(() => {
+		const refresh = (): void => {
+			const next = micTestGateClosedWording(getStudioVoiceGateKnownState().closedReasons);
+			setGateWarning((prev) => (prev === next ? prev : next));
+		};
+		refresh();
+		// Desired/ack subscriptions cover gate flips; the poll
+		// covers known-ness-only changes (owner adoption after
+		// reload, adopted-open PTT expiry) that flip nothing.
+		// Unknown fields never warn (no reload false alarm).
+		const offDesired = onStudioVoiceGateDesiredChange(refresh);
+		const offAck = onStudioVoiceGateAckChange(refresh);
+		const timer = window.setInterval(refresh, 500);
+		return () => {
+			offDesired();
+			offAck();
+			window.clearInterval(timer);
+		};
+	}, []);
+	useEffect(() => {
 		if (!isTesting) return;
 		// Mic-test return follows standard output volume AND
 		// speaker-mute (deafen), like every other local playback:
@@ -289,6 +320,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		isStarting,
 		sendUnavailable,
 		unavailableReason,
+		gateWarning,
 		level,
 		peakLevel,
 		monitorDelayMs: Math.round(MIC_TEST_MONITOR_DELAY_SECONDS * 1000),
