@@ -4,11 +4,16 @@ import Config from '@app/features/app/config/Config';
 import {getFinalOutputMonitorDiagnostics} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
 import {getAudioShareArrivalCounters} from '@app/features/voice/components/AudioShareArrivalProof';
 import {getVoiceInputLevelReasonCounters} from '@app/features/voice/components/VoiceInputLevelReason';
-import {getMixerMeterProofCounters} from '@app/features/voice/components/mixer/MixerMeterProof';
+import {
+	getMixerMeterProofCounters,
+	mixerMeterProofDebugSection,
+} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {getSettingsRenderCounters} from '@app/features/voice/components/mixer/MixerRenderStability';
 import {getRegionCropDiagnostics} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
 import {getStudioVoiceGateAckState, getStudioVoiceGateKnownState} from '@app/features/voice/engine/StudioVoiceGate';
+import {getLocalSpeakingDiagnostics} from '@app/features/voice/engine/VoiceLocalSpeakingEvidence';
 import {
+	audioDebugAgeNowMs,
 	audioDebugDiscordChainColumns,
 	audioDebugEngineUpstreamColumns,
 	audioDebugWindowIdentity,
@@ -35,6 +40,14 @@ import {
 	getStudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {getStudioMonitorState} from '@app/features/voice/studio/StudioLocalMonitor';
+import {
+	getAudioDebugSessionDiagnostics,
+	recordAudioDebugFormat,
+	startAudioDebugSession,
+} from '@app/features/voice/studio/AudioDebugSession';
+import {getEffectiveAudioState} from '@app/features/voice/engine/VoiceEffectiveAudioState';
+import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
+import {voiceConnectionDebugSection} from '@app/features/voice/studio/VoiceConnectionDebugSection';
 import {getStudioUiStateDiagnostics} from '@app/features/voice/studio/StudioUiState';
 import {getNativeAudioCaptureDiagnosticState} from '@app/features/voice/utils/NativeAudioCaptureBridge';
 import {readVoiceInputDiagnostics} from '@app/features/voice/utils/VoiceInputRuntime';
@@ -46,8 +59,10 @@ import {writeClipboardText} from '@app/features/ui/commands/TextCopyCommands';
 import {getDiscordRendererDiagnostics} from '@app/features/voice/components/discord/DiscordRendererDiagnostics';
 import {
 	observeStudioAudioShareNotEvaluated,
+	studioAudioShareProofDebugSection,
 	type StudioAudioShareProofState,
 } from '@app/features/voice/studio/StudioBridgeDiagnosticsFormat';
+import {studioWorkletCounterDebugSection} from '@app/features/voice/studio/LatencyDiagnostics';
 import {readStudioEngineStdin} from '@app/features/voice/studio/StudioEngineStdinDiagnostics';
 import {readStudioPcmRouting} from '@app/features/voice/studio/StudioPcmRoutingDiagnostics';
 import {useEffect, useRef, useState} from 'react';
@@ -69,6 +84,11 @@ import {useEffect, useRef, useState} from 'react';
  * reads nor keeps stale state looking fresh.
  */
 const TICK_MS = 1_000;
+/** Age-clock anchor, taken at module load: displayed ages
+ * advance by performance.now() difference only, so a wall
+ * step while the popup is open (or before it opens) moves
+ * no age. The 取得時刻 stamp itself stays wall time. */
+const AUDIO_DEBUG_CLOCK_ANCHOR = {wallMs: Date.now(), monoMs: performance.now()};
 const READ_DEADLINE_MS = 2_000;
 
 function safeSection(title: string, read: () => unknown): AudioDebugSection {
@@ -181,6 +201,7 @@ const INITIAL_READ: AudioDebugReadState = {
 	discardedLate: 0,
 	absentChecks: 0,
 	lastReadAtMs: null,
+	lastReadMonoMs: null,
 };
 
 type StudioReadApi = {
@@ -249,6 +270,7 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 						...prev,
 						read: 'ok',
 						lastReadAtMs: Date.now(),
+						lastReadMonoMs: performance.now(),
 						snapshot,
 					}));
 				},
@@ -282,6 +304,10 @@ function AudioDebugPopup(): React.ReactElement {
 		const timer = window.setInterval(() => setTick((value) => value + 1), TICK_MS);
 		return () => window.clearInterval(timer);
 	}, []);
+	// Sampled measurements run only while this popup is
+	// open (2026-12-18 user instruction); closing stops the
+	// timer/observer/listener, counters freeze as evidence.
+	useEffect(() => startAudioDebugSession(), []);
 	const voice = safeSection('voice', getStudioVoiceSendState).value as
 		| ReturnType<typeof getStudioVoiceSendState>
 		| {readFailed: true};
@@ -339,6 +365,23 @@ function AudioDebugPopup(): React.ReactElement {
 		...audioDebugDiscordChainColumns(engine.snapshot),
 	];
 	const sections: Array<AudioDebugSection> = [
+		// Upstream connection details aggregated here (04
+		// ruling 2026-12-18 01:57 JST ruling 1): the separate
+		// connection-details popout is abolished, normal UI
+		// shows a short state only, and ping/bitrate/loss/
+		// jitter live in this section (ping/jitter are the one
+		// explicit latency exception in the sanitizer).
+		safeSection('接続詳細（ping/bitrate/ロス/jitter）', () =>
+			voiceConnectionDebugSection({
+				connected: MediaEngine.connected,
+				connecting: MediaEngine.connecting,
+				currentLatencyMs: MediaEngine.currentLatency,
+				averageLatencyMs: MediaEngine.averageLatency,
+				voiceStats: MediaEngine.voiceStats,
+				publisherTransport: MediaEngine.publisherTransport,
+				subscriberTransport: MediaEngine.subscriberTransport,
+			}),
+		),
 		{title: '送信状態（全項目）', value: voice},
 		{title: '共有状態（全項目）', value: share},
 		{title: 'ホップ計数 join/activity/bridge/PCM/gate', value: hop},
@@ -363,7 +406,30 @@ function AudioDebugPopup(): React.ReactElement {
 		})),
 		safeSection('入力レベル理由', getVoiceInputLevelReasonCounters),
 		safeSection('標準入力グラフ', readVoiceInputDiagnostics),
-		safeSection('メーター証明', getMixerMeterProofCounters),
+		// Proof readouts moved off the active mixer/settings
+		// surfaces (2026-12-18 user instruction); counting and
+		// verdicts unchanged, this popup is their only home.
+		// Structured verdict/counters only: preformatted proof
+		// lines are Japanese prose and the sanitizer below
+		// collapsed them to `other`, hiding the judgment at
+		// its aggregation destination.
+		safeSection('メーター証明', () => mixerMeterProofDebugSection(getMixerMeterProofCounters())),
+		safeSection('分離証明・抑止', () => {
+			const suppression = (engine.snapshot as {suppression?: StudioAudioShareProofState | null} | undefined)
+				?.suppression;
+			// Freshness on the monotonic clock: a wall step
+			// must not resurrect or pre-expire the proof report.
+			const snapshotAgeMs =
+				engine.lastReadMonoMs == null
+					? Number.POSITIVE_INFINITY
+					: Math.max(0, performance.now() - engine.lastReadMonoMs);
+			const pending = observeStudioAudioShareNotEvaluated(suppression, performance.now());
+			return studioAudioShareProofDebugSection(suppression, snapshotAgeMs, pending);
+		}),
+		// Local green = post-send evidence (04 ruling): SFU and
+		// local verdict separated, counter delta/peak/thresholds
+		// beside them, counts and labels only.
+		safeSection('localSpeaking 緑点灯（送信後段証拠）', getLocalSpeakingDiagnostics),
 		safeSection('設定画面描画（がたつき）', getSettingsRenderCounters),
 		safeSection('UI状態保存', getStudioUiStateDiagnostics),
 		// Typed hop reads (absent/malformed stay named), moved
@@ -375,6 +441,9 @@ function AudioDebugPopup(): React.ReactElement {
 			),
 		),
 		safeSection('Discord画面側計数', getDiscordRendererDiagnostics),
+		safeSection('ワークレット計数（経路別 underrun/破棄/再プライム）', studioWorkletCounterDebugSection),
+		safeSection('実効ミュート・デフ', () => getEffectiveAudioState()),
+		safeSection('デバッグ計測（完全性優先）', () => getAudioDebugSessionDiagnostics()),
 		safeSection('音声共有未評価期限', () =>
 			observeStudioAudioShareNotEvaluated(
 				(engine.snapshot as {suppression?: StudioAudioShareProofState | null} | undefined)?.suppression,
@@ -382,6 +451,7 @@ function AudioDebugPopup(): React.ReactElement {
 			),
 		),
 	];
+	const formatStartedAt = performance.now();
 	const liveText = formatAudioDebug({
 				voiceMode: voiceState?.mode ?? 'unknown',
 				voiceReason: voiceState?.reason ?? 'state-read-failed',
@@ -415,11 +485,17 @@ function AudioDebugPopup(): React.ReactElement {
 				discord,
 				sections,
 				nowMs: Date.now(),
+				nowMonoMs: performance.now(),
+				ageNowMs: audioDebugAgeNowMs(AUDIO_DEBUG_CLOCK_ANCHOR, performance.now()),
 				buildVersion: Config.BUILD_VERSION,
 				sourceSha: Config.BUILD_SOURCE_SHA,
 				firstZeroColumns,
 				windowIdentity,
 			});
+	const formatCostMs = performance.now() - formatStartedAt;
+	useEffect(() => {
+		recordAudioDebugFormat(liveText.length, liveText.split('\n').length, formatCostMs);
+	}, [liveText, formatCostMs]);
 	const [frozenText, setFrozenText] = useState<string | null>(null);
 	const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
 	const copyGeneration = useRef(0);
