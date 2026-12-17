@@ -1738,4 +1738,48 @@ mod tests {
         assert!(!out.node_outputs.contains_key("input-2"));
         assert!(!out.node_outputs.contains_key("bus-2"));
     }
+
+    #[test]
+    #[ignore = "bench: cargo test --release bench_graph_evaluate -- --ignored --nocapture"]
+    fn bench_graph_evaluate_cache_hit() {
+        // Full displayed graph (fixed + additional -> Bus +
+        // fixed send), plan cache hit, as the audio loop runs
+        // it every 5 ms tick. Best of 5 x 100k blocks.
+        let cfg = config(json!({
+            "revision": 21, "configureSequence": 3,
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"asio-loopback","deviceId":"{if-1}","channelPairStart":0}],
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0,"preampPercent":100},
+                {"sourceId":"input-1","gainDb":0,"preampPercent":100}
+            ],
+            "buses": [{"id":"bus-1","gainDb":0}],
+            "routes": [
+                {"id":"send","fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":-6},
+                {"id":"main","fromId":"input-1","toId":"bus-1","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.25)),
+            ("input-1".to_string(), block(0.125)),
+        ]);
+        let mut graph = MixerGraph::new();
+        let mut out = GraphOutput::default();
+        graph.evaluate_into(&cfg, &inputs, &["voice-mic", "input-1"], &[], &mut out);
+        assert!(out.master[0] > 0.0);
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                graph.evaluate_into(&cfg, &inputs, &["voice-mic", "input-1"], &[], &mut out);
+            }
+            best = best.min(start.elapsed().as_secs_f64() / 100_000.0);
+        }
+        eprintln!(
+            "graph evaluate cache-hit: {:.2} us/block = {:.3}% of a core at 200 ticks/s (master[0]={})",
+            best * 1e6,
+            best / 0.005 * 100.0,
+            out.master[0]
+        );
+        assert_eq!(graph.plan_builds, 1);
+    }
 }
