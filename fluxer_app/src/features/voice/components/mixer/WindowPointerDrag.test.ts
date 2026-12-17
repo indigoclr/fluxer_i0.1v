@@ -54,7 +54,7 @@ describe('window pointer drag', () => {
 	});
 
 	it('every ChannelStrip window drag goes through the cancel-safe helper', () => {
-		const strip = readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8');
+		const strip = readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		// No raw window pointermove registration may bypass the
 		// helper (the knob, both graph drags and the editor-window
 		// drag are the four window drags on the strip).
