@@ -383,8 +383,8 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 		({
 			mode: 'inactive',
 			reason: 'unknown（状態取得失敗）',
-			senderBytesSent: null,
-			senderPacketsSent: null,
+			senderLocalEgressBytesSent: null,
+			senderLocalEgressPacketsSent: null,
 			proofAtMs: null,
 			pcmFrames: 0,
 		} as const);
