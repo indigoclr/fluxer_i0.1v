@@ -17,12 +17,18 @@
  * zero-standing ring underrun at every chunk boundary. A single
  * underrun does NOT re-arm the full prebuffer (that turned every
  * one-frame network hiccup into a full prebuffer of silence);
- * only a sustained outage (>60 ms continuous underrun) re-primes,
- * because after that the ring's standing fill is gone and
- * realtime-rate input alone never rebuilds it — without
- * re-priming, every later jitter underruns again (perpetual
- * choppiness). One bounded rebuffer gap beats unintelligible
- * speech; a catch-up burst from main refills instantly instead.
+ * only a sustained outage re-primes (threshold per path,
+ * below), on the PREMISE that after that the ring's standing
+ * fill is gone and realtime-rate input alone never rebuilds
+ * it — without re-priming, every later jitter would underrun
+ * again (perpetual choppiness). That burst-gap premise is
+ * UNVERIFIED on a real device: whether arrivals actually
+ * come as a catch-up burst that refills instantly, or as a
+ * sustained realtime trickle that re-priming only silences,
+ * is exactly what the gap/input-chunk/unprimed counters in
+ * the stats report exist to decide from the next debug copy.
+ * Until then the premise is labelled unverified in the
+ * report (reprimePremise) and no threshold is tuned on it.
  * Standing backlog above target is trimmed gradually (a few
  * frames per render block), never dropped to target in one hole.
  *
@@ -95,6 +101,26 @@ export const STUDIO_WORKLET_FADE_IN_FRAMES = 32;
 export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 4800; // 100 ms
 /** Continuous underrun beyond this re-arms the jitter prebuffer. */
 export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 14400; // 300 ms: keepalive covers short gaps; reprime must not expand a 61 ms hiccup into ~180 ms silence
+/** Publish-ring reprime threshold, passed per path via
+ * processorOptions.reprimeUnderrunFrames (receive/monitor keep
+ * the 300 ms default). .88 device: 7 arrival gaps >50 ms in
+ * ~23 s, underrun 41,803 frames (871 ms) against 83 missing
+ * seq frames (415 ms) — a 40 ms ring drained by a >50 ms stall
+ * stayed primed at ~zero standing (ASRC rebuild is at most
+ * 500 ppm = 24 frames/s, ~80 s for 40 ms), so ordinary IPC
+ * jitter underran again and again: perpetual crackle. 10 ms of
+ * continuous underrun is TAKEN to mean the standing is gone,
+ * not dipped — an unverified premise, not a proof: the same
+ * counters are consistent with a sustained underrun that
+ * re-priming merely extends. The claimed cheap refill (a
+ * catch-up burst flushing up to 60 ms of queued frames on
+ * recovery) is likewise unobserved on device. The counters
+ * below separate the two: completed underrun-episode lengths,
+ * input chunk sizes and inter-chunk render gaps (burst vs
+ * trickle), and unprimed frames spent rebuilding after a
+ * reprime. Real-device gate: one copy with reprimes > 0
+ * decides; do not tune this threshold without it. */
+export const STUDIO_WORKLET_PUBLISH_REPRIME_UNDERRUN_FRAMES = 480; // 10 ms
 /** Max standing-backlog trim per render block (gradual). */
 export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
 /** Output peak at/above this (-80 dBFS) counts as a rendered
@@ -163,6 +189,16 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.jitterBufferMs = typeof jitterMs === 'number' && jitterMs > 0 ? jitterMs : 0;
 		this.asrc = !!(processorOptions && processorOptions.processorOptions
 			&& processorOptions.processorOptions.asrc === true);
+		const reprimeFrames = processorOptions && processorOptions.processorOptions
+			? processorOptions.processorOptions.reprimeUnderrunFrames
+			: undefined;
+		this.reprimeUnderrunFrames = typeof reprimeFrames === 'number' && reprimeFrames > 0
+			? Math.round(reprimeFrames) : ${STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES};
+		// Paths whose reprime rests on the unverified burst-gap
+		// premise (Master publish) say so in every report, so a
+		// debug copy never reads the premise as established.
+		this.reprimePremiseUnverified = !!(processorOptions && processorOptions.processorOptions
+			&& processorOptions.processorOptions.reprimePremiseUnverified === true);
 		// Bounded standing latency: capacity 80 ms, backlog trimmed
 		// oldest-first to a 20 ms target (four 5 ms engine frames of
 		// jitter headroom) once it exceeds 40 ms. With a jitter
@@ -172,6 +208,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		const prebufferFrames = Math.round(this.jitterBufferMs * 48);
 		this.prebuffer = prebufferFrames * this.channels;
 		this.primed = this.prebuffer === 0;
+		this.unprimedCause = this.primed ? null : 'initial';
 		this.capacity = (3840 + prebufferFrames * 2) * this.channels;
 		this.maxStanding = (1920 + prebufferFrames * 2) * this.channels;
 		this.targetStanding = (960 + prebufferFrames) * this.channels;
@@ -192,12 +229,40 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.maxStandingFrames = 0;
 		this.underrunFramesTotal = 0;
 		this.underrunFramesSinceReport = 0;
+		this.underrunEpisodesTotal = 0;
+		this.maxContinuousUnderrunFrames = 0;
 		// Prebuffer re-primes after a sustained outage: counted
 		// so a ring that keeps re-priming (each one a prebuffer
 		// of silence on the next utterance) is visible in
 		// diagnostics instead of only audible.
 		this.reprimesTotal = 0;
 		this.reprimesSinceReport = 0;
+		// Burst-gap vs sustained-underrun evidence. Completed
+		// episode lengths (buckets in frames: 480 = 10 ms,
+		// 2880 = 60 ms, 14400 = 300 ms at 48 kHz), the current
+		// run, input chunk shape (a recovery burst is one large
+		// chunk after a long inter-chunk render gap; a trickle
+		// is small chunks at realtime cadence), and unprimed
+		// frames spent rebuilding after a reprime (the actual
+		// silence cost, vs the claimed instant refill).
+		this.underrunEpisodesCompletedTotal = 0;
+		this.lastCompletedUnderrunFrames = 0;
+		this.underrunEpisodesOver480FramesTotal = 0;
+		this.underrunEpisodesOver2880FramesTotal = 0;
+		this.underrunEpisodesOver14400FramesTotal = 0;
+		this.inputChunksTotal = 0;
+		this.lastInputChunkFrames = 0;
+		this.maxInputChunkFrames = 0;
+		this.inputChunksOver960FramesTotal = 0;
+		this.maxFramesBetweenInputChunks = 0;
+		this.inputGapsOver480FramesTotal = 0;
+		this.lastInputChunkAtProcessFrames = null;
+		this.unprimedCause = this.primed ? null : 'initial';
+		this.currentUnprimedFrames = 0;
+		this.currentUnderrunEpisodeFrames = 0;
+		this.unprimedFramesAfterReprimeTotal = 0;
+		this.maxUnprimedFramesAfterReprime = 0;
+		this.lastUnprimedFramesAfterReprime = 0;
 		this.overflowFramesTotal = 0;
 		this.overflowFramesSinceReport = 0;
 		this.trimmedFramesTotal = 0;
@@ -269,6 +334,22 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			// timeline discard left.
 			const usable = samples.length - (samples.length % this.channels);
 			this.partialFrameSamplesTotal += samples.length - usable;
+			// Input shape evidence (burst vs trickle), in render
+			// frames so no wall clock is needed: chunk size and
+			// processed frames since the previous chunk.
+			const chunkFrames = usable / this.channels;
+			if (chunkFrames > 0) {
+				this.inputChunksTotal++;
+				this.lastInputChunkFrames = chunkFrames;
+				if (chunkFrames > this.maxInputChunkFrames) this.maxInputChunkFrames = chunkFrames;
+				if (chunkFrames > 960) this.inputChunksOver960FramesTotal++;
+				if (this.lastInputChunkAtProcessFrames !== null) {
+					const gapFrames = this.processFramesTotal - this.lastInputChunkAtProcessFrames;
+					if (gapFrames > this.maxFramesBetweenInputChunks) this.maxFramesBetweenInputChunks = gapFrames;
+					if (gapFrames > 480) this.inputGapsOver480FramesTotal++;
+				}
+				this.lastInputChunkAtProcessFrames = this.processFramesTotal;
+			}
 			for (let i = 0; i < usable; i++) {
 				if (this.available >= this.capacity) {
 					// Drop the oldest whole frame, never a single sample.
@@ -311,6 +392,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			this.gateEpoch = epoch;
 		}
 		this.flushesTotal++;
+		this.noteCompletedUnderrunEpisode();
 		this.flushedFramesTotal += Math.floor(this.available / this.channels);
 		this.available = 0;
 		this.read = this.write;
@@ -326,7 +408,19 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		// and underrun on ordinary jitter. The learned clock
 		// integral survives; only the fill estimate resets.
 		this.primed = this.prebuffer === 0;
+		this.unprimedCause = this.primed ? null : 'flush';
+		this.currentUnprimedFrames = 0;
 		this.asrcStandingLp = this.asrcTargetFrames;
+	}
+	noteCompletedUnderrunEpisode() {
+		if (!this.underrunning || this.currentUnderrunEpisodeFrames === 0) return;
+		const episodeFrames = this.currentUnderrunEpisodeFrames;
+		this.underrunEpisodesCompletedTotal++;
+		this.lastCompletedUnderrunFrames = episodeFrames;
+		if (episodeFrames > 480) this.underrunEpisodesOver480FramesTotal++;
+		if (episodeFrames > 2880) this.underrunEpisodesOver2880FramesTotal++;
+		if (episodeFrames > 14400) this.underrunEpisodesOver14400FramesTotal++;
+		this.currentUnderrunEpisodeFrames = 0;
 	}
 	updateAsrc(blockFrames) {
 		if (!this.asrc || !this.primed || this.available === 0) return;
@@ -396,8 +490,29 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			maxStandingMs: this.maxStandingFrames / 48,
 			underrunFrames: this.underrunFramesTotal,
 			underrunFramesDelta: this.underrunFramesSinceReport,
+			underrunEpisodes: this.underrunEpisodesTotal,
+			maxContinuousUnderrunFrames: this.maxContinuousUnderrunFrames,
 			reprimes: this.reprimesTotal,
 			reprimesDelta: this.reprimesSinceReport,
+			reprimePremise: this.reprimePremiseUnverified
+				? 'burst-gap-unverified' : 'not-applicable',
+			reprimeThresholdFrames: this.reprimeUnderrunFrames,
+			prebufferFrameCount: this.prebuffer / this.channels,
+			currentContinuousUnderrunFrames: this.continuousUnderrunFrames,
+			underrunEpisodesCompleted: this.underrunEpisodesCompletedTotal,
+			lastCompletedUnderrunFrames: this.lastCompletedUnderrunFrames,
+			underrunEpisodesOver480Frames: this.underrunEpisodesOver480FramesTotal,
+			underrunEpisodesOver2880Frames: this.underrunEpisodesOver2880FramesTotal,
+			underrunEpisodesOver14400Frames: this.underrunEpisodesOver14400FramesTotal,
+			inputChunks: this.inputChunksTotal,
+			lastInputChunkFrames: this.lastInputChunkFrames,
+			maxInputChunkFrames: this.maxInputChunkFrames,
+			inputChunksOver960Frames: this.inputChunksOver960FramesTotal,
+			maxFramesBetweenInputChunks: this.maxFramesBetweenInputChunks,
+			inputGapsOver480Frames: this.inputGapsOver480FramesTotal,
+			unprimedFramesAfterReprime: this.unprimedFramesAfterReprimeTotal,
+			maxUnprimedFramesAfterReprime: this.maxUnprimedFramesAfterReprime,
+			lastUnprimedFramesAfterReprime: this.lastUnprimedFramesAfterReprime,
 			overflowFrames: this.overflowFramesTotal,
 			overflowFramesDelta: this.overflowFramesSinceReport,
 			trimmedFrames: this.trimmedFramesTotal,
@@ -445,11 +560,26 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.asrcFrac = 0;
 			}
 		}
-		if (!this.primed && this.available >= this.prebuffer) this.primed = true;
+		if (!this.primed && this.available >= this.prebuffer) {
+			this.primed = true;
+			if (this.unprimedCause === 'reprime') {
+				this.lastUnprimedFramesAfterReprime = this.currentUnprimedFrames;
+				if (this.currentUnprimedFrames > this.maxUnprimedFramesAfterReprime) {
+					this.maxUnprimedFramesAfterReprime = this.currentUnprimedFrames;
+				}
+			}
+			this.unprimedCause = null;
+			this.currentUnprimedFrames = 0;
+		}
 		this.updateAsrc(frames);
 		if (!this.primed) {
 			// Prebuffering is not an underrun: plain silence, no
-			// fade state, no underrun diagnostics.
+			// fade state, no underrun diagnostics. It IS counted
+			// as unprimed cost when a reprime caused it, and it
+			// extends the open underrun episode's total gap.
+			this.currentUnprimedFrames += frames;
+			if (this.unprimedCause === 'reprime') this.unprimedFramesAfterReprimeTotal += frames;
+			if (this.underrunning) this.currentUnderrunEpisodeFrames += frames;
 			for (let ch = 0; ch < output.length; ch++) output[ch].fill(0);
 			this.renderedFramesTotal += frames;
 			this.lastOut[0] = 0;
@@ -467,6 +597,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			// instead of interpolating past the write pointer.
 			if (this.primed && this.available >= this.channels * (this.asrc ? 3 : 1)) {
 				if (this.underrunning) {
+					this.noteCompletedUnderrunEpisode();
 					this.underrunning = false;
 					this.fadeInStep = 0;
 				}
@@ -516,14 +647,21 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				// moment samples land. Only a sustained outage
 				// re-arms the full jitter prebuffer.
 				this.continuousUnderrunFrames++;
-				if (this.prebuffer > 0 && this.continuousUnderrunFrames > ${STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES}) {
+				this.currentUnderrunEpisodeFrames++;
+				if (this.prebuffer > 0 && this.continuousUnderrunFrames > this.reprimeUnderrunFrames) {
 					if (this.primed) {
 						this.reprimesTotal++;
 						this.reprimesSinceReport++;
+						this.unprimedCause = 'reprime';
+						this.currentUnprimedFrames = 0;
 					}
 					this.primed = false;
 				}
+				if (this.continuousUnderrunFrames > this.maxContinuousUnderrunFrames) {
+					this.maxContinuousUnderrunFrames = this.continuousUnderrunFrames;
+				}
 				if (!this.underrunning) {
+					this.underrunEpisodesTotal++;
 					this.underrunning = true;
 					this.fadeOutStep = 0;
 					this.fadeBase[0] = this.lastOut[0];
