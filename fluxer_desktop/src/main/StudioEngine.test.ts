@@ -3,6 +3,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import {spawnSync} from 'node:child_process';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('electron', () => ({app: {getAppPath: () => '/tmp'}}));
@@ -1936,6 +1937,8 @@ const FAKE_ENGINE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const mode = process.env.FAKE_ENGINE_MODE || 'ready-pcm';
 const log = process.env.FAKE_ENGINE_LOG;
+if (log) { try { fs.appendFileSync(log + '.pids', String(process.pid) + '\\n'); } catch {} }
+process.stdin.on('end', () => process.exit(0));
 const emit = (obj) => process.stderr.write(JSON.stringify(obj) + '\\n');
 let seq = 0;
 function pcm() {
@@ -2118,9 +2121,34 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		}
 	}
 
-	afterEach(() => {
+	afterEach(async () => {
 		for (const engine of engines.splice(0)) engine.shutdownNow();
+		// Tree-termination proof (.83 orphan lesson): on Windows
+		// the spawned child is only the .cmd wrapper, so a kill
+		// can orphan the node grandchild, which then keeps pipes
+		// and files and pollutes later tests. Every fake engine
+		// records its real pid; after shutdown each recorded pid
+		// must be gone (tree-killed if it survived), never merely
+		// assumed dead. EPERM counts as alive.
+		const alive = (pid: number): boolean => {
+			try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+		};
 		for (const dir of dirs.splice(0)) {
+			let pids: Array<number> = [];
+			try {
+				pids = fs.readFileSync(path.join(dir, 'commands.log.pids'), 'utf8').split('\n').map(Number).filter((n) => Number.isInteger(n) && n > 0);
+			} catch { /* engine never spawned */ }
+			const deadline = Date.now() + 3000;
+			for (const pid of pids) {
+				while (alive(pid) && Date.now() < deadline) await sleep(25);
+				if (alive(pid)) {
+					if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {stdio: 'ignore'});
+					else { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+					const killDeadline = Date.now() + 3000;
+					while (alive(pid) && Date.now() < killDeadline) await sleep(25);
+				}
+				expect(alive(pid), `fake engine pid ${pid} orphaned`).toBe(false);
+			}
 			fs.rmSync(dir, {recursive: true, force: true, maxRetries: 20, retryDelay: 50});
 		}
 		delete process.env.FLUXER_STUDIO_ENGINE;
