@@ -21,18 +21,75 @@ const toCrlf = (text: string): string => toLf(text).replace(/\n/g, '\r\n');
  * non-trivial), so an empty grep can never read as a pass.
  */
 describe('active-surface counter aggregation scan', () => {
+	// Every test below imports the scan (top-level git
+	// ls-files, 30 s budget) and/or harvest (top-level
+	// source discovery, 30 s) modules. Uncached, one such
+	// import alone exceeds the default 5 s test timeout,
+	// so each import test carries an explicit outer above
+	// its cumulative inner total: 45 s for a single-module
+	// import plus classification work, 60 s for the
+	// harvest pin, 75 s for the two-module deadline probe.
+	// Bounded whole-tree scan in a child process (~1.9 s idle):
+	// the default 5 s test timeout flakes under CPU load, so
+	// this gate carries an explicit budget like other scans.
 	it('every candidate in the fixed population is classified, none leaked', () => {
-		const out = execFileSync('node', ['fluxer_desktop/scripts/active-surface-counter-scan.mjs'], {
-			encoding: 'utf8',
-			cwd: new URL('../..', import.meta.url),
-		});
+		// Inner child budget 50 s < this test's 60 s budget: a
+		// hung scan child is killed and fails by name here,
+		// instead of waiting unbounded or being cut off by the
+		// outer test timeout with no diagnosis.
+		let out: string;
+		try {
+			out = execFileSync('node', ['fluxer_desktop/scripts/active-surface-counter-scan.mjs'], {
+				encoding: 'utf8',
+				cwd: new URL('../..', import.meta.url),
+				timeout: 50_000,
+				killSignal: 'SIGTERM',
+			});
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT') {
+				throw new Error('active-surface scan child timed out after 50000ms (child killed)', {
+					cause: error,
+				});
+			}
+			throw error;
+		}
 		const head = out.split('\n')[0] ?? '';
 		const files = Number(/files=(\d+)/.exec(head)?.[1]);
 		const candidates = Number(/candidates=(\d+)/.exec(head)?.[1]);
 		expect(files).toBeGreaterThan(250);
 		expect(candidates).toBeGreaterThan(40);
 		expect(out).not.toMatch(/^(漏れ|未分類)\t/m);
-	});
+	}, 60_000);
+
+	it('scan/harvest child processes are deadline-bounded with a named timeout failure', async () => {
+		// Proof of the failure shape, not just the option: a
+		// child that would sleep 5 s is killed at 50 ms and
+		// the error names the label and budget. Both scan and
+		// harvest git ls-files run through this helper (30 s).
+		// Outer budget arithmetic (06 re-audit): importing
+		// scan runs its top-level git ls-files (30 s budget)
+		// and importing harvest runs discoverHarvestSources
+		// at top level (another 30 s), then the two probes
+		// cost 50 ms each when the kill works: worst named
+		// total 30_000 + 30_000 + 50 + 50 = 60_100 ms. The
+		// 75 s outer exceeds that cumulative total, so a
+		// deadline regression fails by the named assertion
+		// below, never by an unnamed outer test timeout.
+		// (Cached imports make the usual run far cheaper;
+		// the budget covers the uncached worst case.)
+		const scan = await import('./active-surface-counter-scan.mjs');
+		const harvest = await import('./active-surface-vocabulary-harvest.mjs');
+		expect(scan.GIT_LS_FILES_TIMEOUT_MS).toBe(30_000);
+		expect(harvest.GIT_LS_FILES_TIMEOUT_MS).toBe(30_000);
+		for (const runBoundedSync of [scan.runBoundedSync, harvest.runBoundedSync]) {
+			expect(() =>
+				runBoundedSync(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+					timeoutMs: 50,
+					label: 'bounded-child probe',
+				}),
+			).toThrow('bounded-child probe timed out after 50ms (child killed)');
+		}
+	}, 75_000);
 
 	it('a reintroduced connection-detail row fails as unclassified (ping/endpoint/connectionId)', async () => {
 		// Negative fixture (06 audit 2026-12-18): the pattern
@@ -64,7 +121,7 @@ describe('active-surface counter aggregation scan', () => {
 				"{mode === ChannelTypingIndicatorMode.AVATARS && (",
 			),
 		).toBeNull();
-	});
+	}, 45_000);
 
 	it('exemption tokens cannot hide a debug value on the same line (bypass 1)', async () => {
 		// 06 re-audit bypass 1: a rule matched anywhere on the
@@ -92,7 +149,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(inner, line)?.cls, line).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('JSX text and display-prop renderings are candidates (bypass 2: sink shapes)', async () => {
 		// 06 re-audit bypass 2: renderings without ${, title=,
@@ -109,7 +166,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, line)?.cls, line).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('uppercase and variant names cannot slip the pattern (bypass 3)', async () => {
 		// 06 re-audit bypass 3: PING_MS / connectionID and
@@ -129,7 +186,7 @@ describe('active-surface counter aggregation scan', () => {
 		}
 		// Typing indicators are still not ping, either case.
 		expect(scan.classifyCandidate(file, '{mode === TYPING_INDICATOR && (')).toBeNull();
-	});
+	}, 45_000);
 
 	it('real debug vocabulary stems are candidates (bypass a)', async () => {
 		// 06 re-audit bypass a: stems harvested from the debug
@@ -194,7 +251,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, `<div>{${word}}</div>`)?.cls, word).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('a hopCounters rendering is not non-display (bypass b)', async () => {
 		// 06 re-audit bypass b: the bare hopCounters token
@@ -213,7 +270,7 @@ describe('active-surface counter aggregation scan', () => {
 		}
 		// The log shape is not a display candidate at all.
 		expect(scan.classifyCandidate(file, "logger.warn('Mic test unavailable', {reason, hopCounters});")).toBeNull();
-	});
+	}, 45_000);
 
 	it('exemption tokens match on identifier boundaries only (bypass c)', async () => {
 		// 06 re-audit bypass c: memberCountDebug was covered
@@ -231,7 +288,7 @@ describe('active-surface counter aggregation scan', () => {
 		}
 		// The whole-identifier user counts stay state-only.
 		expect(scan.classifyCandidate(file, '<div>{memberCount}</div>')?.cls).toBe('状態のみ');
-	});
+	}, 45_000);
 
 	it('comment/import prefixes and display-prop sinks cannot hide a rendering (bypass d)', async () => {
 		// 06 re-audit bypass d: a comment/import prefix exempted
@@ -256,7 +313,7 @@ describe('active-surface counter aggregation scan', () => {
 		}
 		// A wholly-comment line is still not a display.
 		expect(scan.classifyCandidate(file, '// ping currentPingMs')).toBeNull();
-	});
+	}, 45_000);
 
 	it('hop-suffix, generic Count/Ms and snake_case names are candidates (bypass a)', async () => {
 		// 06 re-audit bypass a: masterPublishes /
@@ -284,8 +341,11 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, `<div>{${word}}</div>`)?.cls, word).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
+	// Harvests 25+ source files three times (LF/CRLF/CRLF²):
+	// bounded file work, explicit budget for CPU load (the
+	// default 5 s test timeout flakes under load).
 	it('the harvested vocabulary pin matches its sources (mechanical harvest)', async () => {
 		// The pinned vocabulary must be exactly what the
 		// harvest produces from the debug-section builders /
@@ -332,7 +392,7 @@ describe('active-surface counter aggregation scan', () => {
 			expect(simulated).toEqual(harvested);
 			expect(harvest.renderGenerated(simulated)).toBe(pinned);
 		}
-	});
+	}, 60_000);
 
 	it('classification is CRLF-invariant (Windows checkout, .89)', async () => {
 		const scan = await import('./active-surface-counter-scan.mjs');
@@ -360,7 +420,7 @@ describe('active-surface counter aggregation scan', () => {
 				expect(scan.classifyCandidate(file, lines[1] ?? '')?.cls, line).toBe(cls);
 			}
 		}
-	});
+	}, 45_000);
 
 	it('exemption tokens match on the front identifier boundary too (bypass b)', async () => {
 		// 06 re-audit bypass b: xmemberCount was covered by
@@ -377,7 +437,7 @@ describe('active-surface counter aggregation scan', () => {
 			expect(scan.classifyCandidate(file, line)?.cls, line).toBe('未分類');
 		}
 		expect(scan.classifyCandidate(file, '<div>{memberCount}</div>')?.cls).toBe('状態のみ');
-	});
+	}, 45_000);
 
 	it('an exempt call cannot carry a substituted argument (bypass c)', async () => {
 		// 06 re-audit bypass c: the Discord status-call
@@ -411,7 +471,7 @@ describe('active-surface counter aggregation scan', () => {
 				'{discordVoiceReceiveStatusText({receiving: bot?.receiving, receivePlaybackProof: bot?.receivePlaybackProof})}',
 			)?.cls,
 		).toBe('状態のみ');
-	});
+	}, 45_000);
 
 	it('innerHTML/innerText/Notification/generic-attribute sinks are candidates (bypass d)', async () => {
 		// 06 re-audit bypass d: dangerouslySetInnerHTML,
@@ -432,7 +492,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, line)?.cls, line).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('producer vocabulary and bare diagnostic words are candidates (bypass a)', async () => {
 		// 06 re-audit bypass a: harvest sources were a
@@ -460,7 +520,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, `<div>{${word}}</div>`)?.cls, word).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('generic Total/Percent/Depth/Latency suffixes are candidates (bypass b)', async () => {
 		// 06 re-audit bypass b: stallTotal / lossPercent /
@@ -479,7 +539,7 @@ describe('active-surface counter aggregation scan', () => {
 				'\tlatency={currentLatency}',
 			)?.cls,
 		).toBe('状態のみ');
-	});
+	}, 45_000);
 
 	it('return/createElement/fillText/append/concat sinks are candidates (bypass c)', async () => {
 		// 06 re-audit bypass c: return text, createElement,
@@ -501,7 +561,7 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, line)?.cls, line).toBe('未分類');
 		}
-	});
+	}, 45_000);
 
 	it('return + counter identifier is a candidate (低1 option b)', async () => {
 		// 06 re-audit 低1: `return currentPingMs;` matched
@@ -527,7 +587,7 @@ describe('active-surface counter aggregation scan', () => {
 		for (const line of ['return 42;', 'return 1 + 2;', 'if (!connectionId) return null;']) {
 			expect(scan.classifyCandidate(file, line), line).toBeNull();
 		}
-	});
+	}, 45_000);
 
 	it('exemptions do not classify a rendering as non-display (bypass d)', async () => {
 		// 06 re-audit bypass d: the inviteEndpoint/shareable
@@ -554,7 +614,7 @@ describe('active-surface counter aggregation scan', () => {
 		expect(scan.classifyCandidate(file, 'await http.post(Endpoints.UNFURL, {body: {url}});')?.cls).toBe(
 			'非表示',
 		);
-	});
+	}, 45_000);
 	it('bare-token exemptions do not hide a rendering (bypass d residual)', async () => {
 		// 06 re-audit 中低 d residual: the
 		// suppressionSnapshotAgeMs bare-token exemption
@@ -595,6 +655,6 @@ describe('active-surface counter aggregation scan', () => {
 		]) {
 			expect(scan.classifyCandidate(file, line)?.cls, line).toBe('非表示');
 		}
-	});
+	}, 45_000);
 
 });
