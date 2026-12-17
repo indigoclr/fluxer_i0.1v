@@ -6,6 +6,7 @@ import {AudioLevelMeter} from '@app/features/user/components/modals/tabs/compone
 import styles from '@app/features/user/components/modals/tabs/components/MicTestSection.module.css';
 import type {MicTestSettings} from '@app/features/user/components/modals/tabs/hooks/useMicTest';
 import {useMicTest} from '@app/features/user/components/modals/tabs/hooks/useMicTest';
+import {micTestUnavailableWording} from '@app/features/user/components/modals/tabs/hooks/MicTestUnavailableReason';
 import {msg} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
 import {PlayIcon, StopIcon} from '@phosphor-icons/react';
@@ -26,7 +27,8 @@ interface MicTestSectionProps {
 
 export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings}) => {
 	const {i18n} = useLingui();
-	const {isTesting, isStarting, sendUnavailable, level, monitorDelayMs, start, stop} = useMicTest(settings);
+	const {isTesting, isStarting, sendUnavailable, unavailableReason, level, monitorDelayMs, start, stop} =
+		useMicTest(settings);
 	return (
 		<div className={styles.bar} data-active={isTesting ? 'true' : 'false'} data-flx="user.mic-test-section.bar">
 			<div className={styles.meter} data-flx="user.mic-test-section.meter">
@@ -35,9 +37,12 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 
 			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
 				{sendUnavailable
-					? VOICE_SEND_GATE <= 0
-						? '入力不可（マイクを開けません）'
-						: 'Master OUT不可（エンジン停止／未配線）。標準マイクで代替しません（無送信）'
+					? micTestUnavailableWording(
+							unavailableReason ??
+								(VOICE_SEND_GATE <= 0
+									? 'mic-test-standard-input-unavailable'
+									: null),
+						)
 					: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
 			</p>
 
