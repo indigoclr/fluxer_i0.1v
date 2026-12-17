@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+/**
+ * Bus-2 share gate and Discord send-tap hop evidence
+ * (06 deep-audit H-6/H-7/D-2).
+ *
+ * Bus 2 used to drop proven share PCM behind ONE counter for
+ * five different conditions, so "share does not arrive" could
+ * not be localized in a single build. Each condition is now
+ * counted individually (every failing condition of a frame,
+ * not only the first), beside the proof verdict/age/episode/
+ * capture state StudioIpc puts in the same debug body.
+ * Placeholder publication and peer-card arrival are
+ * renderer/peer owned: main reports them as null with the
+ * owner named, never as fabricated proof.
+ *
+ * The Discord send tap (engine bus 253 Master-only, plus the
+ * Master+share variant the engine marks 252 main-side; the
+ * renderer bus 252 is Discord RECEIVE) likewise had only a
+ * not-sending counter. Generated, deferred, gate-dropped,
+ * adapter-accepted/rejected are separate hops; actual Opus
+ * dispatch stays the adapter's proof, joined by StudioIpc.
+ */
+
+export interface Bus2GateConditions {
+	readonly inCallOrSharing: boolean;
+	readonly audioShareEnabled: boolean;
+	readonly outputDesignated: boolean;
+	readonly proofProven: boolean;
+	readonly screenDirectAbsent: boolean;
+}
+
+export const BUS2_GATE_CONDITION_KEYS = [
+	'inCallOrSharing',
+	'audioShareEnabled',
+	'outputDesignated',
+	'proofProven',
+	'screenDirectAbsent',
+] as const;
+
+export class Bus2ShareGate {
+	private evaluatedFrames = 0;
+	private passedFrames = 0;
+	private droppedFrames = 0;
+	private readonly failedFrames: Record<(typeof BUS2_GATE_CONDITION_KEYS)[number], number> = {
+		inCallOrSharing: 0,
+		audioShareEnabled: 0,
+		outputDesignated: 0,
+		proofProven: 0,
+		screenDirectAbsent: 0,
+	};
+	private lastConditions: Bus2GateConditions | null = null;
+	private lastEvaluatedAtMs: number | null = null;
+	private lastPassedAtMs: number | null = null;
+
+	/** True when the frame may forward. Every failing condition
+	 * is counted, so two simultaneous causes both stay visible. */
+	evaluate(conditions: Bus2GateConditions, nowMs: number): boolean {
+		this.evaluatedFrames += 1;
+		this.lastConditions = conditions;
+		this.lastEvaluatedAtMs = nowMs;
+		let passed = true;
+		for (const key of BUS2_GATE_CONDITION_KEYS) {
+			if (!conditions[key]) {
+				this.failedFrames[key] += 1;
+				passed = false;
+			}
+		}
+		if (passed) {
+			this.passedFrames += 1;
+			this.lastPassedAtMs = nowMs;
+		} else {
+			this.droppedFrames += 1;
+		}
+		return passed;
+	}
+
+	snapshot(nowMs: number): unknown {
+		return {
+			evaluatedFrames: this.evaluatedFrames,
+			passedFrames: this.passedFrames,
+			droppedFrames: this.droppedFrames,
+			failedFramesByCondition: {...this.failedFrames},
+			lastConditions: this.lastConditions,
+			lastFailingConditions:
+				this.lastConditions == null
+					? null
+					: BUS2_GATE_CONDITION_KEYS.filter((key) => !this.lastConditions?.[key]),
+			lastEvaluatedAgeMs:
+				this.lastEvaluatedAtMs == null ? null : Math.max(0, nowMs - this.lastEvaluatedAtMs),
+			lastPassedAgeMs:
+				this.lastPassedAtMs == null ? null : Math.max(0, nowMs - this.lastPassedAtMs),
+		};
+	}
+}
+
+export class DiscordSendTapCounters {
+	private generatedFrames = 0;
+	private generatedMasterOnlyFrames = 0;
+	private generatedWithShareFrames = 0;
+	private deferredCapDroppedFrames = 0;
+	private droppedGateClosedFrames = 0;
+	private droppedActivityOffFrames = 0;
+	private adapterPushAttemptedFrames = 0;
+	private adapterAcceptedFrames = 0;
+	private adapterRejectedFrames = 0;
+	private lastGeneratedAtMs: number | null = null;
+	private lastAcceptedAtMs: number | null = null;
+	/** Join-episode hops, aligned with the adapter's per-join
+	 * sentFrames reset (cumulative hops above stay cumulative). */
+	private episodeGeneratedFrames = 0;
+	private episodeAdapterPushAttemptedFrames = 0;
+	private episodeAdapterAcceptedFrames = 0;
+
+	resetEpisode(): void {
+		this.episodeGeneratedFrames = 0;
+		this.episodeAdapterPushAttemptedFrames = 0;
+		this.episodeAdapterAcceptedFrames = 0;
+	}
+
+	noteGenerated(containsShare: boolean, nowMs: number): void {
+		this.generatedFrames += 1;
+		this.episodeGeneratedFrames += 1;
+		if (containsShare) this.generatedWithShareFrames += 1;
+		else this.generatedMasterOnlyFrames += 1;
+		this.lastGeneratedAtMs = nowMs;
+	}
+
+	noteDeferredCapDropped(): void {
+		this.deferredCapDroppedFrames += 1;
+	}
+
+	/** Not-sending split: the shared mute/PTT/block gate being
+	 * closed is a different fault from discordSending activity
+	 * never turning on, and one counter hid which. */
+	noteDroppedNotSending(gateOpen: boolean, activitySending: boolean): void {
+		if (!gateOpen) this.droppedGateClosedFrames += 1;
+		if (!activitySending) this.droppedActivityOffFrames += 1;
+	}
+
+	noteAdapterPush(accepted: boolean, nowMs: number): void {
+		this.adapterPushAttemptedFrames += 1;
+		this.episodeAdapterPushAttemptedFrames += 1;
+		if (accepted) {
+			this.adapterAcceptedFrames += 1;
+			this.episodeAdapterAcceptedFrames += 1;
+			this.lastAcceptedAtMs = nowMs;
+		} else {
+			this.adapterRejectedFrames += 1;
+		}
+	}
+
+	snapshot(nowMs: number): {
+		generatedFrames: number;
+		generatedMasterOnlyFrames: number;
+		generatedWithShareFrames: number;
+		deferredCapDroppedFrames: number;
+		droppedGateClosedFrames: number;
+		droppedActivityOffFrames: number;
+		adapterPushAttemptedFrames: number;
+		adapterAcceptedFrames: number;
+		adapterRejectedFrames: number;
+		lastGeneratedAgeMs: number | null;
+		lastAcceptedAgeMs: number | null;
+		episode: {
+			generatedFrames: number;
+			adapterPushAttemptedFrames: number;
+			adapterAcceptedFrames: number;
+		};
+	} {
+		return {
+			generatedFrames: this.generatedFrames,
+			generatedMasterOnlyFrames: this.generatedMasterOnlyFrames,
+			generatedWithShareFrames: this.generatedWithShareFrames,
+			deferredCapDroppedFrames: this.deferredCapDroppedFrames,
+			droppedGateClosedFrames: this.droppedGateClosedFrames,
+			droppedActivityOffFrames: this.droppedActivityOffFrames,
+			adapterPushAttemptedFrames: this.adapterPushAttemptedFrames,
+			adapterAcceptedFrames: this.adapterAcceptedFrames,
+			adapterRejectedFrames: this.adapterRejectedFrames,
+			lastGeneratedAgeMs:
+				this.lastGeneratedAtMs == null ? null : Math.max(0, nowMs - this.lastGeneratedAtMs),
+			lastAcceptedAgeMs:
+				this.lastAcceptedAtMs == null ? null : Math.max(0, nowMs - this.lastAcceptedAtMs),
+			episode: {
+				generatedFrames: this.episodeGeneratedFrames,
+				adapterPushAttemptedFrames: this.episodeAdapterPushAttemptedFrames,
+				adapterAcceptedFrames: this.episodeAdapterAcceptedFrames,
+			},
+		};
+	}
+}
+
+/**
+ * First hop that is zero in an ordered chain, so one debug body
+ * names where audio stopped. Null hops (unknown / other owner)
+ * are skipped, never read as zero; null result = every known
+ * hop carried frames.
+ */
+export function firstZeroHop(
+	hops: ReadonlyArray<readonly [string, number | null]>,
+): string | null {
+	for (const [name, value] of hops) {
+		if (value === 0) return name;
+	}
+	return null;
+}
+
+/**
+ * First zero hop PER COUNTER SCOPE. A chain whose hops mix
+ * scopes (episode-reset adapter counters beside cumulative
+ * main counters beside connection-lifetime library counters)
+ * has no single meaningful first zero: a cumulative hop that
+ * carried frames in a previous episode masks this episode's
+ * zero and shifts the blame downstream. Callers name each
+ * hop's scope and read the verdict for the scope they mean.
+ */
+export function scopedFirstZeroHops(
+	hops: ReadonlyArray<readonly [string, number | null, string]>,
+): Record<string, string | null> {
+	const byScope: Record<string, string | null> = {};
+	for (const [name, value, scope] of hops) {
+		if (!(scope in byScope)) byScope[scope] = null;
+		if (byScope[scope] == null && value === 0) byScope[scope] = name;
+	}
+	return byScope;
+}
