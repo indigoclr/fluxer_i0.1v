@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import {readFileSync} from 'node:fs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 const bridgeMock = vi.hoisted(() => ({
@@ -6,9 +7,14 @@ const bridgeMock = vi.hoisted(() => ({
 }));
 vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 	startStudioPcmBridge: bridgeMock.startStudioPcmBridge,
+	studioAudioShareIntentEnabled: (settings: any) =>
+		(settings.audioShare?.intentEnabled ?? settings.audioShare?.enabled) === true,
+	studioAudioShareEffectiveEnabled: (settings: any) =>
+		settings.audioShare?.enabled === true &&
+		(settings.audioShare?.intentEnabled ?? settings.audioShare?.enabled) === true,
 	studioShareDesignationKey: (settings: any) =>
 		[
-			settings.audioShare?.enabled === true ? '1' : '0',
+			(settings.audioShare?.intentEnabled ?? settings.audioShare?.enabled) === true ? '1' : '0',
 			settings.audioShare?.outputName?.trim() ?? '',
 			settings.audioShare?.outputId ?? '',
 			settings.audioShare?.outputGroup ?? '',
@@ -99,6 +105,10 @@ vi.mock('@app/features/voice/studio/StudioLocalMonitor', () => ({
 }));
 import {reportMasterSendBlocked, reportStudioVoiceGate} from '@app/features/voice/engine/StudioVoiceGate';
 import {
+	createVoiceConnectionSnapshot,
+	transitionVoiceConnectionSnapshot,
+} from '@app/features/voice/engine/VoiceConnectionStateMachine';
+import {
 	evaluateStudioGateOpenAudibleProof,
 	evaluateStudioShareDirectProof,
 	getStudioBridgeReconcileCounters,
@@ -120,6 +130,8 @@ import {
 	studioSendActiveRetryDelayMs,
 	isStandardVoiceSendActive,
 	isStudioVoiceSendActive,
+	armStudioExplicitJoinOrigin,
+	ensureStudioRoomConnected,
 	notifyStudioRoomConnected,
 	onStudioVoiceSendChange,
 	notifyStudioRoomDisconnected,
@@ -129,6 +141,9 @@ import {
 	studioBridgeKey,
 	studioBridgeRetryDelayMs,
 	withStudioBridgeTimeout,
+	evaluateStudioActivityClaimReply,
+	shouldStudioReleaseOrphan,
+	STUDIO_ORPHAN_BIND_DEADLINE_MS,
 } from './StudioBridgeLifecycle';
 
 describe('studioBridgeKey (restart identity)', () => {
@@ -600,6 +615,138 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		delete (globalThis as Record<string, unknown>).window;
 		onState = null;
 		vi.useRealTimers();
+	});
+
+	it('real LiveKit order: Connected lands before roomReady, and the room holder still starts the bridge once', async () => {
+		// Vendored livekit-client emits RoomEvent.Connected
+		// synchronously inside room.connect(); the adapter
+		// dispatches connection.roomReady from the connect
+		// promise afterwards. Drive the REAL state machine in
+		// that order: at Connected time there is no room in
+		// connection state, which is exactly why a studio
+		// notify gated on connectionState.room never fired on
+		// a normal join (no activity, no claim, no bridge, no
+		// send track). The room holders (Connected handler's
+		// ensureMicrophone, then roomReady) must start it.
+		let snapshot = createVoiceConnectionSnapshot();
+		snapshot = transitionVoiceConnectionSnapshot(snapshot, {
+			type: 'connection.start',
+			guildId: 'guild-1',
+			channelId: 'channel-1',
+		});
+		snapshot = transitionVoiceConnectionSnapshot(snapshot, {
+			type: 'voiceServer.accepted',
+			guildId: 'guild-1',
+			channelId: 'channel-1',
+			endpoint: 'wss://example.invalid',
+			connectionId: 'conn-1',
+			isChannelMove: false,
+		});
+		snapshot = transitionVoiceConnectionSnapshot(snapshot, {type: 'connection.connected'});
+		expect(snapshot.context.connected).toBe(true);
+		expect(snapshot.context.room).toBeNull();
+
+		installBridge(async () => undefined);
+		const updateActivity = vi.fn(async () => ({}));
+		((globalThis as Record<string, any>).window as Record<string, unknown>).fluxerStudio = {updateActivity};
+		const localParticipant = {} as never;
+		// Explicit user join arms the origin at
+		// startConnection; the first room holder consumes it.
+		armStudioExplicitJoinOrigin(true);
+		// Connected handler holds the room even though state does not.
+		expect(ensureStudioRoomConnected(localParticipant, 64000)).toBe(true);
+		expect(updateActivity).toHaveBeenCalledWith(
+			expect.objectContaining({inCall: true, source: 'voice', explicitOperation: 'voice-join'}),
+		);
+		await vi.waitFor(() => expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1));
+		expect(bridgeMock.startStudioPcmBridge.mock.calls[0]?.[0]).toBe(localParticipant);
+		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+
+		// roomReady lands next and ensures again: same
+		// participant is already owned, never a restart.
+		snapshot = transitionVoiceConnectionSnapshot(snapshot, {
+			type: 'connection.roomReady',
+			room: {localParticipant},
+			attemptId: snapshot.context.connectionAttemptId,
+		});
+		expect(snapshot.context.room).not.toBeNull();
+		expect(ensureStudioRoomConnected(localParticipant, 64000)).toBe(false);
+		expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1);
+		expect(getStudioVoiceHopCounters().joinAttempts).toBeGreaterThan(0);
+	});
+
+	it('C-2: automatic reconnect/AFK-move notify carries no explicit voice-join; armed explicit fires once', async () => {
+		installBridge(async () => undefined);
+		const updateActivity = vi.fn(async (_activity: Record<string, unknown>) => ({}));
+		((globalThis as Record<string, any>).window as Record<string, unknown>).fluxerStudio = {updateActivity};
+		// LiveKit Reconnected / hot-swap / server move /
+		// AFK automatic move shape: notify with
+		// explicitJoin false (or unarmed ensure).
+		armStudioExplicitJoinOrigin(false);
+		notifyStudioRoomConnected({} as never, 64000, {explicitJoin: false});
+		const auto = updateActivity.mock.calls.map((c) => c[0] as Record<string, unknown>);
+		expect(auto.length).toBeGreaterThan(0);
+		for (const activity of auto) expect(activity).not.toHaveProperty('explicitOperation');
+		notifyStudioRoomDisconnected();
+		updateActivity.mockClear();
+		// Armed explicit join: first notify consumes it, a
+		// second (reconnect-shaped) notify does not re-fire.
+		armStudioExplicitJoinOrigin(true);
+		notifyStudioRoomConnected({} as never, 64000);
+		notifyStudioRoomConnected({} as never, 64000, {explicitJoin: false});
+		const explicit = updateActivity.mock.calls
+			.map((c) => c[0] as Record<string, unknown>)
+			.filter((a) => a.explicitOperation === 'voice-join');
+		expect(explicit).toHaveLength(1);
+	});
+
+	it('join wiring: roomReady and microphone ensure/enable both start the bridge from the room they hold', () => {
+		const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
+		const connection = read('../engine/v2/VoiceEngineV2AppConnectionHostAdapter.ts');
+		const roomReadyAt = connection.indexOf("type: 'connection.roomReady'");
+		expect(roomReadyAt).toBeGreaterThan(-1);
+		// The ensure must be in the roomReady landing itself,
+		// not only in markConnected (room still null there).
+		expect(connection.slice(roomReadyAt, roomReadyAt + 1600)).toContain('this.ensureStudioConnectedSafely(room)');
+		const media = read('../engine/v2/VoiceEngineV2AppMediaExecutionAdapter.tsx');
+		// ensureMicrophone + enableMicrophoneNow + voice-state
+		// reconcile: every "Master is the send" return starts
+		// Master instead of assuming another caller did.
+		expect(media.match(/this\.ensureStudioBridgeForRoom\(room,/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+		expect(media).toContain('room.state !== ConnectionState.Connected');
+		// C-2 origin threading: explicit only from the user's
+		// join; automatic reconnect paths arm/pass false.
+		expect(connection).toContain('armStudioExplicitJoinOrigin(options?.explicitJoin === true)');
+		expect(connection).toContain('this.notifyStudioConnectedSafely(this.connectionState.room, false)');
+		const facade = read('../engine/MediaEngineFacade.ts');
+		expect(facade).toContain('explicitJoin: options.explicitJoin !== false');
+		// AFK automatic move: the tick reaches
+		// moveToAfkChannel, which must pass explicitJoin
+		// false so the default above cannot arm explicit
+		// voice-join for an automatic move.
+		const afkTickAt = facade.indexOf('void this.moveToAfkChannel();');
+		expect(afkTickAt).toBeGreaterThan(-1);
+		const moveToAfkAt = facade.indexOf('async moveToAfkChannel()');
+		expect(moveToAfkAt).toBeGreaterThan(-1);
+		expect(facade.slice(moveToAfkAt, moveToAfkAt + 700)).toContain(
+			'this.connectToVoiceChannel(guildId, guild.afkChannelId, {explicitJoin: false})',
+		);
+		expect(facade).toContain('await this.claimStudioScreenSuppression(true, false)');
+		// P2P-refusal retry (including the skip-confirm
+		// immediate retry in VoiceChannelConnector) keeps
+		// its automatic origin: explicitJoin false, never
+		// a disqualification-release trigger.
+		const p2pRefusalAt = facade.indexOf('private handleP2pRefusal(');
+		expect(p2pRefusalAt).toBeGreaterThan(-1);
+		const p2pRefusal = facade.slice(p2pRefusalAt, p2pRefusalAt + 900);
+		expect(p2pRefusal).toContain(
+			'this.connectToVoiceChannel(target.guildId, target.channelId, {explicitJoin: false})',
+		);
+		expect(p2pRefusal).not.toContain('this.connectToVoiceChannel(target.guildId, target.channelId);');
+		const connector = read('../engine/VoiceChannelConnector.tsx');
+		expect(connector).toContain('getSkipP2pJoinConfirm()');
+		const reconnection = read('../components/VoiceReconnectionManager.tsx');
+		expect(reconnection).toContain('explicitJoin: false');
 	});
 
 	it('does not claim Master before the unmute succeeds', async () => {
@@ -1777,12 +1924,49 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 		}
 	});
 
+	it('C-2: automatic share restore transition carries no explicit share-start', async () => {
+		const activities: Array<Record<string, unknown>> = [];
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => {
+					activities.push(activity);
+					return {
+						screenAck: {
+							ok: true,
+							engineAcked: true,
+							error: null,
+							seq: activities.length,
+							liveSharing: activity.liveSharing,
+							screenShareAudioDirect: activity.screenShareAudioDirect,
+							screenShareAudioOutput: activity.screenShareAudioOutput,
+						},
+					};
+				},
+			},
+		};
+		try {
+			// Disconnect cleared the intent; restore after
+			// reconnect transitions false->true with no
+			// explicitShareStart option.
+			await clearStudioScreenShareReport();
+			activities.length = 0;
+			await reportStudioScreenShareIntent(true, true, null);
+			expect(activities[0]).toMatchObject({liveSharing: true});
+			expect(activities[0]).not.toHaveProperty('explicitOperation');
+			await clearStudioScreenShareReport();
+		} finally {
+			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+
 	it('re-reports periodically while live to renew the main lease', async () => {
 		let calls = 0;
+		const activities: Array<Record<string, unknown>> = [];
 		(globalThis as Record<string, unknown>).window = {
 			fluxerStudio: {
 				updateActivity: async (activity: Record<string, unknown>) => {
 					calls += 1;
+					activities.push(activity);
 					return {
 						screenAck: {
 							ok: true,
@@ -1798,13 +1982,19 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 			},
 		};
 		try {
-			await reportStudioScreenShareIntent(true, false, null);
+			await reportStudioScreenShareIntent(true, false, null, 2_500, {explicitShareStart: true});
 			expect(getStudioScreenShareReportState().periodicTimerArmed).toBe(true);
+			// C-2: the user's share-start operation carries the
+			// explicit binding; lease-renewal re-reports never do.
+			expect(activities[0]).toMatchObject({explicitOperation: 'share-start'});
 			const afterFirst = calls;
 			await vi.waitFor(() => expect(calls).toBeGreaterThan(afterFirst), {
 				timeout: 3_000,
 			});
 			expect(getStudioScreenShareReportState().counters.periodicReports).toBeGreaterThan(0);
+			for (const activity of activities.slice(afterFirst)) {
+				expect(activity).not.toHaveProperty('explicitOperation');
+			}
 			await clearStudioScreenShareReport();
 			// Stopping disarms the 1 s interval instead of leaving
 			// it waking (guarded to a no-op) for the session.
@@ -2214,6 +2404,80 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			vi.useRealTimers();
 			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
 			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+});
+
+describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
+	it('claim reply: old main unverified, granted/refused/standby/mismatch separated, no ids kept', () => {
+		expect(evaluateStudioActivityClaimReply({}, true).verdict).toBe('unverified');
+		expect(evaluateStudioActivityClaimReply({claim: {isOwner: true}}, true).verdict).toBe('granted');
+		expect(evaluateStudioActivityClaimReply({pcmClaim: {isOwner: false, ownerWebContentsId: 9}}, true).verdict).toBe('refused');
+		expect(evaluateStudioActivityClaimReply({claimAck: {isStandby: true}}, true).verdict).toBe('standby');
+		expect(evaluateStudioActivityClaimReply({activity: {inCall: false}}, true).verdict).toBe('mismatch');
+		expect(evaluateStudioActivityClaimReply({claim: {isOwner: false}}, false).verdict).not.toBe('refused');
+	});
+	it('orphan releases only silent, at deadline or rejoin', () => {
+		const silent = {stopped: true, subscribed: false, tracksSilent: true, contextsClosed: true, publicationsEndedOrAbsent: true, feedsClosed: true};
+		expect(shouldStudioReleaseOrphan({ageMs: STUDIO_ORPHAN_BIND_DEADLINE_MS, rejoin: false, evidence: silent})).toBe(true);
+		expect(shouldStudioReleaseOrphan({ageMs: 0, rejoin: true, evidence: silent})).toBe(true);
+		expect(shouldStudioReleaseOrphan({ageMs: 0, rejoin: false, evidence: silent})).toBe(false);
+		expect(shouldStudioReleaseOrphan({ageMs: 99999, rejoin: true, evidence: {...silent, tracksSilent: false}})).toBe(false);
+		expect(shouldStudioReleaseOrphan({ageMs: 99999, rejoin: true, evidence: null})).toBe(false);
+		// Stop-START evidence (disabled tracks, hung unpublish,
+		// open contexts / live old publication) never releases.
+		for (const weak of [{contextsClosed: false}, {publicationsEndedOrAbsent: false}, {feedsClosed: false}, {subscribed: true}, {stopped: false}]) {
+			expect(shouldStudioReleaseOrphan({ageMs: 99999, rejoin: true, evidence: {...silent, ...weak}})).toBe(false);
+		}
+		expect(shouldStudioReleaseOrphan({ageMs: 99999, rejoin: true, evidence: {stopped: true, subscribed: false, tracksSilent: true}})).toBe(false);
+	});
+	const install = (reply: unknown) => {
+		bridgeMock.startStudioPcmBridge.mockReset();
+		bridgeMock.startStudioPcmBridge.mockResolvedValue({
+			stop: async () => undefined, voiceSend: 'master', publishMaster: true,
+			firstMasterPcm: Promise.resolve(false), lastMasterPcmAtMs: () => 0,
+			setSendActive: async () => undefined, updateSettings: async () => undefined,
+			masterPublished: () => false,
+		});
+		const notWanted = {activity: {inCall: false, liveSharing: false}, settings: {masterRouted: true, fixedInputError: null, audioShare: {enabled: false}}};
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {updateActivity: async () => reply},
+			fluxerStudioPcm: {getState: async () => notWanted, onState: () => () => undefined},
+		};
+	};
+	it('joined participant + desynced activity starts the bridge at the deadline', async () => {
+		vi.useFakeTimers(); install({});
+		const before = getStudioVoiceHopCounters();
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(bridgeMock.startStudioPcmBridge).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(4_000);
+			expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalled();
+			const after = getStudioVoiceHopCounters();
+			expect(after.activityDesyncBridgeStarts).toBe(before.activityDesyncBridgeStarts + 1);
+			expect(after.activityConsumerMismatchTicks).toBeGreaterThan(before.activityConsumerMismatchTicks);
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
+		}
+	});
+	it('explicitly refused claim is never overridden by local truth', async () => {
+		vi.useFakeTimers(); install({claim: {isOwner: false, reason: 'claim-refused'}});
+		const before = getStudioVoiceHopCounters();
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(6_000);
+			expect(bridgeMock.startStudioPcmBridge).not.toHaveBeenCalled();
+			const after = getStudioVoiceHopCounters();
+			expect(after.activityClaimRefusals).toBeGreaterThan(before.activityClaimRefusals);
+			expect(after.activityReelectionRequests).toBeGreaterThan(before.activityReelectionRequests);
+			expect(after.lastActivityClaimVerdict).toBe('refused');
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
 		}
 	});
 });
