@@ -118,6 +118,16 @@ import {
 	hasReceiveSpeakingHandler,
 	resetReceiveHopCounters,
 	RECEIVE_MAX_SPEAKERS,
+	ReceiveUnknownSsrcHold,
+	RECEIVE_UNKNOWN_SSRC_HOLD_MS,
+	RECEIVE_UNKNOWN_SSRC_HOLD_CAP_PACKETS,
+	planReceiveLossConcealment,
+	armReceiveFecToken,
+	resolveReceiveFecToken,
+	hasReceiveFecToken,
+	clearReceiveFecTokens,
+	opusDecoderSupportsFec,
+	tryDecodeOpusFec,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -1581,11 +1591,17 @@ describe('receive playback proof', () => {
 			pendingDroppedFrames: 10,
 			workletUnderrunFrames: 1000,
 			workletReprimes: 3,
+			workletOverflowFrames: 40,
+			workletTrimmedFrames: 50,
+			workletNonFiniteSamples: 6,
 		});
 		let state = getDiscordBotState();
 		expect(state.receivePendingDroppedFrames).toBe(0);
 		expect(state.receiveWorkletUnderrunFrames).toBe(0);
 		expect(state.receiveWorkletReprimes).toBe(0);
+		expect(state.receiveWorkletOverflowFrames).toBe(0);
+		expect(state.receiveWorkletTrimmedFrames).toBe(0);
+		expect(state.receiveWorkletNonFiniteSamples).toBe(0);
 		noteDiscordReceivePlaybackReport({
 			frames: 502,
 			contextState: 'running',
@@ -1593,11 +1609,18 @@ describe('receive playback proof', () => {
 			pendingDroppedFrames: 15,
 			workletUnderrunFrames: 1480,
 			workletReprimes: 4,
+			workletOverflowFrames: 47,
+			workletTrimmedFrames: 61,
+			workletNonFiniteSamples: 8,
 		});
 		state = getDiscordBotState();
 		expect(state.receivePendingDroppedFrames).toBe(5);
 		expect(state.receiveWorkletUnderrunFrames).toBe(480);
 		expect(state.receiveWorkletReprimes).toBe(1);
+		// Ring discards reach main, baseline-delta like the rest.
+		expect(state.receiveWorkletOverflowFrames).toBe(7);
+		expect(state.receiveWorkletTrimmedFrames).toBe(11);
+		expect(state.receiveWorkletNonFiniteSamples).toBe(2);
 	});
 });
 
@@ -2344,5 +2367,119 @@ describe('threads + voice in-chat + reply (items 7/8)', () => {
 		});
 		expect(result.ok).toBe(false);
 		expect(result.error).toBeTruthy();
+	});
+});
+
+describe('Discord receive residuals: unknown-SSRC hold + Opus FEC', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		setDiscordReceivePcmSink(null);
+		setDiscordReceiving(false);
+		clearReceiveFecTokens(false);
+	});
+	const pkt = (seq: number) => {
+		const b = Buffer.alloc(12);
+		b[0] = 0x80;
+		b[1] = 120;
+		b.writeUInt16BE(seq, 2);
+		return b;
+	};
+
+	it('hold delivers in order once the mapping arrives, exactly once', () => {
+		const hold = new ReceiveUnknownSsrcHold();
+		expect(hold.push(111, [pkt(1), pkt(2)], 1, 1000)).toEqual({accepted: 2, dropped: 0});
+		expect(hold.push(111, [pkt(3)], 0, 1020)).toEqual({accepted: 1, dropped: 0});
+		expect(hold.poll(111, null, 1100).action).toBe('held');
+		const {action, entry} = hold.poll(111, 'user-late', 1150);
+		expect(action).toBe('deliver');
+		expect(entry?.packets.map((p) => p.readUInt16BE(2))).toEqual([1, 2, 3]);
+		expect(entry?.lost).toBe(1);
+		expect(hold.poll(111, 'user-late', 1160).action).toBe('none');
+	});
+
+	it('hold expires unmapped and caps per-SSRC packets', () => {
+		const hold = new ReceiveUnknownSsrcHold();
+		hold.push(222, [pkt(1)], 2, 0);
+		expect(hold.poll(222, null, RECEIVE_UNKNOWN_SSRC_HOLD_MS - 1).action).toBe('held');
+		const expired = hold.poll(222, null, RECEIVE_UNKNOWN_SSRC_HOLD_MS);
+		expect(expired.action).toBe('expired');
+		expect(expired.entry?.lost).toBe(2);
+		const many = Array.from({length: RECEIVE_UNKNOWN_SSRC_HOLD_CAP_PACKETS + 5}, (_, i) => pkt(i));
+		const capped = hold.push(333, many, 0, 0);
+		expect(capped.accepted).toBe(RECEIVE_UNKNOWN_SSRC_HOLD_CAP_PACKETS);
+		expect(capped.dropped).toBe(5);
+		expect(hold.poll(333, 'u', 10).entry?.overflowDropped).toBe(5);
+	});
+
+	it('FEC capability is the decodeFec method, absent on opusscript shape', () => {
+		const opusscriptShaped = {decode: (_p: Buffer) => Buffer.alloc(0), delete: () => undefined};
+		expect(opusDecoderSupportsFec(opusscriptShaped as never)).toBe(false);
+		expect(tryDecodeOpusFec(opusscriptShaped as never, pkt(1)).status).toBe('unsupported');
+		expect(opusDecoderSupportsFec(null)).toBe(false);
+		const fecDecoder = {
+			decode: (_p: Buffer) => Buffer.alloc(0),
+			decodeFec: (_p: Buffer) => Buffer.alloc(960 * 2 * 2, 1),
+			delete: () => undefined,
+		};
+		expect(opusDecoderSupportsFec(fecDecoder as never)).toBe(true);
+		expect(tryDecodeOpusFec(fecDecoder as never, pkt(1)).status).toBe('recovered');
+		const failing = {
+			decode: (_p: Buffer) => Buffer.alloc(0),
+			decodeFec: (_p: Buffer): Buffer => { throw new Error('bad fec'); },
+			delete: () => undefined,
+		};
+		expect(tryDecodeOpusFec(failing as never, pkt(1)).status).toBe('failed');
+	});
+
+	it('loss plan defers only the last frame; token recovery queues PCM at the gap', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		const before = getDiscordBotState();
+		const plan = planReceiveLossConcealment('user-fec', 3, true);
+		expect(plan).toEqual({inserted: 2, credited: 0, deferred: 1, remaining: 3});
+		expect(receiveSpeakerQueuedSamples('user-fec')).toBe(2 * 960 * 2);
+		armReceiveFecToken('user-fec');
+		expect(hasReceiveFecToken('user-fec')).toBe(true);
+		const fecDecoder = {
+			decode: (_p: Buffer) => Buffer.alloc(0),
+			decodeFec: (_p: Buffer) => Buffer.alloc(960 * 2 * 2, 2),
+			delete: () => undefined,
+		};
+		expect(resolveReceiveFecToken('user-fec', pkt(9), fecDecoder as never)).toBe('recovered');
+		expect(receiveSpeakerQueuedSamples('user-fec')).toBe(3 * 960 * 2);
+		expect(getDiscordBotState().receiveFecRecoveredFrames)
+			.toBe(before.receiveFecRecoveredFrames + 1);
+		expect(resolveReceiveFecToken('user-fec', pkt(10), fecDecoder as never)).toBe('none');
+	});
+
+	it('token falls back to PLC when carrier never produces data or FEC fails', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		const before = getDiscordBotState();
+		planReceiveLossConcealment('user-fec-plc', 1, true);
+		armReceiveFecToken('user-fec-plc');
+		expect(resolveReceiveFecToken('user-fec-plc', null, null)).toBe('plc');
+		expect(receiveSpeakerQueuedSamples('user-fec-plc')).toBe(960 * 2);
+		planReceiveLossConcealment('user-fec-plc', 1, true);
+		armReceiveFecToken('user-fec-plc');
+		const failing = {
+			decode: (_p: Buffer) => Buffer.alloc(0),
+			decodeFec: (_p: Buffer): Buffer => Buffer.alloc(0),
+			delete: () => undefined,
+		};
+		expect(resolveReceiveFecToken('user-fec-plc', pkt(3), failing as never)).toBe('plc');
+		const after = getDiscordBotState();
+		expect(after.receiveFecFailedFrames).toBe(before.receiveFecFailedFrames + 1);
+		expect(after.receiveFecPlcFrames).toBe(before.receiveFecPlcFrames + 2);
+	});
+
+	it('hop counters reset includes hold/FEC counters', () => {
+		resetReceiveHopCounters();
+		const state = getDiscordBotState();
+		expect(state.receiveUnknownSsrcHeldPackets).toBe(0);
+		expect(state.receiveUnknownSsrcRecoveredPackets).toBe(0);
+		expect(state.receiveUnknownSsrcExpiredPackets).toBe(0);
+		expect(state.receiveFecRecoveredFrames).toBe(0);
+		expect(state.receiveFecUnavailableFrames).toBe(0);
 	});
 });
