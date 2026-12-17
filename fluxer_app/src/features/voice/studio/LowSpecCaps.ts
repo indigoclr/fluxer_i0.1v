@@ -99,10 +99,21 @@ function ensureSubscribed(): void {
 	try {
 		const globalPcm = (window as unknown as {fluxerStudioPcm?: StudioPcmGlobal}).fluxerStudioPcm;
 		if (globalPcm == null) return;
-		globalPcm.onState?.((state) => applyState(state));
+		// A pushed state is newer than the snapshot getState was
+		// already fetching: letting the late snapshot land after
+		// it rewound the caps (e.g. an auto-degradation pushed
+		// during startup was overwritten by the pre-degradation
+		// snapshot, and stayed wrong until the next push).
+		let pushed = false;
+		globalPcm.onState?.((state) => {
+			pushed = true;
+			applyState(state);
+		});
 		void globalPcm
 			.getState?.()
-			.then((state) => applyState(state))
+			.then((state) => {
+				if (!pushed) applyState(state);
+			})
 			.catch(() => undefined);
 	} catch {
 		// Web build: no desktop bridge, no tier cap.
