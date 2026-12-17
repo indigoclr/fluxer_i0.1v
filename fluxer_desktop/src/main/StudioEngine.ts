@@ -100,7 +100,35 @@ export interface StudioEngineLevels {
 	readonly captureRingInputMs?: number;
 	/** Measured worst engine tick process time in the window. */
 	readonly engineProcessMsMax?: number;
+	readonly pcmWriterDroppedBlocks?: number;
+	readonly pcmWriterDroppedBytes?: number;
+	readonly hopPeaks?: Record<string, {
+		readonly peakDb: number;
+		readonly recentPeakDb: number;
+		readonly audibleFrames: number;
+		readonly recentAudibleFrames: number;
+		readonly frames: number;
+		readonly peakBuckets: ReadonlyArray<number>;
+	}>;
 }
+
+/** Engine single send-gate verdict (ShareSendGate in the
+ * native engine): live only for needed && separation-proven
+ * && capture-established; every other tuple is rejected
+ * under one of these named codes. Main never re-derives live
+ * from the legs (that would be a second judgment beside the
+ * engine's): it takes the reported gate/live as the verdict
+ * and rejects a report whose legs/wanted/direct-live/
+ * suppressed fields contradict it (see
+ * audioShareSendGateRejection). */
+export type AudioShareSendGateCode =
+	| 'live'
+	| 'proven-without-established'
+	| 'established-without-proven'
+	| 'neither-proven-nor-established'
+	| 'established-without-need'
+	| 'proven-without-need'
+	| 'share-not-needed';
 
 /** Measured 1 Hz latency diagnostics from the native engine. */
 export interface StudioEngineLatencyDiagnostics {
@@ -239,6 +267,36 @@ export interface StudioEngineLatencyDiagnostics {
 	 * not returned): captureLive stays true meanwhile and no
 	 * replacement capture spawns beside it. */
 	readonly audioShareCaptureStopping?: boolean;
+	/** Separation proof and capture establishment are
+	 * separate states; direct-live/suppression/display
+	 * require BOTH. Activity names opening/opened/running/
+	 * retrying/terminal/none. Identity-refusal breakdown
+	 * counts by kind (sum = total) + last kind/HRESULT. */
+	readonly audioShareSeparationProven?: boolean;
+	readonly audioShareCaptureEstablished?: boolean;
+	/** Engine send-gate verdict + live flag (the single
+	 * needed && proven && established judgment, engine-owned)
+	 * and this report's named main-side rejection when the
+	 * tuple contradicts it (null = consistent). */
+	readonly audioShareSendGate?: AudioShareSendGateCode;
+	readonly audioShareSendGateLive?: boolean;
+	readonly audioShareSendGateRejection?: string | null;
+	readonly audioShareCaptureActivity?: string;
+	readonly identityRefusals?: number;
+	readonly identityRefusalNotSelected?: number;
+	readonly identityRefusalExited?: number;
+	readonly identityRefusalPidReused?: number;
+	readonly identityRefusalOwnTree?: number;
+	readonly identityRefusalUnverified?: number;
+	readonly identityRefusalNameMismatch?: number;
+	readonly identityRefusalNameMissing?: number;
+	readonly identityRefusalOther?: number;
+	readonly identityRefusalLastKind?: string;
+	readonly identityRefusalLastErrorCode?: string;
+	readonly hopPeaks?: unknown;
+	readonly pcmWriterDroppedBlocks?: number;
+	readonly pcmWriterDroppedBytes?: number;
+	readonly eventWriterDropped?: number;
 	/** Live captures actually stopped (join returned) because
 	 * separation proof was not Proven while still needed. */
 	readonly audioShareProofStopEvents?: number;
@@ -408,6 +466,42 @@ export interface StudioSuppressionState {
 	readonly audioShareCaptureLive?: boolean;
 	/** Stop requested, join not yet returned (see diagnostics). */
 	readonly audioShareCaptureStopping?: boolean;
+	/** Separation proof and capture establishment are
+	 * separate states; direct-live/suppression/display
+	 * require BOTH. Activity names opening/opened/running/
+	 * retrying/terminal/none. Identity-refusal breakdown
+	 * counts by kind (sum = total) + last kind/HRESULT. */
+	readonly audioShareSeparationProven?: boolean;
+	readonly audioShareCaptureEstablished?: boolean;
+	/** Engine send-gate verdict + live flag: send, suppression
+	 * and direct-live display all derive from this one
+	 * reported judgment, never from either leg alone. Absent
+	 * gate code + gateLive=false is the main-synthesized
+	 * false side (no accepted engine verdict). The rejection
+	 * fields are main-owned: cumulative contradictory-report
+	 * count + last named rejection, overlaid at read time so a
+	 * discarded report is visible immediately. */
+	readonly audioShareSendGate?: AudioShareSendGateCode;
+	readonly audioShareSendGateLive?: boolean;
+	readonly audioShareSendGateRejection?: string | null;
+	readonly audioShareSendGateRejectedEvents?: number;
+	readonly audioShareSendGateLastRejection?: string | null;
+	readonly audioShareCaptureActivity?: string;
+	readonly identityRefusals?: number;
+	readonly identityRefusalNotSelected?: number;
+	readonly identityRefusalExited?: number;
+	readonly identityRefusalPidReused?: number;
+	readonly identityRefusalOwnTree?: number;
+	readonly identityRefusalUnverified?: number;
+	readonly identityRefusalNameMismatch?: number;
+	readonly identityRefusalNameMissing?: number;
+	readonly identityRefusalOther?: number;
+	readonly identityRefusalLastKind?: string;
+	readonly identityRefusalLastErrorCode?: string;
+	readonly hopPeaks?: unknown;
+	readonly pcmWriterDroppedBlocks?: number;
+	readonly pcmWriterDroppedBytes?: number;
+	readonly eventWriterDropped?: number;
 	readonly audioShareProofStopEvents?: number;
 	/** Effective-verdict episode, cumulative across engine
 	 * generations for display; PCM stamps compare against the
@@ -1470,6 +1564,8 @@ export function withSuppressionFreshness(
 		readonly audioShareErrorEvents?: number;
 		readonly discordSharePcmDroppedEvents?: number;
 		readonly staleEnginePcmChunksDropped?: number;
+		readonly sendGateRejectedEvents?: number;
+		readonly sendGateLastRejection?: string | null;
 		readonly notEvaluated?: ShareProofNotEvaluatedSnapshot;
 	},
 ): StudioSuppressionState | null {
@@ -1510,6 +1606,12 @@ export function withSuppressionFreshness(
 			audioShareProofShareable: false,
 			audioShareProofCode: 'not-evaluated',
 			audioShareProofAgeMs: null,
+			// No engine gate verdict exists: gate code stays
+			// absent (never fabricated) and live reads false.
+			audioShareSeparationProven: false,
+			audioShareSendGateLive: false,
+			audioShareSendGateRejectedEvents: overlays.sendGateRejectedEvents,
+			audioShareSendGateLastRejection: overlays.sendGateLastRejection ?? null,
 			audioShareNotEvaluatedAgeMs: notEvaluated.ageMs,
 			audioShareNotEvaluatedEpisodes: notEvaluated.episodes,
 			audioShareNotEvaluatedExpiries: notEvaluated.expiries,
@@ -1558,6 +1660,18 @@ export function withSuppressionFreshness(
 					audioShareProofCode: 'proof-stale',
 					audioShareProofReason:
 						'音声共有の分離証明が期限切れのため直接音声共有を停止しました。再証明でき次第、自動で再開します。',
+					// Expired proof falls to the false side on
+					// every surface, not only the PCM gate: the
+					// transported direct-live / suppressed /
+					// gate-live claims must not outlive the
+					// proof they were judged under. The gate
+					// code drops to absent rather than reading
+					// 'live' beside gateLive=false.
+					audioShareDirectLive: false,
+					audioShareSuppressed: false,
+					audioShareSeparationProven: false,
+					audioShareSendGate: undefined,
+					audioShareSendGateLive: false,
 				}
 			: {}),
 		// The discard counter is main-owned and moves exactly
@@ -1582,6 +1696,16 @@ export function withSuppressionFreshness(
 			: {}),
 		...(overlays?.staleEnginePcmChunksDropped != null
 			? {staleEnginePcmChunksDropped: overlays.staleEnginePcmChunksDropped}
+			: {}),
+		// Send-gate rejection count/last reason are main-owned
+		// and move exactly when a contradictory report is
+		// discarded (no new snapshot stored): overlay them so
+		// the named rejection is visible immediately.
+		...(overlays?.sendGateRejectedEvents != null
+			? {
+					audioShareSendGateRejectedEvents: overlays.sendGateRejectedEvents,
+					audioShareSendGateLastRejection: overlays.sendGateLastRejection ?? null,
+				}
 			: {}),
 		...(overlays?.notEvaluated != null
 			? {
@@ -1613,6 +1737,151 @@ export function withSuppressionFreshness(
 	};
 }
 
+
+
+/** Closed send-gate code set, mirroring ShareSendGate. */
+const AUDIO_SHARE_SEND_GATE_CODES: ReadonlyArray<AudioShareSendGateCode> = [
+	'live',
+	'proven-without-established',
+	'established-without-proven',
+	'neither-proven-nor-established',
+	'established-without-need',
+	'proven-without-need',
+	'share-not-needed',
+];
+
+/**
+ * Named main-side rejection for a raw engine share report
+ * whose send-gate tuple contradicts itself, or null when the
+ * tuple is consistent. The engine owns the single judgment
+ * (needed && separation-proven && capture-established);
+ * main takes the reported gate/live as that verdict and
+ * never grants send/suppression/live from the legs itself.
+ * This check only compares the reported verdict against the
+ * legs/wanted/direct-live/suppressed fields riding the same
+ * report: a contradictory tuple (proven alone claiming
+ * direct-live, live=true beside a rejected gate, wanted or
+ * suppressed shapes the gate cannot produce, missing or
+ * malformed gate/leg fields) is rejected whole under a
+ * named reason and counted, and every consumer falls to
+ * the false side. A consistent rejected gate (e.g.
+ * proven-without-established with direct-live and
+ * suppressed both false) is accepted as that named stopped
+ * state: it sends, suppresses and displays live as false.
+ */
+export function audioShareSendGateRejection(
+	report: Record<string, unknown>,
+): string | null {
+	const gate = report.audioShareSendGate;
+	const gateLive = report.audioShareSendGateLive;
+	if (gate === undefined || gateLive === undefined) return 'send-gate-missing';
+	if (
+		typeof gate !== 'string' ||
+		!AUDIO_SHARE_SEND_GATE_CODES.includes(gate as AudioShareSendGateCode) ||
+		typeof gateLive !== 'boolean'
+	) {
+		return 'send-gate-malformed';
+	}
+	const legs = [
+		report.audioShareEngineCaptureNeeded,
+		report.audioShareSeparationProven,
+		report.audioShareCaptureEstablished,
+	];
+	if (legs.some((leg) => leg === undefined)) return 'send-gate-legs-missing';
+	if (legs.some((leg) => typeof leg !== 'boolean')) return 'send-gate-legs-malformed';
+	const tuple = [
+		report.audioShareWanted,
+		report.audioShareEngineWantedIntent,
+		report.screenShareDirect,
+		report.audioShareDirectLive,
+		report.audioShareSuppressed,
+		report.audioShareProofShareable,
+		report.audioShareCaptureLive,
+		report.audioShareCaptureStopping,
+	];
+	if (tuple.some((field) => field === undefined)) return 'send-gate-tuple-missing';
+	if (tuple.some((field) => typeof field !== 'boolean')) return 'send-gate-tuple-malformed';
+	const needed = report.audioShareEngineCaptureNeeded as boolean;
+	const proven = report.audioShareSeparationProven as boolean;
+	const established = report.audioShareCaptureEstablished as boolean;
+	const wanted = report.audioShareWanted as boolean;
+	const intent = report.audioShareEngineWantedIntent as boolean;
+	const screenDirect = report.screenShareDirect as boolean;
+	const directLive = report.audioShareDirectLive as boolean;
+	const suppressed = report.audioShareSuppressed as boolean;
+	if (gateLive !== (gate === 'live')) return 'send-gate-live-mismatch';
+	if (directLive !== gateLive) return 'send-gate-direct-live-mismatch';
+	// Consistency comparison only: the expected code is never
+	// used to grant live, only to refuse a verdict word that
+	// its own legs contradict.
+	const expected: AudioShareSendGateCode = needed
+		? proven
+			? established
+				? 'live'
+				: 'proven-without-established'
+			: established
+				? 'established-without-proven'
+				: 'neither-proven-nor-established'
+		: established
+			? 'established-without-need'
+			: proven
+				? 'proven-without-need'
+				: 'share-not-needed';
+	if (gate !== expected) return 'send-gate-legs-mismatch';
+	if (proven !== (report.audioShareProofShareable as boolean)) {
+		return 'send-gate-proven-mismatch';
+	}
+	// Raw engine wanted is intent; capture need is intent
+	// without screen-direct priority. (Transported state
+	// overwrites wanted with main's need definition, so this
+	// raw-tuple check runs at parse/accept time, not on the
+	// transported snapshot.)
+	if (wanted !== intent || needed !== (intent && !screenDirect)) {
+		return 'send-gate-wanted-mismatch';
+	}
+	if (suppressed !== (intent && screenDirect && !directLive)) {
+		return 'send-gate-suppressed-mismatch';
+	}
+	if (
+		(established && report.audioShareCaptureLive !== true) ||
+		(gateLive &&
+			(report.audioShareCaptureLive !== true ||
+				report.audioShareCaptureStopping === true))
+	) {
+		return 'send-gate-capture-mismatch';
+	}
+	return null;
+}
+
+/**
+ * The one main-side live judgment for a transported
+ * suppression state: the engine-reported gate must say
+ * live AND every leg/field it was judged from must still
+ * read true beside it. Legs alone never grant live (a
+ * rejected or absent gate stays false however proven and
+ * established read), and a live gate word beside a false
+ * leg, a suppressed/screen-priority share, a stopping
+ * capture or a main-unwanted share stays false too.
+ */
+export function audioShareSendGateLiveState(
+	state: StudioSuppressionState | null | undefined,
+): boolean {
+	return (
+		state?.audioShareSendGate === 'live' &&
+		state.audioShareSendGateLive === true &&
+		state.audioShareDirectLive === true &&
+		state.audioShareEngineCaptureNeeded === true &&
+		state.audioShareEngineWantedIntent === true &&
+		state.audioShareSeparationProven === true &&
+		state.audioShareCaptureEstablished === true &&
+		state.audioShareProofShareable === true &&
+		state.audioShareWanted === true &&
+		state.screenShareDirect !== true &&
+		state.audioShareSuppressed !== true &&
+		state.audioShareCaptureLive === true &&
+		state.audioShareCaptureStopping !== true
+	);
+}
 
 /**
  * Whether the separation-proof verdict blocks the direct
@@ -1660,6 +1929,11 @@ export function audioShareProofProvenState(
 	// screen-priority / not-actually-capturing share must not
 	// forward share PCM (stray or in-flight frames included).
 	return (
+		// The engine send gate is the single live judgment:
+		// a fresh Proven tuple whose gate is rejected, absent
+		// or contradicted by a leg forwards nothing, however
+		// proven it reads on its own.
+		audioShareSendGateLiveState(proof) &&
 		proof?.audioShareProofShareable === true &&
 		proof.audioShareProofCode === 'proven' &&
 		proof.audioShareWanted === true &&
@@ -1707,14 +1981,15 @@ export function suppressionMaterialKeyOf(
 	suppression: StudioSuppressionState | null | undefined,
 ): string {
 	if (suppression == null) return 'null';
+	// Material only: verdict/proof/capture/wanted state.
+	// Counters, ages and episode tallies are diagnostics
+	// (1 Hz poll / debug copy), never a broadcast trigger:
+	// counter churn drove reconcile into the thousands and
+	// main load amplified itself (reconcile storm loop).
 	return [
 		suppression.screenShareDirect,
 		suppression.audioShareWanted,
 		suppression.audioShareWantedState ?? '',
-		suppression.audioShareWantedSeq ?? '',
-		suppression.audioShareWantedGeneration ?? '',
-		suppression.audioShareNotEvaluatedEpisodes ?? '',
-		suppression.audioShareNotEvaluatedExpiries ?? '',
 		suppression.audioShareDirectLive,
 		suppression.audioShareSuppressed,
 		JSON.stringify(suppression.suppressedSourceIds),
@@ -1722,50 +1997,29 @@ export function suppressionMaterialKeyOf(
 		suppression.suppressionVerdict ?? '',
 		suppression.suppressionReason ?? '',
 		suppression.suppressionGeneration ?? '',
-		suppression.suppressionStartedEvents ?? '',
-		suppression.suppressionReleasedEvents ?? '',
-		suppression.suppressionUnprovenEvents ?? '',
 		suppression.overlapExcluded ?? '',
-		suppression.overlapExcludedStartedEvents ?? '',
-		suppression.overlapExcludedReleasedEvents ?? '',
-		suppression.suppressionStaleReportsDiscarded ?? '',
 		suppression.engineGeneration ?? '',
 		suppression.suppressionStale ?? '',
 		suppression.audioShareProofShareable ?? '',
 		suppression.audioShareProofCode ?? '',
 		suppression.audioShareProofReason ?? '',
 		suppression.audioShareProofGeneration ?? '',
-		suppression.audioShareProofDiscardedEvents ?? '',
-		suppression.audioShareProofBlockedEvents ?? '',
-		suppression.audioShareProofResumedEvents ?? '',
-		suppression.audioShareProofStaleEvents ?? '',
 		suppression.audioShareCaptureLive ?? '',
 		suppression.audioShareCaptureStopping ?? '',
-		suppression.audioShareProofStopEvents ?? '',
+		suppression.audioShareCaptureEstablished ?? '',
+		suppression.audioShareCaptureActivity ?? '',
+		suppression.audioShareSeparationProven ?? '',
+		suppression.audioShareSendGate ?? '',
+		suppression.audioShareSendGateLive ?? '',
+		suppression.audioShareSendGateLastRejection ?? '',
 		suppression.audioShareProofEpisode ?? '',
-		suppression.suppressionIncompleteReportsDiscarded ?? '',
-		suppression.shareDirectPcmDroppedEvents ?? '',
-		suppression.discordSharePcmDroppedEvents ?? '',
-		suppression.staleEnginePcmChunksDropped ?? '',
-		suppression.audioShareSpawnAttempts ?? '',
-		suppression.audioShareSpawnFailures ?? '',
-		suppression.audioShareSpawnKindUnresolved ?? '',
-		suppression.audioShareSpawnThreadNotStarted ?? '',
-		suppression.audioShareSpawnThreadFinished ?? '',
 		suppression.audioShareSpawnLastFailureReason ?? '',
 		suppression.audioShareEngineWantedIntent ?? '',
 		suppression.audioShareEngineCaptureNeeded ?? '',
 		suppression.audioShareMainWanted ?? '',
-		suppression.audioShareWasapiOpenFailures ?? '',
-		suppression.audioShareWasapiOpenTargetIdentity ?? '',
-		suppression.audioShareWasapiOpenDeviceResolve ?? '',
-		suppression.audioShareWasapiOpenClientActivate ?? '',
-		suppression.audioShareWasapiOpenMixFormat ?? '',
-		suppression.audioShareWasapiOpenStreamInitialize ?? '',
-		suppression.audioShareWasapiOpenCaptureService ?? '',
-		suppression.audioShareWasapiOpenStreamStart ?? '',
 		suppression.audioShareWasapiOpenLastStage ?? '',
 		suppression.audioShareWasapiOpenLastErrorCode ?? '',
+		suppression.identityRefusalLastKind ?? '',
 		suppression.audioShareLastErrorStage ?? '',
 		suppression.audioShareLastErrorOpenStage ?? '',
 		suppression.audioShareLastErrorCode ?? '',
@@ -1808,6 +2062,16 @@ const SUPPRESSION_SNAPSHOT_FIELDS = [
 	'audioShareSpawnFailures',
 	'audioShareCaptureLive',
 	'audioShareCaptureStopping',
+	// Send-gate tuple: the verdict, its live flag and every
+	// leg/wanted field it was judged from. Any one present
+	// makes the report a share snapshot (present check), and
+	// completeness requires the whole tuple consistent.
+	'audioShareSendGate',
+	'audioShareSendGateLive',
+	'audioShareSeparationProven',
+	'audioShareCaptureEstablished',
+	'audioShareEngineWantedIntent',
+	'audioShareEngineCaptureNeeded',
 	'audioShareProofStopEvents',
 	'audioShareProofEpisode',
 	'suppressionReportEmittedAtMs',
@@ -1893,6 +2157,15 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 		raw.suppressionVerdict === 'unproven' &&
 		raw.suppressionReason === 'both-direct-tracks-live';
 	if ((raw.audioShareProofShareable === true) !== proven) return false;
+	// Send-gate tuple: missing/malformed gate or legs, a
+	// live flag contradicting the gate code, direct-live or
+	// suppressed claiming what the gate rejected (proven
+	// alone, established alone, both-direct), or wanted/
+	// needed shapes the gate cannot produce are contradictory
+	// evidence, discarded whole and counted under the named
+	// rejection (audioShareSendGateRejection). Main never
+	// re-derives live from the legs to rescue such a report.
+	if (audioShareSendGateRejection(raw) != null) return false;
 	// Proof codes are a closed set mirroring the engine
 	// verdict construction: an unknown code word is not a
 	// named blocked state main may fold (it read as blocked
@@ -1911,6 +2184,7 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 			'playback-route-unknown',
 			'designated-is-default',
 			'default-unprovable',
+			'designated-identity-incomplete',
 		].includes(raw.audioShareProofCode as string)
 	) {
 		return false;
@@ -1984,6 +2258,8 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 			'選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
 		'default-unprovable':
 			'既定出力を現在の一覧で確認できないため、選んだ出力に自再生音が乗っていないことを証明できません。直接音声共有を停止しました。',
+		'designated-identity-incomplete':
+			'指定された音声の正体（プロセス／デバイス）を特定できず、自再生音が乗っていないことを証明できないため直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選び直してください。',
 	};
 	if (proofReasons[raw.audioShareProofCode as string] !== raw.audioShareProofReason) {
 		return false;
@@ -2308,8 +2584,9 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 		'audioShareSpawnThreadNotStarted',
 		'audioShareSpawnThreadFinished',
 		'audioShareSpawnLastFailureReason',
-		'audioShareEngineWantedIntent',
-		'audioShareEngineCaptureNeeded',
+		// Wanted intent / capture need are send-gate tuple
+		// fields (required + consistency-checked there), not
+		// spawn-tuple presence markers.
 		'audioShareWasapiOpenFailures',
 		'audioShareWasapiOpenTargetIdentity',
 		'audioShareWasapiOpenDeviceResolve',
@@ -2527,6 +2804,53 @@ function parseScreenIdentity(raw: unknown): ScreenShareAudioOutputIdentity | nul
 	};
 }
 
+/** Separation/established/identity-refusal fields shared by
+ * suppression-state and latency-diagnostics parses. Absence
+ * stays absent (old engine = unknown). */
+function parseSeparationFields(raw: Record<string, unknown>): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const field of ['audioShareSeparationProven', 'audioShareCaptureEstablished'] as const) {
+		if (typeof raw[field] === 'boolean') out[field] = raw[field];
+	}
+	// Send-gate verdict: a closed-set code + boolean live
+	// flag only; malformed values stay absent here and are
+	// named by the rejection below (completeness judges the
+	// raw tuple, so a dropped malformed field cannot read
+	// as a consistent absent one).
+	if (
+		typeof raw.audioShareSendGate === 'string' &&
+		AUDIO_SHARE_SEND_GATE_CODES.includes(raw.audioShareSendGate as AudioShareSendGateCode)
+	) {
+		out.audioShareSendGate = raw.audioShareSendGate;
+	}
+	if (typeof raw.audioShareSendGateLive === 'boolean') {
+		out.audioShareSendGateLive = raw.audioShareSendGateLive;
+	}
+	// Named rejection for this report, computed on the raw
+	// tuple at parse time so accept/count/display all name
+	// the same reason. A latency-only diagnostics report
+	// (no share snapshot fields at all) carries no gate
+	// judgment and is not a rejected share report.
+	if (raw.type === 'suppression-state' || suppressionSnapshotPresent(raw)) {
+		out.audioShareSendGateRejection = audioShareSendGateRejection(raw);
+	}
+	if (typeof raw.audioShareCaptureActivity === 'string') {
+		out.audioShareCaptureActivity = raw.audioShareCaptureActivity;
+	}
+	for (const field of [
+		'identityRefusals', 'identityRefusalNotSelected', 'identityRefusalExited',
+		'identityRefusalPidReused', 'identityRefusalOwnTree', 'identityRefusalUnverified',
+		'identityRefusalNameMismatch', 'identityRefusalNameMissing', 'identityRefusalOther',
+	] as const) {
+		const value = parseSuppressionCount(raw[field]);
+		if (value != null) out[field] = value;
+	}
+	for (const field of ['identityRefusalLastKind', 'identityRefusalLastErrorCode'] as const) {
+		if (typeof raw[field] === 'string') out[field] = raw[field];
+	}
+	return out;
+}
+
 export function parseEngineEvent(line: string): StudioEngineEvent | null {
 	let raw: unknown;
 	try {
@@ -2731,6 +3055,7 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.suppressionReportEmittedMonoMs) != null
 					? {suppressionReportEmittedMonoMs: parseSuppressionCount(raw.suppressionReportEmittedMonoMs) as number}
 					: {}),
+				...parseSeparationFields(raw),
 				suppressionReportComplete: suppressionSnapshotComplete(raw),
 			};
 		}
@@ -2775,6 +3100,10 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				captureRingMicMs: num(raw.captureRingMicMs),
 				captureRingInputMs: num(raw.captureRingInputMs),
 				engineProcessMsMax: num(raw.engineProcessMsMax),
+				...parseSeparationFields(raw),
+				...(parseSuppressionCount(raw.pcmWriterDroppedBlocks) != null ? {pcmWriterDroppedBlocks: parseSuppressionCount(raw.pcmWriterDroppedBlocks) as number} : {}),
+				...(parseSuppressionCount(raw.pcmWriterDroppedBytes) != null ? {pcmWriterDroppedBytes: parseSuppressionCount(raw.pcmWriterDroppedBytes) as number} : {}),
+				...(isRecord(raw.hopPeaks) ? {hopPeaks: raw.hopPeaks as StudioEngineLatencyDiagnostics['hopPeaks']} : {}),
 				// Cumulative-since-engine-start counters preserve
 				// absence (old engine = unknown, never fabricated 0);
 				// fractional / negative / non-finite counts are
@@ -3559,6 +3888,14 @@ export class StudioEngine {
 	private lastShareProofEvalAnchorMs: number | null = null;
 	private suppressionStaleReportsDiscarded = 0;
 	private suppressionIncompleteReportsDiscarded = 0;
+	/** Contradictory send-gate reports discarded whole
+	 * (main-owned, cumulative across engine generations) +
+	 * last named rejection. A gate contradiction is counted
+	 * here in addition to the incomplete-report counter, so
+	 * the reason a share fell to the false side is named,
+	 * never a silent discard. */
+	private audioShareSendGateRejectedEvents = 0;
+	private audioShareSendGateLastRejection: string | null = null;
 	/** Cumulative retiring-capture reaped (join-proven) count:
 	 * the native counter resets per engine process, so main
 	 * folds it like the proof counters; publishing the raw
@@ -3692,6 +4029,8 @@ export class StudioEngine {
 			this.suppressionStaleReportsDiscarded,
 			{
 				incompleteReportsDiscarded: this.suppressionIncompleteReportsDiscarded,
+				sendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
+				sendGateLastRejection: this.audioShareSendGateLastRejection,
 				shareDirectPcmDroppedEvents: this.shareDirectPcmDroppedEvents,
 				audioShareLastError: this.audioShareLastError,
 				audioShareLastErrorStage: this.audioShareLastErrorStage,
@@ -4996,6 +5335,10 @@ export class StudioEngine {
 		readonly audioShareWasapiOpenLastErrorCode?: string;
 		readonly audioShareCaptureLive?: boolean;
 		readonly audioShareCaptureStopping?: boolean;
+		readonly audioShareSeparationProven?: boolean;
+		readonly audioShareCaptureEstablished?: boolean;
+		readonly audioShareSendGate?: string;
+		readonly audioShareSendGateLive?: boolean;
 		readonly audioShareProofStopEvents?: number;
 		readonly audioShareProofEpisode?: number;
 		readonly audioShareProofAgeMs?: number | null;
@@ -5052,6 +5395,13 @@ export class StudioEngine {
 			report.audioShareWasapiOpenLastErrorCode,
 			report.audioShareCaptureLive,
 			report.audioShareCaptureStopping,
+			// Send-gate tuple: a duplicate seq differing only
+			// in a leg or the gate verdict is two contradictory
+			// judgments under one seq, not a replay.
+			report.audioShareSeparationProven,
+			report.audioShareCaptureEstablished,
+			report.audioShareSendGate,
+			report.audioShareSendGateLive,
 			report.audioShareProofStopEvents,
 			report.audioShareProofEpisode,
 			report.audioShareProofAgeMs,
@@ -5070,6 +5420,9 @@ export class StudioEngine {
 
 	private acceptSuppressionReport(report: {
 		readonly complete: boolean;
+		/** Named send-gate rejection for this report (parse
+		 * time, raw tuple); non-null discards whole + counts. */
+		readonly sendGateRejection?: string | null;
 		readonly seq?: number;
 		readonly generation?: number;
 		readonly proofGeneration?: number;
@@ -5121,6 +5474,7 @@ export class StudioEngine {
 		// genuine emission never reads after its receipt.
 		if (
 			!report.complete ||
+			report.sendGateRejection != null ||
 			report.seq == null ||
 			report.generation == null ||
 			report.proofGeneration == null ||
@@ -5135,6 +5489,10 @@ export class StudioEngine {
 				this.lastSuppressionSeenSeq = report.seq;
 			}
 			this.suppressionIncompleteReportsDiscarded += 1;
+			if (report.sendGateRejection != null) {
+				this.audioShareSendGateRejectedEvents += 1;
+				this.audioShareSendGateLastRejection = report.sendGateRejection;
+			}
 			this.noteIncompleteSuppressionReport();
 			return false;
 		}
@@ -5763,6 +6121,14 @@ export class StudioEngine {
 			...this.shareSpawnOpenCounterFields(counters, this.shareSpawnOpenLast({}, previous)),
 			audioShareEngineWantedIntent: previous?.audioShareEngineWantedIntent,
 			audioShareEngineCaptureNeeded: previous?.audioShareEngineCaptureNeeded,
+			// False side: no accepted gate verdict stands
+			// behind this placeholder, so gate code is absent
+			// and live/suppression/direct-live all read false
+			// (direct-live/suppressed are set false above).
+			audioShareSeparationProven: false,
+			audioShareSendGateLive: false,
+			audioShareSendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
+			audioShareSendGateLastRejection: this.audioShareSendGateLastRejection,
 			audioShareMainWanted: shareWanted,
 			// Capture liveness is unknown here (the engine is
 			// alive, its report was partial): claiming stopped
@@ -5905,6 +6271,12 @@ export class StudioEngine {
 				...this.shareSpawnOpenCounterFields(counters, this.shareSpawnOpenLast({}, previous)),
 				audioShareEngineWantedIntent: previous?.audioShareEngineWantedIntent,
 				audioShareEngineCaptureNeeded: previous?.audioShareEngineCaptureNeeded,
+				// Dead generation's gate verdict is discarded
+				// with its proof: absent code, live false.
+				audioShareSeparationProven: false,
+				audioShareSendGateLive: false,
+				audioShareSendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
+				audioShareSendGateLastRejection: this.audioShareSendGateLastRejection,
 				audioShareMainWanted: activityShareWanted,
 				audioShareCaptureLive: false,
 				audioShareCaptureStopping: false,
@@ -6428,6 +6800,7 @@ export class StudioEngine {
 				if (
 					!this.acceptSuppressionReport({
 						complete: event.suppressionReportComplete === true,
+						sendGateRejection: event.audioShareSendGateRejection ?? null,
 						seq: event.suppressionReportSeq,
 						generation: event.suppressionGeneration,
 						proofGeneration: event.audioShareProofGeneration,
@@ -6519,6 +6892,25 @@ export class StudioEngine {
 					audioShareEngineCaptureNeeded: event.audioShareEngineCaptureNeeded,
 					audioShareCaptureLive: event.audioShareCaptureLive,
 					audioShareCaptureStopping: event.audioShareCaptureStopping,
+					audioShareSeparationProven: event.audioShareSeparationProven,
+					audioShareCaptureEstablished: event.audioShareCaptureEstablished,
+					audioShareSendGate: event.audioShareSendGate,
+					audioShareSendGateLive: event.audioShareSendGateLive,
+					audioShareSendGateRejection: event.audioShareSendGateRejection ?? null,
+					audioShareSendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
+					audioShareSendGateLastRejection: this.audioShareSendGateLastRejection,
+					audioShareCaptureActivity: event.audioShareCaptureActivity,
+					identityRefusals: event.identityRefusals,
+					identityRefusalNotSelected: event.identityRefusalNotSelected,
+					identityRefusalExited: event.identityRefusalExited,
+					identityRefusalPidReused: event.identityRefusalPidReused,
+					identityRefusalOwnTree: event.identityRefusalOwnTree,
+					identityRefusalUnverified: event.identityRefusalUnverified,
+					identityRefusalNameMismatch: event.identityRefusalNameMismatch,
+					identityRefusalNameMissing: event.identityRefusalNameMissing,
+					identityRefusalOther: event.identityRefusalOther,
+					identityRefusalLastKind: event.identityRefusalLastKind,
+					identityRefusalLastErrorCode: event.identityRefusalLastErrorCode,
 					audioShareProofStopEvents: proofCounters.proofStops,
 					audioShareProofEpisode: proofCounters.episode,
 					suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
@@ -6587,6 +6979,7 @@ export class StudioEngine {
 						complete:
 							event.suppressionReportComplete === true &&
 							retiringDiagnosticsConsistent(event),
+						sendGateRejection: event.audioShareSendGateRejection ?? null,
 						seq: event.suppressionReportSeq,
 						generation: event.suppressionGeneration,
 						proofGeneration: event.audioShareProofGeneration,
@@ -6662,6 +7055,9 @@ export class StudioEngine {
 					captureRingMicMs: event.captureRingMicMs,
 					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
+					...(reportAccepted && event.hopPeaks != null ? {hopPeaks: event.hopPeaks} : prevDiag?.hopPeaks != null ? {hopPeaks: prevDiag.hopPeaks} : {}),
+					...(reportAccepted && event.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: event.pcmWriterDroppedBlocks} : prevDiag?.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: prevDiag.pcmWriterDroppedBlocks} : {}),
+					...(reportAccepted && event.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: event.pcmWriterDroppedBytes} : prevDiag?.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: prevDiag.pcmWriterDroppedBytes} : {}),
 					// Cumulative counters obey the same acceptance as
 					// capture counters: a discarded report must not
 					// move them backwards or make them vanish.
@@ -6861,6 +7257,25 @@ export class StudioEngine {
 					...(reportAccepted && event.audioShareCaptureLive != null
 						? {audioShareCaptureLive: event.audioShareCaptureLive}
 						: {}),
+					// Gate verdict rides diagnostics only from an
+					// accepted report: a rejected tuple must not
+					// leave a retained 'live' gate in diagnostics
+					// while suppression fell to the false side.
+					...(reportAccepted && event.audioShareSeparationProven != null
+						? {audioShareSeparationProven: event.audioShareSeparationProven}
+						: {}),
+					...(reportAccepted && event.audioShareCaptureEstablished != null
+						? {audioShareCaptureEstablished: event.audioShareCaptureEstablished}
+						: {}),
+					...(reportAccepted && event.audioShareSendGate != null
+						? {audioShareSendGate: event.audioShareSendGate}
+						: {}),
+					...(reportAccepted && event.audioShareSendGateLive != null
+						? {audioShareSendGateLive: event.audioShareSendGateLive}
+						: {}),
+					...(event.audioShareSendGateRejection !== undefined
+						? {audioShareSendGateRejection: event.audioShareSendGateRejection}
+						: {}),
 					...(reportAccepted && event.audioShareCaptureStopping != null
 						? {audioShareCaptureStopping: event.audioShareCaptureStopping}
 						: {}),
@@ -6962,6 +7377,25 @@ export class StudioEngine {
 						audioShareEngineCaptureNeeded: event.audioShareEngineCaptureNeeded,
 						audioShareCaptureLive: event.audioShareCaptureLive,
 						audioShareCaptureStopping: event.audioShareCaptureStopping,
+						audioShareSeparationProven: event.audioShareSeparationProven,
+						audioShareCaptureEstablished: event.audioShareCaptureEstablished,
+						audioShareSendGate: event.audioShareSendGate,
+						audioShareSendGateLive: event.audioShareSendGateLive,
+						audioShareSendGateRejection: event.audioShareSendGateRejection ?? null,
+						audioShareSendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
+						audioShareSendGateLastRejection: this.audioShareSendGateLastRejection,
+						audioShareCaptureActivity: event.audioShareCaptureActivity,
+						identityRefusals: event.identityRefusals,
+						identityRefusalNotSelected: event.identityRefusalNotSelected,
+						identityRefusalExited: event.identityRefusalExited,
+						identityRefusalPidReused: event.identityRefusalPidReused,
+						identityRefusalOwnTree: event.identityRefusalOwnTree,
+						identityRefusalUnverified: event.identityRefusalUnverified,
+						identityRefusalNameMismatch: event.identityRefusalNameMismatch,
+						identityRefusalNameMissing: event.identityRefusalNameMissing,
+						identityRefusalOther: event.identityRefusalOther,
+						identityRefusalLastKind: event.identityRefusalLastKind,
+						identityRefusalLastErrorCode: event.identityRefusalLastErrorCode,
 						audioShareProofStopEvents: proofCounters.proofStops,
 						audioShareProofEpisode: proofCounters.episode,
 						suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
