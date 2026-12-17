@@ -4,14 +4,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 vi.mock('electron', () => ({app: {getAppPath: () => '/tmp'}}));
 vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {audioShareEffectiveEnabled, audioShareProofBlockedState, audioShareProofProvenState, createShareProofNotEvaluatedTracker, identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, reconcileSuppressionVerdict, retiringDiagnosticsConsistent, runtimeIsolationBlacklist, StudioEngine, suppressionMaterialKeyOf, suppressionSnapshotComplete, withSuppressionFreshness} from '@electron/main/StudioEngine';
+import {audioShareEffectiveEnabled, audioShareProofBlockedState, audioShareProofProvenState, audioShareSendGateLiveState, audioShareSendGateRejection, createShareProofNotEvaluatedTracker, identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, reconcileSuppressionVerdict, retiringDiagnosticsConsistent, runtimeIsolationBlacklist, StudioEngine, suppressionMaterialKeyOf, suppressionSnapshotComplete, withSuppressionFreshness} from '@electron/main/StudioEngine';
 import {IDLE_ACTIVITY} from '@electron/studio/Activity';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
@@ -299,6 +299,9 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareProofStaleEvents: 3,
 			audioShareSpawnAttempts: 5,
 			audioShareSpawnFailures: 4,
+			// No send-gate tuple in the report: named rejection,
+			// never a live/suppressed claim main may fold.
+			audioShareSendGateRejection: 'send-gate-missing',
 		});
 	});
 
@@ -575,9 +578,50 @@ describe('parseEngineEvent editor diagnostics', () => {
 		// never broadcast these proof-only changes.
 		expect(suppressionMaterialKeyOf({...base, audioShareProofShareable: false, audioShareProofCode: 'proof-stale'})).not.toBe(key);
 		expect(suppressionMaterialKeyOf({...base, audioShareProofGeneration: 8})).not.toBe(key);
-		expect(suppressionMaterialKeyOf({...base, audioShareProofDiscardedEvents: 4})).not.toBe(key);
+		// Counter churn is diagnostics only, never material.
+		expect(suppressionMaterialKeyOf({...base, audioShareProofDiscardedEvents: 4})).toBe(key);
+		expect(suppressionMaterialKeyOf({...base, audioShareCaptureEstablished: true})).not.toBe(key);
+		// Identity-refusal counts are diagnostics; last kind is material.
+		expect(suppressionMaterialKeyOf({...base, identityRefusals: 9, identityRefusalExited: 4})).toBe(key);
+		expect(suppressionMaterialKeyOf({...base, identityRefusalLastKind: 'exited'})).not.toBe(key);
 		// Age/evaluations churn alone does not broadcast.
 		expect(suppressionMaterialKeyOf({...base, audioShareProofAgeMs: 900})).toBe(key);
+	});
+
+	it('parses identity-refusal breakdown, drops invalid counts', () => {
+		const event = parseEngineEvent(
+			JSON.stringify({
+				type: 'suppression-state',
+				screenShareDirect: false,
+				audioShareWanted: true,
+				audioShareDirectLive: false,
+				audioShareSuppressed: false,
+				suppressedSourceIds: [],
+				audioShareSeparationProven: false,
+				audioShareCaptureEstablished: false,
+				audioShareCaptureActivity: 'retrying',
+				identityRefusals: 3,
+				identityRefusalExited: 2,
+				identityRefusalOwnTree: 1,
+				identityRefusalPidReused: -1,
+				identityRefusalLastKind: 'exited',
+				identityRefusalLastErrorCode: '0x80070005',
+			}),
+		);
+		expect(event).toMatchObject({
+			type: 'suppression-state',
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareCaptureActivity: 'retrying',
+			identityRefusals: 3,
+			identityRefusalExited: 2,
+			identityRefusalOwnTree: 1,
+			identityRefusalLastKind: 'exited',
+			identityRefusalLastErrorCode: '0x80070005',
+		});
+		if (event?.type === 'suppression-state') {
+			expect(event.identityRefusalPidReused).toBeUndefined();
+		}
 	});
 
 	it('drops invalid proof counters/age at parse instead of fabricating values', () => {
@@ -636,6 +680,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 4,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -665,6 +715,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			suppressionReportComplete: true,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 		});
@@ -723,6 +779,10 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnLastFailureReason: 'kind-unresolved',
 			audioShareEngineWantedIntent: true,
 			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareWasapiOpenFailures: 3,
 			audioShareWasapiOpenTargetIdentity: 0,
 			audioShareWasapiOpenDeviceResolve: 1,
@@ -777,6 +837,10 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareProofAgeMs: null,
 			audioShareCaptureLive: false,
 			audioShareEngineCaptureNeeded: false,
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'share-not-needed',
+			audioShareSendGateLive: false,
 		};
 		expect(suppressionSnapshotComplete(suppressed)).toBe(true);
 		expect(
@@ -803,7 +867,7 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
-	it('accepts both-direct as named unproven and overlap exclusion tuple', () => {
+	it('rejects both-direct as a contradictory send-gate tuple, overlap exclusion tuple consistent', () => {
 		const base = {
 			screenShareDirect: true,
 			audioShareWanted: true,
@@ -834,14 +898,24 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 4,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: false,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'established-without-need' as const,
+			audioShareSendGateLive: false,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 			suppressionReportEmittedAtMs: Date.now(),
 		};
-		// Both-direct tuple is accepted as named unproven
-		// (not discarded whole), and the PCM proven gate
-		// stays stopped beside screen/suppressed.
-		expect(suppressionSnapshotComplete(base)).toBe(true);
+		// Both-direct contradicts the send gate (needed excludes
+		// screen-direct priority, so direct-live beside screen
+		// direct is a tuple the gate cannot produce): rejected
+		// whole under a named reason, never folded as live or
+		// suppressed. Reconcile still names it unproven as a
+		// second line of defense, and the PCM gate stays stopped.
+		expect(suppressionSnapshotComplete(base)).toBe(false);
+		expect(audioShareSendGateRejection(base)).toBe('send-gate-direct-live-mismatch');
 		expect(
 			reconcileSuppressionVerdict({
 				verdict: 'unproven',
@@ -875,6 +949,13 @@ describe('parseEngineEvent editor diagnostics', () => {
 		// excluded peak included (never signal-proven).
 		const overlap = {
 			...base,
+			audioShareWanted: false,
+			audioShareEngineWantedIntent: false,
+			audioShareEngineCaptureNeeded: false,
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'share-not-needed',
+			audioShareSendGateLive: false,
 			audioShareDirectLive: false,
 			audioShareSuppressed: false,
 			suppressionVerdict: 'structural',
@@ -1053,6 +1134,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: false,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'neither-proven-nor-established',
+			audioShareSendGateLive: false,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 4,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1108,6 +1195,10 @@ describe('parseEngineEvent editor diagnostics', () => {
 					audioShareProofShareable: true,
 					audioShareDirectLive: true,
 					audioShareCaptureLive: true,
+					audioShareSeparationProven: true,
+					audioShareCaptureEstablished: true,
+					audioShareSendGate: 'live',
+					audioShareSendGateLive: true,
 					audioShareSpawnAttempts: 2,
 				}),
 			),
@@ -1151,6 +1242,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 4,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1183,6 +1280,9 @@ describe('parseEngineEvent editor diagnostics', () => {
 				...complete,
 				audioShareDirectLive: false,
 				audioShareCaptureStopping: true,
+				audioShareSeparationProven: false,
+				audioShareSendGate: 'established-without-proven',
+				audioShareSendGateLive: false,
 				audioShareProofShareable: false,
 				audioShareProofCode: 'designated-is-default',
 				audioShareProofReason: '選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
@@ -1295,6 +1395,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 					audioShareSpawnFailures: 1,
 					audioShareCaptureLive: false,
 					audioShareCaptureStopping: false,
+					audioShareEngineWantedIntent: true,
+					audioShareEngineCaptureNeeded: true,
+					audioShareSeparationProven: false,
+					audioShareCaptureEstablished: false,
+					audioShareSendGate: 'neither-proven-nor-established',
+					audioShareSendGateLive: false,
 					audioShareProofStopEvents: 7,
 					audioShareProofEpisode: 11,
 					suppressionReportEmittedAtMs: emittedAtMs,
@@ -1393,6 +1499,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 6,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1460,6 +1572,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 4,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1591,6 +1709,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 6,
 			suppressionReportEmittedAtMs: emittedAtMs,
@@ -1668,6 +1792,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 6,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1688,6 +1818,10 @@ describe('parseEngineEvent editor diagnostics', () => {
 					...proven,
 					audioShareDirectLive: false,
 					audioShareCaptureLive: false,
+					audioShareSeparationProven: false,
+					audioShareCaptureEstablished: false,
+					audioShareSendGate: 'neither-proven-nor-established',
+					audioShareSendGateLive: false,
 					audioShareProofShareable: false,
 					audioShareProofCode: 'designated-is-default',
 					audioShareProofReason: '選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。',
@@ -1735,6 +1869,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 4,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 9,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1756,6 +1896,10 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareProofReason:
 				'音声共有の分離証明が期限切れのため直接音声共有を停止しました。再証明でき次第、自動で再開します。',
 			audioShareProofAgeMs: 1001,
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'neither-proven-nor-established',
+			audioShareSendGateLive: false,
 		};
 		expect(suppressionSnapshotComplete(stale)).toBe(true);
 		for (const patch of [
@@ -1831,6 +1975,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: true,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			audioShareProofStopEvents: 1,
 			audioShareProofEpisode: 6,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -1917,6 +2067,12 @@ describe('parseEngineEvent editor diagnostics', () => {
 			audioShareSpawnFailures: 0,
 			audioShareCaptureLive: false,
 			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: false,
+			audioShareEngineCaptureNeeded: false,
+			audioShareSeparationProven: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'share-not-needed',
+			audioShareSendGateLive: false,
 			audioShareProofStopEvents: 0,
 			audioShareProofEpisode: 0,
 			suppressionReportEmittedAtMs: Date.now(),
@@ -2189,6 +2345,13 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
 	throw new Error('waitFor timed out');
 }
 
+// Cumulative-wait discipline (06 re-audit): waitFor caps at
+// 4 s per call (8 s where stated) and the calls are
+// sequential, so a test with several waits has a worst
+// named total far above the default 5 s test timeout.
+// Every lifecycle test below carries an explicit outer of
+// at least its cumulative waitFor+sleep total + 10 s
+// margin (minimum 15 s, rounded up to 5 s steps).
 describe('StudioEngine lifecycle (fake engine process)', () => {
 	const engines: Array<StudioEngine> = [];
 	const dirs: Array<string> = [];
@@ -2258,7 +2421,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			for (const pid of pids) {
 				while (alive(pid) && Date.now() < deadline) await sleep(25);
 				if (alive(pid)) {
-					if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {stdio: 'ignore'});
+					if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {stdio: 'ignore', timeout: 3_000, killSignal: 'SIGTERM'}); // bounded: hung taskkill must not hang the hook
 					else { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
 					const killDeadline = Date.now() + 3000;
 					while (alive(pid) && Date.now() < killDeadline) await sleep(25);
@@ -2270,7 +2433,13 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		delete process.env.FLUXER_STUDIO_ENGINE;
 		delete process.env.FAKE_ENGINE_MODE;
 		delete process.env.FAKE_ENGINE_LOG;
-	});
+		// Cumulative hook arithmetic: per staged dir a 3 s
+		// death wait, then per recorded pid a 3 s taskkill
+		// cap + 3 s kill wait, all sequential. A crash-
+		// budget test records 6+ pids (3 + 6 x 6 = 39 s
+		// worst), above the default 10 s hook timeout, so
+		// the hook carries an explicit 60 s outer.
+	}, 60_000);
 
 	it('holds the engine while an editor is open, past the idle grace', async () => {
 		const {engine} = makeEngine('ready-pcm');
@@ -2284,7 +2453,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// Closing the editor releases the hold; idle shutdown follows.
 		engine.closeEditor('slot-1');
 		await waitFor(() => !engine.getStatus().running);
-	});
+	}, 20_000);
 
 	it('editor-open hang surfaces a named timeout, keeps the engine held, and retry opens', async () => {
 		const events: Array<{type: string; stage?: string}> = [];
@@ -2309,7 +2478,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(engine.openEditor('slot-1', profile).ok).toBe(true);
 		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
 		await waitFor(() => engine.getStatus().lastError == null);
-	});
+	}, 25_000);
 
 	it('late editor-opened after the deadline recovers instead of staying failed', async () => {
 		const events: Array<{type: string; stage?: string}> = [];
@@ -2326,7 +2495,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => events.some((event) => event.type === 'editor-opened'));
 		await waitFor(() => engine.getStatus().lastError == null);
 		expect(engine.getStatus().running).toBe(true);
-	});
+	}, 25_000);
 
 	it('slow plug-in load does not consume the editor-creation deadline', async () => {
 		const events: Array<{type: string; stage?: string}> = [];
@@ -2342,7 +2511,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			events.some((event) => event.type === 'editor-failed' && event.stage === 'editor-open-timeout'),
 		).toBe(false);
 		expect(engine.getStatus().lastError).toBeNull();
-	});
+	}, 15_000);
 
 	it('sends the saved per-slot editor position on open-editor', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
@@ -2355,7 +2524,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => commands(logPath).some((command) => command.type === 'open-editor'));
 		const open = commands(logPath).find((command) => command.type === 'open-editor');
 		expect(open).toMatchObject({slotId: 'slot-1', x: -120, y: 340});
-	});
+	}, 15_000);
 
 	it('applies an always-on-top toggle to open editors on profile save', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
@@ -2371,7 +2540,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await sleep(100);
 		const toggles = commands(logPath).filter((command) => command.type === 'editor-always-on-top');
 		expect(toggles).toEqual([{type: 'editor-always-on-top', alwaysOnTop: true}]);
-	});
+	}, 20_000);
 
 	it('queues an editor open during shutdown and replays it after respawn', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
@@ -2390,7 +2559,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		);
 		await sleep(300);
 		expect(engine.getStatus().running).toBe(true);
-	});
+	}, 25_000);
 
 	it('re-activation during shutdown respawns instead of staying stopped', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
@@ -2409,7 +2578,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await sleep(350);
 		expect(engine.getStatus().running).toBe(true);
 		expect(engine.getStatus().ready).toBe(true);
-	});
+	}, 30_000);
 
 	it('recovery event clears the sticky engine warning', async () => {
 		const {engine} = makeEngine('error-recover');
@@ -2417,7 +2586,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => (engine.getStatus().lastError ?? '').includes('self-capture'));
 		await waitFor(() => engine.getStatus().lastError == null);
-	});
+	}, 20_000);
 
 	it('fixed-input capture recovery clears the error and the Master no-send block', async () => {
 		const {engine, logPath} = makeEngine('fixed-error-recover');
@@ -2439,7 +2608,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			return activities.length > 0 && activities[activities.length - 1]?.masterSendBlocked === false;
 		});
 		expect(engine.getStatus().fixedInputError).toBeNull();
-	});
+	}, 30_000);
 
 	it('kills and restarts an engine that never becomes ready', async () => {
 		const {engine} = makeEngine('no-ready', {startupTimeoutMs: 200, pcmWatchdogMs: 60000});
@@ -2448,7 +2617,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => (engine.getStatus().lastError ?? '').includes('ready'));
 		// Restart budget/backoff: it keeps retrying while in call.
 		await waitFor(() => engine.getStatus().restartCount >= 1);
-	});
+	}, 20_000);
 
 	it('PCM watchdog restarts a ready engine that emits no audio in call', async () => {
 		const {engine} = makeEngine('ready-no-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
@@ -2457,7 +2626,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => engine.getStatus().ready);
 		await waitFor(() => (engine.getStatus().lastError ?? '').includes('PCM watchdog'));
 		await waitFor(() => engine.getStatus().restartCount >= 1);
-	});
+	}, 25_000);
 
 	it('strikes the sole enabled external slot when the engine crashes, then restarts', async () => {
 		const strikes: Array<Array<string>> = [];
@@ -2472,7 +2641,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await waitFor(() => strikes.length >= 1);
 		expect(strikes[0]).toEqual(['slot-1']);
 		await waitFor(() => engine.getStatus().restartCount >= 1);
-	});
+	}, 20_000);
 
 	it('never strikes when several external slots could have crashed', async () => {
 		const strikes: Array<Array<string>> = [];
@@ -2496,7 +2665,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => engine.getStatus().restartCount >= 1);
 		expect(strikes).toEqual([]);
-	});
+	}, 15_000);
 
 	it('configure sequence bumps on same-revision drag edits and flush, dedupes identical', async () => {
 		const {engine, logPath} = makeEngine('ready-pcm');
@@ -2515,7 +2684,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			.filter((command) => command.type === 'configure')
 			.map((command) => command.configureSequence);
 		expect(seqs).toEqual([1, 2, 3]);
-	});
+	}, 15_000);
 
 	it('clean exit 0 never strikes', async () => {
 		const strikes: Array<Array<string>> = [];
@@ -2529,7 +2698,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profile);
 		await waitFor(() => engine.getStatus().restartCount >= 1);
 		expect(strikes).toEqual([]);
-	});
+	}, 15_000);
 
 	it('repeated unknown crashes isolate suspects at runtime without blacklist', async () => {
 		const strikes: Array<Array<string>> = [];
@@ -2566,7 +2735,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		);
 		expect(profile.voiceFx.vst3Slots.every((slot) => !slot.bypassed)).toBe(true);
 		expect(profile.vst3Blacklist).toEqual([]);
-	});
+	}, 25_000);
 
 	it('spawn failure retries with backoff and strikes nobody', async () => {
 		const strikes: Array<Array<string>> = [];
@@ -2597,8 +2766,12 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(writeFakeEngine(dir)).toBe(binary);
 		await waitFor(() => engine.getStatus().ready, 8000);
 		expect(strikes).toEqual([]);
-	});
+	}, 25_000);
 
+	// Real timers + repeated fake-process spawns: the inner
+	// waitFor budget is 15 s, so the test itself needs a
+	// larger explicit budget than the default 5 s or CPU
+	// load times it out before the waitFor can succeed.
 	it('crash restart budget exhaustion retries at capped delay while wanted, never latches dead', async () => {
 		const {engine} = makeEngine('crash', {pcmWatchdogMs: 60000, restartMaxDelayMs: 100});
 		engine.setActivity({...IDLE_ACTIVITY, inCall: true}, profileWithSlot());
@@ -2609,7 +2782,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(engine.getStatus().lastError).toContain('再試行中');
 		// And it really respawns after the capped delay.
 		await waitFor(() => engine.getStatus().running, 5000);
-	});
+	}, 30_000);
 
 	it('PCM watchdog does not fire while PCM is flowing', async () => {
 		const {engine} = makeEngine('ready-pcm', {startupTimeoutMs: 5000, pcmWatchdogMs: 300});
@@ -2619,7 +2792,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		await sleep(900);
 		expect(engine.getStatus().running).toBe(true);
 		expect(engine.getStatus().restartCount).toBe(0);
-	});
+	}, 15_000);
 	it('gate ack: engine ack proves the desired gate with counters', async () => {
 		const {engine} = makeEngine('gate-ack');
 		const profile = profileWithSlot();
@@ -2634,7 +2807,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(ack.counters.successes).toBe(1);
 		expect(ack.counters.failures).toBe(0);
 		expect(engine.getGateAckSnapshot().failed).toBe(false);
-	});
+	}, 15_000);
 
 	it('gate ack latch: owner self-recovers two-phase after blocked ack, no renderer report needed', async () => {
 		const changes: Array<boolean> = [];
@@ -2666,7 +2839,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			.map((command) => command.masterSendBlocked);
 		expect(blocks).toContain(true);
 		expect(blocks[blocks.length - 1]).toBe(false);
-	});
+	}, 20_000);
 
 	it('gate ack latch: blocked-only ack never falsely recovers an unblocked gate', async () => {
 		const {engine, logPath} = makeEngine('gate-ack-blocked-only', {
@@ -2691,7 +2864,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			.filter((command) => command.type === 'activity')
 			.map((command) => command.masterSendBlocked);
 		expect(blocks[blocks.length - 1]).toBe(true);
-	});
+	}, 15_000);
 
 	it('gateSeq regression (renderer reload) never wedges the latest report', async () => {
 		const {engine} = makeEngine('gate-ack');
@@ -2711,7 +2884,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(reloaded).toMatchObject({ok: true, engineAcked: true, failed: false, superseded: false});
 		expect(reloaded.counters.gateSeqRegressions).toBe(1);
 		expect(reloaded.counters.superseded).toBe(0);
-	});
+	}, 15_000);
 
 	it('stale/future engine ack never proves the gate', async () => {
 		const {engine} = makeEngine('gate-ack-stale', {gateAckRecoveryTimeoutMs: 200});
@@ -2727,7 +2900,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(ack.counters.failures).toBe(1);
 		expect(ack.counters.staleEngineAcks).toBeGreaterThanOrEqual(1);
 		expect(engine.getGateAckSnapshot().lastEngineAck).toBeNull();
-	});
+	}, 15_000);
 
 	it('parallel waits: newer wait supersedes a provisional lift, snapshot never claims recovery', async () => {
 		const {engine, logPath} = makeEngine('gate-ack-blocked-only', {
@@ -2756,12 +2929,36 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// its lift back before B runs, B re-proves phase 1 and
 		// times out in phase 2, re-latching. Neither claims
 		// recovery and B's outcome is not clobbered by A.
-		const startedAt = Date.now();
 		// A DIFFERENT desired gate supersedes (identical churn
 		// coalesces into the pending proof instead).
 		const waitB = engine.waitForGateAck({...gate, voiceSendMuted: true}, 400);
+		// Proof by poll count, not wall-clock elapsed: A must
+		// settle as superseded promptly (within a few 50 ms
+		// polls), not by waiting out its own 1500 ms budget
+		// (~30 polls). The bound is load headroom (settle
+		// observation crosses engine IPC, so load can raise
+		// the poll count); the cap below is the finite proof
+		// that A settles at all.
+		let ackASettled = false;
+		void waitA.then(
+			() => {
+				ackASettled = true;
+			},
+			() => {
+				ackASettled = true;
+			},
+		);
+		let settledAtPoll: number | null = null;
+		for (let i = 0; i < 80; i++) {
+			if (ackASettled) {
+				settledAtPoll = i;
+				break;
+			}
+			await sleep(50);
+		}
+		expect(settledAtPoll).not.toBeNull();
+		expect(settledAtPoll).toBeLessThanOrEqual(12);
 		const ackA = await waitA;
-		expect(Date.now() - startedAt).toBeLessThan(1000);
 		expect(ackA).toMatchObject({ok: false, failed: true, superseded: true});
 		const ackB = await waitB;
 		expect(ackB).toMatchObject({ok: false, failed: true, superseded: false});
@@ -2774,7 +2971,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// legitimately start its own provisional lift right
 		// after B re-latches; snapshot.failed above is the
 		// proof that no recovery was claimed.)
-	});
+	}, 20_000);
 
 	it('gate ack latch: engine stop does not clear the latch (no false recovery)', async () => {
 		const {engine} = makeEngine('gate-no-ack');
@@ -2796,7 +2993,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		);
 		expect(stopped).toMatchObject({ok: false, engineAcked: false, failed: true});
 		expect(engine.getGateAckSnapshot().counters.recoveries).toBe(0);
-	});
+	}, 20_000);
 
 
 	it('gate churn cannot extend the proof epoch: identical coalesces, alternating latches by deadline', async () => {
@@ -2810,21 +3007,52 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 			masterSendBlocked: false,
 			playbackRoute: 'default' as const,
 		};
-		const startedAt = Date.now();
 		const waits = [engine.waitForGateAck(gate, 300)];
 		waits.push(engine.waitForGateAck(gate, 300));
-		for (let i = 0; i < 8; i++) {
-			await sleep(50);
+		// Proof by latch order, not wall-clock elapsed: keep
+		// alternating churn (100 ms apart, each report asking
+		// for a fresh 300 ms) until the fail-closed latch is
+		// observed. The epoch anchored by the first report
+		// expires 300 ms after it, so the latch must appear
+		// after roughly 300/100 = 3 churns. If churn extended
+		// the epoch, each report would push the deadline
+		// 300 ms past itself and the latch could never appear
+		// while churn continues: the loop would run to its
+		// cap unlatched and fail here — that cap, not the
+		// bound below, is the proof. The bound is load
+		// headroom only: latch observation crosses engine
+		// IPC, so full-suite CPU load CAN raise the churn
+		// count at latch (observed 17 at a 50 ms interval,
+		// 2026-12-18 full desktop suite, epoch discipline
+		// intact); the 100 ms interval keeps that same delay
+		// inside the bound. The old elapsed assert (<900 ms
+		// for a nominal 700 ms) measured scheduler speed
+		// instead and flaked under load.
+		let latchedAtChurn: number | null = null;
+		for (let i = 0; i < 24; i++) {
+			await sleep(100);
+			if (engine.getGateAckSnapshot().failed) {
+				latchedAtChurn = i;
+				break;
+			}
 			waits.push(engine.waitForGateAck({...gate, voiceSendMuted: i % 2 === 0}, 300));
 		}
+		expect(latchedAtChurn).not.toBeNull();
+		expect(latchedAtChurn).toBeLessThanOrEqual(12);
 		const results = await Promise.all(waits);
-		expect(Date.now() - startedAt).toBeLessThan(900);
 		expect(engine.getGateAckSnapshot().failed).toBe(true);
 		const counters = engine.getGateAckSnapshot().counters;
 		expect(counters.coalescedReports).toBeGreaterThanOrEqual(1);
 		expect(counters.deadlineExpirations).toBeGreaterThanOrEqual(1);
-		expect(results.some((result) => result.failed)).toBe(true);
-	});
+		expect(
+			results.some(
+				(result) =>
+					result.failed &&
+					!result.superseded &&
+					(result.error ?? '').includes('gate-ack-deadline-expired'),
+			),
+		).toBe(true);
+	}, 15_000);
 
 	it('playbackRoute is part of the ack proof: route mismatch never proves', async () => {
 		const {engine} = makeEngine('gate-ack');
@@ -2847,7 +3075,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(ack).toMatchObject({ok: false, failed: true});
 		expect(engine.getGateAckSnapshot().desired.playbackRoute).toBe('default');
 		expect(engine.getGateAckSnapshot().lastEngineAck?.playbackRoute).toBe('default');
-	});
+	}, 15_000);
 
 	it('engine exit in a live send discards gate proof and latches named no-send', async () => {
 		// Capture latch snapshots as they are broadcast: the
@@ -2900,7 +3128,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		// The discard counter is cumulative evidence and must
 		// survive the respawn/recovery that clears the latch.
 		expect(engine.getGateAckSnapshot().counters.proofDiscards).toBeGreaterThanOrEqual(1);
-	});
+	}, 20_000);
 
 });
 
@@ -3257,6 +3485,37 @@ describe('audit round: main not-evaluated unknown start / id fingerprint', () =>
 });
 
 describe('audit round: transition counters / retiring tuple / spawn success', () => {
+	// Freeze both clocks the engine reads for every test in
+	// this describe (timers stay real: setTimeout/setInterval
+	// are not faked). The shared fixture reports a fixed
+	// proof age (10 ms) while each apply stamps a fresh
+	// emission time, so on the real wall clock a later
+	// report whose evaluations did not advance reads as
+	// proof-age rejuvenation once execution crosses the
+	// 10 ms skew allowance in acceptSuppressionReport and
+	// is discarded as incomplete instead of accepted. That
+	// discard is correct engine discipline; the tuple
+	// verdicts under test must not depend on the whole
+	// sequence executing inside the allowance. The
+	// monotonic clock needs the same freeze: receipt,
+	// freshness anchoring and effective-age reads derive
+	// from performance.now(), so a real mono clock would
+	// still let execution speed move those reads while the
+	// wall clock stood still. Faking performance pins
+	// performance.now() at its install origin (0) until
+	// fake timers are advanced, which these tests never
+	// do; setSystemTime moves only the wall clock. Nothing
+	// here depends on the absolute mono value: the fixture
+	// carries no emitted-mono stamp and the engine compares
+	// mono deltas, which stay zero frozen. Same freeze as
+	// the main-send-gate contradictory-report test.
+	beforeEach(() => {
+		vi.useFakeTimers({toFake: ['Date', 'performance']});
+		vi.setSystemTime(1_700_000_000_000);
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
 	const blockedReason =
 		'選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。';
 	const proven = {
@@ -3290,6 +3549,12 @@ describe('audit round: transition counters / retiring tuple / spawn success', ()
 		audioShareSpawnFailures: 0,
 		audioShareCaptureLive: true,
 		audioShareCaptureStopping: false,
+		audioShareEngineWantedIntent: true,
+		audioShareEngineCaptureNeeded: true,
+		audioShareSeparationProven: true,
+		audioShareCaptureEstablished: true,
+		audioShareSendGate: 'live',
+		audioShareSendGateLive: true,
 		audioShareProofStopEvents: 1,
 		audioShareProofEpisode: 5,
 		suppressionReportEmittedAtMs: Date.now(),
@@ -3298,6 +3563,9 @@ describe('audit round: transition counters / retiring tuple / spawn success', ()
 		...proven,
 		audioShareDirectLive: false,
 		audioShareCaptureStopping: true,
+		audioShareSeparationProven: false,
+		audioShareSendGate: 'established-without-proven',
+		audioShareSendGateLive: false,
 		audioShareProofShareable: false,
 		audioShareProofCode: 'designated-is-default',
 		audioShareProofReason: blockedReason,
@@ -3425,6 +3693,8 @@ describe('audit round: transition counters / retiring tuple / spawn success', ()
 			...blocked,
 			audioShareCaptureLive: false,
 			audioShareCaptureStopping: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'neither-proven-nor-established',
 			audioShareProofResumedEvents: 0,
 			audioShareSpawnFailures: 1,
 		});
@@ -3458,6 +3728,9 @@ describe('audit round: transition counters / retiring tuple / spawn success', ()
 			audioShareProofEpisode: 6,
 			audioShareDirectLive: false,
 			audioShareCaptureLive: false,
+			audioShareCaptureEstablished: false,
+			audioShareSendGate: 'proven-without-established',
+			audioShareSendGateLive: false,
 			audioShareSpawnAttempts: 4,
 			audioShareSpawnFailures: 3,
 			audioShareProofEvaluations: 11,
@@ -3901,6 +4174,22 @@ describe('audit round: main not-evaluated absent-code shareable / null ordering'
 });
 
 describe('audit round: episode funding / suppression generation / retiring pending anchor', () => {
+	// Same clock freeze as the transition-counters describe
+	// above, for the same reason: the shared fixture's
+	// fixed 10 ms proof age plus a fresh Date.now()
+	// emission stamp per apply reads as proof-age
+	// rejuvenation past the 10 ms skew allowance, so
+	// acceptance would depend on execution speed. Both
+	// clocks the engine reads (Date, performance) are
+	// frozen; timers stay real, and afterEach restores
+	// both clocks via vi.useRealTimers().
+	beforeEach(() => {
+		vi.useFakeTimers({toFake: ['Date', 'performance']});
+		vi.setSystemTime(1_700_000_000_000);
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
 	const blockedReason =
 		'選んだ出力は既定出力（再生先）そのもので、自再生音（相手の声）を分離できません。直接音声共有を停止しました。既定でない出力、アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。';
 	const proven = {
@@ -3934,6 +4223,12 @@ describe('audit round: episode funding / suppression generation / retiring pendi
 		audioShareSpawnFailures: 0,
 		audioShareCaptureLive: true,
 		audioShareCaptureStopping: false,
+		audioShareEngineWantedIntent: true,
+		audioShareEngineCaptureNeeded: true,
+		audioShareSeparationProven: true,
+		audioShareCaptureEstablished: true,
+		audioShareSendGate: 'live',
+		audioShareSendGateLive: true,
 		audioShareProofStopEvents: 1,
 		audioShareProofEpisode: 5,
 		suppressionReportEmittedAtMs: Date.now(),
@@ -3942,6 +4237,9 @@ describe('audit round: episode funding / suppression generation / retiring pendi
 		...proven,
 		audioShareDirectLive: false,
 		audioShareCaptureStopping: true,
+		audioShareSeparationProven: false,
+		audioShareSendGate: 'established-without-proven',
+		audioShareSendGateLive: false,
 		audioShareProofShareable: false,
 		audioShareProofCode: 'designated-is-default',
 		audioShareProofReason: blockedReason,
@@ -4169,6 +4467,13 @@ describe('audit residual 5: wanted single-owner transport', () => {
 			audioShareProofCode: 'proven',
 			audioShareProofAgeMs: 10,
 			audioShareCaptureLive: true,
+			audioShareCaptureStopping: false,
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareSeparationProven: true,
+			audioShareCaptureEstablished: true,
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
 			atMs: 10_000,
 			...overrides,
 		}) as never;
@@ -4284,6 +4589,12 @@ describe('audioShareEffectiveEnabled = intent && proven (Med-high1)', () => {
 		audioShareProofShareable: true,
 		audioShareProofCode: 'proven',
 		audioShareProofAgeMs: 80,
+		audioShareEngineWantedIntent: true,
+		audioShareEngineCaptureNeeded: true,
+		audioShareSeparationProven: true,
+		audioShareCaptureEstablished: true,
+		audioShareSendGate: 'live' as const,
+		audioShareSendGateLive: true,
 		atMs: 10_000,
 	};
 
@@ -4324,5 +4635,327 @@ describe('audioShareEffectiveEnabled = intent && proven (Med-high1)', () => {
 		expect(
 			audioShareEffectiveEnabled(true, {...proven, audioShareProofShareable: false}),
 		).toBe(false);
+	});
+});
+
+describe('main send gate: engine verdict AND, contradictory tuples rejected', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+	const gateReport = (
+		needed: boolean,
+		proven: boolean,
+		established: boolean,
+		gate: string,
+	): Record<string, unknown> => {
+		const gateLive = gate === 'live';
+		return {
+			screenShareDirect: false,
+			audioShareWanted: needed,
+			audioShareEngineWantedIntent: needed,
+			audioShareEngineCaptureNeeded: needed,
+			audioShareSeparationProven: proven,
+			audioShareCaptureEstablished: established,
+			audioShareSendGate: gate,
+			audioShareSendGateLive: gateLive,
+			audioShareDirectLive: gateLive,
+			audioShareSuppressed: false,
+			audioShareProofShareable: proven,
+			audioShareCaptureLive: established,
+			audioShareCaptureStopping: false,
+		};
+	};
+	const completeLive: Record<string, unknown> = {
+		type: 'suppression-state',
+		screenShareDirect: false,
+		audioShareWanted: true,
+		audioShareDirectLive: true,
+		audioShareSuppressed: false,
+		suppressedSourceIds: [],
+		suppressedPeakDb: -120,
+		suppressedEpisodePeakDb: -120,
+		suppressedRoutes: 0,
+		suppressionVerdict: 'none',
+		suppressionReason: 'no-direct-suppression',
+		suppressionGeneration: 1,
+		suppressionReportSeq: 6,
+		suppressionStartedEvents: 0,
+		suppressionReleasedEvents: 0,
+		suppressionUnprovenEvents: 0,
+		audioShareProofShareable: true,
+		audioShareProofCode: 'proven',
+		audioShareProofReason: '',
+		audioShareProofEvaluations: 10,
+		audioShareProofBlockedEvents: 1,
+		audioShareProofResumedEvents: 1,
+		audioShareProofAgeMs: 10,
+		audioShareProofStaleEvents: 0,
+		audioShareProofGeneration: 2,
+		audioShareProofDiscardedEvents: 0,
+		audioShareSpawnAttempts: 2,
+		audioShareSpawnFailures: 0,
+		audioShareCaptureLive: true,
+		audioShareCaptureStopping: false,
+		audioShareEngineWantedIntent: true,
+		audioShareEngineCaptureNeeded: true,
+		audioShareSeparationProven: true,
+		audioShareCaptureEstablished: true,
+		audioShareSendGate: 'live',
+		audioShareSendGateLive: true,
+		audioShareProofStopEvents: 1,
+		audioShareProofEpisode: 6,
+		suppressionReportEmittedAtMs: Date.now(),
+	};
+
+	it('truth table: only needed && proven && established is live', () => {
+		const rows: Array<[boolean, boolean, boolean, string]> = [
+			[true, true, true, 'live'],
+			[true, true, false, 'proven-without-established'],
+			[true, false, true, 'established-without-proven'],
+			[true, false, false, 'neither-proven-nor-established'],
+			[false, true, true, 'established-without-need'],
+			[false, false, true, 'established-without-need'],
+			[false, true, false, 'proven-without-need'],
+			[false, false, false, 'share-not-needed'],
+		];
+		for (const [needed, proven, established, gate] of rows) {
+			const report = gateReport(needed, proven, established, gate);
+			expect(audioShareSendGateRejection(report)).toBeNull();
+			const state = {
+				...report,
+				suppressedSourceIds: [],
+				suppressedPeakDb: -120,
+				suppressedRoutes: 0,
+				audioShareProofCode: proven ? 'proven' : 'not-evaluated',
+				audioShareProofAgeMs: proven ? 10 : null,
+				atMs: 10_000,
+			} as never;
+			const live = needed && proven && established;
+			expect(audioShareSendGateLiveState(state)).toBe(live);
+			expect(audioShareProofProvenState(state)).toBe(live);
+			expect(audioShareEffectiveEnabled(true, state)).toBe(live);
+			if (!live) {
+				expect(report.audioShareSendGateLive).toBe(false);
+				expect(report.audioShareDirectLive).toBe(false);
+				expect(report.audioShareSuppressed).toBe(false);
+			}
+		}
+		// Screen-direct priority is the one consistent
+		// suppressed shape: needed=false, gate rejected,
+		// direct-live false, suppression true.
+		const suppressed = {
+			...gateReport(false, true, false, 'proven-without-need'),
+			screenShareDirect: true,
+			audioShareWanted: true,
+			audioShareEngineWantedIntent: true,
+			audioShareSuppressed: true,
+		};
+		expect(audioShareSendGateRejection(suppressed)).toBeNull();
+		expect(audioShareSendGateLiveState(suppressed as never)).toBe(false);
+	});
+
+	it('contradictory tuples are named and never complete', () => {
+		const cases: Array<[Record<string, unknown>, string]> = [
+			[{audioShareSendGate: undefined}, 'send-gate-missing'],
+			[{audioShareSendGateLive: undefined}, 'send-gate-missing'],
+			[{audioShareSendGate: 'live-ish'}, 'send-gate-malformed'],
+			[{audioShareSendGateLive: 'true'}, 'send-gate-malformed'],
+			[{audioShareCaptureEstablished: undefined}, 'send-gate-legs-missing'],
+			[{audioShareSeparationProven: 'yes'}, 'send-gate-legs-malformed'],
+			[{audioShareSuppressed: undefined}, 'send-gate-tuple-missing'],
+			[{audioShareCaptureLive: 'yes'}, 'send-gate-tuple-malformed'],
+			[
+				{
+					audioShareCaptureEstablished: false,
+					audioShareCaptureLive: false,
+					audioShareSendGate: 'proven-without-established',
+					audioShareSendGateLive: true,
+				},
+				'send-gate-live-mismatch',
+			],
+			// Proven alone claiming direct-live.
+			[
+				{
+					audioShareCaptureEstablished: false,
+					audioShareCaptureLive: false,
+					audioShareSendGate: 'proven-without-established',
+					audioShareSendGateLive: false,
+				},
+				'send-gate-direct-live-mismatch',
+			],
+			// Live verdict word beside a false established leg.
+			[{audioShareCaptureEstablished: false}, 'send-gate-legs-mismatch'],
+			[{audioShareProofShareable: false}, 'send-gate-proven-mismatch'],
+			[{audioShareWanted: false}, 'send-gate-wanted-mismatch'],
+			[
+				{screenShareDirect: true, audioShareSuppressed: true},
+				'send-gate-wanted-mismatch',
+			],
+			[{audioShareSuppressed: true}, 'send-gate-suppressed-mismatch'],
+			[{audioShareCaptureLive: false}, 'send-gate-capture-mismatch'],
+			[{audioShareCaptureStopping: true}, 'send-gate-capture-mismatch'],
+		];
+		expect(suppressionSnapshotComplete(completeLive)).toBe(true);
+		for (const [patch, reason] of cases) {
+			const report = {...completeLive, ...patch};
+			expect(audioShareSendGateRejection(report)).toBe(reason);
+			expect(suppressionSnapshotComplete(report)).toBe(false);
+		}
+	});
+
+	it('counts a contradictory report, falls false, then accepts a consistent rejected gate uncounted', () => {
+		// Freeze both clocks the engine reads (timers stay
+		// real: setTimeout/setInterval are not faked). The
+		// fixture reports a fixed proof age while each apply
+		// stamps a fresh emission time, so on the real wall
+		// clock the consistent third report reads as proof-age
+		// rejuvenation once execution crosses the 10 ms skew
+		// allowance in acceptSuppressionReport and is
+		// discarded as incomplete instead of accepted. That
+		// discard is correct engine discipline; the gate
+		// verdict under test must not depend on the whole
+		// sequence executing inside the allowance. The
+		// monotonic clock needs the same freeze:
+		// acceptSuppressionReport stamps receipt,
+		// setSuppression anchors freshness, and
+		// getSuppressionState derives effective age and the
+		// not-evaluated deadline from performance.now(), so a
+		// real mono clock would still let execution speed
+		// move those reads while the wall clock stood still.
+		// Faking performance pins performance.now() at its
+		// install origin (0) until fake timers are advanced,
+		// which this test never does; setSystemTime below
+		// moves only the wall clock and does not shift the
+		// fake mono reading. Nothing here depends on the
+		// absolute mono value: the fixture carries no
+		// emitted-mono stamp and the engine compares mono
+		// deltas (anchor vs read), which stay zero frozen.
+		// The describe-level afterEach restores both clocks
+		// via vi.useRealTimers().
+		vi.useFakeTimers({toFake: ['Date', 'performance']});
+		vi.setSystemTime(1_700_000_000_000);
+		let shareFrames = 0;
+		const engine = new StudioEngine({
+			onShareDirectPcm: () => {
+				shareFrames += 1;
+			},
+		});
+		const priv = engine as unknown as {
+			applyEngineEvent: (event: unknown) => void;
+			handlePcmChunk: (chunk: Buffer) => void;
+			profile: unknown;
+			activity: Record<string, unknown>;
+		};
+		priv.profile = {settings: {audioShareEnabled: true, audioShareOutput: {id: 'out-1'}}};
+		priv.activity = {...priv.activity, inCall: true};
+		const apply = (patch: Record<string, unknown>) =>
+			priv.applyEngineEvent(
+				parseEngineEvent(
+					JSON.stringify({
+						...completeLive,
+						...patch,
+						suppressionReportEmittedAtMs: Date.now(),
+					}),
+				),
+			);
+		const frame = (seq: number): Buffer => {
+			const buf = Buffer.alloc(16 + 2 * 2 * 4);
+			buf.write('FXP2', 0, 'ascii');
+			buf[4] = 2;
+			buf[5] = 2;
+			buf.writeUInt16LE(2, 6);
+			buf.writeUInt32LE(seq, 8);
+			buf.writeUInt32LE(6, 12);
+			return buf;
+		};
+
+		apply({});
+		expect(engine.getSuppressionState()).toMatchObject({
+			audioShareSendGate: 'live',
+			audioShareSendGateLive: true,
+			audioShareDirectLive: true,
+			audioShareSendGateRejectedEvents: 0,
+			audioShareSendGateLastRejection: null,
+		});
+		priv.handlePcmChunk(frame(1));
+		expect(shareFrames).toBe(1);
+
+		// Proven alone, but direct-live still claimed.
+		apply({
+			suppressionReportSeq: 7,
+			audioShareCaptureEstablished: false,
+			audioShareCaptureLive: false,
+			audioShareSendGate: 'proven-without-established',
+			audioShareSendGateLive: false,
+		});
+		const rejected = engine.getSuppressionState();
+		expect(rejected).toMatchObject({
+			audioShareProofCode: 'suppression-report-incomplete',
+			audioShareDirectLive: false,
+			audioShareSuppressed: false,
+			audioShareSendGateLive: false,
+			audioShareSendGateRejectedEvents: 1,
+			audioShareSendGateLastRejection: 'send-gate-direct-live-mismatch',
+			suppressionIncompleteReportsDiscarded: 1,
+		});
+		expect(rejected?.audioShareSendGate).toBeUndefined();
+		expect(audioShareProofProvenState(rejected)).toBe(false);
+		priv.handlePcmChunk(frame(2));
+		expect(shareFrames).toBe(1);
+		expect(engine.getSuppressionState()).toMatchObject({shareDirectPcmDroppedEvents: 1});
+
+		// The same rejected gate, consistently reported, is
+		// accepted as the named stopped state and does not
+		// move the contradiction counter.
+		apply({
+			suppressionReportSeq: 8,
+			audioShareDirectLive: false,
+			audioShareCaptureEstablished: false,
+			audioShareCaptureLive: false,
+			audioShareSendGate: 'proven-without-established',
+			audioShareSendGateLive: false,
+		});
+		expect(engine.getSuppressionState()).toMatchObject({
+			audioShareProofCode: 'proven',
+			audioShareSendGate: 'proven-without-established',
+			audioShareSendGateLive: false,
+			audioShareDirectLive: false,
+			audioShareSuppressed: false,
+			audioShareSendGateRejectedEvents: 1,
+			audioShareSendGateLastRejection: 'send-gate-direct-live-mismatch',
+		});
+		priv.handlePcmChunk(frame(3));
+		expect(shareFrames).toBe(1);
+		engine.shutdownNow();
+	});
+
+	it('proof expiry and material key carry the gate false side', () => {
+		const state = {
+			...completeLive,
+			suppressionReportEmittedAtMs: undefined,
+			atMs: 10_000,
+		} as never;
+		const expired = withSuppressionFreshness(state, 20_000, 0);
+		expect(expired).toMatchObject({
+			audioShareDirectLive: false,
+			audioShareSuppressed: false,
+			audioShareSeparationProven: false,
+			audioShareSendGateLive: false,
+		});
+		expect(expired?.audioShareSendGate).toBeUndefined();
+		const base = suppressionMaterialKeyOf(state);
+		expect(
+			suppressionMaterialKeyOf({
+				...(state as Record<string, unknown>),
+				audioShareSendGate: 'proven-without-established',
+				audioShareSendGateLive: false,
+			} as never),
+		).not.toBe(base);
+		expect(
+			suppressionMaterialKeyOf({
+				...(state as Record<string, unknown>),
+				audioShareSendGateLastRejection: 'send-gate-live-mismatch',
+			} as never),
+		).not.toBe(base);
 	});
 });
