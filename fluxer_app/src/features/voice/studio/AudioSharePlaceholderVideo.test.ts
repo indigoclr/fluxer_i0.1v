@@ -57,6 +57,17 @@ describe('createAudioSharePlaceholderVideo', () => {
 		expect(track.stop).toHaveBeenCalledTimes(1);
 	});
 
+	it('stops the frame timer when the track ends outside stop()', () => {
+		vi.useFakeTimers();
+		const {canvas, track} = fakeCanvas();
+		createAudioSharePlaceholderVideo(() => canvas as never);
+		expect(vi.getTimerCount()).toBe(1);
+		track.readyState = 'ended';
+		vi.advanceTimersByTime(AUDIO_SHARE_PLACEHOLDER_FRAME_INTERVAL_MS);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(track.requestFrame).not.toHaveBeenCalled();
+	});
+
 	it('fails named when canvas capture is unavailable', () => {
 		const {canvas} = fakeCanvas();
 		canvas.captureStream = undefined as never;
@@ -68,6 +79,16 @@ describe('createAudioSharePlaceholderVideo', () => {
 		expect(() => createAudioSharePlaceholderVideo(() => noContext.canvas as never)).toThrow(
 			/audio-share placeholder video unavailable/,
 		);
+	});
+
+	it('fails closed when requestFrame is missing (captureStream(0) would stay frameless)', () => {
+		const {canvas, track} = fakeCanvas();
+		track.requestFrame = undefined as never;
+		expect(() => createAudioSharePlaceholderVideo(() => canvas as never)).toThrow(
+			/requestFrame missing/,
+		);
+		// The unusable track is not leaked live.
+		expect(track.stop).toHaveBeenCalledTimes(1);
 	});
 });
 
