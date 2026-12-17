@@ -10,10 +10,7 @@ import {Link} from '@app/features/platform/components/router/RouterReact';
 import {CheckboxItem} from '@app/features/ui/action_menu/ContextMenu';
 import {MenuGroup} from '@app/features/ui/action_menu/MenuGroup';
 import * as ContextMenuCommands from '@app/features/ui/commands/ContextMenuCommands';
-import {FocusRingWrapper} from '@app/features/ui/components/FocusRingWrapper';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
-import {usePopout} from '@app/features/ui/hooks/usePopout';
-import {Popout} from '@app/features/ui/popover/PopoverPopout';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import * as VoiceSettingsCommands from '@app/features/voice/commands/VoiceSettingsCommands';
 import {SignalStrengthIcon} from '@app/features/voice/components/SignalStrengthIcon';
@@ -25,7 +22,6 @@ import {
 	useVoiceParticipantAvatarEntries,
 	VoiceParticipantSpeakingAvatarStack,
 } from '@app/features/voice/components/VoiceParticipantAvatarList';
-import {VoiceDetailsPopout} from '@app/features/voice/components/voice_connection_status/VoiceDetailsPopout';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import {voiceJoinFailureMessage} from '@app/features/voice/engine/VoiceJoinFailure';
 import StageOptimisticRoles from '@app/features/voice/state/StageOptimisticRoles';
@@ -72,14 +68,6 @@ const SHOW_CONNECTION_ID_DESCRIPTOR = msg({
 	message: 'Show connection ID',
 	comment: 'Developer voice status menu option for displaying the voice connection identifier.',
 });
-const PING_MS_DESCRIPTOR = msg({
-	message: 'Ping: {currentLatency}ms',
-	comment: 'Compact latency badge on the voice control bar. {currentLatency} is an integer millisecond count.',
-});
-const MEASURING_LATENCY_DESCRIPTOR = msg({
-	message: 'Measuring latency...',
-	comment: 'Tooltip on the latency badge while voice latency is still being sampled.',
-});
 const JUMP_TO_DESCRIPTOR = msg({
 	message: 'Jump to {channelSourceLabel}',
 	comment:
@@ -115,7 +103,6 @@ const ResolvedVoiceConnectionStatusInner = observer(function ResolvedVoiceConnec
 		channelId: connectedChannelId,
 	});
 	const showVoiceConnectionAvatarStack = voiceSettings.showVoiceConnectionAvatarStack;
-	const {openProps: popoutProps} = usePopout('voice-details-popout');
 	const isConnected = storeIsConnected;
 	const handleVoiceConnectionStatusContextMenu = useCallback(
 		(event: ReactMouseEvent<HTMLElement>) => {
@@ -196,26 +183,20 @@ const ResolvedVoiceConnectionStatusInner = observer(function ResolvedVoiceConnec
 				data-flx="voice.voice-connection-status.voice-connection-status-inner.status-row"
 			>
 				{isConnected ? (
-					<Tooltip
-						text={
-							currentLatency !== null
-								? i18n._(PING_MS_DESCRIPTOR, {currentLatency})
-								: i18n._(MEASURING_LATENCY_DESCRIPTOR)
-						}
-						data-flx="voice.voice-connection-status.voice-connection-status-inner.tooltip"
+					// Signal icon is state display only; the numeric
+					// ping lives in 音声デバッグ (ruling 1), so no
+					// numeric tooltip here.
+					<div
+						className={styles.signalIcon}
+						data-flx="voice.voice-connection-status.voice-connection-status-inner.signal-icon"
 					>
-						<div
-							className={styles.signalIcon}
-							data-flx="voice.voice-connection-status.voice-connection-status-inner.signal-icon"
-						>
-							<SignalStrengthIcon
-								latency={currentLatency}
-								latencyHistory={latencyHistory}
-								size={16}
-								data-flx="voice.voice-connection-status.voice-connection-status-inner.signal-strength-icon"
-							/>
-						</div>
-					</Tooltip>
+						<SignalStrengthIcon
+							latency={currentLatency}
+							latencyHistory={latencyHistory}
+							size={16}
+							data-flx="voice.voice-connection-status.voice-connection-status-inner.signal-strength-icon"
+						/>
+					</div>
 				) : (
 					<div
 						className={styles.signalIcon}
@@ -223,32 +204,16 @@ const ResolvedVoiceConnectionStatusInner = observer(function ResolvedVoiceConnec
 						data-flx="voice.voice-connection-status.voice-connection-status-inner.signal-icon-slot"
 					/>
 				)}
-				<Popout
-					data-flx="voice.voice-connection-status.voice-connection-status-inner.popout"
-					{...popoutProps}
-					position="top"
-					offsetMainAxis={16}
-					render={({onClose}) => (
-						<VoiceDetailsPopout
-							onClose={onClose}
-							data-flx="voice.voice-connection-status.voice-connection-status-inner.voice-details-popout"
-						/>
-					)}
+				{/* Short state text only (ruling 1): connection
+					details (ping/bitrate/loss/jitter) are aggregated
+					into 音声デバッグ; no separate popout remains. */}
+				<span
+					className={clsx(styles.statusText, getStatusClass())}
+					onContextMenu={handleVoiceConnectionStatusContextMenu}
+					data-flx="voice.voice-connection-status.voice-connection-status-inner.status-text.voice-connection-status-context-menu"
 				>
-					<FocusRingWrapper
-						focusRingOffset={-2}
-						data-flx="voice.voice-connection-status.voice-connection-status-inner.focus-ring-wrapper"
-					>
-						<button
-							type="button"
-							className={clsx(styles.statusButton, getStatusClass())}
-							onContextMenu={handleVoiceConnectionStatusContextMenu}
-							data-flx="voice.voice-connection-status.voice-connection-status-inner.status-button.voice-connection-status-context-menu"
-						>
-							{getStatusText()}
-						</button>
-					</FocusRingWrapper>
-				</Popout>
+					{getStatusText()}
+				</span>
 				<div
 					className={styles.controls}
 					data-flx="voice.voice-connection-status.voice-connection-status-inner.controls"
