@@ -25,7 +25,6 @@ import {
 import {CompactVoiceCallView} from '@app/features/voice/components/CompactVoiceCallView';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
-import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
 	INCOMING_CALL_ACCEPT_ACTION_DESCRIPTOR,
 	INCOMING_CALL_DECLINE_ACTION_DESCRIPTOR,
@@ -36,14 +35,9 @@ import {
 } from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {
 	CONNECTING_DESCRIPTOR,
-	CONNECTION_ID_DESCRIPTOR,
-	ENDPOINT_DESCRIPTOR,
-	JITTER_DESCRIPTOR,
 	LEAVE_CALL_DESCRIPTOR,
 	MUTE_DESCRIPTOR,
 	OPEN_CALL_VIEW_DESCRIPTOR,
-	PACKET_LOSS_DESCRIPTOR,
-	PING_DESCRIPTOR,
 	UNMUTE_DESCRIPTOR,
 } from '@app/features/voice/utils/VoiceSharedMessageDescriptors';
 import {msg} from '@lingui/core/macro';
@@ -102,10 +96,6 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 	const voiceState = MediaEngine.getCurrentUserVoiceState(channel.guildId ?? null);
 	const localSelfMute = VoiceStateCommands.getCurrentSelfMute();
 	const localSelfDeaf = LocalVoiceState.getSelfDeaf();
-	const currentLatency = MediaEngine.currentLatency;
-	const voiceStats = MediaEngine.voiceStats;
-	const voiceServerEndpoint = MediaEngine.voiceServerEndpoint;
-	const connectionId = MediaEngine.connectionId;
 	const isConnected = MediaEngine.connected && MediaEngine.channelId === channel.id;
 	const isMuted = localSelfMute;
 	const isDeafened = voiceState ? voiceState.self_deaf : localSelfDeaf;
@@ -299,18 +289,6 @@ export const DirectCallLobbyBottomSheet = observer(function DirectCallLobbyBotto
 						data-flx="voice.direct-call-lobby-bottom-sheet"
 						title={i18n._(CONNECTED_TO_CALL_DESCRIPTOR)}
 						subtitle={i18n._(YOU_RE_IN_THE_CALL_DESCRIPTOR)}
-						labels={{
-							ping: i18n._(PING_DESCRIPTOR),
-							endpoint: i18n._(ENDPOINT_DESCRIPTOR),
-							connectionId: i18n._(CONNECTION_ID_DESCRIPTOR),
-							packetLoss: i18n._(PACKET_LOSS_DESCRIPTOR),
-							jitter: i18n._(JITTER_DESCRIPTOR),
-						}}
-						currentLatency={currentLatency}
-						voiceServerEndpoint={voiceServerEndpoint}
-						connectionId={VoiceSettings.showVoiceConnectionId ? connectionId : null}
-						audioPacketLoss={voiceStats?.audioPacketLoss}
-						jitter={voiceStats?.jitter}
 					/>
 				)}
 			</div>
