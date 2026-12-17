@@ -195,9 +195,11 @@ function neutralSettings(
 						});
 						return {inputKind: canonical.inputKind, group: canonical.inputGroup};
 					})(),
-					// PID present: suppression matches PID only.
-					targetProcessName:
-						designated.targetProcessId != null ? null : designated.targetProcessName,
+					// Keep exe name WITH PID: engine process-loopback
+					// validation requires it (PID-reuse check) and refused
+					// every spawn without it (app-output share 100% fail).
+					// Engine suppression is PID-only when both PIDs exist.
+					targetProcessName: designated.targetProcessName,
 				};
 	return {
 		...profile.settings,
@@ -366,13 +368,9 @@ export function projectRuntimeProfile(
 		// nothing until the user selects an input.
 		inputKind: canonicalAdditional?.inputKind,
 		inputGroup: canonicalAdditional?.inputGroup,
-		// With a PID, same-output suppression is PID-only: the
-		// saved exe name must not suppress another instance of
-		// the same app. Name-only saves keep name matching.
-		targetProcessName:
-			(savedAdditional?.targetProcessId ?? null) != null
-				? null
-				: (savedAdditional?.targetProcessName ?? null),
+		// Keep exe name WITH PID (engine validation requires
+		// it; suppression PID-only when both PIDs exist).
+		targetProcessName: savedAdditional?.targetProcessName ?? null,
 	};
 	const savedAdditionalStrip = profile.strips.find(
 		(strip) => strip.sourceId === additionalSource.id,
