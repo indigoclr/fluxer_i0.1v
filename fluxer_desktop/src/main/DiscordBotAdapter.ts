@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import fs from 'node:fs';
+import path from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {getConfiguredUserDataPaths} from '@electron/common/UserDataPath';
 import {loadStudioProfile} from '@electron/studio/ProfileStore';
@@ -748,6 +750,19 @@ export interface DiscordNotification {
 	/** Voice move: previous channel, whose badge must clear. */
 	readonly voicePreviousChannelId?: string | null;
 	readonly createdAt: string;
+	/** Read/unread judgment for retained notices (mention/DM/
+	 * guild): false = unread badge, true = already seen (target
+	 * opened, or arrived while that target was on screen).
+	 * Persisted in the notification ledger so the judgment
+	 * survives logout, app restart and renderer restart —
+	 * including notices that arrived while logged out and were
+	 * found by the login catch-up scan. Voice notices are
+	 * separate: live-only, never retained, never in the ledger
+	 * (VC badge non-retention is unchanged). */
+	readonly read?: boolean;
+	/** Originating Discord message id (mention/DM), for
+	 * catch-up dedupe against live delivery. */
+	readonly messageId?: string | null;
 }
 
 // Minimal structural types for the dynamically imported libraries, so
@@ -772,9 +787,13 @@ interface ChannelLike {
 	parentId?: string | null;
 	position?: number;
 	isTextBased?: () => boolean;
+	/** Newest message snowflake in the channel (gateway cache);
+	 * the login catch-up scan compares it with the persisted
+	 * per-channel watermark to find logged-out arrivals. */
+	lastMessageId?: string | null;
 	send?: (content: string) => Promise<{id: string}>;
 	messages?: {
-		fetch(options: {limit: number} | string): Promise<CollectionLike<MessageLike> | MessageLike>;
+		fetch(options: {limit: number; after?: string} | string): Promise<CollectionLike<MessageLike> | MessageLike>;
 	};
 	threads?: {create(options: unknown): Promise<{id: string; name?: string}>};
 	setName?: (name: string, reason?: string) => Promise<unknown>;
@@ -822,7 +841,7 @@ interface MessageLike {
 	attachments?: CollectionLike<AttachmentLike>;
 	stickers?: CollectionLike<{name?: string | null}>;
 	createdAt?: Date;
-	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; displayAvatarURL?: () => string};
+	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; bot?: boolean; displayAvatarURL?: () => string};
 	member?: {displayName?: string; displayAvatarURL?: () => string} | null;
 	delete?: () => Promise<unknown>;
 	edit?: (content: string) => Promise<MessageLike | unknown>;
@@ -840,7 +859,7 @@ interface MessageLike {
 	react?: (emoji: string) => Promise<unknown>;
 	reply?: (content: string) => Promise<{id: string}>;
 	editedAt?: Date | null;
-	mentions?: {repliedUser?: {globalName?: string | null; username?: string} | null};
+	mentions?: {repliedUser?: {globalName?: string | null; username?: string} | null; users?: {has?: (id: string) => boolean}};
 	reference?: {messageId?: string} | null;
 	fetchReference?: () => Promise<MessageLike>;
 }
@@ -3702,6 +3721,171 @@ function resetSending(): void {
 }
 const recentNotifications: Array<DiscordNotification> = [];
 let notificationSeq = 0;
+// --- Notification read/unread ledger (2026-12-17) ---
+// Mention/DM/guild notices carry a persisted read flag, and
+// per-channel message watermarks + known guilds/DM channels are
+// persisted beside them, so read/unread judgment holds across
+// logout, app restart and renderer restart, and notices that
+// arrived while logged out are found by the login catch-up
+// scan (runDiscordNotificationCatchup). This is separate from
+// VC (voice) badge non-retention: voice notices are never
+// stored here. The ledger lives in the portable data folder;
+// writes are atomic (tmp + rename) and best-effort with a named
+// failure counter — a ledger write failure must never break
+// the bot, but it is never silent either.
+const DISCORD_NOTIFICATION_LEDGER_FILE = 'discord-notifications.json';
+const DISCORD_NOTIFICATION_LEDGER_CAP = 50;
+const DISCORD_CATCHUP_CHANNEL_CAP = 200;
+const DISCORD_CATCHUP_FETCH_LIMIT = 20;
+let notificationLedgerLoaded = false;
+let notificationLedgerDirty = false;
+let notificationWatermarks = new Map<string, string>();
+let notificationKnownGuildIds: Set<string> | null = null;
+let notificationDmChannels = new Map<string, string>();
+const notificationLedgerDiagnostics = {
+	loads: 0, loadFailures: 0, saves: 0, saveFailures: 0,
+	markedRead: 0, catchupScans: 0, catchupChannelsScanned: 0,
+	catchupNotices: 0, catchupFailures: 0, catchupSeededChannels: 0,
+};
+export function discordNotificationLedgerDiagnostics(): Readonly<typeof notificationLedgerDiagnostics> {
+	return {...notificationLedgerDiagnostics};
+}
+function notificationLedgerPath(): string | null {
+	const configured = getConfiguredUserDataPaths();
+	return configured == null ? null : path.join(configured.base, DISCORD_NOTIFICATION_LEDGER_FILE);
+}
+function isSnowflakeId(value: unknown): value is string {
+	return typeof value === 'string' && /^\d{5,25}$/.test(value);
+}
+/** Snowflake ordering: true when `candidate` is newer than the
+ * watermark (or no watermark exists yet). Non-snowflake input
+ * never counts as newer — judgment fails closed. */
+export function discordSnowflakeAfter(candidate: unknown, watermark: string | null | undefined): boolean {
+	if (!isSnowflakeId(candidate)) return false;
+	if (watermark == null) return true;
+	if (!isSnowflakeId(watermark)) return true;
+	try { return BigInt(candidate) > BigInt(watermark); } catch { return false; }
+}
+function loadNotificationLedger(): void {
+	if (notificationLedgerLoaded) return;
+	const file = notificationLedgerPath();
+	// Not configured yet: retry on the next call instead of
+	// latching an empty ledger for the whole session.
+	if (file == null) return;
+	notificationLedgerLoaded = true;
+	let raw: string;
+	try { raw = fs.readFileSync(file, 'utf8'); } catch { return; }
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		const notices = Array.isArray(parsed.notices) ? parsed.notices : [];
+		for (const entry of notices.slice(0, DISCORD_NOTIFICATION_LEDGER_CAP)) {
+			if (entry == null || typeof entry !== 'object') continue;
+			const notice = entry as DiscordNotification;
+			if (notice.kind === 'voice') continue;
+			if (typeof notice.id !== 'string' || typeof notice.title !== 'string') continue;
+			recentNotifications.push({...notice, read: notice.read === true});
+		}
+		if (parsed.watermarks != null && typeof parsed.watermarks === 'object') {
+			for (const [channelId, messageId] of Object.entries(parsed.watermarks as Record<string, unknown>)) {
+				if (isSnowflakeId(channelId) && isSnowflakeId(messageId)) notificationWatermarks.set(channelId, messageId);
+			}
+		}
+		if (Array.isArray(parsed.knownGuildIds)) {
+			notificationKnownGuildIds = new Set(parsed.knownGuildIds.filter(isSnowflakeId));
+		}
+		if (parsed.dmChannels != null && typeof parsed.dmChannels === 'object') {
+			for (const [authorId, channelId] of Object.entries(parsed.dmChannels as Record<string, unknown>)) {
+				if (isSnowflakeId(authorId) && isSnowflakeId(channelId)) notificationDmChannels.set(authorId, channelId);
+			}
+		}
+		notificationLedgerDiagnostics.loads += 1;
+	} catch (error) {
+		notificationLedgerDiagnostics.loadFailures += 1;
+		logger.warn('Discord notification ledger unreadable; starting empty', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+function saveNotificationLedger(): void {
+	notificationLedgerDirty = true;
+	const file = notificationLedgerPath();
+	if (file == null) return;
+	try {
+		const payload = JSON.stringify({
+			version: 1,
+			notices: recentNotifications.filter((notice) => notice.kind !== 'voice')
+				.slice(0, DISCORD_NOTIFICATION_LEDGER_CAP),
+			watermarks: Object.fromEntries(notificationWatermarks),
+			knownGuildIds: notificationKnownGuildIds == null ? null : [...notificationKnownGuildIds],
+			dmChannels: Object.fromEntries(notificationDmChannels),
+		});
+		const tmp = `${file}.tmp`;
+		fs.writeFileSync(tmp, payload, 'utf8');
+		fs.renameSync(tmp, file);
+		notificationLedgerDirty = false;
+		notificationLedgerDiagnostics.saves += 1;
+	} catch (error) {
+		notificationLedgerDiagnostics.saveFailures += 1;
+		logger.warn('Discord notification ledger save failed', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+/** Token replaced/deleted: the old Bot's notices, watermarks
+ * and known locations must not judge the new Bot's unread. */
+export function clearDiscordNotificationLedger(): void {
+	loadNotificationLedger();
+	recentNotifications.length = 0;
+	notificationWatermarks = new Map();
+	notificationKnownGuildIds = null;
+	notificationDmChannels = new Map();
+	saveNotificationLedger();
+}
+export interface DiscordNotificationReadSelector {
+	ids?: ReadonlyArray<string>;
+	channelId?: string | null;
+	/** DM author: marks that author's DM notices read. */
+	authorId?: string | null;
+	/** Guild-added notices for this guild only (channel notices
+	 * in the guild keep their own judgment). */
+	guildId?: string | null;
+}
+/** Mark retained notices read (target opened / already on
+ * screen). Returns how many flipped unread -> read. Voice
+ * notices are not in the ledger and are unaffected. */
+export function markDiscordNotificationsRead(selector: DiscordNotificationReadSelector): number {
+	loadNotificationLedger();
+	const ids = selector.ids != null ? new Set(selector.ids) : null;
+	let changed = 0;
+	for (let i = 0; i < recentNotifications.length; i++) {
+		const notice = recentNotifications[i]!;
+		if (notice.read === true) continue;
+		const match =
+			(ids != null && ids.has(notice.id)) ||
+			(selector.channelId != null && notice.channelId === selector.channelId) ||
+			(selector.authorId != null && notice.kind === 'dm' && notice.authorId === selector.authorId) ||
+			(selector.guildId != null && notice.kind === 'guild' && notice.guildId === selector.guildId);
+		if (match) {
+			recentNotifications[i] = {...notice, read: true};
+			changed += 1;
+		}
+	}
+	if (changed > 0) {
+		notificationLedgerDiagnostics.markedRead += changed;
+		saveNotificationLedger();
+	}
+	return changed;
+}
+/** Advance a channel watermark (newest message observed live
+ * or by catch-up). Watermarks only move forward. */
+function noteNotificationWatermark(channelId: string | null | undefined, messageId: string | null | undefined): void {
+	if (!isSnowflakeId(channelId) || !isSnowflakeId(messageId)) return;
+	loadNotificationLedger();
+	if (discordSnowflakeAfter(messageId, notificationWatermarks.get(channelId))) {
+		notificationWatermarks.set(channelId, messageId);
+		notificationLedgerDirty = true;
+	}
+}
 /**
  * Notifications master switch (profile setting, wired by
  * StudioIpc). While OFF nothing accumulates and nothing is
@@ -3711,7 +3895,18 @@ let notificationSeq = 0;
 let discordNotificationsEnabled = true;
 export function setDiscordNotificationsEnabled(enabled: boolean): void {
 	discordNotificationsEnabled = enabled;
-	if (!enabled) recentNotifications.length = 0;
+	if (!enabled) {
+		// OFF: nothing accumulates and the OFF period never
+		// revives. The ledger is emptied and persisted empty,
+		// and watermarks/known guilds are dropped so the next
+		// catch-up only re-seeds baselines instead of judging
+		// OFF-period arrivals as unread.
+		loadNotificationLedger();
+		recentNotifications.length = 0;
+		notificationWatermarks = new Map();
+		notificationKnownGuildIds = null;
+		saveNotificationLedger();
+	}
 }
 export function discordNotificationsAreEnabled(): boolean {
 	return discordNotificationsEnabled;
@@ -3749,6 +3944,7 @@ export function setDiscordNotificationSink(
 }
 
 export function getDiscordNotifications(): Array<DiscordNotification> {
+	loadNotificationLedger();
 	// Voice notices are non-retained (see emitDiscordNotification):
 	// filter defensively so history replay can never resurrect a
 	// stale VC badge after a renderer/app restart.
@@ -3764,13 +3960,19 @@ function purgeRetainedVoiceNotifications(): void {
 	}
 }
 
-export function emitDiscordNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'>): void {
+export function emitDiscordNotification(notification: Omit<DiscordNotification, 'id' | 'createdAt'> & {createdAt?: string}): void {
 	if (!discordNotificationsEnabled) return;
+	loadNotificationLedger();
+	// The same Discord message must not badge twice when live
+	// delivery and the login catch-up scan overlap.
+	if (notification.messageId != null &&
+		recentNotifications.some((notice) => notice.messageId === notification.messageId)) return;
 	notificationSeq += 1;
 	const full: DiscordNotification = {
 		...notification,
-		id: `discord-notification-${notificationSeq}`,
-		createdAt: new Date().toISOString(),
+		id: `discord-notification-${notificationSeq}-${Date.now().toString(36)}`,
+		createdAt: notification.createdAt ?? new Date().toISOString(),
+		read: notification.kind === 'voice' ? undefined : notification.read === true,
 	};
 	// VC notification badges are non-retained: a voice notice is
 	// delivered live only and never enters the replayable
@@ -3779,7 +3981,10 @@ export function emitDiscordNotification(notification: Omit<DiscordNotification, 
 	// disconnect. Mention/DM/guild history is unchanged.
 	if (full.kind !== 'voice') {
 		recentNotifications.unshift(full);
-		if (recentNotifications.length > 50) recentNotifications.length = 50;
+		if (recentNotifications.length > DISCORD_NOTIFICATION_LEDGER_CAP) {
+			recentNotifications.length = DISCORD_NOTIFICATION_LEDGER_CAP;
+		}
+		saveNotificationLedger();
 	}
 	try {
 		notificationSink?.(full);
@@ -4835,6 +5040,9 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			// channel list (staggered, channels only).
 			if (collectionSize(next.guilds.cache) === 0) { await next.guilds.fetch().catch(() => null); }
 			for (const g of [...next.guilds.cache.values()]) prefetchDiscordGuild(g.id);
+			// Judge logged-out arrivals (mentions/DM/guild adds)
+			// as unread; never blocks or fails the login itself.
+			void runDiscordNotificationCatchup(next).catch(() => null);
 			lastError = null;
 			logger.info('Discord bot logged in (invisible presence)');
 			return {ok: true, data: getDiscordBotState()};
@@ -4851,6 +5059,7 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 }
 
 interface GatewayMessageLike {
+	id?: string;
 	author?: {id?: string; username?: string; tag?: string; globalName?: string | null; bot?: boolean};
 	guildId?: string | null;
 	channelId?: string;
@@ -4869,6 +5078,163 @@ interface GatewayVoiceStateLike {
 	serverMute?: boolean;
 	serverDeaf?: boolean;
 	member?: {displayName?: string; user?: {id?: string; username?: string; bot?: boolean}};
+}
+
+export interface DiscordCatchupMessageLike {
+	id: string;
+	authorId: string | null;
+	authorName: string;
+	authorBot: boolean;
+	mentionsBot: boolean;
+	content: string;
+	createdAt: string | null;
+}
+/**
+ * Pure catch-up judgment for one channel: messages newer than
+ * the watermark that would have notified live (DM: any author;
+ * guild: mentions the Bot) become unread notices, oldest
+ * first. Returns the advanced watermark (newest message seen,
+ * notified or not) so the same span is never judged twice.
+ */
+export function selectDiscordCatchupNotices(
+	messages: ReadonlyArray<DiscordCatchupMessageLike>,
+	watermark: string | null,
+	botId: string | null,
+	isDm: boolean,
+): {notices: Array<DiscordCatchupMessageLike>; watermark: string | null} {
+	const fresh = messages
+		.filter((message) => discordSnowflakeAfter(message.id, watermark))
+		.sort((a, b) => (discordSnowflakeAfter(a.id, b.id) ? 1 : -1));
+	let next = watermark;
+	for (const message of fresh) {
+		if (discordSnowflakeAfter(message.id, next)) next = message.id;
+	}
+	const notices = fresh.filter((message) =>
+		!message.authorBot &&
+		(botId == null || message.authorId !== botId) &&
+		(isDm || message.mentionsBot));
+	return {notices, watermark: next};
+}
+
+/**
+ * Login catch-up: judge what arrived while logged out.
+ * Guilds added meanwhile become guild notices; text channels
+ * whose lastMessageId passed the persisted watermark are
+ * fetched (bounded) and new Bot mentions become unread
+ * notices; known DM channels are fetched the same way.
+ * First sight of a channel/guild only seeds the baseline —
+ * history from before judgment existed is never flooded as
+ * unread. Failures are counted per channel and never block
+ * login. Voice notices are not part of this (non-retained).
+ */
+export async function runDiscordNotificationCatchup(active: ClientLike): Promise<void> {
+	if (!discordNotificationsEnabled) return;
+	loadNotificationLedger();
+	notificationLedgerDiagnostics.catchupScans += 1;
+	const botId = active.user?.id ?? null;
+	let scanned = 0;
+	const scanChannel = async (
+		channel: ChannelLike, guildId: string | null, isDm: boolean, dmAuthorId: string | null,
+	): Promise<void> => {
+		const watermark = notificationWatermarks.get(channel.id) ?? null;
+		const lastMessageId = channel.lastMessageId ?? null;
+		if (watermark == null) {
+			// Baseline seed only.
+			if (isSnowflakeId(lastMessageId)) {
+				notificationWatermarks.set(channel.id, lastMessageId);
+				notificationLedgerDiagnostics.catchupSeededChannels += 1;
+				notificationLedgerDirty = true;
+			}
+			return;
+		}
+		if (lastMessageId != null && !discordSnowflakeAfter(lastMessageId, watermark)) return;
+		if (typeof channel.messages?.fetch !== 'function') return;
+		if (scanned >= DISCORD_CATCHUP_CHANNEL_CAP) return;
+		scanned += 1;
+		notificationLedgerDiagnostics.catchupChannelsScanned += 1;
+		try {
+			const fetched = await channel.messages.fetch({limit: DISCORD_CATCHUP_FETCH_LIMIT, after: watermark});
+			const list = fetched != null && typeof (fetched as CollectionLike<MessageLike>).values === 'function'
+				? [...(fetched as CollectionLike<MessageLike>).values()]
+				: [];
+			const mapped: Array<DiscordCatchupMessageLike> = list.map((message) => ({
+				id: message.id,
+				authorId: message.author?.id ?? null,
+				authorName: message.author?.globalName ?? message.author?.username ?? '不明なユーザー',
+				authorBot: message.author?.bot === true,
+				mentionsBot: botId != null && (message.mentions?.users?.has?.(botId) ?? false),
+				content: message.content ?? '',
+				createdAt: message.createdAt instanceof Date ? message.createdAt.toISOString() : null,
+			}));
+			const {notices, watermark: next} = selectDiscordCatchupNotices(mapped, watermark, botId, isDm);
+			for (const notice of notices) {
+				notificationLedgerDiagnostics.catchupNotices += 1;
+				emitDiscordNotification({
+					kind: isDm ? 'dm' : 'mention',
+					title: isDm ? `Discord DM: ${notice.authorName}` : `Discord メンション: ${notice.authorName}`,
+					body: notice.content !== '' ? notice.content.slice(0, 200)
+						: messageContentIntentEnabled ? '（本文なし）'
+						: '（本文はMessageContentインテント未許可のため表示できません。Developer Portalで有効化するか、Discordモードでチャンネルを開いてください）',
+					guildId,
+					channelId: channel.id,
+					authorId: notice.authorId ?? dmAuthorId,
+					messageId: notice.id,
+					createdAt: notice.createdAt ?? undefined,
+				});
+			}
+			if (next != null && discordSnowflakeAfter(next, watermark)) {
+				notificationWatermarks.set(channel.id, next);
+				notificationLedgerDirty = true;
+			}
+		} catch (error) {
+			notificationLedgerDiagnostics.catchupFailures += 1;
+			logger.warn('Discord notification catch-up channel failed', {
+				channelId: channel.id,
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
+	try {
+		const guilds = [...active.guilds.cache.values()];
+		const firstGuildBaseline = notificationKnownGuildIds == null;
+		notificationKnownGuildIds ??= new Set();
+		for (const guild of guilds) {
+			if (!firstGuildBaseline && !notificationKnownGuildIds.has(guild.id)) {
+				notificationLedgerDiagnostics.catchupNotices += 1;
+				emitDiscordNotification({
+					kind: 'guild',
+					title: 'Discord: サーバーへ追加されました',
+					body: guild.name ?? 'サーバー',
+					guildId: guild.id,
+					channelId: null,
+				});
+			}
+			notificationKnownGuildIds.add(guild.id);
+			for (const channel of guild.channels.cache.values()) {
+				if (channel == null) continue;
+				const textBased = typeof channel.isTextBased === 'function'
+					? channel.isTextBased()
+					: channel.type === 0 || channel.type === 5 || channel.type === 11 || channel.type === 12;
+				if (!textBased) continue;
+				if (!botCanViewChannel(guild, channel)) continue;
+				await scanChannel(channel, guild.id, false, null);
+			}
+		}
+		for (const [authorId, channelId] of notificationDmChannels) {
+			try {
+				const channel = await active.channels.fetch(channelId);
+				if (channel != null) await scanChannel(channel, null, true, authorId);
+			} catch {
+				notificationLedgerDiagnostics.catchupFailures += 1;
+			}
+		}
+	} catch (error) {
+		notificationLedgerDiagnostics.catchupFailures += 1;
+		logger.warn('Discord notification catch-up failed', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	}
+	if (notificationLedgerDirty) saveNotificationLedger();
 }
 
 /**
@@ -4890,6 +5256,14 @@ function registerGatewayHandlers(active: ClientLike): void {
 	}) as never);
 	active.on('guildCreate', ((guild: {id?: string; name?: string}) => {
 		discordCache.invalidate('guilds');
+		if (isSnowflakeId(guild.id)) {
+			loadNotificationLedger();
+			notificationKnownGuildIds ??= new Set();
+			notificationKnownGuildIds.add(guild.id);
+			// Persist now: an unsaved known-guild would make the
+			// next catch-up re-notify this guild addition.
+			saveNotificationLedger();
+		}
 		prefetchDiscordGuild(guild.id ?? '');
 		emitDiscordNotification({
 			kind: 'guild',
@@ -4905,10 +5279,25 @@ function registerGatewayHandlers(active: ClientLike): void {
 		// previously only delete/update invalidated, so a plain
 		// guild message waited for the 10 s poll / cache TTL.
 		invalidateDiscordMessageCache(message.channelId ?? message.channel?.id ?? null);
+		// Watermark every observed message so the login catch-up
+		// scan only judges arrivals after this point.
+		noteNotificationWatermark(message.channelId ?? message.channel?.id ?? null, message.id ?? null);
 		const botId = active.user?.id;
 		if (message.author?.bot || (botId != null && message.author?.id === botId)) return;
 		const isDm = message.guildId == null || message.channel?.type === 1;
 		if (isDm && message.author?.id != null && message.author.id !== botId) {
+			// Remember the DM channel so a logged-out DM from a
+			// known author can be found by catch-up. A first-ever
+			// DM from a new author while logged out cannot be
+			// enumerated through the Bot API (documented limit).
+			const dmChannelId = message.channelId ?? message.channel?.id ?? null;
+			if (isSnowflakeId(message.author.id) && isSnowflakeId(dmChannelId)) {
+				loadNotificationLedger();
+				if (notificationDmChannels.get(message.author.id) !== dmChannelId) {
+					notificationDmChannels.set(message.author.id, dmChannelId);
+					saveNotificationLedger();
+				}
+			}
 			// DM history is keyed dm:<guild>:<user>; drop every DM
 			// history copy and wake an open DM for this author.
 			discordCache.invalidate('messages:dm:');
@@ -4937,6 +5326,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			guildId: message.guildId ?? null,
 			channelId: message.channelId ?? null,
 			authorId: message.author?.id ?? null,
+			messageId: message.id ?? null,
 		});
 	}) as never);
 	// Cache invalidation so lists never serve pre-change data: member
@@ -4977,6 +5367,8 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			for (let i = recentNotifications.length - 1; i >= 0; i--) {
 				if (recentNotifications[i]?.guildId === guild.id) recentNotifications.splice(i, 1);
 			}
+			notificationKnownGuildIds?.delete(guild.id);
+			saveNotificationLedger();
 		}
 	}) as never);
 	active.on('voiceStateUpdate', ((
@@ -8095,7 +8487,12 @@ export function disconnectDiscordBot(): void {
 	memberIntentEnabled = false;
 	messageContentIntentEnabled = false;
 	loginInFlight = null;
-	recentNotifications.length = 0;
+	// Logout/disconnect keeps the notification ledger: read/
+	// unread judgment must survive the logged-out period, and
+	// the next login's catch-up scan judges what arrived
+	// meanwhile. Only token replace/delete and notifications
+	// OFF empty it. Flush any watermark-only updates now.
+	if (notificationLedgerDirty) saveNotificationLedger();
 	lastError = null;
 	voiceError = null;
 	botSelfMute = false;
