@@ -47,7 +47,7 @@ export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
 export const STUDIO_WORKLET_FADE_IN_FRAMES = 32;
 export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 4800; // 100 ms
 /** Continuous underrun beyond this re-arms the jitter prebuffer. */
-export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 2880; // 60 ms
+export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 14400; // 300 ms: keepalive covers short gaps; reprime must not expand a 61 ms hiccup into ~180 ms silence
 /** Max standing-backlog trim per render block (gradual). */
 export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
 
