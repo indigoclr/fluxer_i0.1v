@@ -65,7 +65,7 @@ use config::{
     BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
 };
 use dsp::{
-    apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_master_final_ceiling, apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, master_final_ceiling, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
 };
 use graph::MixerGraph;
@@ -3641,8 +3641,9 @@ fn audio_loop(
         // Master is meter-only: no master chain, gain, mute,
         // pan or output preamp exists to apply here. The summed
         // union is Master OUT exactly as mixed; global mute/PTT
-        // gate it once below.
-        clamp_output(&mut master_out);
+        // gate it once below. No pre-gate clamp: the final
+        // ceiling after the gate must see the true summed peak
+        // (a +6 dB centre-mono sum is 2.0, not a pre-clipped 1.0).
         // Mute + PTT behind the master: gate Master OUT once
         // so the Fluxer track, Discord, local Monitor playback,
         // the mic-test return and the master meter all carry
@@ -3665,16 +3666,23 @@ fn audio_loop(
             &mut push_to_talk_send_live,
             &mut push_to_talk_ramp_step,
         );
-        clamp_output(&mut master_out);
+        // A-8 final ceiling post-gate: -1 dBFS sample peak
+        // (not true-peak), soft knee, applied once to the
+        // gated Master OUT every listener hears/sends.
+        let master_pre_ceiling_peak = apply_master_final_ceiling(&mut master_out);
         let master_tap = master_out;
         if activity.meters_visible {
             let mono_peak = master_tap
                 .chunks_exact(2)
                 .map(|frame| ((frame[0] + frame[1]) * 0.5).abs())
                 .fold(0.0f32, f32::max);
-            voice_clip = mono_peak >= 1.0;
+            // Clip = the final ceiling engaged (pre-ceiling peak
+            // over -1 dBFS); levels read the post-ceiling signal
+            // actually sent, so the meter never shows a level
+            // the encoder did not receive.
+            voice_clip = master_pre_ceiling_peak > master_final_ceiling();
             voice_level_db = if mono_peak > 0.0 { 20.0 * mono_peak.log10() } else { -120.0 };
-            live_clip = clipped(&master_tap);
+            live_clip = voice_clip;
             live_left_db = peak_db_channel(&master_tap, 0);
             live_right_db = peak_db_channel(&master_tap, 1);
             master_left_db = live_left_db;
@@ -3706,7 +3714,10 @@ fn audio_loop(
                 for (dst, src) in discord_mix.iter_mut().zip(share_direct_block.iter()) {
                     *dst = dsp::sanitize(*dst + *src);
                 }
-                clamp_output(&mut discord_mix);
+                // The Discord sum re-adds direct share after the
+                // Master ceiling, so the same final ceiling
+                // bounds the actual Discord send sample peak.
+                apply_master_final_ceiling(&mut discord_mix);
                 // Bus 252 (not 253) marks "contains direct share":
                 // main can drop in-flight frames whole when proof
                 // flips blocked before this frame is forwarded.
