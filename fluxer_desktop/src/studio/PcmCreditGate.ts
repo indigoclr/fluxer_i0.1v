@@ -58,6 +58,43 @@ interface GateLane<T> {
 	lastProgressMs: number;
 }
 
+/** D-2: credit evidence per (window, bus). The aggregate alone
+ * could not say WHICH bus stalled, dropped oldest, or reset:
+ * a bus-252 flood and a dead Master consumer looked identical.
+ * Lane counters survive forget() (window gone) so the episode
+ * that died is still readable; live=false marks that. */
+export interface PcmCreditLaneCounters {
+	readonly webContentsId: number;
+	readonly bus: number;
+	readonly live: boolean;
+	readonly offeredFrames: number;
+	readonly sentFrames: number;
+	readonly queuedFrames: number;
+	readonly droppedOldestFrames: number;
+	/** Queued frames dropped by forget(), a subset of droppedOldest. */
+	readonly droppedWindowGoneFrames: number;
+	readonly ackedFrames: number;
+	readonly overAckFrames: number;
+	readonly creditResets: number;
+	readonly expiredInFlightFrames: number;
+	readonly inFlightNow: number;
+	readonly queuedNow: number;
+}
+
+interface LaneTotals {
+	webContentsId: number;
+	bus: number;
+	offeredFrames: number;
+	sentFrames: number;
+	queuedFrames: number;
+	droppedOldestFrames: number;
+	droppedWindowGoneFrames: number;
+	ackedFrames: number;
+	overAckFrames: number;
+	creditResets: number;
+	expiredInFlightFrames: number;
+}
+
 export const PCM_CREDIT_FRAMES = 8;
 export const PCM_CREDIT_QUEUE_FRAMES = 4;
 export const PCM_CREDIT_EXPIRY_MS = 250;
@@ -67,14 +104,13 @@ export class PcmCreditGate<T> {
 	private readonly queueFrames: number;
 	private readonly creditExpiryMs: number;
 	private readonly lanes = new Map<string, GateLane<T>>();
-	private offeredFrames = 0;
-	private sentFrames = 0;
-	private queuedFrames = 0;
-	private droppedOldestFrames = 0;
-	private ackedFrames = 0;
-	private overAckFrames = 0;
-	private creditResets = 0;
-	private expiredInFlightFrames = 0;
+	private readonly totals = new Map<string, LaneTotals>();
+	/** Totals of archived lanes evicted for the lane cap, so the
+	 * aggregate stays cumulative since main start. */
+	private readonly retired = {
+		offeredFrames: 0, sentFrames: 0, queuedFrames: 0, droppedOldestFrames: 0,
+		ackedFrames: 0, overAckFrames: 0, creditResets: 0, expiredInFlightFrames: 0,
+	};
 
 	constructor(options: PcmCreditGateOptions = {}) {
 		this.creditFrames = Math.max(1, Math.floor(options.creditFrames ?? PCM_CREDIT_FRAMES));
@@ -92,14 +128,59 @@ export class PcmCreditGate<T> {
 		return lane;
 	}
 
+	private totalsFor(targetId: number, bus: number): LaneTotals {
+		const key = `${targetId}:${bus}`;
+		let totals = this.totals.get(key);
+		if (totals == null) {
+			// Bound archived lanes: windows are few, but a long
+			// session of popouts must not grow diagnostics forever.
+			// Only non-live lanes are evicted, oldest first.
+			while (this.totals.size >= 48) {
+				for (const [oldKey, old] of this.totals) {
+					if (!this.lanes.has(oldKey)) {
+						this.retired.offeredFrames += old.offeredFrames;
+						this.retired.sentFrames += old.sentFrames;
+						this.retired.queuedFrames += old.queuedFrames;
+						this.retired.droppedOldestFrames += old.droppedOldestFrames;
+						this.retired.ackedFrames += old.ackedFrames;
+						this.retired.overAckFrames += old.overAckFrames;
+						this.retired.creditResets += old.creditResets;
+						this.retired.expiredInFlightFrames += old.expiredInFlightFrames;
+						this.totals.delete(oldKey);
+						break;
+					}
+				}
+				// All archived lanes live: real windows may exceed
+				// the cap (bounded by actual destinations), but
+				// do not spin.
+				if ([...this.totals.keys()].every((key) => this.lanes.has(key))) break;
+			}
+			totals = {
+				webContentsId: targetId,
+				bus,
+				offeredFrames: 0,
+				sentFrames: 0,
+				queuedFrames: 0,
+				droppedOldestFrames: 0,
+				droppedWindowGoneFrames: 0,
+				ackedFrames: 0,
+				overAckFrames: 0,
+				creditResets: 0,
+				expiredInFlightFrames: 0,
+			};
+			this.totals.set(key, totals);
+		}
+		return totals;
+	}
+
 	/** Send queued frames while credit allows; returns them in order. */
-	private flush(lane: GateLane<T>, nowMs: number): Array<T> {
+	private flush(lane: GateLane<T>, totals: LaneTotals, nowMs: number): Array<T> {
 		const send: Array<T> = [];
 		while (lane.inFlight < this.creditFrames && lane.queue.length > 0) {
 			const next = lane.queue.shift() as T;
 			if (lane.inFlight === 0) lane.lastProgressMs = nowMs;
 			lane.inFlight += 1;
-			this.sentFrames += 1;
+			totals.sentFrames += 1;
 			send.push(next);
 		}
 		return send;
@@ -111,35 +192,36 @@ export class PcmCreditGate<T> {
 	 * or queued-newest + payload after a credit-lease reset).
 	 */
 	offer(targetId: number, bus: number, payload: T, nowMs: number): Array<T> {
-		this.offeredFrames += 1;
+		const totals = this.totalsFor(targetId, bus);
+		totals.offeredFrames += 1;
 		const lane = this.lane(targetId, bus);
 		const send: Array<T> = [];
 		if (lane.inFlight > 0 && nowMs - lane.lastProgressMs > this.creditExpiryMs) {
 			// Lease expired: acks stopped (reload/wedge). Reset
 			// credit and flush the newest queued frames first so
 			// recovery delivers fresh audio, not a deadlock.
-			this.creditResets += 1;
-			this.expiredInFlightFrames += lane.inFlight;
+			totals.creditResets += 1;
+			totals.expiredInFlightFrames += lane.inFlight;
 			lane.inFlight = 0;
 			lane.lastProgressMs = nowMs;
-			send.push(...this.flush(lane, nowMs));
+			send.push(...this.flush(lane, totals, nowMs));
 		}
 		if (lane.inFlight < this.creditFrames && lane.queue.length === 0) {
 			if (lane.inFlight === 0) lane.lastProgressMs = nowMs;
 			lane.inFlight += 1;
-			this.sentFrames += 1;
+			totals.sentFrames += 1;
 			send.push(payload);
 			return send;
 		}
 		lane.queue.push(payload);
-		this.queuedFrames += 1;
+		totals.queuedFrames += 1;
 		while (lane.queue.length > this.queueFrames) {
 			lane.queue.shift();
-			this.droppedOldestFrames += 1;
+			totals.droppedOldestFrames += 1;
 		}
 		// Credit may have freed via the reset flush above while
 		// the queue was non-empty; drain in order.
-		send.push(...this.flush(lane, nowMs));
+		send.push(...this.flush(lane, totals, nowMs));
 		return send;
 	}
 
@@ -151,51 +233,139 @@ export class PcmCreditGate<T> {
 			// Ack for a lane that never sent or was forgotten
 			// (window gone / reload racing the preload): the
 			// frames it claims to release do not exist here, so
-			// it is over-ack evidence, not a silent no-op.
-			this.overAckFrames += Math.floor(count);
+			// it is over-ack evidence, not a silent no-op. C-4:
+			// never CREATE a totals lane for it -- ack spam from
+			// ever-new windows accumulated archived lanes the
+			// cap could not evict while real lanes were live;
+			// unknown-lane over-ack lands in the retired total.
+			const known = this.totals.get(`${targetId}:${bus}`);
+			if (known != null) known.overAckFrames += Math.floor(count);
+			else this.retired.overAckFrames += Math.floor(count);
 			return [];
 		}
+		const totals = this.totalsFor(targetId, bus);
 		const applied = Math.min(Math.floor(count), lane.inFlight);
-		this.overAckFrames += Math.floor(count) - applied;
+		totals.overAckFrames += Math.floor(count) - applied;
 		// An ack that releases nothing (fractional count, or
 		// nothing in flight) is not progress: stamping it let
 		// repeated bogus acks hold the credit lease open
 		// forever, so a wedged renderer never reset.
 		if (applied === 0) return [];
-		this.ackedFrames += applied;
+		totals.ackedFrames += applied;
 		lane.inFlight -= applied;
 		lane.lastProgressMs = nowMs;
-		return this.flush(lane, nowMs);
+		return this.flush(lane, totals, nowMs);
+	}
+
+	/** C-4: one lane dead (kind-scope lease expiry): drop only
+	 * that (window, bus) lane. Leaving it kept stale queued
+	 * frames + exhausted credit that flushed as old audio /
+	 * stalled the lane when the window later re-claimed, while
+	 * the window's other proven buses must keep flowing. */
+	forgetLane(targetId: number, bus: number): void {
+		const key = `${targetId}:${bus}`;
+		const lane = this.lanes.get(key);
+		if (lane == null) return;
+		const totals = this.totals.get(key);
+		if (totals != null) {
+			totals.droppedOldestFrames += lane.queue.length;
+			totals.droppedWindowGoneFrames += lane.queue.length;
+		}
+		this.lanes.delete(key);
 	}
 
 	/** Window gone: drop its lanes (queued frames counted dropped). */
 	forget(targetId: number): void {
 		for (const [key, lane] of [...this.lanes]) {
 			if (key.startsWith(`${targetId}:`)) {
-				this.droppedOldestFrames += lane.queue.length;
+				const totals = this.totals.get(key);
+				if (totals != null) {
+					totals.droppedOldestFrames += lane.queue.length;
+					totals.droppedWindowGoneFrames += lane.queue.length;
+				}
 				this.lanes.delete(key);
 			}
 		}
 	}
 
 	snapshot(): PcmCreditGateCounters {
-		let inFlightNow = 0;
-		let queuedNow = 0;
-		for (const lane of this.lanes.values()) {
-			inFlightNow += lane.inFlight;
-			queuedNow += lane.queue.length;
-		}
-		return {
-			offeredFrames: this.offeredFrames,
-			sentFrames: this.sentFrames,
-			queuedFrames: this.queuedFrames,
-			droppedOldestFrames: this.droppedOldestFrames,
-			ackedFrames: this.ackedFrames,
-			overAckFrames: this.overAckFrames,
-			creditResets: this.creditResets,
-			expiredInFlightFrames: this.expiredInFlightFrames,
-			inFlightNow,
-			queuedNow,
+		const aggregate = {
+			...this.retired,
+			inFlightNow: 0,
+			queuedNow: 0,
 		};
+		for (const totals of this.totals.values()) {
+			aggregate.offeredFrames += totals.offeredFrames;
+			aggregate.sentFrames += totals.sentFrames;
+			aggregate.queuedFrames += totals.queuedFrames;
+			aggregate.droppedOldestFrames += totals.droppedOldestFrames;
+			aggregate.ackedFrames += totals.ackedFrames;
+			aggregate.overAckFrames += totals.overAckFrames;
+			aggregate.creditResets += totals.creditResets;
+			aggregate.expiredInFlightFrames += totals.expiredInFlightFrames;
+		}
+		for (const lane of this.lanes.values()) {
+			aggregate.inFlightNow += lane.inFlight;
+			aggregate.queuedNow += lane.queue.length;
+		}
+		return aggregate;
 	}
+
+	/** Per-(window, bus) credit evidence, archived lanes included. */
+	laneCounters(): Array<PcmCreditLaneCounters> {
+		return [...this.totals.entries()]
+			.map(([key, totals]) => {
+				const lane = this.lanes.get(key);
+				return {
+					...totals,
+					live: lane != null,
+					inFlightNow: lane?.inFlight ?? 0,
+					queuedNow: lane?.queue.length ?? 0,
+				};
+			})
+			.sort((a, b) => a.bus - b.bus || a.webContentsId - b.webContentsId);
+	}
+}
+
+/** Buses a claim kind can own (PcmTargetClaim BUS_KINDS):
+ * voice decides bus 1/2 and is the bus-252 fallback player,
+ * mic-test only bus 1, discord only bus 252. */
+export type PcmCreditClaimKind = 'voice' | 'discord' | 'mic-test';
+export const PCM_CREDIT_KIND_BUSES: Readonly<
+	Record<PcmCreditClaimKind, ReadonlyArray<1 | 2 | 252>>
+> = {
+	voice: [1, 2, 252],
+	'mic-test': [1],
+	discord: [252],
+};
+
+/**
+ * C-4 residual: a kind-scope lease expiry must forget EVERY
+ * lane that kind owned, not only the dead bus that tripped
+ * the lease. Forgetting only bus 1 left the expired voice
+ * window's bus-2 (share) and bus-252 lanes queued with
+ * exhausted credit; a later ack from that window flushed the
+ * stale queued frames to a window that no longer owned the
+ * bus (stale send), and a re-claim inherited the dead lane.
+ * A lane is kept only when the same window is still the live
+ * destination for that bus under another kind (voice+discord
+ * in one window: voice expiry must not kill Discord receive;
+ * voice+mic-test: bus 1 stays with the mic test). Returns
+ * the buses forgotten, for evidence/tests.
+ */
+export function forgetKindOwnedCreditLanes<T>(
+	gate: PcmCreditGate<T>,
+	kind: PcmCreditClaimKind,
+	webContentsId: number,
+	destinations: Readonly<
+		Record<1 | 2 | 252, {readonly webContentsId: number | null}>
+	>,
+): Array<1 | 2 | 252> {
+	const forgotten: Array<1 | 2 | 252> = [];
+	for (const bus of PCM_CREDIT_KIND_BUSES[kind]) {
+		if (destinations[bus].webContentsId === webContentsId) continue;
+		gate.forgetLane(webContentsId, bus);
+		forgotten.push(bus);
+	}
+	return forgotten;
 }
