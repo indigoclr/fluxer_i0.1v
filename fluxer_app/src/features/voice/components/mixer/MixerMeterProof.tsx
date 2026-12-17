@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {useEffect, useState} from 'react';
-
 /**
  * Signal -> meter-display proof counters, per mixer surface
  * ('settings' embedded bank vs 'call' mixer panel). One counter
@@ -25,7 +23,9 @@ import {useEffect, useState} from 'react';
  * pushed (activity metersVisible / engine meterFps upstream).
  * Counters are cumulative for the renderer session and never
  * reset by visibility changes, so before/after readings around
- * opening a surface are comparable.
+ * opening a surface are comparable. Readout lives only in the
+ * 音声デバッグ popup (2026-12-18 user instruction: proof labels
+ * off the active mixer/settings surfaces); counting stays here.
  */
 
 export type MixerMeterSurface = 'settings' | 'call';
@@ -116,52 +116,36 @@ export function resetMixerMeterProofCountersForTest(): void {
 	countersBySurface.call = emptyCounters();
 }
 
-export function formatMixerMeterProofCounters(
-	surface: MixerMeterSurface,
-	counters: MixerMeterProofCounters,
-): string {
-	const peak = counters.maxRenderedPeakDb == null ? '—' : `${counters.maxRenderedPeakDb.toFixed(1)}dB`;
-	return (
-		`メーター証明[${surface}] 受信${counters.levelsReceived}` +
-		`(不正${counters.levelsInvalid}) 受理${counters.pushAccepted}` +
-		`(poll${counters.pollAccepted}/不可視破棄${counters.droppedInvisible}) ` +
-		`描画${counters.framesRendered} 最大描画${peak}`
-	);
+/**
+ * Furthest hop the counters prove, as a label the 音声デバッグ
+ * sanitizer renders verbatim. The preformatted Japanese line
+ * this replaces collapsed to `other` in the popup, so the
+ * aggregated judgment was unreadable at its destination.
+ * Poll-only acceptance never proves the push path.
+ */
+export type MixerMeterProofHop =
+	| 'rendered'
+	| 'accepted-not-rendered'
+	| 'poll-only'
+	| 'received-not-accepted'
+	| 'no-receipt';
+
+export function mixerMeterProofHop(counters: MixerMeterProofCounters): MixerMeterProofHop {
+	if (counters.framesRendered > 0) return 'rendered';
+	if (counters.pushAccepted > 0) return 'accepted-not-rendered';
+	if (counters.pollAccepted > 0) return 'poll-only';
+	if (counters.levelsReceived > 0) return 'received-not-accepted';
+	return 'no-receipt';
 }
 
-/**
- * Live one-line proof readout for a mixer surface header. Reads
- * the counters at 1 Hz in its own component so the strip bank
- * never re-renders for diagnostics; the interval stops with the
- * surface (unmount), matching the visibility gate's scope.
- */
-export function MixerMeterProofLine({surface}: {surface: MixerMeterSurface}) {
-	const [, setTick] = useState(0);
-	useEffect(() => {
-		const timer = window.setInterval(() => setTick((tick) => tick + 1), 1000);
-		return () => window.clearInterval(timer);
-	}, []);
-	return (
-		<span
-			// Fixed geometry: the counters grow every second, and as a
-			// nowrap flex item this line used to push the view controls
-			// and flip the settings mixer header's wrap point, shifting
-			// the strip bank below it (がたつき). It now shrinks and
-			// truncates inside its own box; siblings never move.
-			style={{
-				fontSize: 11,
-				opacity: 0.75,
-				whiteSpace: 'nowrap',
-				overflow: 'hidden',
-				textOverflow: 'ellipsis',
-				minWidth: 0,
-				flex: '1 1 0',
-				fontVariantNumeric: 'tabular-nums',
-				contain: 'layout paint',
-			}}
-			data-flx={`voice.mixer.meter-proof-${surface}`}
-		>
-			{formatMixerMeterProofCounters(surface, getMixerMeterProofCounters()[surface])}
-		</span>
-	);
+/** Structured 音声デバッグ section: hop judgment per surface
+ * plus the raw counters, all sanitizer-readable. */
+export function mixerMeterProofDebugSection(
+	counters: Record<MixerMeterSurface, MixerMeterProofCounters>,
+): Record<string, unknown> {
+	return {
+		settingsHop: mixerMeterProofHop(counters.settings),
+		callHop: mixerMeterProofHop(counters.call),
+		counters,
+	};
 }
