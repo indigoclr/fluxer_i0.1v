@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+	AUDIO_SHARE_PLACEHOLDER_HEIGHT,
+	AUDIO_SHARE_PLACEHOLDER_WIDTH,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import type {TrackPublishOptions} from 'livekit-client';
+
+export {AUDIO_SHARE_PLACEHOLDER_HEIGHT, AUDIO_SHARE_PLACEHOLDER_WIDTH};
 
 /**
  * Black placeholder video for the audio share.
@@ -15,19 +21,19 @@ import type {TrackPublishOptions} from 'livekit-client';
  * requested at publish, then re-requested on a slow timer
  * so a peer subscribing later (or an SFU keyframe request)
  * still gets a frame instead of a frozen/absent picture.
- * The track publishes under the audio-share name marker so
- * every side can tell it from a real share's video; a real
+ * The track publishes under the audio-share name marker at
+ * distinctive placeholder dimensions (see AudioShareOutput)
+ * so every side can tell it from a real share's video even
+ * if the name is rewritten; a real
  * share withdraws it before publishing (priority, no
  * duplicate ScreenShare source) and it stops with the
  * audio share.
  */
 
-export const AUDIO_SHARE_PLACEHOLDER_WIDTH = 320;
-export const AUDIO_SHARE_PLACEHOLDER_HEIGHT = 180;
 /** Slow frame re-request cadence (~0.5 fps): enough for
  * late subscribers/keyframe recovery, negligible bitrate. */
 export const AUDIO_SHARE_PLACEHOLDER_FRAME_INTERVAL_MS = 2_000;
-/** Black 320x180 at ~0 fps needs almost nothing; the cap
+/** Black placeholder at ~0 fps needs almost nothing; the cap
  * keeps a misbehaving encoder from spending real bitrate. */
 export const AUDIO_SHARE_PLACEHOLDER_MAX_BITRATE_BPS = 50_000;
 
