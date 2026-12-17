@@ -130,10 +130,18 @@ describe('startup proof workflow diagnostics', () => {
 		assert.match(fn, /function Test-StartupProof/);
 	});
 
-	test('Test-StartupProof returns a single boolean and prints proof content', (t) => {
+	// Inner pwsh budgets 10 s + 30 s < explicit 45 s test
+	// budget: a hung pwsh is killed and fails by name instead
+	// of waiting unbounded (node:test has no default timeout).
+	test('Test-StartupProof returns a single boolean and prints proof content', {timeout: 45_000}, (t) => {
 		const pwsh = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'], {
 			encoding: 'utf8',
+			timeout: 10_000,
+			killSignal: 'SIGTERM',
 		});
+		if (pwsh.error?.code === 'ETIMEDOUT') {
+			assert.fail('pwsh probe timed out after 10000ms (child killed)');
+		}
 		if (pwsh.error || pwsh.status !== 0) {
 			t.skip('pwsh not available on this host; Windows CI runs this fixture');
 			return;
@@ -168,8 +176,18 @@ describe('startup proof workflow diagnostics', () => {
 		].join('\n');
 		const scriptPath = path.join(dir, 'fixture.ps1');
 		fs.writeFileSync(scriptPath, script, 'utf8');
-		const run = spawnSync('pwsh', ['-NoProfile', '-File', scriptPath], {encoding: 'utf8'});
-		assert.equal(run.status, 0, `pwsh fixture failed:\n${run.stdout}\n${run.stderr}`);
+		const run = spawnSync('pwsh', ['-NoProfile', '-File', scriptPath], {
+			encoding: 'utf8',
+			timeout: 30_000,
+			killSignal: 'SIGTERM',
+		});
+		assert.equal(
+			run.status,
+			0,
+			run.error?.code === 'ETIMEDOUT'
+				? 'pwsh fixture timed out after 30000ms (child killed)'
+				: `pwsh fixture failed:\n${run.stdout}\n${run.stderr}`,
+		);
 		// Display path: proof content reaches the console, not the
 		// function return value.
 		assert.match(run.stdout, /fluxer-startup-proof\/v1/);
