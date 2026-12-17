@@ -497,6 +497,35 @@ export interface DiscordBotState {
 	 * exception never re-pushes the current packet). */
 	readonly receiveReorderDroppedPackets: number;
 	readonly receiveDeliverErrors: number;
+	/** B1: per-user subscribe() throws (counted, named, retried
+	 * with backoff) and retry timers actually scheduled. A
+	 * subscribe failure used to vanish into an empty catch with
+	 * no counter and no retry until the next speaking-start
+	 * edge, which a continuously speaking user never refires. */
+	readonly receiveSubscribeFailures: number;
+	readonly receiveSubscribeRetriesScheduled: number;
+	/** B2: reorder epoch boundaries cleared on voice
+	 * disconnect/reconnect. Buffered pre-disconnect packets and
+	 * the old expected sequence must not drop or decrypt-fail
+	 * the first packets of the new epoch. */
+	readonly receiveReorderReconnectClears: number;
+	/** B4: concealment frames inserted into a speaker queue at
+	 * the exact declared-loss position (lost minus PLC/silence
+	 * the tick already emitted for that gap), and declared-lost
+	 * frames that could not be concealed (unknown SSRC->user,
+	 * not receiving, deafened). Inserted + skipped + credited
+	 * accounts for every declared-lost frame. */
+	readonly receiveLossConcealmentFrames: number;
+	readonly receiveLossConcealmentSkippedFrames: number;
+	/** B6: stall schedule slots forgiven past the retained-debt
+	 * bound, extra catchup frames emitted past the first per
+	 * tick, and reorder flushes deferred one loop turn after a
+	 * stall so socket-queued packets land before loss is
+	 * declared. Forgiven is the only stall timeline discard,
+	 * and it is counted, never silent. */
+	readonly receiveStallForgivenFrames: number;
+	readonly receiveCatchupExtraFrames: number;
+	readonly receiveReorderStallFlushDeferred: number;
 	/** Distinct RTP SSRCs seen by reorder wrapper; growth
 	 * with speakingStarts=0 names SSRC->user mapping absence. */
 	readonly receiveUdpSsrcs: number;
@@ -1221,6 +1250,12 @@ function armSendProof(primeBytes = 0): void {
 let voiceGuildId: string | null = null;
 let voiceChannelId: string | null = null;
 let voiceStatus: DiscordBotState['voiceStatus'] = 'idle';
+/** B2: a disconnect happened on the current connection and
+ * the matching reconnect-ready has not landed yet. The ready
+ * edge then clears the reorder epoch again (packets held
+ * during signalling) and resubscribes speakers whose streams
+ * died with the old transport. */
+let voiceReconnectPending = false;
 let voiceError: string | null = null;
 let memberIntentEnabled = false;
 let messageContentIntentEnabled = false;
@@ -1526,6 +1561,14 @@ let receiveSubscriptions = 0;
 let receiveReorderResyncs = 0;
 let receiveReorderDroppedPackets = 0;
 let receiveDeliverErrors = 0;
+let receiveSubscribeFailures = 0;
+let receiveSubscribeRetriesScheduled = 0;
+let receiveReorderReconnectClears = 0;
+let receiveLossConcealmentFrames = 0;
+let receiveLossConcealmentSkippedFrames = 0;
+let receiveStallForgivenFrames = 0;
+let receiveCatchupExtraFrames = 0;
+let receiveReorderStallFlushDeferred = 0;
 const receiveUdpSsrcSet = new Set<number>();
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
@@ -1769,7 +1812,15 @@ export function setDiscordReceiveUserVolumes(volumes: unknown): number {
  * frames sequential; the renderer ring adds the jitter buffer. */
 export const RECEIVE_FRAME_FRAMES = 960; // 20 ms at 48 kHz
 export const RECEIVE_TICK_MS = 20;
-const RECEIVE_QUEUE_CAP_FRAMES = 15; // 300 ms per speaker, drop oldest
+/** Per-speaker queue cap. B6: the caps used to mismatch —
+ * reorder could release 25 frames, the queue held 15, one tick
+ * emitted 12, and stall debt past 12 was forgiven — so one
+ * main-process stall discarded the same audio at three layers.
+ * The queue now holds a full reorder release plus standing
+ * depth, and tick debt is retained (below) instead of forgiven
+ * at the per-tick cap. Drop-oldest past this cap is counted in
+ * receiveQueueDroppedSamples. */
+export const RECEIVE_QUEUE_CAP_FRAMES = 30; // 600 ms per speaker, drop oldest
 /** Max frames one late tick may emit to repay schedule debt.
  * A main-process stall (engine IPC, encode, GC) delays the 20 ms
  * tick while packets keep queueing here; emitting only one frame
@@ -1781,6 +1832,14 @@ const RECEIVE_QUEUE_CAP_FRAMES = 15; // 300 ms per speaker, drop oldest
  * debt as one burst chunk moves the backlog into the playback
  * ring where it belongs and restores its jitter headroom. */
 export const RECEIVE_MAX_CATCHUP_FRAMES = 12; // 240 ms per tick
+/** B6: schedule debt retained across ticks after a stall.
+ * Debt past the per-tick catchup cap is NOT forgiven: the next
+ * ticks keep emitting catchup bursts until the timeline slots
+ * that fell due during the stall have all been emitted (real,
+ * PLC or keepalive). Only debt beyond this bound (a stall over
+ * ~1 s, whose audio the queue cap already bounded) is forgiven,
+ * counted in receiveStallForgivenFrames. */
+export const RECEIVE_MAX_STALL_DEBT_FRAMES = 50; // 1 s of timeline slots
 /** PLC: a missing frame repeats the last frame decaying; after
  * this many concealed frames the timeline continues as explicit
  * silence, then the speaker is dropped. The sink therefore always
@@ -1806,6 +1865,14 @@ interface ReceiveSpeaker {
 	 * speaker timeline is dropped after its silence tail. */
 	started: boolean;
 	firstQueuedAtMs: number;
+	/** B4 credit: PLC/silence frames the tick already emitted
+	 * while this speaker's queue was empty (e.g. during the
+	 * reorder wait). Declared loss inserts only
+	 * lost - credit concealment frames, so a gap the tick
+	 * already bridged is not lengthened twice and a gap it
+	 * never saw (standing depth absorbed the wait) is not
+	 * compressed. Capped at the reorder release size. */
+	concealedCreditFrames: number;
 }
 /** Standing frames required before a speaker starts playing. */
 export const RECEIVE_ONSET_PREBUFFER_FRAMES = 2;
@@ -1822,6 +1889,26 @@ let receiveNextTickAtMs = 0;
 export function receiveCatchupFrames(lateMs: number): number {
 	if (!Number.isFinite(lateMs) || lateMs < RECEIVE_TICK_MS) return 1;
 	return Math.min(RECEIVE_MAX_CATCHUP_FRAMES, 1 + Math.floor(lateMs / RECEIVE_TICK_MS));
+}
+
+/** B6 stall schedule for one tick firing `lateMs` behind:
+ * frames to emit now (per-tick cap), debt frames retained for
+ * the following ticks, and frames forgiven past the retained
+ * bound. framesDue + retained + forgiven = every slot that
+ * fell due; nothing is discarded uncounted. */
+export function receiveStallSchedule(lateMs: number): {
+	framesDue: number;
+	retainedDebtFrames: number;
+	forgivenFrames: number;
+} {
+	const totalDue =
+		!Number.isFinite(lateMs) || lateMs < RECEIVE_TICK_MS
+			? 1
+			: 1 + Math.floor(lateMs / RECEIVE_TICK_MS);
+	const framesDue = Math.min(RECEIVE_MAX_CATCHUP_FRAMES, totalDue);
+	const debt = totalDue - framesDue;
+	const retainedDebtFrames = Math.min(RECEIVE_MAX_STALL_DEBT_FRAMES, debt);
+	return {framesDue, retainedDebtFrames, forgivenFrames: debt - retainedDebtFrames};
 }
 
 /**
@@ -1930,6 +2017,10 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			// tick already concealed during the reorder wait is
 			// never lengthened a second time at decode.
 			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) receivedPlcFrames += 1;
+			// B4: this PLC/silence frame already bridges one
+			// timeline slot; credit it against a later declared
+			// loss so insertion does not double-conceal.
+			speaker.concealedCreditFrames = Math.min(25, speaker.concealedCreditFrames + 1);
 			speaker.missingTicks += 1;
 			if (speaker.missingTicks > RECEIVE_PLC_FRAMES + RECEIVE_SILENCE_FRAMES) {
 				receiveSpeakers.delete(userId);
@@ -1988,9 +2079,18 @@ function receiveTick(): void {
 	// zero standing fill while the backlog drains at realtime
 	// rate here. Debt beyond the cap is forgiven (the per-speaker
 	// queue cap already dropped the oldest audio).
-	const framesDue = receiveCatchupFrames(now - receiveNextTickAtMs);
-	receiveNextTickAtMs += framesDue * RECEIVE_TICK_MS;
-	if (receiveNextTickAtMs <= now) receiveNextTickAtMs = now + RECEIVE_TICK_MS;
+	const schedule = receiveStallSchedule(now - receiveNextTickAtMs);
+	const framesDue = schedule.framesDue;
+	receiveStallForgivenFrames += schedule.forgivenFrames;
+	if (framesDue > 1) receiveCatchupExtraFrames += framesDue - 1;
+	receiveNextTickAtMs += (framesDue + schedule.forgivenFrames) * RECEIVE_TICK_MS;
+	// Retained debt keeps the schedule behind `now`, so the
+	// following ticks keep repaying it in catchup bursts
+	// instead of the old reset forgiving every slot past the
+	// per-tick cap (timeline compression after every stall).
+	if (schedule.retainedDebtFrames === 0 && receiveNextTickAtMs <= now) {
+		receiveNextTickAtMs = now + RECEIVE_TICK_MS;
+	}
 	const frames: Array<Float32Array> = [];
 	let realFrames = 0;
 	for (let i = 0; i < framesDue; i++) {
@@ -2110,7 +2210,7 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			const oldest = receiveSpeakers.keys().next().value as string;
 			receiveSpeakers.delete(oldest);
 		}
-		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now()};
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0};
 		receiveSpeakers.set(userId, speaker);
 	} else {
 		// LRU touch: actively speaking users are evicted last.
@@ -2135,6 +2235,83 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 /** Queued (not yet played) samples for one speaker; diagnostics/tests. */
 export function receiveSpeakerQueuedSamples(userId: string): number {
 	return receiveSpeakers.get(userId)?.buffer.length ?? 0;
+}
+
+/**
+ * B4: insert concealment for declared-lost frames at their
+ * exact queue position, BEFORE the packets behind the gap are
+ * delivered/decoded. The old design inserted nothing and
+ * claimed the pacing tick's PLC had already bridged the gap;
+ * that is only true when the queue ran empty during the
+ * reorder wait. With standing depth (onset prebuffer / servo
+ * target) the tick played queued real frames during the wait,
+ * emitted no PLC, and the lost 20 ms simply vanished —
+ * timeline compression per lost packet, plus a decoder-state
+ * discontinuity. A loss burst declared at the reorder cap
+ * never waited at all, so nothing bridged it either.
+ *
+ * Inserted = lost - concealedCreditFrames (PLC/silence the
+ * tick already emitted for this speaker), so the total
+ * bridged slots always equals the declared loss: never
+ * compressed, never double-concealed. Concealment is PLC
+ * decay from the last real frame, then silence; it is not
+ * decoded audio, so decodedPcmBytes/lastDecodedPcmAtMs (the
+ * decode hop counters) do not move. Returns frames inserted.
+ */
+export function queueReceiveLossConcealment(userId: string, lostFrames: number): number {
+	if (!Number.isFinite(lostFrames) || lostFrames <= 0) return 0;
+	const lost = Math.floor(lostFrames);
+	if (discordBotDeafened()) {
+		receiveLossConcealmentSkippedFrames += lost;
+		return 0;
+	}
+	let speaker = receiveSpeakers.get(userId);
+	if (speaker == null) {
+		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
+			const oldest = receiveSpeakers.keys().next().value as string;
+			receiveSpeakers.delete(oldest);
+		}
+		// The timeline is already established (packets were
+		// lost from it): no onset prebuffer silence in front
+		// of the concealment, which would lengthen the gap.
+		speaker = {
+			buffer: new Float32Array(0),
+			lastFrame: null,
+			missingTicks: 0,
+			started: true,
+			firstQueuedAtMs: Date.now(),
+			concealedCreditFrames: 0,
+		};
+		receiveSpeakers.set(userId, speaker);
+	}
+	const credited = Math.min(speaker.concealedCreditFrames, lost);
+	speaker.concealedCreditFrames -= credited;
+	const inserted = lost - credited;
+	if (inserted > 0) {
+		const concealment = new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
+		for (let step = 0; step < inserted; step++) {
+			concealment.set(
+				plcFrame(speaker.lastFrame, step),
+				step * RECEIVE_FRAME_FRAMES * 2,
+			);
+		}
+		const joined = new Float32Array(speaker.buffer.length + concealment.length);
+		joined.set(speaker.buffer);
+		joined.set(concealment, speaker.buffer.length);
+		const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
+		if (joined.length > capSamples) {
+			receiveQueueDroppedSamples += joined.length - capSamples;
+			speaker.buffer = joined.slice(joined.length - capSamples);
+		} else {
+			speaker.buffer = joined;
+		}
+		receiveLossConcealmentFrames += inserted;
+		receivedPlcFrames += inserted;
+		speaker.missingTicks = 0;
+		receiveKeepaliveArmed = true;
+		ensureReceiveTick();
+	}
+	return inserted;
 }
 
 /** Consecutive stream failures per user (resubscribe backoff). */
@@ -2193,6 +2370,66 @@ export function noteReceiveStreamFailure(
 /** Consecutive stream failures for one user; diagnostics/tests. */
 export function receiveStreamFailureCount(userId: string): number {
 	return receiveStreamFailures.get(userId) ?? 0;
+}
+
+/**
+ * B1: a per-user subscribe() throw. Counted by name, fed into
+ * the same consecutive-failure backoff as a stream error, and
+ * answered with a retry delay while receiving. The old empty
+ * catch made the failure silent and final: no counter, no
+ * retry, and a continuously speaking user never refires the
+ * speaking-start edge that was the only other subscribe path,
+ * so one transient throw silenced that speaker for the whole
+ * utterance (or session). Queued audio is retained exactly
+ * like a stream error; the tick PLC-bridges until the retry.
+ */
+export function noteReceiveSubscribeFailure(userId: string): number | null {
+	ensureReceiveTick();
+	receiveSubscribeFailures += 1;
+	receiveStreamDataSinceMs.delete(userId);
+	const failures = (receiveStreamFailures.get(userId) ?? 0) + 1;
+	if (!receiveStreamFailures.has(userId)) pruneBoundedMap(receiveStreamFailures, RECEIVE_USER_MAP_CAP);
+	receiveStreamFailures.set(userId, failures);
+	return receiving ? receiveResubscribeDelayMs(failures) : null;
+}
+
+/** Users with a subscribe retry/resubscribe timer already
+ * pending: speaking-start edges and error+end pairs must not
+ * stack duplicate timers for one speaker. */
+const receiveSubscribeRetryPending = new Set<string>();
+
+/**
+ * Schedule one generation-bound subscribe retry. Returns
+ * false (and schedules nothing) when a retry for this user is
+ * already pending. The timer drops itself when `isCurrent`
+ * is false at fire time (leave/rejoin, receiving cycled,
+ * connection replaced) and always releases the pending slot,
+ * so a later failure can schedule again.
+ */
+export function scheduleReceiveSubscribeRetry(
+	userId: string,
+	delayMs: number,
+	isCurrent: () => boolean,
+	subscribe: (userId: string) => void,
+): boolean {
+	if (receiveSubscribeRetryPending.has(userId)) return false;
+	if (!receiveSubscribeRetryPending.has(userId)) {
+		// Bounded like every per-user map (evicting the
+		// oldest pending entry only past the cap).
+		while (receiveSubscribeRetryPending.size >= RECEIVE_USER_MAP_CAP) {
+			const oldest = receiveSubscribeRetryPending.values().next().value as string;
+			receiveSubscribeRetryPending.delete(oldest);
+		}
+	}
+	receiveSubscribeRetryPending.add(userId);
+	receiveSubscribeRetriesScheduled += 1;
+	setTimeout(() => {
+		receiveSubscribeRetryPending.delete(userId);
+		if (!isCurrent()) return;
+		receiveStreamResubscribes += 1;
+		subscribe(userId);
+	}, Math.max(0, delayMs)).unref?.();
+	return true;
 }
 
 /**
@@ -2419,28 +2656,41 @@ export class RtpReorderBuffer {
 		const utteranceGap =
 			this.lastPushAtMs != null && nowMs - this.lastPushAtMs > RECEIVE_REORDER_RESYNC_GAP_MS;
 		this.lastPushAtMs = nowMs;
-		if (
-			utteranceGap &&
-			this.expected != null &&
-			this.buffered.size === 0 &&
-			rtpSeqDiff(seq, this.expected) !== 0
-		) {
-			// New utterance after silence: the sequence jump is
-			// the silence/DTX/mute cycle, not packet loss.
-			// Release at once; holding it for the reorder window
-			// and declaring the jump lost crackled every onset.
-			this.expected = (seq + 1) % 0x10000;
-			this.gapSinceMs = null;
-			release.resynced = 1;
-			release.packets.push(packet);
-			return release;
-		}
 		if (this.expected == null) {
 			this.expected = (seq + 1) % 0x10000;
 			release.packets.push(packet);
 			return release;
 		}
 		const diff = rtpSeqDiff(seq, this.expected);
+		if (
+			utteranceGap &&
+			diff !== 0 &&
+			// B2: a post-gap sequence behind `expected` (new
+			// epoch after reconnect/SSRC reuse) or far ahead of
+			// it resyncs even when packets are still buffered.
+			// The old buffered-empty condition left `expected`
+			// stale forever in that case: every packet of the
+			// new epoch read as late and was dropped, silencing
+			// the speaker for the session. A post-gap sequence
+			// inside the reorder window is a continuation of
+			// the buffered run, not a new epoch, and keeps the
+			// buffered packets (flush declares the gap lost).
+			(this.buffered.size === 0 || diff >= 0x8000 || diff > RECEIVE_REORDER_MAX_PACKETS)
+		) {
+			// New utterance after silence: the sequence jump is
+			// the silence/DTX/mute cycle, not packet loss.
+			// Release at once; holding it for the reorder window
+			// and declaring the jump lost crackled every onset.
+			// Buffered packets belong to the old epoch: counted
+			// as dropped, never delivered under the new one.
+			release.droppedLate += this.buffered.size;
+			this.buffered.clear();
+			this.expected = (seq + 1) % 0x10000;
+			this.gapSinceMs = null;
+			release.resynced = 1;
+			release.packets.push(packet);
+			return release;
+		}
 		if (diff === 0) {
 			release.packets.push(packet);
 			this.expected = (this.expected + 1) % 0x10000;
@@ -2498,6 +2748,24 @@ const reorderBySsrc = new Map<number, ReorderEntry>();
 const lastReceiveDataAtMs = new Map<string, number>();
 const lastReceiveResubscribeAtMs = new Map<string, number>();
 
+/** B2: voice disconnect/reconnect epoch boundary. Buffered
+ * packets and expected sequences belong to the old transport
+ * epoch: delivering them after reconnect decrypt-fails under
+ * the new keys (destroying the subscription), and a stale
+ * `expected` drops the new epoch's first packets as late.
+ * Only the reorder state clears here — stream-failure backoff
+ * and data-continuity bookkeeping survive a reconnect, unlike
+ * the full teardown in clearReceiveReorder. Dropped buffered
+ * packets are counted, and the clear itself is a hop counter. */
+export function clearReceiveReorderForReconnect(): void {
+	for (const entry of reorderBySsrc.values()) {
+		if (entry.timer != null) clearTimeout(entry.timer);
+		receiveReorderDroppedPackets += entry.buffer.bufferedCount;
+	}
+	reorderBySsrc.clear();
+	receiveReorderReconnectClears += 1;
+}
+
 function clearReceiveReorder(): void {
 	for (const entry of reorderBySsrc.values()) {
 		if (entry.timer != null) clearTimeout(entry.timer);
@@ -2518,30 +2786,58 @@ function clearReceiveReorder(): void {
  * wrapper failure falls back to the original handler untouched —
  * receive must never break because of this layer.
  */
+const RECEIVE_REORDER_WRAPPED = Symbol('fluxerReceiveReorderWrapped');
 export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return;
+	// B2: idempotent. joinVoiceChannel returns the existing
+	// connection (same receiver) for a guild already joined,
+	// and a reconnect rebinds the same receiver.onUdpMessage;
+	// wrapping the wrapper would run every packet through two
+	// reorder layers and double-count every hop.
+	const marked = receiver as VoiceReceiverLike & {[RECEIVE_REORDER_WRAPPED]?: boolean};
+	if (marked[RECEIVE_REORDER_WRAPPED] === true) return;
+	marked[RECEIVE_REORDER_WRAPPED] = true;
 	const original = receiver.onUdpMessage.bind(receiver);
-	const deliver = (_ssrc: number, release: RtpRelease): void => {
+	const deliver = (ssrc: number, release: RtpRelease): void => {
 		receivedLostPackets += release.lost;
 		receivedReorderedPackets += release.reordered;
 		receivedLatePackets += release.droppedLate;
 		receiveReorderResyncs += release.resynced;
-		receiveUdpReleasedPackets += release.packets.length;
-		// Declared loss needs no decode-side action: the pacing
-		// tick's PLC (single PLC layer) already bridged the gap
-		// while the reorder window ran, and bridges any remainder
-		// if the queue empties. Inserting Opus PLC here too
-		// lengthened the same gap twice.
+		if (release.lost > 0) {
+			// B4: conceal the declared loss at its exact queue
+			// position before the packets behind it decode and
+			// queue. Skipped concealment (unknown SSRC->user,
+			// not receiving) is counted, never silent.
+			const userId = receiver.ssrcMap?.get(ssrc)?.userId;
+			if (userId != null && receiving) {
+				try {
+					queueReceiveLossConcealment(userId, release.lost);
+				} catch {
+					receiveLossConcealmentSkippedFrames += release.lost;
+					receiveDeliverErrors += 1;
+				}
+			} else {
+				receiveLossConcealmentSkippedFrames += release.lost;
+			}
+		}
 		for (const packet of release.packets) {
 			try {
 				original(packet);
+				// Released counts packets actually handed to the
+				// library, not packets a release intended to
+				// hand over (B3: the old pre-count claimed
+				// discarded packets as released).
+				receiveUdpReleasedPackets += 1;
 			} catch {
-				// D2: a library-handler exception must never
+				// B3/D2: a library-handler exception must never
 				// re-push the current packet (double delivery /
-				// out-of-order decode). Count it by name and
-				// stop this release; later packets continue.
+				// out-of-order decode), and must not discard the
+				// subsequent packets of this release either —
+				// they are consecutive sequence, already waited
+				// out the reorder window, and dropping them
+				// turned one handler failure into a burst loss.
+				// Count this packet by name and continue.
 				receiveDeliverErrors += 1;
-				break;
 			}
 		}
 	};
@@ -2555,8 +2851,32 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			1,
 			entry.buffer.flushDueInMs(Date.now()) ?? RECEIVE_REORDER_WINDOW_MS,
 		);
+		const dueAtMs = Date.now() + delayMs;
 		entry.timer = setTimeout(() => {
 			entry.timer = null;
+			// B6: a flush timer firing far past its due time
+			// means the main process stalled; the missing
+			// packet may already sit in the OS socket queue,
+			// unread. Declaring loss now (timers phase, before
+			// the poll phase reads the socket) discards that
+			// packet as late when it is read a moment later.
+			// Defer one loop turn so queued UDP lands first;
+			// a genuinely lost packet is declared one turn
+			// later, still bounded by the re-armed flush.
+			if (Date.now() - dueAtMs > RECEIVE_REORDER_WINDOW_MS && entry.buffer.hasGap) {
+				receiveReorderStallFlushDeferred += 1;
+				entry.timer = setTimeout(() => {
+					entry.timer = null;
+					try {
+						deliver(ssrc, entry.buffer.flushExpired(Date.now()));
+					} catch {
+						receiveDeliverErrors += 1;
+					}
+					armFlush(entry, ssrc);
+				}, 0);
+				entry.timer.unref?.();
+				return;
+			}
 			try {
 				deliver(ssrc, entry.buffer.flushExpired(Date.now()));
 			} catch {
@@ -2622,6 +2942,27 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 	};
 }
 
+const RECEIVE_SPEAKING_WRAPPED = Symbol('fluxerReceiveSpeakingWrapped');
+/** B2: register the speaking-start handler once per receiver.
+ * joinVoiceChannel returns the existing connection/receiver
+ * for a guild already joined, so an unguarded registration
+ * stacked a handler per rejoin (double speaking-start counts,
+ * duplicate subscribe attempts). Returns true when this call
+ * registered the handler. */
+export function registerReceiveSpeakingHandler(
+	receiver: VoiceReceiverLike | undefined,
+	handler: (userId: string) => void,
+): boolean {
+	if (receiver?.speaking == null || typeof receiver.speaking.on !== 'function') return false;
+	const marked = receiver.speaking as VoiceReceiverLike['speaking'] & {
+		[RECEIVE_SPEAKING_WRAPPED]?: boolean;
+	};
+	if (marked[RECEIVE_SPEAKING_WRAPPED] === true) return false;
+	marked[RECEIVE_SPEAKING_WRAPPED] = true;
+	receiver.speaking.on('start', handler);
+	return true;
+}
+
 function clearReceiveDecoders(): void {
 	for (const decoder of receiveDecoders.values()) {
 		try { decoder.delete(); } catch { /* already gone */ }
@@ -2632,6 +2973,7 @@ function clearReceiveDecoders(): void {
 	receiveNextTickAtMs = 0;
 	receiveSpeakers.clear();
 	receiveKeepaliveArmed = false;
+	receiveSubscribeRetryPending.clear();
 	// Every receive teardown invalidates pending resubscribe
 	// timers captured under the old generation.
 	receiveGeneration += 1;
@@ -3501,6 +3843,14 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveReorderResyncs,
 		receiveReorderDroppedPackets,
 		receiveDeliverErrors,
+		receiveSubscribeFailures,
+		receiveSubscribeRetriesScheduled,
+		receiveReorderReconnectClears,
+		receiveLossConcealmentFrames,
+		receiveLossConcealmentSkippedFrames,
+		receiveStallForgivenFrames,
+		receiveCatchupExtraFrames,
+		receiveReorderStallFlushDeferred,
 		receiveUdpSsrcs: receiveUdpSsrcSet.size,
 		receiveArrivalStage: evaluateDiscordReceiveArrival({
 			receiving,
@@ -4833,6 +5183,14 @@ export async function joinDiscordVoice(
 		receiveReorderResyncs = 0;
 		receiveReorderDroppedPackets = 0;
 		receiveDeliverErrors = 0;
+		receiveSubscribeFailures = 0;
+		receiveSubscribeRetriesScheduled = 0;
+		receiveReorderReconnectClears = 0;
+		receiveLossConcealmentFrames = 0;
+		receiveLossConcealmentSkippedFrames = 0;
+		receiveStallForgivenFrames = 0;
+		receiveCatchupExtraFrames = 0;
+		receiveReorderStallFlushDeferred = 0;
 		receiveUdpSsrcSet.clear();
 		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
@@ -4898,9 +5256,33 @@ export async function joinDiscordVoice(
 		}) as never);
 		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
 			if (connection !== current) return;
-			if (next.status === 'ready') { voiceStatus = 'ready'; voiceError = null; notifyVoiceStateChanged(); }
+			if (next.status === 'ready') {
+				voiceStatus = 'ready'; voiceError = null;
+				if (voiceReconnectPending) {
+					// B2 reconnect-ready: packets held during
+					// signalling belong to neither epoch cleanly;
+					// clear the reorder boundary again and
+					// resubscribe anyone speaking/present whose
+					// stream died with the old transport (the
+					// subscribe guard dedupes survivors).
+					voiceReconnectPending = false;
+					clearReceiveReorderForReconnect();
+					if (receiving) {
+						for (const userId of discordSpeakingUserIds(current.receiver?.speaking)) {
+							subscribeReceiveUser?.(userId);
+						}
+						subscribeCurrentVoiceOccupants();
+					}
+				}
+				notifyVoiceStateChanged();
+			}
 			else if (next.status === 'disconnected') {
 				voiceStatus = 'disconnected';
+				// B2: epoch boundary at disconnect, not at the
+				// next packet: buffered old-epoch packets must
+				// not flush into the reconnected transport.
+				voiceReconnectPending = true;
+				clearReceiveReorderForReconnect();
 				// Sending stops on disconnect and does not resume by
 				// itself after a reconnect: explicit re-enable only.
 				resetSending();
@@ -4925,6 +5307,7 @@ export async function joinDiscordVoice(
 				})();
 			} else if (next.status === 'destroyed') {
 				if (connection === current) {
+					voiceReconnectPending = false;
 					resetSending();
 					// The stream is abandoned here: settle any
 					// recorded residual into the counters
@@ -4971,6 +5354,35 @@ export async function joinDiscordVoice(
 					try { staleDecoder.delete(); } catch { /* already gone */ }
 				}
 			}
+			// Generation-bound resubscribe/retry: the timer fires
+			// only in the join + receive generation that
+			// scheduled it, on this same connection, while
+			// still receiving. Defined before the subscribe try
+			// so a subscribe throw (B1) schedules through the
+			// exact same path as a stream error/end.
+			const scheduleResubscribe = (delay: number): void => {
+				pruneBoundedMap(lastReceiveResubscribeAtMs, RECEIVE_USER_MAP_CAP);
+				lastReceiveResubscribeAtMs.set(userId, Date.now());
+				const capturedJoinGeneration = voiceJoinGeneration;
+				const capturedReceiveGeneration = receiveGeneration;
+				const subscribe = subscribeReceiveUser;
+				scheduleReceiveSubscribeRetry(
+					userId,
+					delay,
+					() =>
+						connection === current &&
+						isReceiveResubscribeCurrent(
+							capturedJoinGeneration,
+							capturedReceiveGeneration,
+							voiceJoinGeneration,
+							receiveGeneration,
+							receiving,
+						),
+					(id) => subscribe?.(id),
+				);
+			};
+			let partialStream: ReturnType<VoiceReceiverLike['subscribe']> | null = null;
+			let partialDecoder: OpusDecoderLike | null = null;
 			try {
 				// Manual end (0), not AfterSilence: occupants are
 				// subscribed proactively (below) and the stream
@@ -4982,16 +5394,26 @@ export async function joinDiscordVoice(
 				// lost the whole utterance. Teardown is explicit
 				// (leave / receiving off / deafen / destroyed).
 				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 0}});
+				partialStream = userStream;
 				receiveStreams.set(userId, userStream);
-				receiveSubscriptions += 1;
 				let decoder: OpusDecoderLike | null = null;
 				if (opusDecoderCtor != null) {
 					try {
 						decoder = new opusDecoderCtor(48000, 2);
 						receiveDecoders.set(userId, decoder);
 					} catch {
+						// B1: decoder construction failure is named
+						// now, not discovered silently on the first
+						// packet. The stream stays (retrying the
+						// subscribe cannot fix the ctor); the data
+						// handler keeps naming the missing decoder.
 						decoder = null;
+						receiveSubscribeFailures += 1;
+						noteReceiveSinkFailure(
+							'Discord受信音声のデコーダ（opusscript）を初期化できないため再生できません。',
+						);
 					}
+					partialDecoder = decoder;
 				}
 				userStream.on('data', (chunk: Buffer) => {
 					if (receiveStreams.get(userId) !== userStream) return;
@@ -5045,36 +5467,6 @@ export async function joinDiscordVoice(
 					}
 					return true;
 				};
-				// Generation-bound resubscribe: the timer fires
-				// only in the join + receive generation that
-				// scheduled it, on this same connection, while
-				// still receiving. A leave/rejoin or receiving
-				// off/on in between drops it instead of
-				// resurrecting a subscription into the new
-				// session.
-				const scheduleResubscribe = (delay: number): void => {
-					pruneBoundedMap(lastReceiveResubscribeAtMs, RECEIVE_USER_MAP_CAP);
-					lastReceiveResubscribeAtMs.set(userId, Date.now());
-					const capturedJoinGeneration = voiceJoinGeneration;
-					const capturedReceiveGeneration = receiveGeneration;
-					const subscribe = subscribeReceiveUser;
-					setTimeout(() => {
-						if (
-							connection !== current ||
-							!isReceiveResubscribeCurrent(
-								capturedJoinGeneration,
-								capturedReceiveGeneration,
-								voiceJoinGeneration,
-								receiveGeneration,
-								receiving,
-							)
-						) {
-							return;
-						}
-						receiveStreamResubscribes += 1;
-						subscribe?.(userId);
-					}, delay).unref?.();
-				};
 				userStream.on('error', () => {
 					if (!releaseStream()) return;
 					decodeErrors += 1;
@@ -5105,11 +5497,33 @@ export async function joinDiscordVoice(
 					const delay = noteReceiveStreamFailure(userId, false, stillSpeaking);
 					if (delay != null) scheduleResubscribe(delay);
 				});
-			} catch {
-				// A failed per-user stream must not drop the voice connection.
+				// Counted only once the stream + handlers are
+				// fully registered: a throw above is a subscribe
+				// failure (B1), not a subscription.
+				receiveSubscriptions += 1;
+			} catch (error) {
+				// B1: a failed per-user subscribe must not drop
+				// the voice connection, but it must not vanish
+				// either. Clean up any partial stream/decoder so
+				// the retry is not blocked by the has(userId)
+				// guard, count it by name, and retry with the
+				// stream-failure backoff while receiving.
+				if (partialStream != null && receiveStreams.get(userId) === partialStream) {
+					receiveStreams.delete(userId);
+					try { partialStream.destroy?.(); } catch { /* already gone */ }
+				}
+				if (partialDecoder != null && receiveDecoders.get(userId) === partialDecoder) {
+					receiveDecoders.delete(userId);
+					try { partialDecoder.delete(); } catch { /* already gone */ }
+				}
+				const delay = noteReceiveSubscribeFailure(userId);
+				logger.warn('Discord receive subscribe failed', {
+					message: error instanceof Error ? error.message : String(error),
+				});
+				if (delay != null) scheduleResubscribe(delay);
 			}
 		};
-		current.receiver?.speaking.on('start', (userId) => {
+		registerReceiveSpeakingHandler(current.receiver, (userId) => {
 			receiveSpeakingStarts += 1;
 			lastSpeakerId = userId;
 			subscribeReceiveUser?.(userId);
@@ -5173,6 +5587,7 @@ export async function joinDiscordVoice(
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
 	voiceJoinGeneration += 1;
+	voiceReconnectPending = false;
 	// Non-retained VC badges: leaving voice drops any retained
 	// voice notice so none can replay stale afterwards.
 	purgeRetainedVoiceNotifications();
