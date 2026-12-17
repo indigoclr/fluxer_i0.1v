@@ -68,6 +68,13 @@ export interface StudioWorkletLatencyStats {
 	readonly maxStandingMs: number;
 	readonly underrunFrames: number;
 	readonly underrunFramesDelta?: number;
+	readonly reprimes?: number;
+	/** Ring timeline discards: capacity-overflow drops,
+	 * gradual standing-trim drops, sanitized non-finite
+	 * input samples. Totals per player instance. */
+	readonly overflowFrames?: number;
+	readonly trimmedFrames?: number;
+	readonly nonFiniteSamples?: number;
 }
 
 export interface StudioPathLatencySnapshot {
@@ -80,6 +87,10 @@ export interface StudioPathLatencySnapshot {
 	readonly workletStandingMs: number | null;
 	readonly workletMaxStandingMs: number | null;
 	readonly underrunFrames: number | null;
+	readonly reprimes: number | null;
+	readonly overflowFrames: number | null;
+	readonly trimmedFrames: number | null;
+	readonly nonFiniteSamples: number | null;
 	/** Browser-reported AudioContext latencies (not device-measured). */
 	readonly outputLatencyMs: number | null;
 	readonly baseLatencyMs: number | null;
@@ -97,6 +108,10 @@ interface MutablePathState {
 	workletStandingMs: number | null;
 	workletMaxStandingMs: number | null;
 	underrunFrames: number | null;
+	reprimes: number | null;
+	overflowFrames: number | null;
+	trimmedFrames: number | null;
+	nonFiniteSamples: number | null;
 	outputLatencyMs: number | null;
 	baseLatencyMs: number | null;
 	updatedAtMs: number;
@@ -128,6 +143,10 @@ function stateFor(path: StudioLatencyPathId): MutablePathState {
 			workletStandingMs: null,
 			workletMaxStandingMs: null,
 			underrunFrames: null,
+			reprimes: null,
+			overflowFrames: null,
+			trimmedFrames: null,
+			nonFiniteSamples: null,
 			outputLatencyMs: null,
 			baseLatencyMs: null,
 			updatedAtMs: 0,
@@ -183,6 +202,10 @@ export function recordStudioWorkletStats(
 	state.workletStandingMs = record.standingMs;
 	state.workletMaxStandingMs = record.maxStandingMs;
 	if (isUsableMs(record.underrunFrames)) state.underrunFrames = record.underrunFrames;
+	if (isUsableMs(record.reprimes)) state.reprimes = record.reprimes;
+	if (isUsableMs(record.overflowFrames)) state.overflowFrames = record.overflowFrames;
+	if (isUsableMs(record.trimmedFrames)) state.trimmedFrames = record.trimmedFrames;
+	if (isUsableMs(record.nonFiniteSamples)) state.nonFiniteSamples = record.nonFiniteSamples;
 	state.workletUpdatedAtMs = nowMs;
 	state.updatedAtMs = nowMs;
 	if (nowMs - state.lastLogAtMs >= LOG_INTERVAL_MS) {
@@ -192,6 +215,10 @@ export function recordStudioWorkletStats(
 				`pcmIpcMaxMs=${state.pcmIpcMaxMs == null ? 'unmeasured' : state.pcmIpcMaxMs.toFixed(1)} ` +
 				`workletStandingMs=${state.workletStandingMs.toFixed(1)} workletMaxStandingMs=${state.workletMaxStandingMs.toFixed(1)} ` +
 				`underrunFramesTotal=${state.underrunFrames ?? 'unmeasured'} ` +
+				`reprimesTotal=${state.reprimes ?? 'unmeasured'} ` +
+				`overflowFramesTotal=${state.overflowFrames ?? 'unmeasured'} ` +
+				`trimmedFramesTotal=${state.trimmedFrames ?? 'unmeasured'} ` +
+				`nonFiniteSamplesTotal=${state.nonFiniteSamples ?? 'unmeasured'} ` +
 				`outputLatencyMs=${state.outputLatencyMs == null ? 'unreported' : state.outputLatencyMs.toFixed(1)} ` +
 				`baseLatencyMs=${state.baseLatencyMs == null ? 'unreported' : state.baseLatencyMs.toFixed(1)}`,
 		);
@@ -229,6 +256,10 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			workletStandingMs: state.workletStandingMs,
 			workletMaxStandingMs: state.workletMaxStandingMs,
 			underrunFrames: state.underrunFrames,
+			reprimes: state.reprimes,
+			overflowFrames: state.overflowFrames,
+			trimmedFrames: state.trimmedFrames,
+			nonFiniteSamples: state.nonFiniteSamples,
 			outputLatencyMs: state.outputLatencyMs,
 			baseLatencyMs: state.baseLatencyMs,
 			updatedAtMs: state.updatedAtMs,
@@ -308,10 +339,16 @@ function workletSegment(
 	) {
 		return `ワークレット滞留 未計測（設計目標 約${designMs.toFixed(0)}ms）`;
 	}
+	const discards =
+		entry.overflowFrames == null && entry.trimmedFrames == null && entry.nonFiniteSamples == null
+			? ''
+			: `・破棄累計 overflow ${entry.overflowFrames ?? '未計測'} / trim ${entry.trimmedFrames ?? '未計測'}フレーム` +
+				`・非有限サンプル ${entry.nonFiniteSamples ?? '未計測'}` +
+				`${entry.reprimes == null ? '' : `・再プライム ${entry.reprimes}回`}`;
 	return (
 		`ワークレット滞留実測 ${ms1(entry.workletStandingMs)}` +
 		`（区間最大 ${ms1(entry.workletMaxStandingMs ?? entry.workletStandingMs)}` +
-		`${entry.underrunFrames == null ? '' : `・アンダーラン累計 ${entry.underrunFrames}フレーム`}）`
+		`${entry.underrunFrames == null ? '' : `・アンダーラン累計 ${entry.underrunFrames}フレーム`}${discards}）`
 	);
 }
 
