@@ -38,10 +38,21 @@ export function createNativeGatewayPreloadAPI(
 	const isAvailable = argv.includes(NATIVE_GATEWAY_TRANSPORT_AVAILABLE_RENDERER_ARG);
 	let availabilityProbe: Promise<boolean> | null = null;
 	const probeAvailability = (): Promise<boolean> => {
+		// Only a true answer is latched. A false answer or a rejected
+		// probe (handler not registered yet during startup) must not
+		// mark the transport unavailable for the rest of the session;
+		// the next create() re-probes. Concurrent callers still share
+		// the single in-flight probe.
 		availabilityProbe ??= renderer
 			.invoke(NATIVE_GATEWAY_TRANSPORT_CHANNELS.isAvailable)
-			.then((value) => value === true)
-			.catch(() => false);
+			.then((value) => {
+				if (value !== true) availabilityProbe = null;
+				return value === true;
+			})
+			.catch(() => {
+				availabilityProbe = null;
+				return false;
+			});
 		return availabilityProbe;
 	};
 	return Object.freeze({
