@@ -1241,11 +1241,18 @@ describe('not-evaluated deadline reach (evaluated idle / baseline / inner stale)
 describe('diagnostics read / mixer poll ownership wiring', () => {
 	it('deadline counters survive unmount and poll ownership is not per-effect', async () => {
 		const {readFileSync} = await import('node:fs');
-		const diagnostics = readFileSync(new URL('./StudioBridgeDiagnostics.tsx', import.meta.url), 'utf8');
-		// A hung read left by an unmount still counts its
-		// named timeout on the persisted owner.
-		expect(diagnostics).toContain('timeouts: persistedView.read.timeouts + 1');
-		expect(diagnostics).not.toContain('for (const deadline of deadlineTimers) window.clearTimeout(deadline)');
+		const diagnostics = readFileSync(
+			new URL('../../ui/action_menu/items/AudioDebugMenuSection.tsx', import.meta.url),
+			'utf8',
+		);
+		// Internal debug lives in the 音声デバッグ popup only:
+		// read counters persist across popup close, a hung read
+		// left by an unmount still counts its named timeout, and
+		// the copy button copies exactly the shown text.
+		expect(diagnostics).toContain('persistedDiagnosticReads');
+		expect(diagnostics).toContain('timeouts: prev.timeouts + 1');
+		expect(diagnostics).toContain('writeClipboardText(shownText)');
+		expect(diagnostics).toContain('ModalCommands.pushAfterBottomSheetClose');
 		const panel = readFileSync(
 			new URL('../components/mixer/StudioMixerPanel.tsx', import.meta.url),
 			'utf8',
