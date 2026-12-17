@@ -2,6 +2,8 @@
 
 import {
 	evaluateStudioSenderProof,
+	studioAudioShareEffectiveEnabled,
+	studioAudioShareIntentEnabled,
 	studioSenderProofAudible,
 	startStudioPcmBridge,
 	studioShareDesignationKey,
@@ -80,7 +82,12 @@ function studioGlobal(): StudioPcmGlobal | null {
 function bridgeWanted(state: StudioBridgeState | null): boolean {
 	if (state == null) return false;
 	const share = state.settings.audioShare;
-	const shareDirectWanted = share?.enabled === true && (share.outputName?.trim() ?? '') !== '';
+	// Intent, not effective enable: the bridge must exist
+	// to present the placeholder card + self_stream while
+	// the separation proof blocks the audio (fail-open
+	// black, fail-closed audio).
+	const shareDirectWanted =
+		studioAudioShareIntentEnabled(state.settings) && (share?.outputName?.trim() ?? '') !== '';
 	if (VOICE_SEND_GATE <= 0) return shareDirectWanted;
 	if (state.activity.inCall || state.activity.liveSharing) return true;
 	return shareDirectWanted;
@@ -140,6 +147,21 @@ export interface StudioVoiceHopCounters {
 	readonly participantAbsentPublishes: number;
 	readonly publishRetryTicks: number;
 	readonly masterPublicationPresent: boolean | null;
+	/** Claim/activity/consumer consistency (H-3): a resolved
+	 * IPC reply is transport, not ownership. Unverified =
+	 * old main with no claim echo; refusal/standby/mismatch
+	 * are named the moment they are seen and re-election is
+	 * requested, never counted as a successful claim. */
+	readonly activityClaimGranted: number;
+	readonly activityClaimUnverified: number;
+	readonly activityClaimRefusals: number;
+	readonly activityClaimStandby: number;
+	readonly activityClaimMismatches: number;
+	readonly activityReelectionRequests: number;
+	readonly activityConsumerMismatchTicks: number;
+	readonly activityDesyncBridgeStarts: number;
+	readonly lastActivityClaimVerdict: string | null;
+	readonly lastActivityClaimReason: string | null;
 }
 
 const hopCounters = {
@@ -161,7 +183,95 @@ const hopCounters = {
 	forceBridgeRestarts: 0,
 	publishedNotReadySelfRecoveryTicks: 0,
 	forceBridgeRestartsPublishedNotReady: 0,
+	activityClaimGranted: 0,
+	activityClaimUnverified: 0,
+	activityClaimRefusals: 0,
+	activityClaimStandby: 0,
+	activityClaimMismatches: 0,
+	activityReelectionRequests: 0,
+	activityConsumerMismatchTicks: 0,
+	activityDesyncBridgeStarts: 0,
+	lastActivityClaimVerdict: null as string | null,
+	lastActivityClaimReason: null as string | null,
 };
+/** Last claim verdict for this window's voice report. */
+let lastClaimVerdict: string | null = null;
+/** Participant present but main activity not wanting the
+ * bridge since (desync deadline), and whether the local-
+ * truth bridge already started for this episode. */
+let activityDesyncSinceMs = 0;
+let activityDesyncBridgeActive = false;
+/** A joined participant is renderer truth; main activity
+ * gets this long to agree before the consumer starts anyway
+ * (unless the claim was explicitly refused/standby, where
+ * another window owns the send). */
+export const STUDIO_ACTIVITY_DESYNC_BRIDGE_MS = 3_000;
+
+/** Main activity, or the local-truth bridge started after
+ * the desync deadline. Activation/recovery must use this:
+ * starting the consumer and then blocking its activation
+ * on the same desynced flag would be a dead end. */
+function effectiveBridgeWanted(state: StudioBridgeState | null): boolean {
+	return bridgeWanted(state) || (activityDesyncBridgeActive && participant != null);
+}
+
+/**
+ * Judge an updateActivity reply defensively (old main
+ * returns a power plan only; newer main may echo the PCM
+ * claim under several shapes). Only booleans/labels are
+ * read; window ids are never stored. Pure, for tests.
+ */
+export function evaluateStudioActivityClaimReply(
+	reply: unknown,
+	desiredInCall: boolean,
+): {verdict: 'granted' | 'refused' | 'standby' | 'mismatch' | 'unverified'; reason: string | null} {
+	const records: Array<Record<string, unknown>> = [];
+	const push = (value: unknown): void => {
+		if (value != null && typeof value === 'object' && !Array.isArray(value)) {
+			records.push(value as Record<string, unknown>);
+		}
+	};
+	push(reply);
+	if (reply != null && typeof reply === 'object') {
+		const top = reply as Record<string, unknown>;
+		for (const key of ['claim', 'pcmClaim', 'claimAck', 'pcmTargetClaim', 'activityAck', 'voiceAck', 'voiceClaim']) {
+			push(top[key]);
+			const nested = top[key];
+			if (nested != null && typeof nested === 'object') {
+				push((nested as Record<string, unknown>).voice);
+			}
+		}
+		push(top.activity);
+	}
+	let sawClaim = false;
+	let reason: string | null = null;
+	for (const r of records) {
+		if (typeof r.reason === 'string' && /^[a-z0-9][a-z0-9:_./-]{0,63}$/i.test(r.reason)) reason = r.reason;
+		if (typeof r.error === 'string' && /^[a-z0-9][a-z0-9:_./-]{0,63}$/i.test(r.error)) reason = r.error;
+		const status = [r.status, r.state, r.verdict, r.outcome].find((v) => typeof v === 'string') as string | undefined;
+		if (r.isStandby === true || r.standby === true || status === 'standby') {
+			return {verdict: 'standby', reason: reason ?? 'claim-standby'};
+		}
+		if (
+			r.refused === true || r.denied === true ||
+			status === 'refused' || status === 'denied' || status === 'conflict' ||
+			(desiredInCall && (r.isOwner === false || r.granted === false || r.accepted === false || r.claimed === false))
+		) {
+			return {verdict: 'refused', reason: reason ?? 'claim-refused'};
+		}
+		if (typeof r.inCall === 'boolean' && r.inCall !== desiredInCall) {
+			return {verdict: 'mismatch', reason: 'activity-in-call-mismatch'};
+		}
+		if (
+			r.isOwner === true || r.granted === true || r.accepted === true || r.claimed === true ||
+			status === 'granted' || status === 'owner' || status === 'accepted' ||
+			(typeof r.inCall === 'boolean' && r.inCall === desiredInCall && ('isOwner' in r || 'granted' in r || 'claim' in r))
+		) {
+			sawClaim = true;
+		}
+	}
+	return sawClaim ? {verdict: 'granted', reason} : {verdict: 'unverified', reason};
+}
 /** Last activation-block reason counted (transition-only). */
 let lastGateRefusalReason: string | null = null;
 
@@ -356,7 +466,7 @@ export function shouldStudioForceBridgeRestart(input: {
 }
 
 /** Report call activity to main; contained so it can never break a call. */
-function reportCallActivity(inCall: boolean, retry = false): void {
+function reportCallActivity(inCall: boolean, retry = false, reelection = false, explicitJoin = false): void {
 	try {
 		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
 		if (api?.updateActivity == null) return;
@@ -372,9 +482,40 @@ function reportCallActivity(inCall: boolean, retry = false): void {
 			// dedupe would otherwise swallow it exactly when
 			// their applied activity desynced from the call
 			// (PCM absent while every local flag says inCall).
-			.updateActivity({inCall, source: 'voice', ...(retry ? {forceActivityRedrive: true} : {})})
-			.then(() => {
+			.updateActivity({
+				inCall,
+				source: 'voice',
+				...(retry || reelection ? {forceActivityRedrive: true} : {}),
+				...(reelection ? {claimReelectionRequest: true} : {}),
+				// C-2: only the join operation itself is an
+				// explicit binding; retry/re-election/self-
+				// recovery re-reports never carry it, so they
+				// cannot undo a consumer disqualification.
+				...(explicitJoin && inCall ? {explicitOperation: 'voice-join'} : {}),
+			})
+			.then((reply: unknown) => {
 				hopCounters.activityAckSuccesses += 1;
+				// Transport success is not ownership: a denied
+				// non-owner report used to count exactly like a
+				// granted claim, so this window believed it owned
+				// PCM it would never receive.
+				const {verdict, reason} = evaluateStudioActivityClaimReply(reply, inCall);
+				lastClaimVerdict = verdict;
+				hopCounters.lastActivityClaimVerdict = verdict;
+				hopCounters.lastActivityClaimReason = reason;
+				if (verdict === 'granted') hopCounters.activityClaimGranted += 1;
+				else if (verdict === 'unverified') hopCounters.activityClaimUnverified += 1;
+				else if (verdict === 'standby') hopCounters.activityClaimStandby += 1;
+				else if (verdict === 'refused') hopCounters.activityClaimRefusals += 1;
+				else hopCounters.activityClaimMismatches += 1;
+				if (inCall && verdict !== 'granted' && verdict !== 'unverified' && !reelection) {
+					// Named immediately + one re-election request
+					// now (the 1 s self-recovery owns later ones,
+					// so a persistent refusal cannot spin IPC).
+					hopCounters.activityReelectionRequests += 1;
+					console.warn(`[studio] voice activity claim ${verdict} (${reason ?? 'unnamed'}); requesting re-election`);
+					reportCallActivity(true, true, true);
+				}
 			})
 			.catch(() => {
 				hopCounters.activityAckFailures += 1;
@@ -516,6 +657,7 @@ function screenIdentityMatches(
 async function sendScreenIntentOnce(
 	intent: StudioScreenShareIntent,
 	deadlineMs: number,
+	explicitShareStart = false,
 ): Promise<StudioScreenShareReportAck> {
 	screenCounters.attempts += 1;
 	screenReportSeq += 1;
@@ -545,6 +687,10 @@ async function sendScreenIntentOnce(
 				...intent,
 				screenReportSeq,
 				source: 'screen',
+				// C-2: share-start transition only; the 1 s
+				// lease renewal and mute/state re-reports
+				// never carry the explicit binding.
+				...(explicitShareStart && intent.liveSharing ? {explicitOperation: 'share-start'} : {}),
 			}),
 			new Promise<never>((_resolve, reject) => {
 				setTimeout(
@@ -626,15 +772,23 @@ export function reportStudioScreenShareIntent(
 	audioDirect = false,
 	audioOutput?: StudioScreenShareIdentity | null,
 	deadlineMs = 2_500,
+	options?: {readonly explicitShareStart?: boolean},
 ): Promise<StudioScreenShareReportAck> {
 	const intent = normalizeScreenIntent(active, audioDirect, audioOutput);
+	// C-2: a liveSharing transition alone is NOT an explicit
+	// operation: automatic share restore after reconnect /
+	// mesh conversion / startup also transitions false->true
+	// (disconnect cleared the intent). Only a caller bound to
+	// the user's share-start operation may pass
+	// explicitShareStart; restore/refine/renewal never do.
+	const explicitShareStart = options?.explicitShareStart === true && intent.liveSharing;
 	screenIntent = intent;
 	// The 1 s lease-renewal interval exists only while live:
 	// it used to stay armed (waking every second, guarded to
 	// a no-op) for the rest of the session after first share.
 	if (intent.liveSharing) armScreenPeriodicReport();
 	else disarmScreenPeriodicReport();
-	const run = screenReportQueue.then(() => sendScreenIntentOnce(intent, deadlineMs));
+	const run = screenReportQueue.then(() => sendScreenIntentOnce(intent, deadlineMs, explicitShareStart));
 	screenReportQueue = run.catch(() => undefined);
 	return run;
 }
@@ -776,6 +930,27 @@ export interface StudioBridgeReconcileCounters {
 	readonly orphanStopAttempts: number;
 	readonly orphanStopFailures: number;
 	readonly orphanStopSuccesses: number;
+	/** Orphans released at the bind deadline / on rejoin
+	 * after acoustic stop evidence (stopped, unsubscribed,
+	 * tracks silent): a hung unpublish cannot bind forever. */
+	readonly orphanDeadlineReleases: number;
+	readonly orphanRejoinClears: number;
+	/** Evidence the LAST orphan release actually rested on
+	 * (reason, age, stop attempts, and the full stop-evidence
+	 * tuple incl. contextsClosed, which the release verdict
+	 * records but does not gate on): a release counter alone
+	 * could not prove the orphan was silent when released. */
+	readonly lastOrphanRelease: {
+		readonly reason: 'deadline' | 'rejoin';
+		readonly ageMs: number;
+		readonly stopAttempts: number;
+		readonly stopped: boolean;
+		readonly subscribed: boolean;
+		readonly tracksSilent: boolean;
+		readonly contextsClosed: boolean | null;
+		readonly publicationsEndedOrAbsent: boolean | null;
+		readonly feedsClosed: boolean | null;
+	} | null;
 	readonly lastDurationMs: number;
 	readonly maxDurationMs: number;
 	/** Age of the currently running reconcile (滞留), 0 idle. */
@@ -808,6 +983,9 @@ const reconcileCounters = {
 	orphanStopAttempts: 0,
 	orphanStopFailures: 0,
 	orphanStopSuccesses: 0,
+	orphanDeadlineReleases: 0,
+	orphanRejoinClears: 0,
+	lastOrphanRelease: null as StudioBridgeReconcileCounters['lastOrphanRelease'],
 	lastDurationMs: 0,
 	maxDurationMs: 0,
 };
@@ -1518,7 +1696,13 @@ function deactivateShareDirect(reason: string): void {
 
 function publishShareDirectProof(nowMs: number): void {
 	const settings = latestState?.settings;
-	const designated = settings?.audioShare?.enabled === true && (settings.audioShare.outputName?.trim() ?? '') !== '';
+	// Audio activation/proof follows effective enable
+	// (proof-blocked = not wanted, deactivate fail-closed);
+	// the card follows intent inside the bridge.
+	const designated =
+		settings != null &&
+		studioAudioShareEffectiveEnabled(settings) &&
+		(settings.audioShare?.outputName?.trim() ?? '') !== '';
 	const live = latestState?.activity.inCall === true || latestState?.activity.liveSharing === true;
 	const wanted = participant != null && designated && live;
 	const suppressed = settings?.screenShareAudioDirect === true;
@@ -2391,7 +2575,11 @@ function masterActivationBlockReasonInner(
 	}
 	if (getStandardMicSyncState().unresolved) return 'standard-mic-unresolved';
 	if (!started.publishMaster) return 'master-not-routed';
-	if (!bridgeWanted(latestState)) return 'bridge-not-wanted';
+	if (!effectiveBridgeWanted(latestState)) {
+		return lastClaimVerdict === 'refused' || lastClaimVerdict === 'standby'
+			? 'activity-claim-refused'
+			: 'bridge-not-wanted';
+	}
 	if (typeof started.contextSampleRate === 'function' && started.contextSampleRate() !== 48_000) {
 		return 'master-context-sample-rate-mismatch';
 	}
@@ -2414,7 +2602,13 @@ function masterActivationBlockReasonInner(
 	if (options.requirePcmFresh) {
 		const lastPcmAtMs = started.lastMasterPcmAtMs();
 		if (lastPcmAtMs <= 0 || Date.now() - lastPcmAtMs > STUDIO_MASTER_PCM_FRESH_MS) {
-			return 'studio-pcm-stopped';
+			// PCM is arriving but every stamp is invalid is a
+			// different hop from PCM absent: name it.
+			const stampFailure =
+				typeof started.publishCounters === 'function'
+					? started.publishCounters().masterFeed?.stampFailureReason
+					: null;
+			return stampFailure != null ? `master-stamp-${stampFailure}` : 'studio-pcm-stopped';
 		}
 	}
 	return null;
@@ -3579,9 +3773,89 @@ function stopHandleOnce(target: StudioBridgeHandle): Promise<boolean> {
  * so a replacement never double-publishes beside it; when
  * the last orphan stops, the latest state re-reconciles.
  */
+/** An orphan may block a replacement at most this long once
+ * it provably cannot sound. */
+export const STUDIO_ORPHAN_BIND_DEADLINE_MS = 10_000;
+/** Pure orphan-release verdict, exported for tests. */
+export function shouldStudioReleaseOrphan(input: {
+	readonly ageMs: number;
+	readonly rejoin: boolean;
+	readonly evidence: {
+		readonly stopped: boolean;
+		readonly subscribed: boolean;
+		readonly tracksSilent: boolean;
+		readonly contextsClosed?: boolean;
+		readonly publicationsEndedOrAbsent?: boolean;
+		readonly feedsClosed?: boolean;
+	} | null;
+}): boolean {
+	if (input.evidence == null) return false;
+	// Structural silence only: stopped+unsubscribed+disabled
+	// tracks is true at stop START (unpublish hung, contexts
+	// open, old publication live). Require closed contexts,
+	// closed feeds, and every publication ended/absent --
+	// reachable via cleanup's forced track end after two
+	// failed unpublishes, so the deadline still resolves.
+	if (
+		!input.evidence.stopped ||
+		input.evidence.subscribed ||
+		!input.evidence.tracksSilent ||
+		input.evidence.contextsClosed !== true ||
+		input.evidence.publicationsEndedOrAbsent !== true ||
+		input.evidence.feedsClosed !== true
+	) {
+		return false;
+	}
+	return input.rejoin || input.ageMs >= STUDIO_ORPHAN_BIND_DEADLINE_MS;
+}
+function orphanStopEvidence(orphan: StudioBridgeHandle) {
+	try {
+		return typeof orphan.stopEvidence === 'function' ? orphan.stopEvidence() : null;
+	} catch {
+		return null;
+	}
+}
+/** Release silent orphans (deadline, or all of them on
+ * rejoin to a new participant). Returns how many went. */
+function releaseSilentOrphans(rejoin: boolean): number {
+	let released = 0;
+	for (const orphan of [...orphanedHandles]) {
+		const state = orphanStopState.get(orphan);
+		const ageMs = state == null ? 0 : Date.now() - state.registeredAtMs;
+		const evidence = orphanStopEvidence(orphan);
+		if (!shouldStudioReleaseOrphan({ageMs, rejoin, evidence})) {
+			continue;
+		}
+		reconcileCounters.lastOrphanRelease = {
+			reason: rejoin ? 'rejoin' : 'deadline',
+			ageMs,
+			stopAttempts: state?.attempts ?? 0,
+			stopped: evidence?.stopped === true,
+			subscribed: evidence?.subscribed === true,
+			tracksSilent: evidence?.tracksSilent === true,
+			contextsClosed: evidence?.contextsClosed ?? null,
+			publicationsEndedOrAbsent: evidence?.publicationsEndedOrAbsent ?? null,
+			feedsClosed: evidence?.feedsClosed ?? null,
+		};
+		orphanedHandles.delete(orphan);
+		orphanStopState.delete(orphan);
+		if (retiredHandle === orphan) retiredHandle = null;
+		released += 1;
+		if (rejoin) reconcileCounters.orphanRejoinClears += 1;
+		else reconcileCounters.orphanDeadlineReleases += 1;
+	}
+	if (released > 0) {
+		console.warn(`[studio] released ${released} silent orphan bridge(s) (${rejoin ? 'rejoin' : 'bind deadline'})`);
+		scheduleOrphanStopTimer();
+		if (!rejoin && orphanedHandles.size === 0 && participant != null && latestState != null) {
+			void reconcile(latestState);
+		}
+	}
+	return released;
+}
 const orphanStopState = new Map<
 	StudioBridgeHandle,
-	{attempts: number; nextAttemptAtMs: number}
+	{attempts: number; nextAttemptAtMs: number; registeredAtMs: number}
 >();
 let orphanStopTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -3593,8 +3867,11 @@ function scheduleOrphanStopTimer(): void {
 	let earliest = Number.POSITIVE_INFINITY;
 	for (const orphan of orphanedHandles) {
 		const state = orphanStopState.get(orphan);
-		if (state != null && !stopInFlight.has(orphan)) {
-			earliest = Math.min(earliest, state.nextAttemptAtMs);
+		if (state != null) {
+			// Wake at the bind deadline too, not only at the
+			// (15 s-capped) stop backoff.
+			earliest = Math.min(earliest, state.registeredAtMs + STUDIO_ORPHAN_BIND_DEADLINE_MS);
+			if (!stopInFlight.has(orphan)) earliest = Math.min(earliest, state.nextAttemptAtMs);
 		}
 	}
 	if (!Number.isFinite(earliest)) return;
@@ -3612,7 +3889,7 @@ function registerOrphanedHandle(orphan: StudioBridgeHandle): void {
 	if (orphan === handle) return; // owned by the current-handle path
 	if (!orphanedHandles.has(orphan)) {
 		orphanedHandles.add(orphan);
-		orphanStopState.set(orphan, {attempts: 0, nextAttemptAtMs: 0});
+		orphanStopState.set(orphan, {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: Date.now()});
 		reconcileCounters.orphanRegistrations += 1;
 		if (participant != null) refreshVoiceSendCounters();
 	}
@@ -3620,6 +3897,7 @@ function registerOrphanedHandle(orphan: StudioBridgeHandle): void {
 }
 
 function stopOrphanedHandles(): void {
+	releaseSilentOrphans(false);
 	const nowMs = Date.now();
 	for (const orphan of [...orphanedHandles]) {
 		if (orphan === handle) {
@@ -3630,7 +3908,7 @@ function stopOrphanedHandles(): void {
 			continue;
 		}
 		if (stopInFlight.has(orphan)) continue;
-		const state = orphanStopState.get(orphan) ?? {attempts: 0, nextAttemptAtMs: 0};
+		const state = orphanStopState.get(orphan) ?? {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: Date.now()};
 		orphanStopState.set(orphan, state);
 		if (nowMs < state.nextAttemptAtMs) continue;
 		state.attempts += 1;
@@ -3734,7 +4012,33 @@ async function reconcileNow(episode: number): Promise<void> {
 		if (gen !== generation || discardZombie(episode)) return;
 	}
 	const voiceWanted = participant != null;
-	const wanted = bridgeWanted(state);
+	let wanted = bridgeWanted(state);
+	if (wanted || !voiceWanted) {
+		activityDesyncSinceMs = 0;
+		if (!voiceWanted) activityDesyncBridgeActive = false;
+	} else if (state != null && VOICE_SEND_GATE >= 1) {
+		// H-3/H-4 finite resolution: this window holds a real
+		// joined participant, so main activity disagreeing
+		// past the deadline is a desync, not a reason to have
+		// no PCM consumer / no muted Master for the whole
+		// call. An explicit refusal/standby is different:
+		// another window owns the send, so never override it.
+		if (activityDesyncSinceMs === 0) activityDesyncSinceMs = Date.now();
+		if (
+			Date.now() - activityDesyncSinceMs >= STUDIO_ACTIVITY_DESYNC_BRIDGE_MS &&
+			lastClaimVerdict !== 'refused' &&
+			lastClaimVerdict !== 'standby'
+		) {
+			if (!activityDesyncBridgeActive) {
+				activityDesyncBridgeActive = true;
+				hopCounters.activityDesyncBridgeStarts += 1;
+				hopCounters.activityReelectionRequests += 1;
+				console.warn('[studio] participant joined but main activity desynced past deadline; starting bridge from local truth, re-election requested');
+				reportCallActivity(true, true, true);
+			}
+			wanted = true;
+		}
+	}
 	if (voiceWanted && state != null && !wanted) hopCounters.bridgeWantedFalse += 1;
 	const wantBridge = voiceWanted && wanted;
 	if (!wantBridge || state == null || participant == null) {
@@ -3752,7 +4056,10 @@ async function reconcileNow(episode: number): Promise<void> {
 		}
 		if (discardZombie(episode)) return;
 		masterReady = false;
-		unavailableReason = studioBridgeNotWantedReason(voiceWanted);
+		unavailableReason =
+			voiceWanted && (lastClaimVerdict === 'refused' || lastClaimVerdict === 'standby')
+				? 'activity-claim-refused'
+				: studioBridgeNotWantedReason(voiceWanted);
 		await publishSendMode(voiceWanted, unavailableReason, episode);
 		return;
 	}
@@ -3951,7 +4258,7 @@ async function reconcileNow(episode: number): Promise<void> {
 			participant === target &&
 			handle == null &&
 			orphanedHandles.size === 0 &&
-			bridgeWanted(latestState) &&
+			effectiveBridgeWanted(latestState) &&
 			latestState != null &&
 			bridgeKey(latestState) === key;
 		if (!stillWanted) {
@@ -4284,9 +4591,24 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 	return firstWaiter;
 }
 
+/** C-2 one-shot join-origin arm: the connection adapter
+ * arms this at startConnection (true only for the user's
+ * explicit join; false for automatic reconnect / server
+ * move / controller-driven starts). Whichever room holder
+ * first ensures/notifies the studio bridge for the attempt
+ * (Connected-handler microphone ensure, roomReady ensure,
+ * markConnected) consumes it, so the explicit binding
+ * neither fires on automatic reconnect nor is lost when a
+ * different holder starts the bridge first. */
+let explicitJoinArmed = false;
+export function armStudioExplicitJoinOrigin(explicitJoin: boolean): void {
+	explicitJoinArmed = explicitJoin;
+}
+
 export function notifyStudioRoomConnected(
 	localParticipant: LocalParticipant,
 	channelCapBps?: number | null,
+	options?: {readonly explicitJoin?: boolean},
 ): void {
 	if (channelCapBps !== undefined) {
 		channelBitrateCapBps =
@@ -4295,12 +4617,19 @@ export function notifyStudioRoomConnected(
 				: null;
 	}
 	hopCounters.joinAttempts += 1;
+	activityDesyncSinceMs = 0;
+	activityDesyncBridgeActive = false;
+	lastClaimVerdict = null;
 	ensureSelfRecoveryTimer();
 	consecutiveUnpublishedTicks = 0;
 	consecutivePublishedNotReadyTicks = 0;
 	publishedNotReadyHandle = null;
 	forceBridgeRestartPending = false;
+	const previousParticipant = participant;
 	participant = localParticipant;
+	// Rejoin/hot-swap clears the old binding: a silent orphan
+	// of the previous transport must not block this one.
+	if (previousParticipant !== localParticipant) releaseSilentOrphans(true);
 	generation++;
 	const gen = generation;
 	// A (re)connect or hot-swap is a new transport: any
@@ -4341,7 +4670,15 @@ export function notifyStudioRoomConnected(
 	});
 	void publishSendMode(true, unavailableReason);
 	if (handle != null) void applySendActive(handle, false, gen);
-	reportCallActivity(true);
+	// C-2: explicit voice-join only when this connect is the
+	// user's join operation. Automatic reconnect (LiveKit
+	// Reconnected, auto-reconnect manager, server channel
+	// move, region hot-swap) re-proves on the new transport
+	// without the explicit binding, so it cannot undo a
+	// consumer disqualification.
+	const explicitJoin = options?.explicitJoin ?? explicitJoinArmed;
+	explicitJoinArmed = false;
+	reportCallActivity(true, false, false, explicitJoin);
 	// Re-report the current mute/PTT gate on join: the main
 	// aggregator keeps the last reported gate across calls
 	// (Discord sharing), so a stale closed gate from an earlier
@@ -4391,6 +4728,45 @@ export function notifyStudioRoomConnected(
 				void publishSendMode(true, unavailableReason);
 			}
 		});
+}
+
+/**
+ * Idempotent join entry for callers that hold the actual
+ * connected room (roomReady after the Connected event, and
+ * the media adapter's ensure/enable microphone, which is
+ * where upstream published the standard mic).
+ *
+ * This exists because LiveKit emits RoomEvent.Connected
+ * synchronously INSIDE room.connect(), before that promise
+ * resolves (pkgs/livekit-client Room.attemptConnection:
+ * `emit(RoomEvent.Connected)` precedes the connect future
+ * resolving), while the connection state machine only
+ * learns the room object in `connection.roomReady`, which
+ * the adapter dispatches from the connect promise. So at
+ * markConnected time `connectionState.room` is still null
+ * on every normal join (the adapter even names that case
+ * `connectedEventAlreadyApplied`), and a studio notify
+ * gated on that room silently never fired: no activity
+ * report, no PCM claim, no bridge, no self-recovery timer,
+ * no send track for the whole call. Callers holding the
+ * room itself must therefore drive the bridge from the
+ * room, not from connection state.
+ *
+ * Same participant = already owned, no restart (mic
+ * enable/refresh churn must not re-prove Master); a
+ * different participant is a new transport and goes
+ * through the full notify. Reconnect re-proof keeps using
+ * notifyStudioRoomConnected directly, on purpose.
+ * Returns true when this call started the lifecycle.
+ */
+export function ensureStudioRoomConnected(
+	localParticipant: LocalParticipant,
+	channelCapBps?: number | null,
+	options?: {readonly explicitJoin?: boolean},
+): boolean {
+	if (participant === localParticipant) return false;
+	notifyStudioRoomConnected(localParticipant, channelCapBps, options);
+	return true;
 }
 
 export function notifyStudioRoomDisconnected(): void {
@@ -4575,7 +4951,7 @@ function ensureSelfRecoveryTimer(): void {
 				? null
 				: handle.lastMasterPcmAtMs() > 0 &&
 					Date.now() - handle.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS;
-		const wanted = bridgeWanted(latestState);
+		const wanted = effectiveBridgeWanted(latestState);
 		const gateClosed = masterGateClosed();
 		const activationBlockReason =
 			handle != null && handle.publishMaster
@@ -4686,7 +5062,18 @@ function ensureSelfRecoveryTimer(): void {
 			hopCounters.pcmStaleSelfRecoveryTicks += 1;
 		}
 		consecutiveUnpublishedTicks = masterPublished === false ? consecutiveUnpublishedTicks + 1 : 0;
-		reportCallActivity(true, true);
+		// Claim believed held (granted, or unverified on old
+		// main) but no consumer handle / no fresh PCM: the
+		// claim-activity-consumer triple disagrees. Name it
+		// per tick and ask for re-election, not a plain replay.
+		const consumerMismatch =
+			(lastClaimVerdict === 'granted' || lastClaimVerdict === 'unverified' || lastClaimVerdict == null) &&
+			(handle == null || (handle.publishMaster && masterPcmFresh === false));
+		if (consumerMismatch) {
+			hopCounters.activityConsumerMismatchTicks += 1;
+			hopCounters.activityReelectionRequests += 1;
+		}
+		reportCallActivity(true, true, consumerMismatch);
 		maybeForceBridgeRestart();
 		if (selfRecoveryRefetchInFlight) return;
 		const globalPcm = studioGlobal();
