@@ -25,7 +25,11 @@
  * strings that fit the label charset are still rejected,
  * including those shapes EMBEDDED behind a prefix or
  * separator (`user-<18 digits>`, `dev-<GUID>`, `tok-<base64>`).
- * Latency values never render either: latency stays in
+ * Latency values never render either (one explicit
+ * exception: the upstream connection ping/jitter of 04
+ * ruling 2026-12-18 01:57 JST ruling 1, exempted by exact
+ * key name in isLatencyKey because 音声デバッグ is now their
+ * only home): latency stays in
  * settings, so the engine latency object and every
  * latency/tick-late/capture-ring/standing/gap-duration/
  * buffered-duration/prebuffer-duration-or-target field
@@ -47,6 +51,9 @@ export interface AudioDebugReadState {
 	readonly discardedLate: number;
 	readonly absentChecks: number;
 	readonly lastReadAtMs: number | null;
+	/** Monotonic receipt time: freshness verdicts judge on
+	 * this clock; lastReadAtMs is only the wall stamp shown. */
+	readonly lastReadMonoMs?: number | null;
 	readonly snapshot?: unknown;
 }
 
@@ -87,6 +94,13 @@ export interface AudioDebugInput {
 	readonly discord: AudioDebugReadState;
 	readonly sections: ReadonlyArray<AudioDebugSection>;
 	readonly nowMs: number;
+	/** Monotonic now (performance.now) and the age clock
+	 * derived from it (audioDebugAgeNowMs): displayed ages
+	 * are durations, so a wall-clock step must not move them.
+	 * nowMs stays the wall stamp shown as 取得時刻 only.
+	 * Absent = legacy caller, ages fall back to nowMs. */
+	readonly nowMonoMs?: number | null;
+	readonly ageNowMs?: number | null;
 	/** Build version (e.g. 2026.1216.86) when the build
 	 * stamped one; anything outside the version shape is
 	 * rendered 不明, never verbatim. */
@@ -305,6 +319,36 @@ function ageText(atMs: number | null | undefined, nowMs: number): string {
 	return `${Math.floor((nowMs - atMs) / 1000)}秒前`;
 }
 
+/** Age clock: one wall/monotonic anchor pair, then only the
+ * monotonic difference advances it. Owner stamps are wall
+ * epoch values, so ages need a wall-shaped now — but a raw
+ * Date.now() now let an NTP/manual step freeze a stale
+ * snapshot fresh (step back) or age everything by hours
+ * (step forward). Anchored, a step moves no displayed age;
+ * a stamp an owner wrote after the step reads 時刻ずれ or
+ * old by the step, never a fabricated fresh age. */
+export interface AudioDebugClockAnchor {
+	readonly wallMs: number;
+	readonly monoMs: number;
+}
+
+export function audioDebugAgeNowMs(anchor: AudioDebugClockAnchor, monoMs: number): number {
+	if (!Number.isFinite(anchor.wallMs) || !Number.isFinite(anchor.monoMs) || !Number.isFinite(monoMs)) {
+		return anchor.wallMs;
+	}
+	return anchor.wallMs + Math.max(0, monoMs - anchor.monoMs);
+}
+
+/** Read age straight from the monotonic receipt stamp when
+ * both sides exist: exact duration, no wall clock at all. */
+function readAgeText(state: AudioDebugReadState, ageNowMs: number, nowMonoMs: number | null | undefined): string {
+	if (state.lastReadMonoMs != null && Number.isFinite(state.lastReadMonoMs) && nowMonoMs != null && Number.isFinite(nowMonoMs)) {
+		if (state.lastReadMonoMs > nowMonoMs) return '不明（時刻ずれ）';
+		return `${Math.floor((nowMonoMs - state.lastReadMonoMs) / 1000)}秒前`;
+	}
+	return ageText(state.lastReadAtMs, ageNowMs);
+}
+
 /** Every gate-refusal reason, not a top-N: a rare reason is
  * often the one that names the broken hop. */
 function allGateRefusals(byReason: Readonly<Record<string, number>> | null | undefined): string {
@@ -432,11 +476,30 @@ function isPrebufferLatencyKey(key: string, value: unknown, inPrebufferContext: 
  */
 function isLatencyKey(key: string, value: unknown, inPrebufferContext: boolean): boolean {
 	if (key === 'latencyDiagnostics') return false;
+	// Same container rule for engineStatus.discordReceiveLatency
+	// (ruling 2 wiring): the container keeps its owner name so
+	// receiving / voiceStatus state stays readable, while its
+	// adaptiveWindowMs / jitterP95Ms values strip below.
+	if (key === 'discordReceiveLatency') return false;
+	// Explicit exception (04 ruling 2026-12-18 01:57 JST
+	// ruling 1): the upstream connection-details ping/jitter
+	// aggregated into 音声デバッグ (VoiceConnectionDebugSection)
+	// render by exact key name only. Every other ping/jitter
+	// duration (pingMs, workletJitterMs, receiveJitterP95Ms,
+	// the Discord adaptive window, tick-late totals) is a
+	// ruling-2 latency value and still strips below; its home
+	// is the settings latency lines, never this copy.
+	if (key === 'currentPingMs' || key === 'averagePingMs' || key === 'jitterMs') return false;
+	// Late-tick COUNTS are problem evidence, not a latency
+	// value (the durations tickLateMs/tickLateTotalMs beside
+	// them still strip): the settings latency lines no longer
+	// carry cumulative counters, so this is their only home.
+	if (key === 'tickLateCount' || key === 'tickLateLostTicks') return false;
 	return (
 		/latency/i.test(key) ||
 		key === 'captureMs' ||
 		/^(tickLate|captureRing|engineProcessMs|measuredCaptureMs)/.test(key) ||
-		/(StandingMs|jitterBuffer|AdaptiveWindowMs$|Jitter[A-Za-z0-9]*Ms$|roundTrip|rttMs|estimated[A-Za-z]*Ms$|compensationMs$|engineBlockMs$|bridgeMs$|workletMs$|pluginMs$)/i.test(
+		/(StandingMs|jitterBuffer|AdaptiveWindowMs$|Jitter[A-Za-z0-9]*Ms$|Ping[A-Za-z0-9]*Ms$|roundTrip|rttMs|estimated[A-Za-z]*Ms$|compensationMs$|engineBlockMs$|bridgeMs$|workletMs$|pluginMs$)/i.test(
 			key,
 		) ||
 		// Gap durations only: Gap<Word>Ms/Us as a whole segment
@@ -466,12 +529,45 @@ const SENSITIVE_KEY_EXCEPTIONS: ReadonlySet<string> = new Set([
 	'pcmContent',
 	'masterContentCounters',
 	'shareDirectContentCounters',
+	// AudioDebugSession counts/timings whose names merely
+	// contain name/content/uri: a device-label-presence
+	// count (the labels themselves never enter), the paint
+	// and DOM timings, and the measuring flag itself.
+	// Without the exception they silently vanished from
+	// the completeness copy.
+	// Discord receive SSRC counters: counts of held/recovered/
+	// expired unknown-SSRC packets and of distinct SSRCs, never
+	// an SSRC value. Without the exception the ssrc sensitive
+	// pattern silently dropped them from the aggregation home
+	// when the Discord-mode line stopped carrying them.
+	'receiveUnknownSsrcPackets',
+	'receiveUnknownSsrcHeldPackets',
+	'receiveUnknownSsrcRecoveredPackets',
+	'receiveUnknownSsrcExpiredPackets',
+	'receiveUdpSsrcs',
+	'namedDevices',
+	'firstContentfulPaintMs',
+	'domContentLoadedMs',
+	'measuring',
 ]);
 
 /** Id-shaped keys (…Id / …Ids / id) carry identifiers, not
  * evidence; their counts ride sibling counters. */
 function isIdKey(key: string): boolean {
-	return key === 'id' || key === 'pid' || /Ids?$/.test(key) || /Pid$/.test(key);
+	return (
+		key === 'id' ||
+		key === 'pid' ||
+		/Ids?$/.test(key) ||
+		/Pid$/.test(key) ||
+		// Source-id lists that carry no Id suffix
+		// (retiringNoSendSources, activeSources) leaked their
+		// entries verbatim beside the count-only
+		// suppressedSourceIds. Counts ride the
+		// identifier-list branch below; scalar …Source enums
+		// (loadSource) are labels, not ids, and stay.
+		key === 'sources' ||
+		/Sources$/.test(key)
+	);
 }
 
 /** Record keys that are themselves identifiers (user-keyed
@@ -538,6 +634,14 @@ function formatAudioDebugValueInner(
 		for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
 			if (entry === undefined) continue;
 			if (isLatencyKey(key, entry, inPrebufferContext)) continue;
+			// Free-text error/reason messages never render: they
+			// became `other` (unreadable) and can carry device /
+			// process names. Their label-shaped siblings
+			// (…LastErrorStage/OpenStage/Code, proofCode, spawn
+			// last-failure reason, stage counters) name the
+			// failure instead, so dropping the prose loses no
+			// hop evidence.
+			if (/lastError$/i.test(key) || key === 'audioShareProofReason') continue;
 			if (!SENSITIVE_KEY_EXCEPTIONS.has(key) && (SENSITIVE_KEY.test(key) || isIdKey(key))) {
 				// Identifier lists keep their count: how many
 				// sources/slots are affected is hop evidence,
@@ -569,7 +673,7 @@ function formatAudioDebugValueInner(
 	return '不明';
 }
 
-function readText(label: string, state: AudioDebugReadState, nowMs: number): Array<string> {
+function readText(label: string, state: AudioDebugReadState, nowMs: number, nowMonoMs?: number | null): Array<string> {
 	const status =
 		state.read === 'pending'
 			? '取得中'
@@ -581,7 +685,7 @@ function readText(label: string, state: AudioDebugReadState, nowMs: number): Arr
 						? '取得期限切れ'
 						: '取得済み';
 	const lines = [
-		`${label}取得: ${status} 最終${ageText(state.lastReadAtMs, nowMs)} 試行${count(state.attempts)} 失敗${count(state.failures)} 期限切れ${count(state.timeouts)} 遅延破棄${count(state.discardedLate)} ブリッジ不在確認${count(state.absentChecks)}`,
+		`${label}取得: ${status} 最終${readAgeText(state, nowMs, nowMonoMs)} 試行${count(state.attempts)} 失敗${count(state.failures)} 期限切れ${count(state.timeouts)} 遅延破棄${count(state.discardedLate)} ブリッジ不在確認${count(state.absentChecks)}`,
 	];
 	if (state.snapshot !== undefined) {
 		lines.push(`${label}: ${formatAudioDebugValue(state.snapshot, nowMs)}`);
@@ -742,8 +846,9 @@ function windowIdentityLines(
 }
 
 export function formatAudioDebug(input: AudioDebugInput): string {
+	const ageNowMs = input.ageNowMs != null && Number.isFinite(input.ageNowMs) ? input.ageNowMs : input.nowMs;
 	const lines = [
-		'音声デバッグ（全ホップ・省略なし／個人・認証情報は除外／レイテンシは設定表示）',
+		'音声デバッグ（全ホップ・省略なし／個人・認証情報は除外／レイテンシは設定表示、接続ping/jitterのみ明示例外で本欄）',
 		// Copy evidence needs its capture instant: counters
 		// without a clock cannot be paired before/after.
 		`取得時刻: ${Number.isFinite(input.nowMs) ? new Date(input.nowMs).toISOString() : '不明'}`,
@@ -754,16 +859,16 @@ export function formatAudioDebug(input: AudioDebugInput): string {
 		`Master OUT到達: PCM ${count(input.bus1Frames)}f`,
 		`publish: 試行${count(input.masterPublishAttempts)} 成功${count(input.masterPublishes)}`,
 		`活性化: 試行${count(input.activationAttempts)} 証明${count(input.activationProofs)} 失敗${count(input.activationFailures)}`,
-		`送信状態: ${audioDebugLabel(input.voiceMode)}/${audioDebugLabel(input.voiceReason)}（状態${ageText(input.voicePublishedAtMs, input.nowMs)}・sender証明${ageText(input.senderProofAtMs, input.nowMs)}）`,
+		`送信状態: ${audioDebugLabel(input.voiceMode)}/${audioDebugLabel(input.voiceReason)}（状態${ageText(input.voicePublishedAtMs, ageNowMs)}・sender証明${ageText(input.senderProofAtMs, ageNowMs)}）`,
 		`gate拒否: ${count(input.gateRefusals)} 最終${audioDebugLabel(input.lastGateReason)}`,
 		`拒否内訳（全件）: ${allGateRefusals(input.gateRefusalsByReason)}`,
 		`localEgress: ${count(input.senderLocalEgressBytesSent)}B/${count(input.senderLocalEgressPacketsSent)}pkt（SFU確認ではない）`,
-		`共有: ${audioDebugLabel(input.shareMode)}/${audioDebugLabel(input.shareReason)}（状態${ageText(input.sharePublishedAtMs, input.nowMs)}・sender証明${ageText(input.shareProofAtMs, input.nowMs)}） PCM ${count(input.sharePcmFrames)}f 音声pub ${count(input.sharePublishes)} 映像pub ${count(input.shareVideoPublishes)} localEgress ${count(input.shareSenderLocalEgressBytesSent)}B/${count(input.shareSenderLocalEgressPacketsSent)}pkt（SFU確認ではない）`,
-		...readText('エンジン', input.engine, input.nowMs),
-		...readText('Discord', input.discord, input.nowMs),
+		`共有: ${audioDebugLabel(input.shareMode)}/${audioDebugLabel(input.shareReason)}（状態${ageText(input.sharePublishedAtMs, ageNowMs)}・sender証明${ageText(input.shareProofAtMs, ageNowMs)}） PCM ${count(input.sharePcmFrames)}f 音声pub ${count(input.sharePublishes)} 映像pub ${count(input.shareVideoPublishes)} localEgress ${count(input.shareSenderLocalEgressBytesSent)}B/${count(input.shareSenderLocalEgressPacketsSent)}pkt（SFU確認ではない）`,
+		...readText('エンジン', input.engine, ageNowMs, input.nowMonoMs),
+		...readText('Discord', input.discord, ageNowMs, input.nowMonoMs),
 	];
 	for (const section of input.sections) {
-		lines.push(`[${section.title}] ${formatAudioDebugValue(section.value, input.nowMs)}`);
+		lines.push(`[${section.title}] ${formatAudioDebugValue(section.value, ageNowMs)}`);
 	}
 	return lines.join('\n');
 }
