@@ -1,103 +1,123 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
- * PCM target claim arbitration (main, single owner).
+ * PCM destination hub (main, single owner).
  *
- * Engine PCM (bus 1 Master OUT, bus 2 direct share, bus 252
- * Discord receive) is forwarded to exactly one renderer window.
- * A8/B5 removed the first-registrant claim and the title-guess
- * fallback because settings/DM/aux windows stole PCM into a
- * window with no bridge/worklet. That fix left a regression:
- * mic test alone (no call) never claimed the target, so every
- * Master OUT frame dropped as no-target and the test could
- * never become ready.
+ * One Master OUT signal, never duplicated per destination:
+ * the engine emits bus 1 (Master OUT), bus 2 (direct share)
+ * and the Discord tap (bus 252/253, main-side) from the same
+ * master stage, and Discord receive arrives on bus 252.
+ * The hub only decides WHICH renderer window each bus is
+ * forwarded to, per bus, so no claimant can absorb another
+ * bus's circuit:
  *
- * Claimants and conflict rule (entry matrix):
- * 1. 'voice' (in-call voice-activity owner): highest priority.
- *    Its window runs the publish bridge and Discord-receive
- *    player, so it always wins the target.
- * 2. 'discord' (Discord voice join / receiving owner): second.
- *    Discord receive (bus 252) works with no Fluxer call, so
- *    it must own the target by itself; before this row existed
- *    Discord-only receive dropped every frame as no-target,
- *    and a later mic test (or Fluxer voice exit restoring a
- *    mic test) stole bus 252 into the settings window.
- * 3. 'mic-test' (micTestMonitor owner): claims only when no
- *    voice/discord claimant holds the target, so mic test
- *    alone receives Master OUT.
- * - A lower-priority claim against a different window's
- *   higher claim is denied by name (never a steal) but
- *   remembered; the same window claiming several kinds keeps
- *   the highest kind (one window receives the frames either
- *   way).
- * - All claimants are remembered: voice exit restores discord
- *   before mic test, discord exit restores mic test, and a
- *   lower claimant stopping leaves higher claims untouched.
- * - Non-claimant registrations (settings/DM/aux/bridgeState)
- *   never claim; attempts against a held target are counted.
- * - Window destruction clears only that window's claims and
- *   restores the next claimant by priority.
+ *   bus 1   Master OUT      voice > mic-test
+ *   bus 2   direct share    voice
+ *   bus 252 Discord receive discord > voice (fallback player)
+ *
+ * A discord claim therefore never decides the bus-1/bus-2
+ * destination (Fluxer publish cannot be absorbed by the
+ * Discord window), a mic test never receives bus 252, and
+ * voice + discord + mic test in different windows all live
+ * simultaneously on their own buses. Same window claiming
+ * several kinds receives each of its buses.
+ *
+ * Same-kind claims: the first claimant owns the kind; a
+ * second window is denied by name (never an unconditional
+ * replace/steal) and remembered as standby, restored when
+ * the owner releases or its window is destroyed. A global
+ * episode end (releaseKind: Discord leave/disconnect/off)
+ * clears claimant and standby so nothing resurrects.
+ * Non-claimant registrations (settings/DM/aux/bridgeState)
+ * never claim; attempts are counted. No title-guess fallback.
+ *
+ * Processing order (Fluxer priority) lives in StudioIpc:
+ * bus 1/2 forward synchronously, the Discord send tap is
+ * deferred one microtask, so within any engine chunk the
+ * Fluxer frames are handed to the renderer before Discord
+ * frames from the same chunk are queued to the adapter.
  */
 
 export type PcmTargetClaimKind = 'voice' | 'discord' | 'mic-test';
+export type PcmHubBus = 1 | 2 | 252;
 
-const CLAIM_PRIORITY: ReadonlyArray<PcmTargetClaimKind> = ['voice', 'discord', 'mic-test'];
+const BUS_KINDS: Readonly<Record<PcmHubBus, ReadonlyArray<PcmTargetClaimKind>>> = {
+	1: ['voice', 'mic-test'],
+	2: ['voice'],
+	252: ['discord', 'voice'],
+};
+const KINDS: ReadonlyArray<PcmTargetClaimKind> = ['voice', 'discord', 'mic-test'];
 
 export interface PcmTargetClaimResult {
-	/** True when this window now receives PCM for this claim. */
+	/** True when this window is a live destination for its kind. */
 	readonly claimed: boolean;
 	/** Named outcome; denial is never silent. */
 	readonly reason:
 		| 'pcm-target-claimed'
 		| 'pcm-target-voice-priority'
-		| 'pcm-target-discord-priority'
-		| 'pcm-target-same-window-voice'
-		| 'pcm-target-same-window-discord';
+		| 'pcm-target-same-kind-owner'
+		| 'pcm-target-same-window-voice';
+	/** Bus-1 destination (compat: the Fluxer Master circuit). */
 	readonly targetWebContentsId: number | null;
 	readonly targetKind: PcmTargetClaimKind | null;
+	readonly destinations: PcmHubDestinations;
+}
+
+export interface PcmHubDestination {
+	readonly webContentsId: number | null;
+	readonly kind: PcmTargetClaimKind | null;
+}
+export interface PcmHubDestinations {
+	readonly bus1: PcmHubDestination;
+	readonly bus2: PcmHubDestination;
+	readonly bus252: PcmHubDestination;
 }
 
 export interface PcmTargetClaimSnapshot {
+	/** Bus-1 destination (compat fields). */
 	readonly targetWebContentsId: number | null;
 	readonly targetKind: PcmTargetClaimKind | null;
+	readonly destinations: PcmHubDestinations;
 	readonly voiceClaimantId: number | null;
 	readonly discordClaimantId: number | null;
 	readonly micTestClaimantId: number | null;
+	readonly voiceStandbyId: number | null;
+	readonly discordStandbyId: number | null;
+	readonly micTestStandbyId: number | null;
 	readonly counters: {
-		/** Target identity changes (any claimant). */
+		/** Bus-1 destination identity changes. */
 		readonly targetClaims: number;
 		readonly voiceClaims: number;
 		readonly discordClaims: number;
 		readonly micTestClaims: number;
-		/** Same-kind claimant replaced by another window. */
-		readonly claimantReplacements: number;
-		/** Discord claims denied: voice owns another window. */
-		readonly discordClaimsDeniedVoicePriority: number;
-		/** Mic-test claims denied: voice owns another window. */
+		/** Same-kind second window denied (standby, no steal). */
+		readonly sameKindClaimsDenied: number;
+		/** Standby promoted on owner release/destroy. */
+		readonly standbyRestored: number;
+		/** Mic-test claims denied bus 1: voice owns another window. */
 		readonly micTestClaimsDeniedVoicePriority: number;
-		/** Mic-test claims denied: discord owns another window. */
-		readonly micTestClaimsDeniedDiscordPriority: number;
-		/** Voice claims that displaced a lower-priority target. */
+		/** Voice claims that displaced a mic-test bus-1 target. */
 		readonly voicePreemptions: number;
-		/** Discord claims that displaced a mic-test target. */
-		readonly discordPreemptions: number;
-		/** Voice release/destroy restoring live discord receive. */
-		readonly discordRestoredAfterVoice: number;
-		/** Voice release/destroy restoring a live mic test. */
+		/** Voice release/destroy restoring mic test on bus 1. */
 		readonly micTestRestoredAfterVoice: number;
-		/** Discord release/destroy restoring a live mic test. */
-		readonly micTestRestoredAfterDiscord: number;
 		readonly voiceReleases: number;
 		readonly discordReleases: number;
 		readonly micTestReleases: number;
-		/** Non-claimant registrations against a held target. */
+		/** Non-claimant registrations against a held destination. */
 		readonly targetStealsPrevented: number;
 		readonly windowDestroyedClears: number;
+		/** Claims while another kind held a different bus (hub live). */
+		readonly simultaneousBusClaims: number;
 	};
 }
 
 export class PcmTargetClaim {
 	private readonly claimantIds: Record<PcmTargetClaimKind, number | null> = {
+		voice: null,
+		discord: null,
+		'mic-test': null,
+	};
+	private readonly standbyIds: Record<PcmTargetClaimKind, number | null> = {
 		voice: null,
 		discord: null,
 		'mic-test': null,
@@ -108,15 +128,11 @@ export class PcmTargetClaim {
 		discord: 0,
 		'mic-test': 0,
 	};
-	private claimantReplacements = 0;
-	private discordClaimsDeniedVoicePriority = 0;
+	private sameKindClaimsDenied = 0;
+	private standbyRestored = 0;
 	private micTestClaimsDeniedVoicePriority = 0;
-	private micTestClaimsDeniedDiscordPriority = 0;
 	private voicePreemptions = 0;
-	private discordPreemptions = 0;
-	private discordRestoredAfterVoice = 0;
 	private micTestRestoredAfterVoice = 0;
-	private micTestRestoredAfterDiscord = 0;
 	private readonly releases: Record<PcmTargetClaimKind, number> = {
 		voice: 0,
 		discord: 0,
@@ -124,17 +140,32 @@ export class PcmTargetClaim {
 	};
 	private targetStealsPrevented = 0;
 	private windowDestroyedClears = 0;
+	private simultaneousBusClaims = 0;
 
-	public get targetKind(): PcmTargetClaimKind | null {
-		for (const kind of CLAIM_PRIORITY) {
-			if (this.claimantIds[kind] != null) return kind;
+	public destinationFor(bus: PcmHubBus): PcmHubDestination {
+		for (const kind of BUS_KINDS[bus]) {
+			const id = this.claimantIds[kind];
+			if (id != null) return {webContentsId: id, kind};
 		}
-		return null;
+		return {webContentsId: null, kind: null};
 	}
 
+	public destinations(): PcmHubDestinations {
+		return {
+			bus1: this.destinationFor(1),
+			bus2: this.destinationFor(2),
+			bus252: this.destinationFor(252),
+		};
+	}
+
+	/** Bus-1 destination kind (compat). */
+	public get targetKind(): PcmTargetClaimKind | null {
+		return this.destinationFor(1).kind;
+	}
+
+	/** Bus-1 destination window (compat). */
 	public get targetWebContentsId(): number | null {
-		const kind = this.targetKind;
-		return kind == null ? null : this.claimantIds[kind];
+		return this.destinationFor(1).webContentsId;
 	}
 
 	public claimantId(kind: PcmTargetClaimKind): number | null {
@@ -150,121 +181,133 @@ export class PcmTargetClaim {
 			reason,
 			targetWebContentsId: this.targetWebContentsId,
 			targetKind: this.targetKind,
+			destinations: this.destinations(),
 		};
 	}
 
-	private noteTargetChange(previousTarget: number | null): void {
-		if (this.targetWebContentsId !== previousTarget) this.targetClaims += 1;
+	private noteBus1Change(previousId: number | null): void {
+		if (this.targetWebContentsId !== previousId) this.targetClaims += 1;
 	}
 
-	private noteRestored(releasedKind: PcmTargetClaimKind): void {
-		const restored = this.targetKind;
-		if (releasedKind === 'voice' && restored === 'discord') {
-			this.discordRestoredAfterVoice += 1;
-		} else if (releasedKind === 'voice' && restored === 'mic-test') {
-			this.micTestRestoredAfterVoice += 1;
-		} else if (releasedKind === 'discord' && restored === 'mic-test') {
-			this.micTestRestoredAfterDiscord += 1;
-		}
-	}
-
-	/** Claim the PCM target for a voice / discord / mic-test owner. */
+	/** Claim a kind for a voice / discord / mic-test owner. */
 	public claim(kind: PcmTargetClaimKind, webContentsId: number): PcmTargetClaimResult {
-		const previousTarget = this.targetWebContentsId;
-		const previousKind = this.targetKind;
-		const previousClaimant = this.claimantIds[kind];
-		if (previousClaimant !== webContentsId) {
-			this.claims[kind] += 1;
-			if (previousClaimant != null) this.claimantReplacements += 1;
+		const previousBus1Id = this.targetWebContentsId;
+		const previousBus1Kind = this.targetKind;
+		const owner = this.claimantIds[kind];
+		if (owner != null && owner !== webContentsId) {
+			// Same kind, another window: denied by name, kept as
+			// standby. Never an unconditional replace.
+			if (this.standbyIds[kind] !== webContentsId) {
+				this.standbyIds[kind] = webContentsId;
+				this.sameKindClaimsDenied += 1;
+			}
+			return this.result(false, 'pcm-target-same-kind-owner');
+		}
+		if (owner === webContentsId) {
+			return this.result(true, 'pcm-target-claimed');
 		}
 		this.claimantIds[kind] = webContentsId;
-
-		// Higher-priority claimant in another window wins; this
-		// claimant is remembered for restoration, never a steal.
-		for (const higher of CLAIM_PRIORITY) {
-			if (higher === kind) break;
-			const higherId = this.claimantIds[higher];
-			if (higherId == null) continue;
-			if (higherId === webContentsId) {
-				return this.result(
-					true,
-					higher === 'voice'
-						? 'pcm-target-same-window-voice'
-						: 'pcm-target-same-window-discord',
-				);
+		if (this.standbyIds[kind] === webContentsId) this.standbyIds[kind] = null;
+		this.claims[kind] += 1;
+		// Another kind already holding a different bus: the hub
+		// is distributing simultaneously, counted as proof.
+		if (KINDS.some((other) => other !== kind && this.claimantIds[other] != null)) {
+			this.simultaneousBusClaims += 1;
+		}
+		if (kind === 'voice' && previousBus1Kind === 'mic-test' && previousBus1Id !== webContentsId) {
+			this.voicePreemptions += 1;
+		}
+		this.noteBus1Change(previousBus1Id);
+		if (kind === 'mic-test') {
+			const voiceId = this.claimantIds.voice;
+			if (voiceId != null && voiceId !== webContentsId) {
+				this.micTestClaimsDeniedVoicePriority += 1;
+				return this.result(false, 'pcm-target-voice-priority');
 			}
-			if (kind === 'discord') this.discordClaimsDeniedVoicePriority += 1;
-			else if (higher === 'voice') this.micTestClaimsDeniedVoicePriority += 1;
-			else this.micTestClaimsDeniedDiscordPriority += 1;
-			return this.result(
-				false,
-				higher === 'voice' ? 'pcm-target-voice-priority' : 'pcm-target-discord-priority',
-			);
+			if (voiceId === webContentsId) {
+				return this.result(true, 'pcm-target-same-window-voice');
+			}
 		}
-
-		if (
-			previousKind != null &&
-			previousKind !== kind &&
-			previousTarget !== webContentsId
-		) {
-			if (kind === 'voice') this.voicePreemptions += 1;
-			else if (kind === 'discord') this.discordPreemptions += 1;
-		}
-		this.noteTargetChange(previousTarget);
 		return this.result(true, 'pcm-target-claimed');
 	}
 
-	/**
-	 * Release one claimant. Only the owning window releases its
-	 * own claim; releasing a higher claim restores the next
-	 * remembered claimant by priority.
-	 */
-	public release(kind: PcmTargetClaimKind, webContentsId: number): boolean {
-		if (this.claimantIds[kind] !== webContentsId) return false;
-		return this.releaseKind(kind);
+	private promoteStandby(kind: PcmTargetClaimKind): void {
+		const standby = this.standbyIds[kind];
+		if (standby == null) return;
+		this.standbyIds[kind] = null;
+		this.claimantIds[kind] = standby;
+		this.claims[kind] += 1;
+		this.standbyRestored += 1;
 	}
 
 	/**
-	 * Release a kind regardless of window: global exits
-	 * (Discord leave/disconnect/receiving-off) end the episode
-	 * even when issued from a window other than the claimant,
-	 * so no stale claim keeps routing PCM to a dead owner.
+	 * Release one claimant/standby. Only the owning window
+	 * releases its own claim; owner release promotes standby.
 	 */
-	public releaseKind(kind: PcmTargetClaimKind): boolean {
-		if (this.claimantIds[kind] == null) return false;
-		const previousTarget = this.targetWebContentsId;
-		const wasTarget = this.targetKind === kind;
+	public release(kind: PcmTargetClaimKind, webContentsId: number): boolean {
+		if (this.standbyIds[kind] === webContentsId) {
+			this.standbyIds[kind] = null;
+			return true;
+		}
+		if (this.claimantIds[kind] !== webContentsId) return false;
+		const previousBus1Id = this.targetWebContentsId;
+		const wasBus1Kind = this.targetKind;
 		this.claimantIds[kind] = null;
 		this.releases[kind] += 1;
-		if (wasTarget) this.noteRestored(kind);
-		this.noteTargetChange(previousTarget);
+		this.promoteStandby(kind);
+		if (kind === 'voice' && wasBus1Kind === 'voice' && this.targetKind === 'mic-test') {
+			this.micTestRestoredAfterVoice += 1;
+		}
+		this.noteBus1Change(previousBus1Id);
 		return true;
 	}
 
-	/** A non-claimant window registered; it never takes the target. */
-	public noteNonClaimantRegistration(webContentsId: number): void {
-		if (this.targetWebContentsId !== webContentsId) {
-			this.targetStealsPrevented += 1;
-		}
+	/**
+	 * Global episode end: clear claimant AND standby of the
+	 * kind, even when issued from a non-claimant window, so
+	 * no stale claim keeps routing PCM to a dead owner and
+	 * no standby resurrects a finished episode.
+	 */
+	public releaseKind(kind: PcmTargetClaimKind): boolean {
+		if (this.claimantIds[kind] == null && this.standbyIds[kind] == null) return false;
+		const previousBus1Id = this.targetWebContentsId;
+		this.claimantIds[kind] = null;
+		this.standbyIds[kind] = null;
+		this.releases[kind] += 1;
+		this.noteBus1Change(previousBus1Id);
+		return true;
 	}
 
-	/** Window gone: clear only its own claims, restore the next. */
+	/** A non-claimant window registered; it never takes a bus. */
+	public noteNonClaimantRegistration(webContentsId: number): void {
+		const held = [1, 2, 252].some(
+			(bus) => this.destinationFor(bus as PcmHubBus).webContentsId === webContentsId,
+		);
+		if (!held) this.targetStealsPrevented += 1;
+	}
+
+	/** Window gone: clear only its own claims, promote standbys. */
 	public windowDestroyed(webContentsId: number): boolean {
-		const previousTarget = this.targetWebContentsId;
-		const previousKind = this.targetKind;
+		const previousBus1Id = this.targetWebContentsId;
+		const previousBus1Kind = this.targetKind;
 		let cleared = false;
-		for (const kind of CLAIM_PRIORITY) {
+		for (const kind of KINDS) {
+			if (this.standbyIds[kind] === webContentsId) {
+				this.standbyIds[kind] = null;
+				cleared = true;
+			}
 			if (this.claimantIds[kind] === webContentsId) {
 				this.claimantIds[kind] = null;
 				cleared = true;
+				this.promoteStandby(kind);
 			}
 		}
 		if (!cleared) return false;
 		this.windowDestroyedClears += 1;
-		if (previousKind != null && previousTarget === webContentsId) {
-			this.noteRestored(previousKind);
+		if (previousBus1Kind === 'voice' && previousBus1Id === webContentsId && this.targetKind === 'mic-test') {
+			this.micTestRestoredAfterVoice += 1;
 		}
-		this.noteTargetChange(previousTarget);
+		this.noteBus1Change(previousBus1Id);
 		return true;
 	}
 
@@ -272,28 +315,29 @@ export class PcmTargetClaim {
 		return {
 			targetWebContentsId: this.targetWebContentsId,
 			targetKind: this.targetKind,
+			destinations: this.destinations(),
 			voiceClaimantId: this.claimantIds.voice,
 			discordClaimantId: this.claimantIds.discord,
 			micTestClaimantId: this.claimantIds['mic-test'],
+			voiceStandbyId: this.standbyIds.voice,
+			discordStandbyId: this.standbyIds.discord,
+			micTestStandbyId: this.standbyIds['mic-test'],
 			counters: {
 				targetClaims: this.targetClaims,
 				voiceClaims: this.claims.voice,
 				discordClaims: this.claims.discord,
 				micTestClaims: this.claims['mic-test'],
-				claimantReplacements: this.claimantReplacements,
-				discordClaimsDeniedVoicePriority: this.discordClaimsDeniedVoicePriority,
+				sameKindClaimsDenied: this.sameKindClaimsDenied,
+				standbyRestored: this.standbyRestored,
 				micTestClaimsDeniedVoicePriority: this.micTestClaimsDeniedVoicePriority,
-				micTestClaimsDeniedDiscordPriority: this.micTestClaimsDeniedDiscordPriority,
 				voicePreemptions: this.voicePreemptions,
-				discordPreemptions: this.discordPreemptions,
-				discordRestoredAfterVoice: this.discordRestoredAfterVoice,
 				micTestRestoredAfterVoice: this.micTestRestoredAfterVoice,
-				micTestRestoredAfterDiscord: this.micTestRestoredAfterDiscord,
 				voiceReleases: this.releases.voice,
 				discordReleases: this.releases.discord,
 				micTestReleases: this.releases['mic-test'],
 				targetStealsPrevented: this.targetStealsPrevented,
 				windowDestroyedClears: this.windowDestroyedClears,
+				simultaneousBusClaims: this.simultaneousBusClaims,
 			},
 		};
 	}
