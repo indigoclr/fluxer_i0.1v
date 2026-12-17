@@ -19,7 +19,7 @@
 #![allow(non_snake_case)]
 
 use crate::config::SlotConfig;
-use crate::vst3::LoadedPlugin;
+use crate::vst3::{process_context_at, LoadedPlugin, ProcessContext};
 use std::ffi::{c_char, c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use windows::core::GUID;
@@ -892,13 +892,18 @@ unsafe extern "system" fn frame_release(this: *mut c_void) -> u32 {
 unsafe extern "system" fn frame_resize_view(this: *mut c_void, view: *mut c_void, rect: *mut ViewRect) -> Tresult {
     let frame = &*(this as *const PlugFrame);
     if rect.is_null() { return 2; }
-    let (width, height) = ((*rect).right - (*rect).left, (*rect).bottom - (*rect).top);
+    // One clamped size for both the window and onSize: the rect
+    // is vendor-controlled, so the subtraction saturates and a
+    // request outside 200..2400 x 150..1600 must not leave the
+    // view believing it is a different size than the window.
+    let (width, height) =
+        crate::vst3::editor_view_size((*rect).left, (*rect).top, (*rect).right, (*rect).bottom);
     if let Some(hwnd) = frame.hwnd {
         // rect is the client size; convert to outer frame size or
         // the window shrinks by the frame on every resize.
         let mut outer = RECT {
             left: 0, top: 0,
-            right: width.clamp(200, 2400), bottom: height.clamp(150, 1600),
+            right: width, bottom: height,
         };
         let _ = AdjustWindowRectEx(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default());
         let _ = SetWindowPos(
@@ -971,29 +976,6 @@ static EVENTS_VTABLE: IEventListVTable = IEventListVTable {
 };
 fn empty_event_list() -> *mut c_void {
     Box::into_raw(Box::new(EmptyEventList { vtable: &EVENTS_VTABLE, ref_count: 1 })) as *mut c_void
-}
-
-#[repr(C)]
-struct ProcessContext {
-    state: u32,
-    sample_rate: f64,
-    project_time_samples: i64,
-    system_time: i64,
-    continous_time_samples: f64,
-    project_time_music: f64,
-    bar_position_music: f64,
-    cycle_start_music: f64,
-    cycle_end_music: f64,
-    tempo: f64,
-    time_sig_numerator: i32,
-    time_sig_denominator: i32,
-    chord_key_note: u8,
-    chord_root_note: u8,
-    chord_mask: i16,
-    smpte_offset_subframes: i32,
-    frame_rate_fps: u32,
-    frame_rate_flags: u32,
-    samples_to_next_clock: i32,
 }
 
 // Parameter changes: editor performEdit values reach the processor
@@ -2389,29 +2371,11 @@ impl WindowsPlugin {
                     channel_buffers: self.out_channel_ptrs[bus_index].as_mut_ptr(),
                 };
             }
-            // kPlaying | kTempoValid | kTimeSigValid | kProjectTimeMusicValid | kBarPositionValid
-            let mut context = ProcessContext {
-                state: (1 << 1) | (1 << 10) | (1 << 13) | (1 << 9) | (1 << 11),
-                sample_rate: 48_000.0,
-                project_time_samples: self.process_samples,
-                system_time: 0,
-                continous_time_samples: self.process_samples as f64,
-                project_time_music: self.process_samples as f64 / 48_000.0 * 2.0,
-                bar_position_music: 0.0,
-                cycle_start_music: 0.0,
-                cycle_end_music: 0.0,
-                tempo: 120.0,
-                time_sig_numerator: 4,
-                time_sig_denominator: 4,
-                chord_key_note: 0,
-                chord_root_note: 0,
-                chord_mask: 0,
-                smpte_offset_subframes: 0,
-                frame_rate_fps: 30,
-                frame_rate_flags: 0,
-                samples_to_next_clock: 0,
-            };
-            self.process_samples += frames as i64;
+            // Shared with the Linux host (crate::vst3):
+            // kPlaying at fixed 120 BPM 4/4, bar position
+            // floored to the current bar start.
+            let mut context = process_context_at(self.process_samples);
+            self.process_samples = self.process_samples.saturating_add(frames as i64);
             let mut data = ProcessData {
                 process_mode: 0,
                 symbolic_sample_size: 0,
