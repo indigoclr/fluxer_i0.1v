@@ -81,15 +81,20 @@ impl Ring {
         // Whole frames only, and drop whole frames on overrun:
         // dropping a single sample swaps L/R permanently.
         let usable = interleaved_stereo.len() - (interleaved_stereo.len() % 2);
-        if usable > 0 {
-            self.frames_pushed
-                .fetch_add((usable / 2) as u64, Ordering::Relaxed);
-        }
         if let Ok(mut guard) = self.inner.lock() {
             guard.extend(interleaved_stereo[..usable].iter().copied());
             while guard.len() > self.capacity_samples {
                 guard.pop_front();
                 guard.pop_front();
+            }
+            // Count only frames that actually entered the ring:
+            // counting before the lock let a poisoned ring (no
+            // audio retained, pull zero-fills forever) keep
+            // advancing the proof counter, so the stall tracker
+            // never faulted the silent capture.
+            if usable > 0 {
+                self.frames_pushed
+                    .fetch_add((usable / 2) as u64, Ordering::Relaxed);
             }
         }
     }
@@ -893,6 +898,25 @@ mod tests {
         assert!(!CaptureKind::RenderLoopback { device_id: None }.frame_absence_is_fault());
         assert!(!CaptureKind::ProcessLoopback { target_process_id: 42 }
             .frame_absence_is_fault());
+    }
+
+    #[test]
+    fn poisoned_ring_does_not_advance_the_proof_counter() {
+        // A panic while holding the ring lock poisons it; push
+        // then retains nothing and pull zero-fills. The proof
+        // counter must not advance for frames that never
+        // entered the ring, or the stall tracker sees a healthy
+        // capture delivering silence forever.
+        let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        let poison = ring.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.inner.lock().unwrap();
+            panic!("poison the ring");
+        })
+        .join();
+        ring.push(&[0.5, -0.5, 0.25, -0.25]);
+        assert_eq!(ring.frames_pushed(), 0);
+        assert_eq!(ring.fill_frames(), 0);
     }
 
     #[test]
