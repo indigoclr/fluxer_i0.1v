@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe,expect,it} from 'vitest';
-import {discordRateLimitInfo,exponentialBackoffMs,SerializedLoadGate,SwrCache} from '@electron/studio/DiscordCache';
+import {discordRateLimitInfo,exponentialBackoffMs,SerializedLoadGate,SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP,SwrCache} from '@electron/studio/DiscordCache';
 describe('SwrCache',()=>{
  it('dedupes and serves stale instantly',async()=>{
   let now=0;const cache=new SwrCache<number>(()=>now);let loads=0;
@@ -48,6 +48,16 @@ describe('SwrCache generation + failure TTL',()=>{
   expect(await old).toBe('stale');
   expect(cache.peek('messages:2:20')).toBe('refreshed');
   expect(cache.generationCount).toBe(0);
+ });
+ it('a synchronously throwing loader rejects, serves stale, and leaks no bookkeeping',async()=>{
+  let now=0;const cache=new SwrCache<string>(()=>now);
+  await expect(cache.get('g',100,()=>{throw new Error('sync');})).rejects.toThrow('sync');
+  expect(await cache.get('g',100,async()=>'good')).toBe('good');
+  now=200; // stale hit must answer, not throw the refresh error
+  expect(await cache.get('g',100,()=>{throw new Error('sync2');})).toBe('good');
+  await new Promise((r)=>setTimeout(r,0));
+  cache.invalidate('g');expect(cache.generationCount).toBe(0);
+  expect(await cache.get('g',100,async()=>'again')).toBe('again');
  });
  it('failure results expire after the short failure TTL',async()=>{
   let now=0;const cache=new SwrCache<{ok:boolean}>(()=>now);let loads=0;
@@ -586,5 +596,82 @@ describe('global 429 (wait + global flag on different nodes, gate-wide not-befor
   g.abandonAll();
   expect(g.globalRateLimitRemainingMs()).toBe(0);
   expect((await g.run('c2',true,async()=>({ok:true}),true)).ok).toBe(true);
+ });
+});
+describe('retained-row caps (concurrent SWR overflow + gate 429 rows)',()=>{
+ it('a rejected stale-hit background refresh is counted, foreground rejection is not',async()=>{
+  let now=0;const cache=new SwrCache<string>(()=>now);
+  await expect(cache.get('g',100,async()=>{throw new Error('fg');})).rejects.toThrow('fg');
+  expect(cache.backgroundRefreshFailureCount).toBe(0);
+  expect(await cache.get('g',100,async()=>'good')).toBe('good');
+  now=200; // stale hit answers while the refresh rejects behind it
+  expect(await cache.get('g',100,async()=>{throw new Error('bg');})).toBe('good');
+  await new Promise((r)=>setTimeout(r,0));
+  expect(cache.backgroundRefreshFailureCount).toBe(1);
+  expect(cache.peek('g')).toBe('good'); // stale copy retained for retry
+ });
+ it('concurrent distinct-key loads cannot retain entries past the cap after settling',async()=>{
+  const cache=new SwrCache<number>(()=>0,3);
+  const resolvers:Array<(v:number)=>void>=[];
+  const pending=Array.from({length:10},(_,i)=>cache.get(`k${i}`,10000,()=>new Promise<number>((r)=>{resolvers.push(r);})));
+  // Every load stores while the others are still inflight, so
+  // insert-time eviction alone could evict nothing.
+  resolvers.forEach((resolve,i)=>resolve(i));
+  expect(await Promise.all(pending)).toEqual([0,1,2,3,4,5,6,7,8,9]);
+  await new Promise((r)=>setTimeout(r,0));
+  expect(cache.size).toBeLessThanOrEqual(3);
+  expect(cache.peek('k9')).toBe(9); // newest retained
+  expect(cache.peek('k0')).toBeUndefined();
+ });
+ type R={ok:boolean;error?:string;transientFailure?:boolean;retryAfterMs?:number};
+ const gate=()=>new SerializedLoadGate<R>({
+  waiterTimeoutMs:1000,totalDeadlineMs:5000,abandonMs:5000,maxZombies:2,backoffBaseMs:30,backoffMaxMs:90,
+  isTransientFailure:(d)=>d.transientFailure===true,
+  retryAfterMs:(d)=>d.retryAfterMs,
+  maxRateLimitWaitMs:100,
+  onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),
+  onBusy:()=>({ok:false,error:'busy',transientFailure:true}),
+  onAbandoned:()=>({ok:false,error:'abandoned'}),
+  onRateLimited:(ms)=>({ok:false,error:`rate-limited:${ms}`,transientFailure:true,retryAfterMs:ms}),
+ });
+ const fail=(retryAfterMs?:number)=>async():Promise<R>=>({ok:false,error:'429',transientFailure:true,retryAfterMs});
+ it('cap eviction prefers expired rows and keeps an active 429 row',async()=>{
+  const g=gate();
+  // c0 holds an active 429; the rest are plain transient rows.
+  await g.run('c0',true,fail(60000));
+  for(let i=1;i<SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP;i++) await g.run(`c${i}`,true,fail());
+  expect(g.failureRowCount).toBe(SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP);
+  await g.run('c-new',true,fail(60000)); // one over the cap
+  expect(g.failureRowCount).toBe(SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP);
+  expect(g.failureRowEvictions).toBe(1);
+  expect(g.rateLimitRowCollapses).toBe(0); // an expired row went, no collapse
+  expect(g.globalRateLimitRemainingMs()).toBe(0);
+  // c0's wait survived: explicit fetch answers named, never issues.
+  let calls=0;
+  const held=await g.run('c0',true,async()=>{calls++;return{ok:true};},true);
+  expect(held.error).toMatch(/^rate-limited:/);
+  expect(calls).toBe(0);
+  // Unrelated keys are not held by c0's per-route wait.
+  expect((await g.run('c-other',true,async()=>({ok:true}),true)).ok).toBe(true);
+ });
+ it('when every retained row is inside its 429 wait, eviction collapses the wait gate-wide instead of dropping it',async()=>{
+  const g=gate();
+  for(let i=0;i<SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP;i++) await g.run(`c${i}`,true,fail(60000));
+  await g.run('c-new',true,fail(60000)); // one over, all active
+  expect(g.failureRowCount).toBe(SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP);
+  expect(g.failureRowEvictions).toBe(1);
+  expect(g.rateLimitRowCollapses).toBe(1);
+  // The collapsed wait is not a Discord GLOBAL 429 event...
+  expect(g.globalRateLimitCount).toBe(0);
+  // ...but no key (evicted c0 included) may issue inside it.
+  expect(g.globalRateLimitRemainingMs()).toBeGreaterThan(59000);
+  let calls=0;
+  const held=await g.run('c0',true,async()=>{calls++;return{ok:true};},true);
+  expect(held.error).toMatch(/^rate-limited:/);
+  expect(calls).toBe(0);
+  // abandonAll (new session) clears the collapsed wait too.
+  g.abandonAll();
+  expect(g.globalRateLimitRemainingMs()).toBe(0);
+  expect(g.failureRowCount).toBe(0);
  });
 });
