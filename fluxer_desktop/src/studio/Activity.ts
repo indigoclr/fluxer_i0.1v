@@ -426,8 +426,66 @@ export class ActivityAggregator {
 	public get pttGateOverwritePrevented(): number {
 		return this.pttGateOverwritePreventedCount;
 	}
-	private readonly uiVisibleBySource = new Map<ActivitySource, boolean>();
-	private readonly metersVisibleBySource = new Map<ActivitySource, boolean>();
+	// UI/meters visibility is per source AND window: one
+	// window closing its mixer must not clear another's.
+	private readonly uiVisibleBySource = new Map<string, boolean>();
+	private readonly metersVisibleBySource = new Map<string, boolean>();
+	// Activity window ownership: the window that reported
+	// inCall / mic-test owns that flag. Another window's
+	// voice/mic-test report (leave, gate, stop) is denied by
+	// name + counted, never silently clearing the owner's
+	// circuit. Main-internal reports (windowId null: discord
+	// sending, share) are trusted and never acquire ownership.
+	private voiceOwnerWindowId: number | null = null;
+	private micTestOwnerWindowId: number | null = null;
+	private voiceOwnerConflicts = 0;
+	private micTestOwnerConflicts = 0;
+	private activityWindowDestroyedClears = 0;
+
+	public activityOwners(): {
+		voiceOwnerWindowId: number | null;
+		micTestOwnerWindowId: number | null;
+		counters: {
+			voiceOwnerConflicts: number;
+			micTestOwnerConflicts: number;
+			activityWindowDestroyedClears: number;
+		};
+	} {
+		return {
+			voiceOwnerWindowId: this.voiceOwnerWindowId,
+			micTestOwnerWindowId: this.micTestOwnerWindowId,
+			counters: {
+				voiceOwnerConflicts: this.voiceOwnerConflicts,
+				micTestOwnerConflicts: this.micTestOwnerConflicts,
+				activityWindowDestroyedClears: this.activityWindowDestroyedClears,
+			},
+		};
+	}
+
+	/** Owner window gone: clear only its own flags. */
+	public windowDestroyed(windowId: number): boolean {
+		let changed = false;
+		if (this.voiceOwnerWindowId === windowId) {
+			this.voiceOwnerWindowId = null;
+			this.voiceInCall = false;
+			changed = true;
+		}
+		if (this.micTestOwnerWindowId === windowId) {
+			this.micTestOwnerWindowId = null;
+			this.micTestMonitor = false;
+			changed = true;
+		}
+		for (const map of [this.uiVisibleBySource, this.metersVisibleBySource]) {
+			for (const key of [...map.keys()]) {
+				if (key.endsWith(`:${windowId}`)) {
+					map.delete(key);
+					changed = true;
+				}
+			}
+		}
+		if (changed) this.activityWindowDestroyedClears += 1;
+		return changed;
+	}
 
 	public get state(): ActivityState {
 		return {
@@ -472,15 +530,31 @@ export class ActivityAggregator {
 		return sources;
 	}
 
-	public update(report: ActivityReport): ActivityState {
+	public update(report: ActivityReport, windowId: number | null = null): ActivityState {
 		const source = (report.source ?? 'legacy') as ActivitySource;
 		// Per-source field whitelist: a surface may only change the
 		// flags it owns. No surface may clear another's flags
 		// (e.g. the real Discord-sending or settings-UI flags),
 		// and unknown sources are ignored entirely.
 		switch (source) {
-			case 'voice':
-				if (typeof report.inCall === 'boolean') this.voiceInCall = report.inCall;
+			case 'voice': {
+				if (
+					windowId != null &&
+					this.voiceOwnerWindowId != null &&
+					this.voiceOwnerWindowId !== windowId
+				) {
+					// Non-owner voice report: cannot clear inCall,
+					// cannot move the gate, cannot acquire. Named
+					// conflict, counted; owner's circuit untouched.
+					this.voiceOwnerConflicts += 1;
+					break;
+				}
+				if (typeof report.inCall === 'boolean') {
+					this.voiceInCall = report.inCall;
+					if (windowId != null) {
+						this.voiceOwnerWindowId = report.inCall ? windowId : null;
+					}
+				}
 				if (typeof report.voiceSendMuted === 'boolean') {
 					if (report.explicitGateKnown === false && this.voiceSendMuted && !report.voiceSendMuted) {
 						// Reload initial/unknown-explicit gate must
@@ -518,6 +592,7 @@ export class ActivityAggregator {
 				// user unmutes (the renderer re-reports the current
 				// value on every mute change and Discord start).
 				break;
+			}
 			case 'share':
 				// The audio-share slot owns only its direct flag.
 				// Enabled + designated outside a call / screen share /
@@ -545,24 +620,38 @@ export class ActivityAggregator {
 				}
 				if (!this.screenShareAudioDirect) this.screenShareAudioOutput = null;
 				break;
-			case 'mic-test':
-				if (typeof report.micTestMonitor === 'boolean') this.micTestMonitor = report.micTestMonitor;
+			case 'mic-test': {
+				if (
+					windowId != null &&
+					this.micTestOwnerWindowId != null &&
+					this.micTestOwnerWindowId !== windowId
+				) {
+					this.micTestOwnerConflicts += 1;
+					break;
+				}
+				if (typeof report.micTestMonitor === 'boolean') {
+					this.micTestMonitor = report.micTestMonitor;
+					if (windowId != null) {
+						this.micTestOwnerWindowId = report.micTestMonitor ? windowId : null;
+					}
+				}
 				break;
+			}
 			case 'discord':
 				if (typeof report.discordSending === 'boolean') this.discordSending = report.discordSending;
 				break;
 			case 'mixer':
 			case 'settings':
 				if (typeof report.studioUiVisible === 'boolean') {
-					this.uiVisibleBySource.set(source, report.studioUiVisible);
+					this.uiVisibleBySource.set(`${source}:${windowId ?? 'main'}`, report.studioUiVisible);
 					// Closing/storing the surface also stops its meters;
 					// an explicit metersVisible in the same report wins.
 					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
-						this.metersVisibleBySource.set(source, false);
+						this.metersVisibleBySource.set(`${source}:${windowId ?? 'main'}`, false);
 					}
 				}
 				if (typeof report.metersVisible === 'boolean') {
-					this.metersVisibleBySource.set(source, report.metersVisible);
+					this.metersVisibleBySource.set(`${source}:${windowId ?? 'main'}`, report.metersVisible);
 				}
 				break;
 			case 'legacy':
@@ -570,13 +659,13 @@ export class ActivityAggregator {
 				// call/live/Discord flags have real owners and
 				// an unowned report must not set or clear them.
 				if (typeof report.studioUiVisible === 'boolean') {
-					this.uiVisibleBySource.set('legacy', report.studioUiVisible);
+					this.uiVisibleBySource.set(`legacy:${windowId ?? 'main'}`, report.studioUiVisible);
 					if (!report.studioUiVisible && typeof report.metersVisible !== 'boolean') {
-						this.metersVisibleBySource.set('legacy', false);
+						this.metersVisibleBySource.set(`legacy:${windowId ?? 'main'}`, false);
 					}
 				}
 				if (typeof report.metersVisible === 'boolean') {
-					this.metersVisibleBySource.set('legacy', report.metersVisible);
+					this.metersVisibleBySource.set(`legacy:${windowId ?? 'main'}`, report.metersVisible);
 				}
 				break;
 			default:
@@ -599,6 +688,8 @@ export class ActivityAggregator {
 		this.playbackRoute = 'unknown';
 		this.uiVisibleBySource.clear();
 		this.metersVisibleBySource.clear();
+		this.voiceOwnerWindowId = null;
+		this.micTestOwnerWindowId = null;
 		return this.state;
 	}
 }
