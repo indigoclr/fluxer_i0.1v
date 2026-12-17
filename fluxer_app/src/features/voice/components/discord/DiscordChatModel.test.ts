@@ -13,6 +13,7 @@ import {
 	discordDmDraftKey,
 	discordDmHistoryKey,
 	mergeDiscordOverview,
+	formatDiscordNotificationLedgerDiagnostics,
 	resolveDiscordDmSendTarget,
 	applyDiscordNotificationUnread,
 	clearDiscordDmUnread,
@@ -948,5 +949,16 @@ describe('message send deadline + generation (renderer)', () => {
 		expect(tracker.isCurrent('text:c1', second!)).toBe(true);
 		tracker.finish('text:c1', second!);
 		expect(tracker.isPending('text:c1')).toBe(false);
+	});
+});
+
+describe('formatDiscordNotificationLedgerDiagnostics', () => {
+	it('healthy/absent stays silent; moved counters name themselves', () => {
+		expect(formatDiscordNotificationLedgerDiagnostics(undefined)).toBe('');
+		expect(formatDiscordNotificationLedgerDiagnostics({loads: 1, saves: 9, loadFailures: 0})).toBe('');
+		expect(formatDiscordNotificationLedgerDiagnostics({
+			loadFailures: 1, saveFailures: 2, catchupSkippedCapChannels: 5,
+			sinkExceptions: 3, catchupFailures: Number.NaN,
+		})).toBe('通知台帳: 読込失敗1・保存失敗2・上限で未判定チャンネル5・配信例外3');
 	});
 });
