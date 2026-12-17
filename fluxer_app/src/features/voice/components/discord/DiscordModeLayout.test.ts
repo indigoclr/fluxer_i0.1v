@@ -3,9 +3,9 @@
 import {readFileSync} from 'node:fs';
 import {describe, expect, it} from 'vitest';
 
-const modeSource = () => readFileSync(new URL('./DiscordMode.tsx', import.meta.url), 'utf8');
-const modeCss = () => readFileSync(new URL('./DiscordMode.module.css', import.meta.url), 'utf8');
-const pttSource = () => readFileSync(new URL('./DiscordPushToTalkToggle.tsx', import.meta.url), 'utf8');
+const modeSource = () => readFileSync(new URL('./DiscordMode.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const modeCss = () => readFileSync(new URL('./DiscordMode.module.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const pttSource = () => readFileSync(new URL('./DiscordPushToTalkToggle.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 /** Slice between two markers (both must exist, in order). */
 function between(source: string, start: string, end: string): string {
