@@ -102,6 +102,14 @@ import {
 	setDiscordReceiveUserVolumes,
 	discordReceiveUserGain,
 	discordVoiceOccupantIds,
+	noteReceiveSubscribeFailure,
+	scheduleReceiveSubscribeRetry,
+	clearReceiveReorderForReconnect,
+	registerReceiveSpeakingHandler,
+	queueReceiveLossConcealment,
+	receiveStallSchedule,
+	RECEIVE_QUEUE_CAP_FRAMES,
+	RECEIVE_MAX_STALL_DEBT_FRAMES,
 	mergeDiscordActiveThreads,
 	discordReplyContentError,
 } from './DiscordBotAdapter';
@@ -809,11 +817,13 @@ describe('receive stream error queue retention', () => {
 		const droppedBefore = getDiscordBotState().receiveQueueDroppedSamples;
 		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
 		for (let i = 0; i < 40; i++) queueReceivedPcm('user-cap', frame(i / 100));
-		// 15-frame cap (300 ms), never 40 frames of backlog, and
-		// the 25 dropped frames are counted in samples.
-		expect(receiveSpeakerQueuedSamples('user-cap')).toBe(15 * 960 * 2);
+		// B6: 30-frame cap (600 ms, a full reorder release plus
+		// standing depth), never 40 frames of backlog, and the
+		// 10 dropped frames are counted in samples.
+		expect(RECEIVE_QUEUE_CAP_FRAMES).toBe(30);
+		expect(receiveSpeakerQueuedSamples('user-cap')).toBe(30 * 960 * 2);
 		expect(getDiscordBotState().receiveQueueDroppedSamples)
-			.toBe(droppedBefore + 25 * 960 * 2);
+			.toBe(droppedBefore + 10 * 960 * 2);
 		vi.advanceTimersByTime(1000);
 		setDiscordReceiving(false);
 	});
@@ -1939,6 +1949,234 @@ describe('receive arrival hops + per-user volume (items 4/5)', () => {
 		const bad = await performDiscordAction('receive-user-volume', {volumePercent: 25});
 		expect(bad.ok).toBe(false);
 		setDiscordReceiveUserVolume(userId, 100);
+	});
+});
+
+describe('audit B receive structural fixes', () => {
+	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); setDiscordReceiving(false); });
+	const rtpPkt = (seq: number, ssrc: number) => {
+		const b = Buffer.alloc(12);
+		b[0] = 0x80;
+		b[1] = 120;
+		b.writeUInt16BE(seq, 2);
+		b.writeUInt32BE(ssrc, 8);
+		return b;
+	};
+
+	it('B1: subscribe failure is counted, backs off, and retry is deduped + generation-bound', () => {
+		vi.useFakeTimers();
+		const before = getDiscordBotState();
+		// Not receiving: counted and tracked, no retry scheduled.
+		expect(noteReceiveSubscribeFailure('user-sub-fail')).toBeNull();
+		expect(receiveStreamFailureCount('user-sub-fail')).toBe(1);
+		expect(getDiscordBotState().receiveSubscribeFailures)
+			.toBe(before.receiveSubscribeFailures + 1);
+		// Retry scheduling: one pending timer per user, fired once.
+		const subscribed: Array<string> = [];
+		expect(scheduleReceiveSubscribeRetry('user-sub-fail', 50, () => true, (id) => subscribed.push(id))).toBe(true);
+		expect(scheduleReceiveSubscribeRetry('user-sub-fail', 50, () => true, (id) => subscribed.push(id))).toBe(false);
+		expect(getDiscordBotState().receiveSubscribeRetriesScheduled)
+			.toBe(before.receiveSubscribeRetriesScheduled + 1);
+		vi.advanceTimersByTime(50);
+		expect(subscribed).toEqual(['user-sub-fail']);
+		expect(getDiscordBotState().receiveStreamResubscribes)
+			.toBe(before.receiveStreamResubscribes + 1);
+		// Stale generation drops itself and releases the slot.
+		expect(scheduleReceiveSubscribeRetry('user-sub-fail', 50, () => false, (id) => subscribed.push(id))).toBe(true);
+		vi.advanceTimersByTime(50);
+		expect(subscribed).toEqual(['user-sub-fail']);
+		expect(scheduleReceiveSubscribeRetry('user-sub-fail', 50, () => true, (id) => subscribed.push(id))).toBe(true);
+		vi.advanceTimersByTime(50);
+		expect(subscribed).toEqual(['user-sub-fail', 'user-sub-fail']);
+	});
+
+	it('B2: post-gap new epoch resyncs even with buffered packets; continuation keeps them', () => {
+		const pkt = (seq: number) => Buffer.from([seq & 0xff]);
+		const buffer = new RtpReorderBuffer();
+		buffer.push(100, pkt(100), 0);
+		buffer.push(102, pkt(102), 20); // 101 missing, buffered
+		// Reconnect epoch: sequence restarted behind expected.
+		// Old code dropped every new-epoch packet as late.
+		const onset = buffer.push(7, pkt(7), 1000);
+		expect(onset.resynced).toBe(1);
+		expect(onset.packets).toEqual([pkt(7)]);
+		expect(onset.droppedLate).toBe(1); // buffered 102, counted
+		expect(buffer.push(8, pkt(8), 1020).packets).toEqual([pkt(8)]);
+		// Continuation inside the window after a gap keeps the
+		// buffered run; flush declares only the missing frame.
+		const cont = new RtpReorderBuffer();
+		cont.push(100, pkt(100), 0);
+		cont.push(102, pkt(102), 20);
+		const held = cont.push(103, pkt(103), 1000);
+		expect(held.resynced).toBe(0);
+		expect(held.packets).toEqual([]);
+		const flushed = cont.flushExpired(1000 + RECEIVE_REORDER_WINDOW_MS);
+		expect(flushed.lost).toBe(1);
+		expect(flushed.packets).toEqual([pkt(102), pkt(103)]);
+	});
+
+	it('B2: reorder install and speaking handler are idempotent per receiver', () => {
+		const seen: Array<number> = [];
+		const receiver = {onUdpMessage: (msg: Buffer) => { seen.push(msg.readUInt16BE(2)); }};
+		const before = getDiscordBotState();
+		installReceiveReorder(receiver as never);
+		const wrapped = receiver.onUdpMessage;
+		installReceiveReorder(receiver as never); // rejoin same receiver
+		expect(receiver.onUdpMessage).toBe(wrapped);
+		receiver.onUdpMessage(rtpPkt(50, 777001));
+		expect(seen).toEqual([50]); // once, not through two layers
+		expect(getDiscordBotState().receiveUdpPackets).toBe(before.receiveUdpPackets + 1);
+		let speakingHandler: ((userId: string) => void) | null = null;
+		const speakingReceiver = {
+			speaking: {on: (_event: string, handler: (userId: string) => void) => { speakingHandler = handler; }},
+		};
+		const starts: Array<string> = [];
+		expect(registerReceiveSpeakingHandler(speakingReceiver as never, (id) => starts.push(id))).toBe(true);
+		expect(registerReceiveSpeakingHandler(speakingReceiver as never, (id) => starts.push(id))).toBe(false);
+		speakingHandler!('user-x');
+		expect(starts).toEqual(['user-x']);
+	});
+
+	it('B2: reconnect boundary clears buffered epoch and counts the drop', () => {
+		const seen: Array<number> = [];
+		const receiver = {onUdpMessage: (msg: Buffer) => { seen.push(msg.readUInt16BE(2)); }};
+		installReceiveReorder(receiver as never);
+		receiver.onUdpMessage(rtpPkt(200, 777002));
+		receiver.onUdpMessage(rtpPkt(202, 777002)); // 201 missing, held
+		expect(seen).toEqual([200]);
+		const before = getDiscordBotState();
+		clearReceiveReorderForReconnect();
+		const after = getDiscordBotState();
+		expect(after.receiveReorderReconnectClears).toBe(before.receiveReorderReconnectClears + 1);
+		expect(after.receiveReorderDroppedPackets).toBeGreaterThan(before.receiveReorderDroppedPackets);
+		// New epoch sequence behind the old expected is accepted.
+		receiver.onUdpMessage(rtpPkt(9, 777002));
+		expect(seen).toEqual([200, 9]);
+	});
+
+	it('B3: deliver exception does not discard subsequent packets of the release', () => {
+		const seen: Array<number> = [];
+		const receiver = {
+			onUdpMessage: (msg: Buffer) => {
+				const seq = msg.readUInt16BE(2);
+				seen.push(seq);
+				if (seq === 31) throw new Error('library handler failed');
+			},
+		};
+		installReceiveReorder(receiver as never);
+		receiver.onUdpMessage(rtpPkt(29, 777003));
+		receiver.onUdpMessage(rtpPkt(31, 777003)); // held
+		receiver.onUdpMessage(rtpPkt(32, 777003)); // held
+		const before = getDiscordBotState();
+		receiver.onUdpMessage(rtpPkt(30, 777003)); // releases 30,31,32
+		// 32 still delivered after 31 threw; released counts
+		// only packets actually handed over (30 and 32).
+		expect(seen).toEqual([29, 30, 31, 32]);
+		const after = getDiscordBotState();
+		expect(after.receiveDeliverErrors).toBe(before.receiveDeliverErrors + 1);
+		expect(after.receiveUdpReleasedPackets).toBe(before.receiveUdpReleasedPackets + 2);
+	});
+
+	it('B4: declared loss inserts concealment at queue position, credited by tick PLC', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		const before = getDiscordBotState();
+		queueReceivedPcm('user-loss', frame(0.25));
+		queueReceivedPcm('user-loss', frame(0.5));
+		vi.advanceTimersByTime(20); // plays 0.25, lastFrame set, 0.5 standing
+		expect(out[0]![0]).toBeCloseTo(0.25, 6);
+		// Standing depth absorbed the reorder wait: tick emitted
+		// no PLC, so both lost frames are inserted, in order
+		// behind the standing 0.5 frame.
+		expect(queueReceiveLossConcealment('user-loss', 2)).toBe(2);
+		expect(receiveSpeakerQueuedSamples('user-loss')).toBe(3 * 960 * 2);
+		expect(getDiscordBotState().receiveLossConcealmentFrames)
+			.toBe(before.receiveLossConcealmentFrames + 2);
+		// Concealment is not decoded audio: decode hop unchanged.
+		expect(getDiscordBotState().decodedPcmBytes)
+			.toBe(before.decodedPcmBytes + 2 * 960 * 2 * 2);
+		vi.advanceTimersByTime(20);
+		expect(out[1]![0]).toBeCloseTo(0.5, 6); // standing real frame first
+		vi.advanceTimersByTime(20);
+		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay concealment
+		expect(out[2]![0]).toBeLessThan(0.25);
+		vi.advanceTimersByTime(20);
+		expect(out[3]![0]).toBeGreaterThan(0);
+		expect(out[3]![0]).toBeLessThan(out[2]![0]!); // decaying
+		// Credit: queue empty, tick PLC bridges two slots; a
+		// declared loss of 2 then inserts nothing (no double
+		// concealment), and the next loss inserts in full.
+		vi.advanceTimersByTime(40); // two tick PLC/silence frames
+		expect(queueReceiveLossConcealment('user-loss', 2)).toBe(0);
+		expect(queueReceiveLossConcealment('user-loss', 1)).toBe(1);
+	});
+
+	it('B6: stall schedule retains debt, forgives only past the bound, counted', () => {
+		expect(receiveStallSchedule(0)).toEqual({framesDue: 1, retainedDebtFrames: 0, forgivenFrames: 0});
+		expect(receiveStallSchedule(160)).toEqual({framesDue: 9, retainedDebtFrames: 0, forgivenFrames: 0});
+		// 1 s stall: 51 slots due, 12 now, 39 retained, none forgiven.
+		expect(receiveStallSchedule(1000)).toEqual({framesDue: 12, retainedDebtFrames: 39, forgivenFrames: 0});
+		const huge = receiveStallSchedule(60_000);
+		expect(huge.framesDue).toBe(12);
+		expect(huge.retainedDebtFrames).toBe(RECEIVE_MAX_STALL_DEBT_FRAMES);
+		expect(huge.framesDue + huge.retainedDebtFrames + huge.forgivenFrames).toBe(3001);
+	});
+
+	it('B6: tick after a stall keeps repaying debt instead of forgiving it', () => {
+		vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
+		setDiscordReceiving(false);
+		let nowMs = 2_000_000;
+		const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		for (let i = 0; i < 30; i++) {
+			queueReceivedPcm('user-stall', new Float32Array(960 * 2).fill((i + 1) / 100));
+		}
+		const before = getDiscordBotState();
+		nowMs += 1000; // main stall: tick due at +20 fires at +1000
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		expect(out[0]!.length).toBe(12 * 960 * 2); // per-tick cap
+		// Next tick is still repaying retained debt (old code
+		// reset the schedule and emitted a single frame).
+		nowMs += 20;
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(2);
+		expect(out[1]!.length).toBe(12 * 960 * 2);
+		expect(out[1]![0]).toBeCloseTo(0.13, 6); // sequential, no discard
+		expect(getDiscordBotState().receiveStallForgivenFrames)
+			.toBe(before.receiveStallForgivenFrames);
+		expect(getDiscordBotState().receiveCatchupExtraFrames)
+			.toBeGreaterThan(before.receiveCatchupExtraFrames);
+		dateSpy.mockRestore();
+	});
+
+	it('B6: reorder flush firing after a stall defers one turn for socket-queued packets', () => {
+		vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+		let nowMs = 3_000_000;
+		const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+		const seen: Array<number> = [];
+		const receiver = {onUdpMessage: (msg: Buffer) => { seen.push(msg.readUInt16BE(2)); }};
+		installReceiveReorder(receiver as never);
+		receiver.onUdpMessage(rtpPkt(40, 777004));
+		receiver.onUdpMessage(rtpPkt(42, 777004)); // 41 missing, flush armed
+		const before = getDiscordBotState();
+		nowMs += 1000; // stall: flush timer fires 920 ms late
+		vi.advanceTimersByTime(80);
+		// Deferred, not yet declared lost: 42 not delivered.
+		expect(seen).toEqual([40]);
+		expect(getDiscordBotState().receiveReorderStallFlushDeferred)
+			.toBe(before.receiveReorderStallFlushDeferred + 1);
+		// The missing packet was in the socket queue: it lands
+		// during the defer turn and fills the gap, no loss.
+		receiver.onUdpMessage(rtpPkt(41, 777004));
+		expect(seen).toEqual([40, 41, 42]);
+		vi.advanceTimersByTime(0);
+		expect(getDiscordBotState().receivedLostPackets).toBe(before.receivedLostPackets);
+		dateSpy.mockRestore();
 	});
 });
 
