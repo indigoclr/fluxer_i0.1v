@@ -623,6 +623,21 @@ export interface DiscordBotState {
 	readonly receiveDecryptDroppedPackets: number;
 	readonly receiveSinkDroppedFrames: number;
 	readonly receiveDaveTransitions: number;
+	/** DAVE decrypt hop, counted inside the patched
+	 * DAVESession.decrypt (see installDaveDecryptFix): real
+	 * davey decrypt failures, packets dropped because the MLS
+	 * session was not ready yet (the library returned the
+	 * still-encrypted packet as if it were Opus), plain-Opus
+	 * packets davey rejected as UnencryptedWhenPassthroughDisabled
+	 * and passed through, and invalid-transition recoveries
+	 * actually started (transition 0 included). */
+	readonly receiveDaveDecryptFailures: number;
+	readonly receiveDaveNotReadyPackets: number;
+	readonly receiveDaveUnencryptedPackets: number;
+	readonly receiveDaveRecoveries: number;
+	/** Whether the DAVE decrypt fix is installed on the loaded
+	 * library (false = shape mismatch, library behaviour). */
+	readonly receiveDaveDecryptFixInstalled: boolean;
 	readonly receiveStreamEvictions: number;
 	readonly receiveSpeakerEvictions: number;
 	readonly receiveReorderInstallFailures: number;
@@ -1193,6 +1208,142 @@ export function probeDiscordVoiceCounterContract(
 
 export function discordVoiceContractFailureText(failures: ReadonlyArray<string>): string {
 	return `Discord音声ライブラリ（@discordjs/voice ${DISCORD_VOICE_PINNED_VERSION}固定）の内部API契約が一致しないため受信を停止しています: ${failures.join('、')}。アプリの更新が必要です。`;
+}
+
+/**
+ * Upstream DAVE receive defect in the pinned @discordjs/voice
+ * 0.19.2 DAVESession.decrypt (verified in the shipped dist,
+ * index.js and index.mjs, 2026-12-17; discord.js#11419 and
+ * openclaw#81518 report the same real-device silence):
+ *
+ * 1. `if (this.lastTransitionId) recover...; else throw error`
+ *    — transition 0 is the INITIAL transition (prepareTransition
+ *    / processCommit / processWelcome all set lastTransitionId=0),
+ *    so after 36 consecutive decrypt failures the library THROWS
+ *    instead of recovering. VoiceReceiver.onUdpMessage catches
+ *    that by destroying the speaker's stream, consecutiveFailures
+ *    stays past tolerance, and every resubscribed stream is
+ *    destroyed by its first packet: receive is silent for the
+ *    rest of the session, with no recovery ever attempted. This
+ *    is the "crackle, then nothing at all" real-device shape.
+ * 2. A packet arriving before the MLS session is ready is
+ *    returned AS-IS — still DAVE-encrypted bytes handed to the
+ *    Opus decoder. opusscript 0.1.1 shares one WASM heap whose
+ *    PCM views are mis-sized (HEAPU16.subarray by byte pointer),
+ *    and garbage input measurably corrupts it (200 random
+ *    packets, then decoder construction throws "memory access
+ *    out of bounds"), which can kill decode process-wide.
+ * 3. davey rejects genuinely unencrypted Opus (transition
+ *    windows) with UnencryptedWhenPassthroughDisabled; the
+ *    library counts it toward the failure tolerance and drops
+ *    it, feeding defect 1 with healthy audio.
+ *
+ * The library is exact-pinned and shape-probed (B-1), so the
+ * fix replaces DAVESession.prototype.decrypt with the same
+ * logic corrected: transition 0 recovers, not-ready DAVE
+ * packets drop counted (never reach the decoder), unencrypted
+ * Opus passes through, and decrypt NEVER throws into the UDP
+ * handler. Installed at library import, before any join;
+ * shape mismatch leaves the library untouched and named in
+ * state (receiveDaveDecryptFixInstalled=false).
+ * davey MediaType.AUDIO is 0 (@snazzah/davey const enum; the
+ * package is not a direct dependency, so it is not imported).
+ */
+const DAVE_DECRYPT_FIX = Symbol('fluxerDaveDecryptFix');
+const DAVE_SILENCE_FRAME = Buffer.from([248, 255, 254]);
+
+interface DaveSessionLike {
+	session?: {
+		ready?: boolean;
+		canPassthrough(userId: string): boolean;
+		decrypt(userId: string, mediaType: number, packet: Buffer): Buffer;
+	} | null;
+	protocolVersion: number;
+	lastTransitionId?: number;
+	pendingTransitions: Map<number, number>;
+	reinitializing: boolean;
+	consecutiveFailures: number;
+	failureTolerance: number;
+	recoverFromInvalidTransition(transitionId: number): void;
+	emit(event: string, message: string): unknown;
+}
+
+/** Named fail-closed reason when the DAVE decrypt fix is not
+ * installed: upstream decrypt can hand still-encrypted bytes
+ * to the Opus decoder (heap corruption) and throw on
+ * transition 0, so receiving must not continue on the
+ * unpatched library. Chat/login and sending are unaffected. */
+export const DISCORD_DAVE_DECRYPT_FIX_MISSING_TEXT =
+	'Discord受信のDAVE復号修正を音声ライブラリへ適用できないため、受信を停止しています（ライブラリ形状不一致）。ビルドを更新してください。';
+export function discordDaveDecryptFixBlockReason(installed: boolean): string | null {
+	return installed ? null : DISCORD_DAVE_DECRYPT_FIX_MISSING_TEXT;
+}
+
+export function installDaveDecryptFix(voiceLibLike: Record<string, unknown> | null | undefined): boolean {
+	const ctor = voiceLibLike?.DAVESession as {prototype?: Record<string, unknown>} | undefined;
+	const proto = ctor?.prototype as
+		| (Record<string, unknown> & {[DAVE_DECRYPT_FIX]?: boolean})
+		| undefined;
+	if (proto == null || typeof proto.decrypt !== 'function' || typeof proto.recoverFromInvalidTransition !== 'function') {
+		receiveDaveDecryptFixInstalled = false;
+		return false;
+	}
+	if (proto[DAVE_DECRYPT_FIX] === true) {
+		receiveDaveDecryptFixInstalled = true;
+		return true;
+	}
+	proto[DAVE_DECRYPT_FIX] = true;
+	proto.decrypt = function (this: DaveSessionLike, packet: Buffer, userId: string): Buffer | null {
+		if (packet.equals(DAVE_SILENCE_FRAME) || this.session == null) return packet;
+		const canDecrypt =
+			this.session.ready === true &&
+			(this.protocolVersion !== 0 || this.session.canPassthrough(userId));
+		if (!canDecrypt) {
+			// Legacy plain channel keeps its audio; a DAVE channel
+			// whose MLS session is not ready holds encrypted bytes,
+			// not Opus — drop counted, never feed the decoder.
+			if (this.protocolVersion === 0) return packet;
+			receiveDaveNotReadyPackets += 1;
+			return null;
+		}
+		try {
+			const buffer = this.session.decrypt(userId, 0, packet);
+			this.consecutiveFailures = 0;
+			return buffer;
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (message.includes('UnencryptedWhenPassthroughDisabled')) {
+				// davey proved there is no DAVE footer: plain Opus
+				// from a transition window, not a decrypt failure.
+				receiveDaveUnencryptedPackets += 1;
+				this.consecutiveFailures = 0;
+				return packet;
+			}
+			receiveDaveDecryptFailures += 1;
+			if (!this.reinitializing && this.pendingTransitions.size === 0) {
+				this.consecutiveFailures += 1;
+				if (this.consecutiveFailures > this.failureTolerance) {
+					// Transition 0 is valid (the upstream falsy check
+					// threw here and silenced the session). With no
+					// transition yet, reset the streak instead of
+					// throwing into the UDP handler.
+					if (this.lastTransitionId != null) {
+						receiveDaveRecoveries += 1;
+						try {
+							this.recoverFromInvalidTransition(this.lastTransitionId);
+						} catch {
+							this.consecutiveFailures = 0;
+						}
+					} else {
+						this.consecutiveFailures = 0;
+					}
+				}
+			}
+			return null;
+		}
+	};
+	receiveDaveDecryptFixInstalled = true;
+	return true;
 }
 
 interface VoiceConnectionLike {
@@ -1905,6 +2056,11 @@ let receiveUnsubscribedPackets = 0;
 let receiveDecryptDroppedPackets = 0;
 let receiveSinkDroppedFrames = 0;
 let receiveDaveTransitions = 0;
+let receiveDaveDecryptFailures = 0;
+let receiveDaveNotReadyPackets = 0;
+let receiveDaveUnencryptedPackets = 0;
+let receiveDaveRecoveries = 0;
+let receiveDaveDecryptFixInstalled = false;
 let receiveStreamEvictions = 0;
 let receiveSpeakerEvictions = 0;
 let receiveReorderInstallFailures = 0;
@@ -1988,6 +2144,10 @@ export function resetReceiveHopCounters(): void {
 	receiveDecryptDroppedPackets = 0;
 	receiveSinkDroppedFrames = 0;
 	receiveDaveTransitions = 0;
+	receiveDaveDecryptFailures = 0;
+	receiveDaveNotReadyPackets = 0;
+	receiveDaveUnencryptedPackets = 0;
+	receiveDaveRecoveries = 0;
 	receiveStreamEvictions = 0;
 	receiveSpeakerEvictions = 0;
 	receiveReorderInstallFailures = 0;
@@ -5370,6 +5530,14 @@ export function discordSendBlockReason(): string | null {
 export function discordReceiveBlockReason(): string | null {
 	// B-1 terminal: unknown private-API shape never receives.
 	if (receiveContractFailure != null) return receiveContractFailure;
+	// DAVE fix not installed on the loaded library: fail
+	// closed for receive (named), never decode on the
+	// defective upstream path. Before login voiceLib is null
+	// and setDiscordReceiving already refuses (no connection).
+	if (voiceLib != null) {
+		const daveBlock = discordDaveDecryptFixBlockReason(receiveDaveDecryptFixInstalled);
+		if (daveBlock != null) return daveBlock;
+	}
 	if (botServerDeaf) return 'Botがサーバースピーカーミュートされています。Discord側で解除してください（受信音声が届きません）。';
 	if (botSelfDeaf) return 'Botが自己スピーカーミュート状態です。再度参加し直してください（受信音声が届きません）。';
 	return null;
@@ -5712,6 +5880,11 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveDecryptDroppedPackets,
 		receiveSinkDroppedFrames,
 		receiveDaveTransitions,
+		receiveDaveDecryptFailures,
+		receiveDaveNotReadyPackets,
+		receiveDaveUnencryptedPackets,
+		receiveDaveRecoveries,
+		receiveDaveDecryptFixInstalled,
 		receiveStreamEvictions,
 		receiveSpeakerEvictions,
 		receiveReorderInstallFailures,
@@ -6000,6 +6173,16 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 		// the exact pin at join (a caret-resolved or hand-swapped
 		// build must name itself, not silently change internals).
 		receiveVoiceLibVersion = typeof voiceLib.version === 'string' ? voiceLib.version : null;
+		// Upstream 0.19.2 DAVE decrypt defect (transition-0 throw /
+		// encrypted-as-Opus / unencrypted counted as failure):
+		// patched before any join can create a session. A shape
+		// mismatch is named in state, never silently assumed fixed.
+		if (!installDaveDecryptFix(voiceLib)) {
+			// Named + fail-closed for receive (see
+			// discordReceiveBlockReason); login/chat continue.
+			voiceError = DISCORD_DAVE_DECRYPT_FIX_MISSING_TEXT;
+			logger.warn('Discord DAVE decrypt fix could not be installed (library shape mismatch); receive blocked');
+		}
 		const Client = discordJs.Client as new (options: unknown) => ClientLike;
 		const Options = discordJs.Options as
 			| {cacheWithLimits?: (settings: Record<string, unknown>) => unknown;
@@ -7395,6 +7578,13 @@ export async function joinDiscordVoice(
 		if (joinStale()) return {ok: false, error: 'ボイス参加が取り消されました。'};
 		voiceStatus = 'connecting';
 		voiceError = null;
+		// Re-probe the DAVE fix at join (library may have been
+		// swapped since login): auto-receive below is blocked
+		// by name when it is not installed.
+		if (voiceLib != null && !installDaveDecryptFix(voiceLib)) {
+			voiceError = DISCORD_DAVE_DECRYPT_FIX_MISSING_TEXT;
+			logger.warn('Discord DAVE decrypt fix not installed at join; receive blocked');
+		}
 		connection = joinVoiceChannel({
 			channelId,
 			guildId,
@@ -7431,6 +7621,19 @@ export async function joinDiscordVoice(
 			receiveReorderInstallFailures += 1;
 		}
 		const current = connection;
+		// Library debug is the ONLY place DAVE/MLS failures were
+		// ever reported, and nothing listened. Classify known
+		// DAVE strings into counters/logs only: raw debug text is
+		// never logged (the voice WS debug prints whole packets,
+		// secret_key and token included).
+		current.on?.('debug', ((message: unknown) => {
+			if (connection !== current || typeof message !== 'string') return;
+			if (/MLS (commit|welcome) errored|Invalidating transition/.test(message)) {
+				logger.warn('Discord DAVE MLS transition failure', {
+					kind: message.includes('commit') ? 'commit' : message.includes('welcome') ? 'welcome' : 'invalidate',
+				});
+			}
+		}) as never);
 		current.on?.('error', ((error: Error) => {
 			if (connection !== current) return;
 			voiceError = plainDiscordError(error);
@@ -7466,7 +7669,12 @@ export async function joinDiscordVoice(
 		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
 			if (connection !== current) return;
 			if (next.status === 'ready') {
-				voiceStatus = 'ready'; voiceError = receiveContractFailure;
+				voiceStatus = 'ready';
+				voiceError =
+					receiveContractFailure ??
+					(voiceLib != null
+						? discordDaveDecryptFixBlockReason(receiveDaveDecryptFixInstalled)
+						: null);
 				// B-1 counter contract: packetsPlayed exists only from
 				// the session description on, so this is the first
 				// moment it can be probed without false-failing a
@@ -7636,6 +7844,8 @@ export async function joinDiscordVoice(
 				}
 				receiveStreams.set(userId, userStream);
 				let decoder: OpusDecoderLike | null = null;
+				let decoderRetryAtMs = 0;
+				let decodeErrorStreak = 0;
 				if (opusDecoderCtor != null) {
 					try {
 						decoder = new opusDecoderCtor(48000, 2);
@@ -7669,6 +7879,20 @@ export async function joinDiscordVoice(
 					receivedBytes += chunk.length;
 					receivedPackets += 1;
 					noteReceiveStreamData(userId);
+					if (decoder == null && opusDecoderCtor != null && Date.now() >= decoderRetryAtMs) {
+						// Construction can fail transiently (opusscript's
+						// shared WASM heap after garbage input); the old
+						// code kept decoder=null for the whole session,
+						// silencing this speaker forever. Retry at most
+						// once per second instead.
+						decoderRetryAtMs = Date.now() + 1000;
+						try {
+							decoder = new opusDecoderCtor(48000, 2);
+							receiveDecoders.set(userId, decoder);
+						} catch {
+							decoder = null;
+						}
+					}
 					if (decoder == null) {
 						// A deferred FEC frame falls back to PLC
 						// even when this packet cannot decode.
@@ -7694,6 +7918,7 @@ export async function joinDiscordVoice(
 						// frames at decode would lengthen the same gap
 						// a second time (double concealment/drone).
 						const pcm = decoder.decode(chunk);
+						decodeErrorStreak = 0;
 						// Decode is not playback: receivedPcmBytes
 						// only grows at the sink (receiveTick).
 						decodedPackets += 1;
@@ -7707,6 +7932,18 @@ export async function joinDiscordVoice(
 						// One bad packet must not drop receive; count it
 						// so DAVE/decode loss is visible numerically.
 						decodeErrors += 1;
+						decodeErrorStreak += 1;
+						// A long streak means this decoder instance (or
+						// the shared WASM heap behind it) is poisoned:
+						// drop it so the next packet rebuilds one
+						// instead of failing every frame forever.
+						if (decodeErrorStreak >= 50) {
+							decodeErrorStreak = 0;
+							if (receiveDecoders.get(userId) === decoder) receiveDecoders.delete(userId);
+							try { decoder.delete(); } catch { /* already gone */ }
+							decoder = null;
+							decoderRetryAtMs = 0;
+						}
 					}
 				});
 				// An 'error' event without a listener throws in the
