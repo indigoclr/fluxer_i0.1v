@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
 import {
+	AUDIO_DEBUG_KNOWN_HOPS,
+	audioDebugDiscordChainColumns,
+	audioDebugEngineUpstreamColumns,
+	audioDebugFirstZeroHop,
 	audioDebugLabel,
+	audioDebugWindowIdentity,
 	formatAudioDebug,
 	formatAudioDebugValue,
 	type AudioDebugInput,
@@ -68,6 +73,8 @@ describe('formatAudioDebug', () => {
 		expect(text).toContain('Discord: loggedIn=false voiceStatus=idle');
 		expect(text).toContain('[ホップ計数] joinAttempts=1 bus1Frames=1234');
 		expect(text).toContain('共有: inactive/not-designated');
+		// Copy evidence carries its capture instant.
+		expect(text).toContain('取得時刻: 1970-01-01T00:00:06.000Z');
 	});
 
 	it('keeps unknown distinct from zero/absent', () => {
@@ -167,5 +174,525 @@ describe('formatAudioDebug', () => {
 		expect(text).toContain('gateAck=failed=true counters=attempts=5 successes=0');
 		expect(text).toContain('peakDb=-6.25');
 		expect(text).toContain('missing=なし');
+	});
+});
+
+describe('sanitizer shape probes (path / 18-digit / token / GUID must not pass)', () => {
+	const probes = [
+		'a/b/c',
+		'../secret',
+		'Users/io/engine.exe',
+		'123456789012345678',
+		'550e8400-e29b-41d4-a716-446655440000',
+		'Ab3dEf6hIjKlMnOpQrStUvWx',
+		'xoxb-1234567890-AbCdEfGhIjKl',
+		'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature',
+		'deadbeefdeadbeefdeadbeefdeadbeef',
+	];
+	it('rejects every probe as a label value', () => {
+		for (const probe of probes) expect(audioDebugLabel(probe)).toBe('other');
+		// Legit internal labels survive.
+		for (const label of ['no-publication', 'pcm-stale', 'running', 'bus252', 'activity-owner-consumer-disqualified-no-standby', 'voice:3']) {
+			expect(audioDebugLabel(label)).toBe(label);
+		}
+	});
+	it('rejects probes as values, record keys and numbers in sections', () => {
+		const text = formatAudioDebug({
+			...base,
+			sections: [{
+				title: 'probe',
+				value: {
+					note: 'a/b/c',
+					owner: '123456789012345678',
+					sessionRef: '550e8400-e29b-41d4-a716-446655440000',
+					bearer: 'Ab3dEf6hIjKlMnOpQrStUvWx',
+					snowflake: 123456789012345678,
+					byKey: {
+						'a/b/c': 1,
+						'123456789012345678': 2,
+						'550e8400-e29b-41d4-a716-446655440000': 3,
+						Ab3dEf6hIjKlMnOpQrStUvWx: 4,
+						bus252: 5,
+						'pcm-stale': 6,
+					},
+					frames: 42,
+				},
+			}],
+		});
+		for (const probe of probes) expect(text).not.toContain(probe);
+		expect(text).toContain('frames=42');
+		expect(text).toContain('bus252=5');
+		expect(text).toContain('pcm-stale=6');
+		// Anonymized keys keep their counts.
+		expect(text).toContain('#1=1');
+		expect(text).toContain('#4=4');
+	});
+});
+
+describe('first-zero summary across all columns', () => {
+	it('computes each column, subscriber zero included', () => {
+		expect(audioDebugFirstZeroHop([['subscriber', 0], ['accepted', 0]])).toBe('subscriber');
+		expect(audioDebugFirstZeroHop([['subscriber', 5], ['accepted', null], ['consumed', 0]])).toBe('consumed');
+		expect(audioDebugFirstZeroHop([['subscriber', 5], ['accepted', 5]])).toBeNull();
+		expect(audioDebugFirstZeroHop([['subscriber', null]])).toBeNull();
+		const text = formatAudioDebug({
+			...base,
+			firstZeroColumns: [
+				{label: 'Master送信', hops: [['subscriber', 0], ['accepted', 0], ['consumed', 0]]},
+				{label: '共有送信', hops: [['subscriber', 9], ['accepted', 9], ['consumed', 0]]},
+				{label: 'Monitor再生', hops: [['subscriber', 9], ['accepted', 9]]},
+				{label: 'Discord受信main', hops: [['udpPackets', null]]},
+			],
+		});
+		expect(text).toContain('最初の0: Master送信=subscriber 共有送信=consumed Monitor再生=なし Discord受信main=不明');
+	});
+	it('absent columns read unknown, never none', () => {
+		expect(formatAudioDebug(base)).toContain('最初の0: 不明（列未取得）');
+	});
+});
+
+describe('version / HEAD SHA / window identity in copy', () => {
+	const sha = '7cd37da9'.padEnd(40, '0');
+	it('renders stamped version and full SHA', () => {
+		const text = formatAudioDebug({...base, buildVersion: '2026.1216.86', sourceSha: sha});
+		expect(text).toContain(`版: 2026.1216.86 HEAD: ${sha}`);
+	});
+	it('probe shapes in version/SHA fields render unknown', () => {
+		for (const bad of ['a/b/c', '123456789012345678', 'Ab3dEf6hIjKlMnOpQrStUvWx', '550e8400-e29b-41d4-a716-446655440000']) {
+			const text = formatAudioDebug({...base, buildVersion: bad, sourceSha: bad});
+			expect(text).toContain('版: 不明 HEAD: 不明');
+			expect(text).not.toContain(bad);
+		}
+		expect(formatAudioDebug(base)).toContain('版: 不明 HEAD: 不明');
+	});
+	it('window identity is booleans only, ids never render', () => {
+		const same = audioDebugWindowIdentity({claimWindowId: 42, activityWindowId: 42, consumerWindowId: 42});
+		expect(same).toEqual({claimEqualsActivity: true, claimEqualsConsumer: true, activityEqualsConsumer: true, allEqual: true});
+		const split = audioDebugWindowIdentity({claimWindowId: 42, activityWindowId: 43, consumerWindowId: 42});
+		expect(split.allEqual).toBe(false);
+		expect(split.claimEqualsConsumer).toBe(true);
+		const absent = audioDebugWindowIdentity({claimWindowId: 42, activityWindowId: null, consumerWindowId: undefined});
+		expect(absent).toEqual({claimEqualsActivity: null, claimEqualsConsumer: null, activityEqualsConsumer: null, allEqual: null});
+		const text = formatAudioDebug({...base, windowIdentity: split});
+		expect(text).toContain('window同一性（claim=activity=consumer）: 不一致（claim=activity:不一致 claim=consumer:一致 activity=consumer:不一致）');
+		expect(text).not.toContain('42');
+		expect(formatAudioDebug(base)).toContain('window同一性（claim=activity=consumer）: 不明');
+	});
+});
+
+describe('known hop names never render as other (audit 高3)', () => {
+	it('every emitted hop constant survives the sanitizer', () => {
+		for (const hop of AUDIO_DEBUG_KNOWN_HOPS) expect(audioDebugLabel(hop)).toBe(hop);
+		// Word-shaped field names the old length rule also ate.
+		for (const label of [
+			'bus1ForwardedVoiceTargetFrames',
+			'bus252DroppedTargetDestroyedFrames',
+			'inputVolumeMigratedToFixedTrackV1',
+			'screenShareAv1OptOutMigratedV1',
+			'lastOpusSentAgeMs',
+			'token-missing',
+			'error-0x80070005',
+			'sha256',
+		]) {
+			expect(audioDebugLabel(label)).toBe(label);
+		}
+	});
+	it('summary and owner verdicts name the bus-252 hops', () => {
+		for (const hop of ['bus252RoutingOffered', 'bus252PreloadAcked', 'bus252ConsumerAccepted']) {
+			const text = formatAudioDebug({
+				...base,
+				firstZeroColumns: [{label: 'Discord受信main（episode）', hops: [['udpPackets', 9], [hop, 0]]}],
+				sections: [{title: 'owner', value: {firstZeroHop: hop, firstZeroByScope: {episode: hop, 'cumulative-main': 'bus252ConsumerAcceptedCumulative'}}}],
+			});
+			expect(text).toContain(`Discord受信main（episode）=${hop}`);
+			expect(text).toContain(`firstZeroHop=${hop}`);
+			expect(text).toContain('bus252ConsumerAcceptedCumulative');
+			expect(text).not.toContain('=other');
+		}
+	});
+});
+
+describe('embedded secret shapes (prefix/separator smuggling)', () => {
+	const embedded = [
+		'user-123456789012345678',
+		'id123456789012345678',
+		'user:123456789012345678',
+		'tel-09012345678',
+		'device-550e8400-e29b-41d4-a716-446655440000',
+		'dev-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+		'key-deadbeefdeadbeefdeadbeef',
+		'hash_abcdefabcdefabcdefab',
+		'tok-Ab3dEf6hIjKlMnOpQrStUvWx',
+		'xAb3dEf6hIjKlMnOpQrStUvWx',
+		'a-Ab3dEf6hIjKlMn',
+		'Bearer-AbCdEfGhIjKlMnOpQrSt',
+		`sk-${'Ab3dEf6hIjKlMnOp'}`,
+		`ghp_${'Ab3dEf6hIjKlMnOpQrStUv'}`,
+		'abc3def6ghi9jklmno',
+		'AbCdEfGhIjKlMnOpQrStUv',
+		'090-1234-5678',
+		'1234-5678-9012-3456',
+		'aa-bb-cc-dd-ee-ff',
+		'kJ8s9dF2hG5jK1lM4nB7vC',
+	];
+	it('rejects every embedded probe as a label', () => {
+		for (const probe of embedded) expect(audioDebugLabel(probe), probe).toBe('other');
+	});
+	it('rejects them as section values, array entries and record keys, counts stay', () => {
+		const byKey: Record<string, number> = {};
+		embedded.forEach((probe, index) => {
+			byKey[probe] = index + 1;
+		});
+		const text = formatAudioDebug({
+			...base,
+			sections: [{title: 'probe', value: {notes: embedded, byKey, frames: 42, stateBase64: 'Ab3dEf6hIjKl'}}],
+		});
+		for (const probe of embedded) expect(text).not.toContain(probe);
+		expect(text).not.toContain('123456789012345678');
+		expect(text).not.toContain('stateBase64');
+		expect(text).toContain('frames=42');
+		expect(text).toContain(`#${embedded.length}=${embedded.length}`);
+	});
+});
+
+describe('latency stays in settings (stripped at any depth)', () => {
+	it('drops latency values, keeps capture/proof/age evidence', () => {
+		const text = formatAudioDebug({
+			...base,
+			engine: okRead({
+				running: true,
+				latency: {totalSamples: 481, totalMs: 10, path: {captureRingMs: 8, bridgeMs: 5, estimatedVoiceMs: 30}, slots: [{latencySamples: 240, failed: false}]},
+				levels: {voiceDb: -9, tickLateMs: 3, captureRingMs: 8, captureRingMicMs: 7, captureRingInputMs: 6, engineProcessMsMax: 2},
+				latencyDiagnostics: {
+					tickLateMs: 3,
+					tickLateCount: 4,
+					tickLateTotalMs: 12,
+					tickLateLostTicks: 2,
+					captureRingMs: 8,
+					engineProcessMsMax: 2,
+					fixedCaptureFrames: 777,
+					fixedCaptureAgeMs: 40,
+					fixedCaptureStalled: false,
+					audioShareProofCode: 'proven',
+				},
+				slotFaults: [{reason: 'load-failed'}],
+			}),
+			// Discord snapshot: adaptive-jitter window + jitter
+			// p95 are latency (settings/mixer placement) and must
+			// not leak into the debug copy; the receive hop
+			// counters beside them are problem evidence and stay.
+			discord: okRead({
+				receiving: true,
+				receiveAdaptiveWindowMs: 137,
+				receiveJitterP95Ms: 42,
+				receiveDeclaredLostFrames: 9,
+				receiveDtxGapFrames: 4,
+				nested: {receiveAdaptiveWindowMs: 88, receiveJitterP95Ms: 7, decodedPackets: 123},
+			}),
+			sections: [{
+				title: 'renderer',
+				value: {
+					workletStandingMs: 25,
+					workletMaxStandingMs: 40,
+					jitterBufferDelayMs: 60,
+					currentRoundTripTimeMs: 31,
+					outputLatencyMs: 10,
+					latencyCompensationMs: 120,
+					workletDrawnFrames: 55,
+					lastAcceptedAgeMs: 90,
+					leaseMs: 3000,
+				},
+			}],
+		});
+		for (const gone of [
+			'totalSamples', 'totalMs', 'captureRing', 'bridgeMs', 'estimatedVoiceMs', 'latencySamples',
+			'tickLate', 'engineProcessMsMax', 'StandingMs', 'jitterBuffer', 'roundTrip',
+			'outputLatencyMs', 'latencyCompensationMs', 'latency=',
+			'receiveAdaptiveWindowMs', 'receiveJitterP95Ms', '137', 'AdaptiveWindow', 'JitterP95',
+		]) {
+			expect(text).not.toContain(gone);
+		}
+		// Non-latency evidence in the same snapshots survives.
+		expect(text).toContain('fixedCaptureFrames=777');
+		expect(text).toContain('fixedCaptureAgeMs=40');
+		expect(text).toContain('audioShareProofCode=proven');
+		expect(text).toContain('voiceDb=-9');
+		expect(text).toContain('reason=load-failed');
+		expect(text).toContain('workletDrawnFrames=55');
+		expect(text).toContain('lastAcceptedAgeMs=90');
+		expect(text).toContain('leaseMs=3000');
+		expect(text).toContain('receiveDeclaredLostFrames=9');
+		expect(text).toContain('receiveDtxGapFrames=4');
+		expect(text).toContain('decodedPackets=123');
+	});
+	it('drops gap/buffered durations at any depth, keeps gap/buffer counts and stamps', () => {
+		const text = formatAudioDebug({
+			...base,
+			engine: okRead({
+				pcmContent: {
+					frames: 6161,
+					maxGapMs: 9871,
+					lastGapMs: 9872,
+					gapsOver50Ms: 5151,
+					invalidJitterGaps: 5252,
+					lastCountedGapAtMs: 5_000,
+				},
+				// Per-bus gap map: values must not leak under
+				// anonymized record keys either.
+				pcmGapMaxMsByBus: {1: 9873, 2: 9874},
+				bridge: {
+					maxFrameArrivalGapMs: 9875,
+					maxFrameTimestampGapMs: 9876,
+					maxBufferedDurationMs: 9877,
+					bufferedDurationUs: 9878,
+					pendingBufferedDurationUs: 9879,
+					bufferedCount: 5353,
+					maxBufferedPackets: 5454,
+					rebufferCount: 5555,
+				},
+			}),
+			discord: okRead({receiveDtxGapFrames: 5656, decodedPackets: 6262}),
+			sections: [{
+				title: 'renderer',
+				value: {
+					gapMs: 9881,
+					pcmMaxGapMs: 9882,
+					pcmLastGapMs: 9883,
+					outgoingAudioMaxFrameGapMs: 9884,
+					windowGapExcessMs: 9885,
+					pcmGapsOver50Ms: 5757,
+					pcmInvalidJitterGaps: 5858,
+					nested: [{maxGapMs: 9886, maxBufferedDurationMs: 9887, workletDrawnFrames: 6363}],
+				},
+			}],
+		});
+		for (const gone of [
+			'maxGapMs', 'lastGapMs', 'pcmGapMaxMsByBus', 'ArrivalGapMs', 'TimestampGapMs',
+			'gapMs=', 'pcmMaxGapMs', 'pcmLastGapMs', 'outgoingAudioMaxFrameGapMs', 'GapExcessMs',
+			'BufferedDuration', 'bufferedDurationUs', '987', '988',
+		]) {
+			expect(text).not.toContain(gone);
+		}
+		// Gap/buffer counts and stamps beside the durations are
+		// problem evidence and survive.
+		expect(text).toContain('frames=6161');
+		expect(text).toContain('gapsOver50Ms=5151');
+		expect(text).toContain('invalidJitterGaps=5252');
+		expect(text).toContain('lastCountedGapAtMs=5000');
+		expect(text).toContain('bufferedCount=5353');
+		expect(text).toContain('maxBufferedPackets=5454');
+		expect(text).toContain('rebufferCount=5555');
+		expect(text).toContain('receiveDtxGapFrames=5656');
+		expect(text).toContain('pcmGapsOver50Ms=5757');
+		expect(text).toContain('pcmInvalidJitterGaps=5858');
+		expect(text).toContain('workletDrawnFrames=6363');
+	});
+	it('drops prebuffer durations/targets at any depth, keeps counts/booleans/stamps', () => {
+		const text = formatAudioDebug({
+			...base,
+			// Native capture bridge stats shape (shared.ts):
+			// prebufferTargetMs rides beside the hop counters.
+			engine: okRead({
+				bridgeStats: {
+					prebufferTargetMs: 731201,
+					rebufferCount: 741201,
+					frames: 741202,
+				},
+				nested: [{prebufferTargetUs: 731202, decodedPackets: 741203}],
+			}),
+			sections: [{
+				title: 'renderer',
+				value: {
+					prebufferTargetMs: 731101,
+					prebufferTargetUs: 731102,
+					prebufferMs: 731103,
+					prebufferUs: 731104,
+					prebuffer_ms: 731105,
+					prebuffer_us: 731106,
+					prebuffer_target_ms: 731107,
+					maxPrebufferMs: 731108,
+					max_prebuffer_us: 731109,
+					MAX_PREBUFFER_MS: 731110,
+					bridgePrebufferTargetMs: 731111,
+					preBufferTargetMs: 731112,
+					'pre-buffer-ms': 731113,
+					prebufferTarget: 731114,
+					prebuffer_target: 731115,
+					prebufferDurationMs: 731116,
+					prebufferDuration: 731117,
+					prebufferTimeoutMs: 731118,
+					prebuffer_timeout: 731119,
+					prebufferStepUs: 731120,
+					prebufferWindowMs: 731121,
+					maxPrebufferTargetFrames: 731122,
+					prebufferTargetFrames: 731123,
+					targetPrebuffer: 731124,
+					targetPrebufferFrames: 731130,
+					prebuffer: 731125,
+					maxPrebuffer: 731126,
+					// Container survives for its counts; its
+					// duration/target children do not.
+					bridgePrebuffer: {
+						targetMs: 731127,
+						duration: 731128,
+						ms: 731129,
+						targetFrames: 731131,
+						durationFrames: 731132,
+						atMs: 5_000,
+						count: 741127,
+						ready: true,
+						targetCount: 741128,
+						frames: 741129,
+					},
+					// Evidence: counts, booleans, frame counts,
+					// threshold counts and stamps/freshness stay.
+					rebufferCount: 741101,
+					prebufferCount: 741102,
+					prebufferReprimeCount: 741103,
+					prebufferReprimes: 741104,
+					prebufferTargetChangeCount: 741105,
+					prebuffered: true,
+					prebufferTargeted: true,
+					prebuffering: false,
+					isPrebuffered: true,
+					prebufferedAtMs: 5_000,
+					lastPrebufferAgeMs: 741106,
+					prebuffersOver50Ms: 741107,
+					prebufferFrames: 741108,
+				},
+			}],
+		});
+		for (const gone of [
+			'prebufferTargetMs', 'prebufferTargetUs', 'prebufferMs', 'prebufferUs',
+			'prebuffer_ms', 'prebuffer_us', 'prebuffer_target', 'maxPrebufferMs',
+			'max_prebuffer_us', 'MAX_PREBUFFER_MS', 'bridgePrebufferTargetMs',
+			'preBufferTargetMs', 'pre-buffer-ms', 'prebufferTarget=', 'prebufferDuration',
+			'prebufferTimeoutMs', 'prebuffer_timeout', 'prebufferStepUs',
+			'prebufferWindowMs', 'maxPrebufferTargetFrames', 'prebufferTargetFrames',
+			'targetPrebuffer', 'prebuffer=731', 'maxPrebuffer=731',
+			'targetMs', 'targetFrames', 'durationFrames', 'duration=', ' ms=', '7311', '7312',
+		]) {
+			expect(text).not.toContain(gone);
+		}
+		for (const kept of [
+			'rebufferCount=741201',
+			'frames=741202',
+			'decodedPackets=741203',
+			'atMs=5000',
+			'count=741127',
+			'ready=true',
+			'targetCount=741128',
+			'frames=741129',
+			'rebufferCount=741101',
+			'prebufferCount=741102',
+			'prebufferReprimeCount=741103',
+			'prebufferReprimes=741104',
+			'prebufferTargetChangeCount=741105',
+			'prebuffered=true',
+			'prebufferTargeted=true',
+			'prebuffering=false',
+			'isPrebuffered=true',
+			'prebufferedAtMs=5000',
+			'lastPrebufferAgeMs=741106',
+			'prebuffersOver50Ms=741107',
+			'prebufferFrames=741108',
+		]) {
+			expect(text).toContain(kept);
+		}
+		// Bare prebuffer container: counts/booleans stay,
+		// duration children strip.
+		const container = formatAudioDebugValue(
+			{prebuffer: {count: 741301, ready: true, targetUs: 731301}},
+			6_000,
+		);
+		expect(container).toContain('count=741301');
+		expect(container).toContain('ready=true');
+		expect(container).not.toContain('targetUs');
+		expect(container).not.toContain('731301');
+	});
+});
+
+describe('capture/engine upstream columns (audit 高5)', () => {
+	const snapshot = {
+		latencyDiagnostics: {fixedCaptureFrames: 100, additionalCaptureFrames: 0, shareCaptureFrames: 50},
+		pcmConsumerDebug: {
+			bus1: {routingOfferedFrames: 90, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
+			bus2: {routingOfferedFrames: 0, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
+		},
+	};
+	it('names capture and engine-to-main first zeros, scopes labelled', () => {
+		const text = formatAudioDebug({...base, firstZeroColumns: audioDebugEngineUpstreamColumns(snapshot)});
+		expect(text).toContain(
+			'最初の0: 固定捕捉（エンジン累積）=なし 追加捕捉（エンジン累積）=additionalCaptureFrames ' +
+				'共有捕捉（エンジン累積）=なし Master上流main（累積）=bus1IpcSent 共有上流main（累積）=bus2RoutingOffered',
+		);
+	});
+	it('capture dead is named, absent snapshot/diagnostics stay unknown', () => {
+		const dead = formatAudioDebug({
+			...base,
+			firstZeroColumns: audioDebugEngineUpstreamColumns({latencyDiagnostics: {fixedCaptureFrames: 0}}),
+		});
+		expect(dead).toContain('固定捕捉（エンジン累積）=fixedCaptureFrames');
+		expect(dead).toContain('Master上流main（累積）=不明');
+		for (const absent of [undefined, null, {}, {latencyDiagnostics: null, pcmConsumerDebug: 'x'}, {latencyDiagnostics: {fixedCaptureFrames: '9'}}]) {
+			const text = formatAudioDebug({...base, firstZeroColumns: audioDebugEngineUpstreamColumns(absent)});
+			expect(text).toContain('固定捕捉（エンジン累積）=不明');
+			expect(text).toContain('共有上流main（累積）=不明');
+			expect(text).not.toContain('fixedCaptureFrames=');
+		}
+	});
+});
+
+describe('Discord columns are scope-pure (audit 高4)', () => {
+	it('previous-episode cumulative frames never mask this episode zero', () => {
+		const snapshot = {
+			pcmConsumerDebug: {
+				bus252Receive: {
+					routingOfferedFrames: 9999,
+					ipcSentFrames: 9999,
+					preloadAckedFrames: 9999,
+					consumerAcceptedFrames: 9999,
+					episode: {routingOfferedFrames: 10, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
+				},
+				discordChain: {
+					receive: {udpPackets: 10, reorderReleasedPackets: 10, decodedPackets: 10, mainSinkFrames: 10, rendererWorkletSinkFrames: 0},
+					sendBus253: {
+						generatedFrames: 8888,
+						adapterPushAttemptedFrames: 8888,
+						adapterAcceptedFrames: 8888,
+						adapterSentFrames: 0,
+						opusPacketsSent: 7777,
+						episode: {generatedFrames: 0, adapterPushAttemptedFrames: 0, adapterAcceptedFrames: 0},
+					},
+				},
+			},
+		};
+		const text = formatAudioDebug({...base, firstZeroColumns: audioDebugDiscordChainColumns(snapshot)});
+		expect(text).toContain(
+			'最初の0: Discord受信main（episode）=bus252IpcSent Discord送信main（episode）=engineTapGenerated Discord送信opus（接続累積）=なし',
+		);
+	});
+	it('episode moved but connection Opus zero names Opus in its own column only', () => {
+		const columns = audioDebugDiscordChainColumns({
+			pcmConsumerDebug: {
+				discordChain: {
+					sendBus253: {
+						adapterSentFrames: 5,
+						opusPacketsSent: 0,
+						episode: {generatedFrames: 5, adapterPushAttemptedFrames: 5, adapterAcceptedFrames: 5},
+					},
+				},
+			},
+		});
+		const text = formatAudioDebug({...base, firstZeroColumns: columns});
+		expect(text).toContain('Discord送信main（episode）=なし');
+		expect(text).toContain('Discord送信opus（接続累積）=opusPacketsSent');
+		expect(text).toContain('Discord受信main（episode）=不明');
+	});
+	it('absent snapshot reads unknown, never zero', () => {
+		const text = formatAudioDebug({...base, firstZeroColumns: audioDebugDiscordChainColumns(undefined)});
+		expect(text).toContain(
+			'最初の0: Discord受信main（episode）=不明 Discord送信main（episode）=不明 Discord送信opus（接続累積）=不明',
+		);
 	});
 });
