@@ -24,7 +24,7 @@ import {
 	renderLoopbackSelfCapture,
 	validateRouting,
 } from '@electron/studio/Mixer';
-import {legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
+import {initializeAudioShareForSession, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, tryFsyncSync} from '@electron/studio/ProfileStore';
 import {
 	applyTierToSettings,
 	AutoTierController,
@@ -314,6 +314,34 @@ describe('routing validation', () => {
 			},
 		});
 		expect(ifDesignated.settings.audioShareOutput).toMatchObject({id: '{if-1}', channelPairStart: 2});
+	});
+
+	it('session boundary: persisted audio-share ON initializes OFF, output preserved', () => {
+		const base = defaultStudioProfile();
+		const output = {
+			id: '{if-1}',
+			group: 'capture' as const,
+			inputKind: 'asio-loopback' as const,
+			name: 'IF Loopback',
+			deviceId: '{if-1}',
+			targetProcessId: null,
+			targetProcessName: null,
+			channelPairStart: 2,
+		};
+		const persistedOn: StudioProfile = {
+			...base,
+			settings: {...base.settings, audioShareEnabled: true, audioShareOutput: output},
+		};
+		const initialized = initializeAudioShareForSession(persistedOn);
+		expect(initialized.reset).toBe(true);
+		expect(initialized.profile.settings.audioShareEnabled).toBe(false);
+		// Designation (incl. IF pair) and all else preserved.
+		expect(initialized.profile.settings.audioShareOutput).toEqual(output);
+		expect(initialized.profile.revision).toBe(persistedOn.revision);
+		// Already OFF: same profile, no reset (idempotent).
+		const again = initializeAudioShareForSession(initialized.profile);
+		expect(again.reset).toBe(false);
+		expect(again.profile).toBe(initialized.profile);
 	});
 
 	it('flags cycles and duplicates (mixer input to Master is legitimate)', () => {
