@@ -99,6 +99,11 @@ import type {
 	PublicKeyCredentialRequestOptionsJSON,
 	RegistrationResponseJSON,
 } from '@simplewebauthn/browser';
+import {
+	PcmSubscriberRegistry,
+	type PcmDispatchResult,
+	type PcmSubscriberIdentity,
+} from '@electron/studio/PcmSubscriberAck';
 import {contextBridge, ipcRenderer, webFrame} from 'electron';
 
 const ACCESSIBILITY_STORE_STORAGE_KEY = 'AccessibilityStore';
@@ -954,23 +959,73 @@ contextBridge.exposeInMainWorld('electron', api);
 
 // Studio engine PCM bridge (separate global; existing ElectronAPI untouched).
 // A-9 backpressure: one IPC listener fans out to subscribers and
-// acks each frame (batched per bus on a microtask) after they
-// consumed it, so main's credit gate bounds the IPC queue during
-// a renderer stall. Acking happens even with zero subscribers or
-// a throwing subscriber: a lost ack must never wedge credit
-// (main also lease-expires credit as a second line of defence).
-const studioPcmSubscribers = new Set<(frame: unknown) => void>();
-const studioPcmPendingAcks = new Map<number, number>();
+// acks each frame (batched per bus on a microtask), so main's
+// credit gate bounds the IPC queue during a renderer stall.
+// H-2: the ack is TRUTHFUL. It used to ack identically whether a
+// consumer ate the frame, nobody subscribed, or every subscriber
+// threw, so main read a dead consumer as healthy. Credit is
+// still released for every frame (the IPC queue did drain; a lost
+// ack must never wedge credit), but the outcome rides the ack:
+//   accepted       a subscriber returned true (live consumer
+//                  handled it, intentional gate drops included)
+//   unprovenVoid   subscribers ran, none said true/false only
+//                  (legacy void callbacks: unproven, not proven)
+//   noSubscriber   nobody subscribed in this window
+//   allExceptions  every subscriber threw
+//   allRejected    no true/void, at least one false (not my bus
+//                  / not started / stopped)
+// Main's consumer lease expires claims on proven non-consumption
+// and never evicts on unprovenVoid alone.
+// Same-window subscriber identity: the ack outcome is judged
+// only from the identity-bound consumer for the frame's
+// claimKind (voice bridge / mic-test / local monitor). A
+// wrong-role or superseded subscriber returning true is
+// counted evidence, never consumer proof for another role.
+const studioPcmSubscribers = new PcmSubscriberRegistry();
+interface StudioPcmAckBatch {
+	count: number;
+	accepted: number;
+	unprovenVoid: number;
+	noSubscriber: number;
+	allExceptions: number;
+	allRejected: number;
+	subscriberExceptions: number;
+	wrongRoleAccepted: number;
+	supersededAccepted: number;
+	unboundAccepted: number;
+}
+const studioPcmPendingAcks = new Map<number, StudioPcmAckBatch>();
 let studioPcmAckScheduled = false;
-function scheduleStudioPcmAck(bus: number): void {
-	studioPcmPendingAcks.set(bus, (studioPcmPendingAcks.get(bus) ?? 0) + 1);
+function scheduleStudioPcmAck(bus: number, result: PcmDispatchResult): void {
+	let batch = studioPcmPendingAcks.get(bus);
+	if (batch == null) {
+		batch = {
+			count: 0,
+			accepted: 0,
+			unprovenVoid: 0,
+			noSubscriber: 0,
+			allExceptions: 0,
+			allRejected: 0,
+			subscriberExceptions: 0,
+			wrongRoleAccepted: 0,
+			supersededAccepted: 0,
+			unboundAccepted: 0,
+		};
+		studioPcmPendingAcks.set(bus, batch);
+	}
+	batch.count += 1;
+	batch[result.outcome] += 1;
+	batch.subscriberExceptions += result.subscriberExceptions;
+	batch.wrongRoleAccepted += result.wrongRoleAccepted;
+	batch.supersededAccepted += result.supersededAccepted;
+	batch.unboundAccepted += result.unboundAccepted;
 	if (studioPcmAckScheduled) return;
 	studioPcmAckScheduled = true;
 	queueMicrotask(() => {
 		studioPcmAckScheduled = false;
-		for (const [ackBus, count] of studioPcmPendingAcks) {
+		for (const [ackBus, ackBatch] of studioPcmPendingAcks) {
 			try {
-				ipcRenderer.send('fluxer-studio:pcm-ack', {bus: ackBus, count});
+				ipcRenderer.send('fluxer-studio:pcm-ack', {bus: ackBus, ...ackBatch});
 			} catch {
 				// Main gone / reloading: credit lease recovers.
 			}
@@ -979,25 +1034,18 @@ function scheduleStudioPcmAck(bus: number): void {
 	});
 }
 ipcRenderer.on('fluxer-studio:pcm', ((_event: unknown, frame: unknown) => {
-	try {
-		for (const callback of [...studioPcmSubscribers]) {
-			try {
-				callback(frame);
-			} catch {
-				// One consumer must not starve the others or the ack.
-			}
-		}
-	} finally {
-		const bus = (frame as {bus?: unknown} | null)?.bus;
-		if (bus === 1 || bus === 2 || bus === 252) scheduleStudioPcmAck(bus);
+	const result = studioPcmSubscribers.dispatch(frame);
+	const bus = (frame as {bus?: unknown} | null)?.bus;
+	if (bus === 1 || bus === 2 || bus === 252) {
+		scheduleStudioPcmAck(bus, result);
 	}
 }) as never);
 contextBridge.exposeInMainWorld('fluxerStudioPcm', {
-	subscribe(callback: (frame: unknown) => void): () => void {
-		studioPcmSubscribers.add(callback);
-		return () => {
-			studioPcmSubscribers.delete(callback);
-		};
+	subscribe(
+		callback: (frame: unknown) => unknown,
+		identity?: PcmSubscriberIdentity,
+	): () => void {
+		return studioPcmSubscribers.subscribe(callback, identity);
 	},
 	getState(): Promise<unknown> {
 		return ipcRenderer.invoke('fluxer-studio:bridge-state');
