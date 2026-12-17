@@ -4,6 +4,7 @@ import {
 	applyStudioVoiceGateAckSnapshot,
 	computeStudioVoiceGateState,
 	getStudioVoiceGateAckState,
+	getStudioVoiceGateKnownState,
 	isExplicitStudioVoiceMuted,
 	onStudioVoiceGateAckChange,
 	onStudioVoiceGateDesiredChange,
@@ -13,6 +14,7 @@ import {
 	reportStudioVoiceGate,
 	setExplicitStudioVoiceMuted,
 	studioVoiceGateAckMatches,
+	studioVoiceGateClosedReasons,
 } from './StudioVoiceGate';
 
 const open = {
@@ -455,5 +457,74 @@ describe('desired-gate transitions (churn evidence)', () => {
 		} finally {
 			unsubscribe();
 		}
+	});
+});
+
+describe('known-closed gate reasons (mic-test honesty)', () => {
+	const closed = {voiceSendMuted: true, pushToTalkGated: true, masterSendBlocked: true};
+	const openGate = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false};
+	const noneKnown = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false};
+	const allKnown = {voiceSendMuted: true, pushToTalkGated: true, masterSendBlocked: true};
+
+	it('initial unknown fail-closed values never false-alarm', () => {
+		expect(
+			studioVoiceGateClosedReasons({desired: closed, known: noneKnown, ackFailed: false}),
+		).toEqual([]);
+	});
+
+	it('names each known-closed field, in mute/PTT/block order', () => {
+		expect(
+			studioVoiceGateClosedReasons({desired: closed, known: allKnown, ackFailed: false}),
+		).toEqual(['muted', 'push-to-talk', 'master-send-blocked']);
+		expect(
+			studioVoiceGateClosedReasons({
+				desired: {...openGate, pushToTalkGated: true},
+				known: allKnown,
+				ackFailed: false,
+			}),
+		).toEqual(['push-to-talk']);
+	});
+
+	it('a closed value on an unknown field is omitted beside known ones', () => {
+		// Reload: mute adopted known-closed, PTT/block still
+		// unknown initials (true) must not be named.
+		expect(
+			studioVoiceGateClosedReasons({
+				desired: closed,
+				known: {...noneKnown, voiceSendMuted: true},
+				ackFailed: false,
+			}),
+		).toEqual(['muted']);
+		// Adopted-open PTT (unknown, false) names nothing.
+		expect(
+			studioVoiceGateClosedReasons({
+				desired: openGate,
+				known: {...allKnown, pushToTalkGated: false},
+				ackFailed: false,
+			}),
+		).toEqual([]);
+	});
+
+	it('known-open gate names nothing; ack failure names itself even when fields unknown', () => {
+		expect(
+			studioVoiceGateClosedReasons({desired: openGate, known: allKnown, ackFailed: false}),
+		).toEqual([]);
+		expect(
+			studioVoiceGateClosedReasons({desired: closed, known: noneKnown, ackFailed: true}),
+		).toEqual(['gate-ack-failed']);
+		expect(
+			studioVoiceGateClosedReasons({desired: closed, known: allKnown, ackFailed: true}),
+		).toEqual(['muted', 'push-to-talk', 'master-send-blocked', 'gate-ack-failed']);
+	});
+
+	it('exposes known flags and reasons from reported state', async () => {
+		await reportMasterSendBlocked(false);
+		await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: true});
+		const state = getStudioVoiceGateKnownState();
+		expect(state.known).toEqual(allKnown);
+		expect(state.ackFailed).toBe(false);
+		expect(state.closedReasons).toEqual(['muted', 'push-to-talk']);
+		await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
+		expect(getStudioVoiceGateKnownState().closedReasons).toEqual([]);
 	});
 });
