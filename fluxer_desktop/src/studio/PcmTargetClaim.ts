@@ -71,7 +71,8 @@ export interface PcmTargetClaimResult {
 		| 'pcm-target-claimed'
 		| 'pcm-target-voice-priority'
 		| 'pcm-target-same-kind-owner'
-		| 'pcm-target-same-window-voice';
+		| 'pcm-target-same-window-voice'
+		| 'pcm-target-consumer-disqualified';
 	/** Bus-1 destination (compat: the Fluxer Master circuit). */
 	readonly targetWebContentsId: number | null;
 	readonly targetKind: PcmHubDestinationKind | null;
@@ -89,6 +90,36 @@ export interface PcmTargetClaimResult {
 	readonly ownerWebContentsId: number | null;
 	readonly standbyWebContentsId: number | null;
 	readonly standby: boolean;
+	/** What THIS window actually occupies after the reply,
+	 * named instead of inferred from owner ids. The residual
+	 * this closes: a mic-test denied bus 1 by another window's
+	 * voice is still recorded as the mic-test CLAIMANT (that
+	 * occupancy is what restores it when voice releases), so
+	 * claimed:false arrived with ownerWebContentsId === self
+	 * and nothing said the denial had taken the kind -- a
+	 * second mic-test window then met an unexplained
+	 * same-kind owner, and a rolled-back badge recovery left
+	 * the occupancy invisible. 'claimant-denied-voice-priority'
+	 * is that state by name; it is not a live destination and
+	 * forwards nothing while voice holds bus 1. */
+	readonly occupancy: 'claimant' | 'claimant-denied-voice-priority' | 'standby' | 'none';
+	/** Same-kind standby this claim displaced (third window:
+	 * latest standby wins), or null. The displaced window used
+	 * to vanish uncounted; now the reply names it and
+	 * standbyDisplacements counts it. */
+	readonly displacedStandbyWebContentsId: number | null;
+	/** Consumer-lease enrichment (StudioIpc/PcmConsumerLease):
+	 * present on automatic-refusal results and on claimed
+	 * results re-elected provisionally. A claimed:true with
+	 * provisional:true is NOT valid yet: real audio stays
+	 * zero behind silent probes until primary-bus proof.
+	 * recoverable:true means this window may start the
+	 * one-click explicit recovery (no other claimant). */
+	readonly consumerDisqualified?: boolean;
+	readonly disqualifiedReason?: string | null;
+	readonly provisional?: boolean;
+	readonly recoverable?: boolean;
+	readonly explicitRecoveryRequired?: boolean;
 }
 
 export interface PcmTargetClaimStatus {
@@ -97,6 +128,14 @@ export interface PcmTargetClaimStatus {
 	readonly standbyWebContentsId: number | null;
 	readonly isOwner: boolean;
 	readonly isStandby: boolean;
+	/** Consumer-lease enrichment (StudioIpc): isOwner:true
+	 * with consumerDisqualified:true and provisional:false
+	 * is a disqualified claimant serving by promotion, not
+	 * a valid consumer; explicit recovery only. */
+	readonly consumerDisqualified?: boolean;
+	readonly provisional?: boolean;
+	readonly recoverable?: boolean;
+	readonly explicitRecoveryRequired?: boolean;
 }
 
 export interface PcmHubDestination {
@@ -134,6 +173,16 @@ export interface PcmTargetClaimSnapshot {
 		readonly standbyRestored: number;
 		/** Mic-test claims denied bus 1: voice owns another window. */
 		readonly micTestClaimsDeniedVoicePriority: number;
+		/** Denied mic-test claims that newly OCCUPIED the kind
+		 * (claimant-denied-voice-priority), apart from re-asserts
+		 * of an occupancy already held. */
+		readonly micTestDeniedClaimantOccupancies: number;
+		/** Same-kind standbys displaced by a later standby. */
+		readonly standbyDisplacements: number;
+		/** Holders displaced by a forced re-election while a
+		 * standby already waited: the holder could not become
+		 * standby and dropped out, counted not vanished. */
+		readonly forcedDisplacedDropped: number;
 		/** Voice claims that displaced a mic-test bus-1 target. */
 		readonly voicePreemptions: number;
 		/** Voice release/destroy restoring mic test on bus 1. */
@@ -171,6 +220,9 @@ export class PcmTargetClaim {
 	private sameKindClaimsDenied = 0;
 	private standbyRestored = 0;
 	private micTestClaimsDeniedVoicePriority = 0;
+	private micTestDeniedClaimantOccupancies = 0;
+	private standbyDisplacements = 0;
+	private forcedDisplacedDropped = 0;
 	private voicePreemptions = 0;
 	private micTestRestoredAfterVoice = 0;
 	private readonly releases: Record<PcmTargetClaimKind, number> = {
@@ -317,7 +369,9 @@ export class PcmTargetClaim {
 		claimed: boolean,
 		reason: PcmTargetClaimResult['reason'],
 		denialRepeated = false,
+		displacedStandbyWebContentsId: number | null = null,
 	): PcmTargetClaimResult {
+		const voiceId = this.claimantIds.voice;
 		return {
 			claimed,
 			reason,
@@ -330,6 +384,15 @@ export class PcmTargetClaim {
 			ownerWebContentsId: this.claimantIds[kind],
 			standbyWebContentsId: this.standbyIds[kind],
 			standby: this.standbyIds[kind] === webContentsId,
+			occupancy:
+				this.claimantIds[kind] === webContentsId
+					? kind === 'mic-test' && voiceId != null && voiceId !== webContentsId
+						? 'claimant-denied-voice-priority'
+						: 'claimant'
+					: this.standbyIds[kind] === webContentsId
+						? 'standby'
+						: 'none',
+			displacedStandbyWebContentsId,
 		};
 	}
 
@@ -372,11 +435,12 @@ export class PcmTargetClaim {
 		kind: PcmTargetClaimKind,
 		webContentsId: number,
 		reason: PcmTargetClaimResult['reason'],
+		displacedStandbyWebContentsId: number | null = null,
 	): PcmTargetClaimResult {
 		const key = `${kind}:${webContentsId}:${reason}`;
 		const repeated = this.denialSignatures.has(key);
 		this.denialSignatures.add(key);
-		return this.result(kind, webContentsId, false, reason, repeated);
+		return this.result(kind, webContentsId, false, reason, repeated, displacedStandbyWebContentsId);
 	}
 
 	/** Claim a kind for a voice / discord / mic-test owner. */
@@ -388,11 +452,18 @@ export class PcmTargetClaim {
 		if (owner != null && owner !== webContentsId) {
 			// Same kind, another window: denied by name, kept as
 			// standby. Never an unconditional replace.
+			let displacedStandby: number | null = null;
 			if (this.standbyIds[kind] !== webContentsId) {
+				// Latest standby wins, but the window it
+				// replaces is named + counted, never vanished:
+				// its next re-assert otherwise met a standby
+				// slot silently held by a third window.
+				displacedStandby = this.standbyIds[kind];
+				if (displacedStandby != null) this.standbyDisplacements += 1;
 				this.standbyIds[kind] = webContentsId;
 				this.sameKindClaimsDenied += 1;
 			}
-			return this.denial(kind, webContentsId, 'pcm-target-same-kind-owner');
+			return this.denial(kind, webContentsId, 'pcm-target-same-kind-owner', displacedStandby);
 		}
 		if (owner === webContentsId) {
 			// Re-claim must repeat the live truth, not a blanket
@@ -429,6 +500,12 @@ export class PcmTargetClaim {
 			const voiceId = this.claimantIds.voice;
 			if (voiceId != null && voiceId !== webContentsId) {
 				this.micTestClaimsDeniedVoicePriority += 1;
+				// Occupancy is deliberate (voice release restores
+				// this mic test) and now explicit: counted here,
+				// named 'claimant-denied-voice-priority' in the
+				// reply, and it forwards nothing while voice
+				// holds bus 1 (destination priority, not claim).
+				this.micTestDeniedClaimantOccupancies += 1;
 				return this.denial(kind, webContentsId, 'pcm-target-voice-priority');
 			}
 			if (voiceId === webContentsId) {
@@ -606,6 +683,11 @@ export class PcmTargetClaim {
 		this.claimantIds[kind] = webContentsId;
 		if (displaced != null && this.standbyIds[kind] == null) {
 			this.standbyIds[kind] = displaced;
+		} else if (displaced != null && this.standbyIds[kind] !== displaced) {
+			// A standby already waits: the displaced holder
+			// drops out of the kind entirely. Counted, so the
+			// re-election evidence shows a window was lost.
+			this.forcedDisplacedDropped += 1;
 		}
 		this.claims[kind] += 1;
 		this.forcedReElections += 1;
@@ -644,6 +726,9 @@ export class PcmTargetClaim {
 				sameKindClaimsDenied: this.sameKindClaimsDenied,
 				standbyRestored: this.standbyRestored,
 				micTestClaimsDeniedVoicePriority: this.micTestClaimsDeniedVoicePriority,
+				micTestDeniedClaimantOccupancies: this.micTestDeniedClaimantOccupancies,
+				standbyDisplacements: this.standbyDisplacements,
+				forcedDisplacedDropped: this.forcedDisplacedDropped,
 				voicePreemptions: this.voicePreemptions,
 				micTestRestoredAfterVoice: this.micTestRestoredAfterVoice,
 				voiceReleases: this.releases.voice,
