@@ -230,7 +230,14 @@ describe('StudioEngineStdinWriter against a real child that stops reading', () =
 				});
 			}, 600);
 		`;
-		const child = spawn(process.execPath, ['-e', script], {stdio: ['pipe', 'pipe', 'pipe']});
+		// Bounded child (12 s < 15 s test budget, drain deadline
+		// 10 s inside it): a child that never exits is killed
+		// instead of leaving `await received` unbounded.
+		const child = spawn(process.execPath, ['-e', script], {
+			stdio: ['pipe', 'pipe', 'pipe'],
+			timeout: 12_000,
+			killSignal: 'SIGTERM',
+		});
 		try {
 			const writer = new StudioEngineStdinWriter();
 			writer.attach({
