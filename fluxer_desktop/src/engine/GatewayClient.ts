@@ -51,6 +51,8 @@ const GATEWAY_CONNECT_TIMEOUT_MS = 30_000;
 const GATEWAY_HELLO_TIMEOUT_MS = 30_000;
 const GATEWAY_ZOMBIE_GRACE_MS = 5_000;
 const GATEWAY_PROBE_DEADLINE_MS = 5_000;
+const GATEWAY_HEARTBEAT_INTERVAL_MIN_MS = 1_000;
+const GATEWAY_HEARTBEAT_INTERVAL_MAX_MS = 300_000;
 const GATEWAY_PENDING_FRAMES_MAX = 16_384;
 const GATEWAY_PENDING_BYTES_MAX = 16 * 1024 * 1024;
 const INVISIBLE_PRESENCE = Object.freeze({status: 'invisible', since: 0, afk: false, activities: []});
@@ -321,8 +323,14 @@ export class GatewayClient {
 		}
 		this.clearTimer('connect');
 		this.hello = true;
-		this.heartbeatIntervalMs = interval;
-		this.scheduleHeartbeat(Math.floor(interval * this.clock.random()));
+		// The interval is server-controlled: near-zero values would flood
+		// heartbeats, and values above the timer range wrap to ~1ms in
+		// Node/Electron, which floods and trips the ack deadline at once.
+		this.heartbeatIntervalMs = Math.min(
+			GATEWAY_HEARTBEAT_INTERVAL_MAX_MS,
+			Math.max(GATEWAY_HEARTBEAT_INTERVAL_MIN_MS, interval),
+		);
+		this.scheduleHeartbeat(Math.floor(this.heartbeatIntervalMs * this.clock.random()));
 		const resume = this.options.resume;
 		if (resume !== null) {
 			this.send({
