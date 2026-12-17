@@ -16,8 +16,14 @@ function stopStreamTouchIntervalIfIdle(): void {
 }
 
 function sweepStreamAudioPrefsTouches(): void {
+	// One throwing touch must not starve every later stream
+	// on every sweep (their prefs would TTL-prune while live).
 	for (const streamKey of streamTouchRefs.keys()) {
-		StreamAudioPrefs.touchStream(streamKey);
+		try {
+			StreamAudioPrefs.touchStream(streamKey);
+		} catch (error) {
+			console.error('Stream audio prefs touch threw:', error);
+		}
 	}
 }
 
@@ -32,8 +38,20 @@ export function registerStreamAudioPrefsTouch(streamKey: string): () => void {
 		throw new Error('Stream audio prefs touch stream limit exceeded');
 	}
 	streamTouchRefs.set(streamKey, (existingRefCount ?? 0) + 1);
-	StreamAudioPrefs.touchStream(streamKey);
-	ensureStreamTouchInterval();
+	try {
+		StreamAudioPrefs.touchStream(streamKey);
+		ensureStreamTouchInterval();
+	} catch (error) {
+		// Roll back: a leaked ref has no dispose handle, so
+		// the entry (and a later sweep) would live forever.
+		if (existingRefCount == null) {
+			streamTouchRefs.delete(streamKey);
+		} else {
+			streamTouchRefs.set(streamKey, existingRefCount);
+		}
+		stopStreamTouchIntervalIfIdle();
+		throw error;
+	}
 	let disposed = false;
 	return () => {
 		if (disposed) return;
