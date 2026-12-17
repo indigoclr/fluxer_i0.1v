@@ -33,6 +33,14 @@
  * Samples that are present are passed through untouched; only
  * the missing-sample gap and its immediate resume are shaped.
  *
+ * Capacity-overflow drops (oldest frames discarded on write),
+ * gradual standing-trim drops and non-finite input samples
+ * (sanitized to silence) are counted in the same report:
+ * they were the ring's silent timeline discards, invisible
+ * next to the underrun counter. Output channels beyond the
+ * ring's two never read past the fade state (that produced
+ * NaN on >2-channel outputs during underrun).
+ *
  * Every 100 ms of processed audio the processor reports its
  * measured standing fill, the interval maximum, underrun
  * frame counts and drawn-frame proof counters (frames
@@ -112,6 +120,11 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		// diagnostics instead of only audible.
 		this.reprimesTotal = 0;
 		this.reprimesSinceReport = 0;
+		this.overflowFramesTotal = 0;
+		this.overflowFramesSinceReport = 0;
+		this.trimmedFramesTotal = 0;
+		this.trimmedFramesSinceReport = 0;
+		this.nonFiniteSamplesTotal = 0;
 		// Drawn-frame proof: cumulative, so proof baselines are
 		// simple deltas like the PCM content counters.
 		this.processFramesTotal = 0;
@@ -126,8 +139,20 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					// Drop the oldest whole frame, never a single sample.
 					this.read = (this.read + this.channels) % this.capacity;
 					this.available -= this.channels;
+					if (i % this.channels === 0) {
+						this.overflowFramesTotal++;
+						this.overflowFramesSinceReport++;
+					}
 				}
-				this.ring[this.write] = samples[i];
+				const value = samples[i];
+				if (Number.isFinite(value)) {
+					this.ring[this.write] = value;
+				} else {
+					// A NaN/Inf sample would poison lastOut and
+					// the underrun fade; silence it, counted.
+					this.ring[this.write] = 0;
+					this.nonFiniteSamplesTotal++;
+				}
 				this.write = (this.write + 1) % this.capacity;
 				this.available++;
 			}
@@ -150,6 +175,11 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			underrunFramesDelta: this.underrunFramesSinceReport,
 			reprimes: this.reprimesTotal,
 			reprimesDelta: this.reprimesSinceReport,
+			overflowFrames: this.overflowFramesTotal,
+			overflowFramesDelta: this.overflowFramesSinceReport,
+			trimmedFrames: this.trimmedFramesTotal,
+			trimmedFramesDelta: this.trimmedFramesSinceReport,
+			nonFiniteSamples: this.nonFiniteSamplesTotal,
 			processFrames: this.processFramesTotal,
 			drawnFrames: this.drawnFramesTotal,
 			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
@@ -157,6 +187,8 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.maxStandingFrames = this.available / this.channels;
 		this.underrunFramesSinceReport = 0;
 		this.reprimesSinceReport = 0;
+		this.overflowFramesSinceReport = 0;
+		this.trimmedFramesSinceReport = 0;
 	}
 	process(_inputs, outputs) {
 		const output = outputs[0];
@@ -169,6 +201,8 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			if (dropFrames > 0) {
 				this.read = (this.read + dropFrames * this.channels) % this.capacity;
 				this.available -= dropFrames * this.channels;
+				this.trimmedFramesTotal += dropFrames;
+				this.trimmedFramesSinceReport += dropFrames;
 			}
 		}
 		if (!this.primed && this.available >= this.prebuffer) this.primed = true;
@@ -204,9 +238,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				for (let ch = 0; ch < output.length; ch++) {
 					const ringChannel = ch < this.channels ? ch : this.duplicateLastChannel ? this.channels - 1 : -1;
 					const sample = ringChannel >= 0 ? this.ring[(this.read + ringChannel) % this.capacity] : 0;
-					const value = crossfading ? this.lastOut[ch] + (sample - this.lastOut[ch]) * alpha : sample;
+					const last = ch < 2 ? this.lastOut[ch] : 0;
+					const value = crossfading ? last + (sample - last) * alpha : sample;
 					output[ch][frame] = value;
-					this.lastOut[ch] = value;
+					if (ch < 2) this.lastOut[ch] = value;
 				}
 				if (crossfading) this.fadeInStep++;
 				this.read = (this.read + this.channels) % this.capacity;
@@ -234,9 +269,9 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				if (this.fadeOutStep < ${STUDIO_WORKLET_FADE_OUT_FRAMES}) this.fadeOutStep++;
 				const gain = 1 - this.fadeOutStep / ${STUDIO_WORKLET_FADE_OUT_FRAMES};
 				for (let ch = 0; ch < output.length; ch++) {
-					const value = this.fadeBase[ch] * gain;
+					const value = (ch < 2 ? this.fadeBase[ch] : 0) * gain;
 					output[ch][frame] = value;
-					this.lastOut[ch] = value;
+					if (ch < 2) this.lastOut[ch] = value;
 				}
 			}
 		}
