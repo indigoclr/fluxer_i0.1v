@@ -1980,8 +1980,17 @@ fn pan_gains_depth(pan: f32, depth_db: f32) -> (f32, f32) {
     }
     if pan <= -1.0 { return (1.0, 0.0); }
     if pan >= 1.0 { return (0.0, 1.0); }
-    let centre = 10f32.powf(depth_db.clamp(-6.0, 0.0) / 20.0);
-    let k = centre.ln() / std::f32::consts::FRAC_1_SQRT_2.ln();
+    // The only negative depth ever used is the fixed -3 dB law;
+    // its centre/k are constants (bit-identical to evaluating
+    // 10^(-3/20) and ln(centre)/ln(1/sqrt2) at runtime:
+    // centre bits 0x3f353bef, k bits 0x3f7f1fc3), so plan-rate
+    // pan construction skips a powf and two ln calls per knob.
+    let k = if depth_db == PAN_DEPTH_DB {
+        0.9965784
+    } else {
+        let centre = 10f32.powf(depth_db.clamp(-6.0, 0.0) / 20.0);
+        centre.ln() / std::f32::consts::FRAC_1_SQRT_2.ln()
+    };
     let t = (pan + 1.0) / 2.0;
     // Clamp: cos(pi/2) is a tiny negative in float, and powf of a
     // negative base with fractional exponent is NaN (hard-right pan).
@@ -2039,6 +2048,28 @@ pub fn fixed_pan_matrix(pan: f32) -> PanMatrix {
     PanMatrix { ll: bal.0, lr: 0.0, rl: 0.0, rr: bal.1 }
 }
 
+/// Peak magnitude to dB for meters/diagnostics. The result is
+/// always finite: an infinite sample (a faulted plug-in can
+/// leave one in a block before sanitizing) previously produced
+/// +inf dB, which serde_json serializes as null in meter
+/// events. NaN samples are ignored (matching block_peak); an
+/// infinite or absurd peak caps at +120 dB, far past any meter.
+fn peak_magnitude_db(peak: f32) -> f32 {
+    if peak > 0.0 {
+        (20.0 * peak.min(1e6).log10()).min(120.0)
+    } else {
+        -120.0
+    }
+}
+
+fn finite_peak(acc: f32, sample: f32) -> f32 {
+    if sample.is_nan() {
+        acc
+    } else {
+        acc.max(sample.abs())
+    }
+}
+
 /// Peak dB of one channel (0=L, 1=R) of interleaved stereo, no alloc.
 /// Meter tap helper: source meters read the raw input tap, bus meters
 /// read the summed bus; neither approximates from the other.
@@ -2047,8 +2078,8 @@ pub fn peak_db_channel(interleaved: &[f32], channel: usize) -> f32 {
         .iter()
         .skip(channel)
         .step_by(2)
-        .fold(0.0f32, |acc, s| acc.max(s.abs()));
-    if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 }
+        .fold(0.0f32, |acc, s| finite_peak(acc, *s));
+    peak_magnitude_db(peak)
 }
 
 /// True when any sample reaches/exceeds 0 dBFS (clip indication).
@@ -2082,7 +2113,9 @@ pub const MASTER_FINAL_CEILING_DB: f32 = -1.0;
 pub const MASTER_FINAL_CEILING_KNEE: f32 = 0.75;
 
 pub fn master_final_ceiling() -> f32 {
-    db_to_gain(MASTER_FINAL_CEILING_DB)
+    // 10^(-1/20), bit-identical to db_to_gain(-1.0)
+    // (bits 0x3f642905); called per audio block, so no powf.
+    0.8912509
 }
 
 /// Apply the Master final ceiling in place. Returns the
@@ -2309,11 +2342,22 @@ pub fn block_rms(interleaved: &[f32]) -> f32 {
     if interleaved.is_empty() {
         return 0.0;
     }
-    let sum: f32 = interleaved
+    // Accumulate in f64: in f32 a finite-but-huge sample
+    // (1e20, reachable from a faulted plug-in block) squared
+    // to inf, and the loop-gain guard's RMS ceiling/target
+    // arithmetic then degenerated (inf envelope = no bound).
+    let sum: f64 = interleaved
         .iter()
-        .map(|s| if s.is_finite() { s * s } else { 0.0 })
+        .map(|s| {
+            if s.is_finite() {
+                let value = *s as f64;
+                value * value
+            } else {
+                0.0
+            }
+        })
         .sum();
-    (sum / interleaved.len() as f32).sqrt()
+    (sum / interleaved.len() as f64).sqrt() as f32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2395,12 +2439,10 @@ pub fn mix_strip(strip: &Strip, any_solo: bool, input: &[f32], out: &mut [f32]) 
 }
 
 pub fn peak_db(interleaved: &[f32]) -> f32 {
-    let peak = interleaved.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
-    if peak > 0.0 {
-        20.0 * peak.log10()
-    } else {
-        -120.0
-    }
+    let peak = interleaved
+        .iter()
+        .fold(0.0f32, |acc, s| finite_peak(acc, *s));
+    peak_magnitude_db(peak)
 }
 
 /// Windowed-sinc resampler to 48 kHz stereo. Stateful across
@@ -2583,27 +2625,64 @@ impl Resampler {
             let right = if channels == 1 {
                 left
             } else {
-                frame.get(pair_start + 1).copied().unwrap_or(left)
+                // saturating: a bogus pair_start at usize::MAX
+                // overflowed here (debug panic on the capture
+                // thread) instead of reading as silence.
+                frame
+                    .get(pair_start.saturating_add(1))
+                    .copied()
+                    .unwrap_or(left)
             };
             self.history.push([sanitize(left), sanitize(right)]);
             self.consumed += 1;
         }
         if self.input_rate == SAMPLE_RATE && self.drift_ppm.abs() < 1.0 {
             // Fast path: still go through history so rate switches
-            // are seamless. After a sinc stretch (drift correction
-            // decaying back under 1 ppm is routine), history still
-            // holds SINC_RADIUS already-emitted lookback frames
-            // before `phase`, the next un-emitted centre: draining
-            // from 0 re-emitted them, a ~16-frame backward jump
-            // (click + ring growth) on every sinc->fast transition.
-            // Raw output starts at the frame nearest that centre.
+            // are seamless, and hold the SAME SINC_RADIUS+1 frame
+            // lookahead tail the sinc path holds, so latency is
+            // constant across fast<->sinc transitions. Draining
+            // everything (zero latency) made every transition a
+            // 17-frame step: fast->sinc withheld 17 frames,
+            // sinc->fast released them at once. Against the
+            // 240-frame ring target (deadband +-4.8 frames) that
+            // step is a 7% fill error, so the DriftController
+            // itself drove a ~1 Hz limit cycle after any drift
+            // episode even on a perfect clock (simulated closed
+            // loop, 480-frame packets: 1205 transitions and a
+            // 238<->255 fill sawtooth over 600 s, sinc engaged
+            // ~99% of packets so the fast path saved almost no
+            // CPU either). With constant latency the same sim
+            // settles in 2 transitions, fill 236, correction
+            // decaying to zero and staying on the fast path.
+            // The cost is 17 frames (0.35 ms) of latency at
+            // 48 kHz, paid once at stream start exactly as the
+            // sinc path always paid it. Raw output starts at the
+            // frame nearest `phase`, the next un-emitted centre
+            // (history before it is sinc lookback, already
+            // emitted; draining from 0 re-emitted it), and stops
+            // SINC_RADIUS+1 frames short of the newest input,
+            // mirroring the sinc emission condition below.
             let start = (self.phase.round() as usize).min(self.history.len());
-            for frame in self.history.drain(..).skip(start) {
+            let end = self.history.len().saturating_sub(SINC_RADIUS + 1);
+            if end <= start {
+                // Nothing due yet (stream start, or a small
+                // packet right after a sinc stretch): keep
+                // history and phase for the next packet.
+                return;
+            }
+            for frame in &self.history[start..end] {
                 out.push(frame[0]);
                 out.push(frame[1]);
             }
-            self.emitted_base = self.consumed;
-            self.phase = 0.0;
+            // Drop consumed history, keeping radius lookback
+            // before the next un-emitted centre, exactly the
+            // state the sinc path maintains.
+            let drop = end.saturating_sub(SINC_RADIUS);
+            if drop > 0 {
+                self.history.drain(..drop);
+                self.emitted_base += drop as u64;
+            }
+            self.phase = (end - drop) as f64;
             return;
         }
         let step = self.input_rate as f64 / SAMPLE_RATE as f64 * (1.0 + self.drift_ppm / 1_000_000.0);
@@ -2620,16 +2699,39 @@ impl Resampler {
             let weights = kernel.weights(center - base as f64);
             let mut acc = [0.0f64; 2];
             let mut weight_sum = 0.0f64;
-            for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
-                let idx = base + k;
-                if idx < 0 || idx as usize >= self.history.len() {
-                    continue;
+            if base >= SINC_RADIUS as i64 {
+                // Steady state: the emission condition above
+                // guarantees base+SINC_RADIUS is in history, so
+                // the whole tap window is one slice -- no per-tap
+                // bounds branch or index arithmetic. Same tap
+                // order and operations as the guarded loop, so
+                // output is bit-identical; measured ~13% faster
+                // on 48 kHz sinc blocks (standalone bench, ratio
+                // 0.85-0.88 over 9 trials).
+                let base = base as usize;
+                for (w, frame) in weights
+                    .iter()
+                    .zip(&self.history[base - SINC_RADIUS..=base + SINC_RADIUS])
+                {
+                    acc[0] += frame[0] as f64 * w;
+                    acc[1] += frame[1] as f64 * w;
+                    weight_sum += w;
                 }
-                let w = weights[i];
-                let frame = self.history[idx as usize];
-                acc[0] += frame[0] as f64 * w;
-                acc[1] += frame[1] as f64 * w;
-                weight_sum += w;
+            } else {
+                // Stream start (phase still inside the first
+                // radius): taps before history[0] are skipped
+                // and the weight sum renormalizes.
+                for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
+                    let idx = base + k;
+                    if idx < 0 || idx as usize >= self.history.len() {
+                        continue;
+                    }
+                    let w = weights[i];
+                    let frame = self.history[idx as usize];
+                    acc[0] += frame[0] as f64 * w;
+                    acc[1] += frame[1] as f64 * w;
+                    weight_sum += w;
+                }
             }
             if weight_sum.abs() > 1e-9 {
                 out.push(sanitize((acc[0] / weight_sum) as f32));
@@ -2921,6 +3023,14 @@ mod tests {
         assert!((out[0] - 0.707).abs() < 0.01 && out[1] == 0.0 && out[2] == 0.0 && (out[3] - 0.707).abs() < 0.01);
         let (cl, cr) = pan_gains(0.0);
         assert!((cl - 0.707).abs() < 0.01 && (cr - 0.707).abs() < 0.01);
+        // The -3 dB centre/k constants must stay bit-identical to
+        // the runtime powf/ln evaluation they replaced, and the
+        // ceiling constant to db_to_gain(-1.0).
+        assert_eq!(cl.to_bits(), 0x3f353bef);
+        assert_eq!(cr.to_bits(), 0x3f353bef);
+        assert_eq!(pan_gains(0.33).0.to_bits(), 0x3f00e21e);
+        assert_eq!(pan_gains(0.33).1.to_bits(), 0x3f5d7a0e);
+        assert_eq!(master_final_ceiling().to_bits(), db_to_gain(-1.0).to_bits());
         assert_eq!(pan_gains(1.0), (0.0, 1.0));
         let mut out2 = vec![0.0f32; 4];
         mix_strip(&Strip { muted: true, ..Default::default() }, false, &input, &mut out2);
@@ -3239,6 +3349,27 @@ mod tests {
     }
 
     #[test]
+    fn meter_peak_and_rms_stay_finite_on_faulted_blocks() {
+        // An infinite sample must not produce +inf dB (serde_json
+        // would emit it as null in meter events); NaN is ignored.
+        assert_eq!(peak_db(&[f32::INFINITY, 0.0]), 120.0);
+        assert_eq!(peak_db_channel(&[0.0, f32::NEG_INFINITY], 1), 120.0);
+        assert!((peak_db(&[f32::NAN, 0.5]) - -6.0206).abs() < 0.001);
+        assert_eq!(peak_db(&[f32::NAN]), -120.0);
+        assert!(peak_db(&[1e30]).is_finite());
+        // RMS of finite-but-huge samples must not overflow to
+        // inf (the loop-gain guard divides by it / bounds by it).
+        let rms = block_rms(&[1e20, -1e20]);
+        assert!(rms.is_finite() && (rms / 1e20 - 1.0).abs() < 0.001, "rms={rms}");
+        assert_eq!(block_rms(&[f32::INFINITY, f32::NAN]), 0.0);
+        // A bogus pair start reads as silence, never panics.
+        let mut resampler = Resampler::new(48_000);
+        let mut out = Vec::new();
+        resampler.process(&vec![0.5f32; 480 * 2], 2, usize::MAX, &mut out);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
     fn delay_line_delays() {
         let mut delay = DelayLine::new(4800);
         delay.set_delay_frames(2);
@@ -3303,9 +3434,10 @@ mod tests {
         resampler.process(&ramp(4800, 4800), 2, 0, &mut out);
         let frames = out.len() / 2;
         // +2000 ppm consumes input faster, then 1:1: output can
-        // never exceed the 9600 input frames (the bug gave 9607),
-        // and only the drift (~10 frames) may be missing.
-        assert!(frames <= 9600 && frames >= 9580, "frames={frames}");
+        // never exceed the 9600 input frames (the bug gave 9607).
+        // Missing are only the drift (~10 frames) and the
+        // constant 17-frame lookahead latency both paths hold.
+        assert!(frames <= 9600 - 17 && frames >= 9600 - 17 - 20, "frames={frames}");
         // A rising ramp never jumps backward by more than a
         // frame's worth at the transition (the bug jumped back
         // ~17 frames = 0.0017).
@@ -3321,6 +3453,85 @@ mod tests {
         let mut bogus_out = Vec::new();
         bogus.process(&ramp(0, 480), 2, 0, &mut bogus_out);
         assert!(bogus_out.len() / 2 <= 480 * 12 + 64, "{}", bogus_out.len() / 2);
+    }
+
+    #[test]
+    fn resampler_fast_sinc_transitions_have_no_latency_step() {
+        // Both paths hold the same 17-frame lookahead, so a
+        // 480-frame packet yields ~480 frames on every packet
+        // after the first, whichever side of the 1 ppm threshold
+        // the drift correction sits. The zero-latency fast path
+        // gave 463 on fast->sinc and 496/497 on sinc->fast: a
+        // 17-frame latency (and ring-fill) step per transition.
+        let packet = vec![0.1f32; 480 * 2];
+        let mut resampler = Resampler::new(48_000);
+        let mut counts = Vec::new();
+        for ppm in [0.0, 0.0, 2000.0, 2000.0, 0.0, 0.0, -2000.0, -2000.0, 0.0, 0.0] {
+            resampler.set_drift_ppm(ppm);
+            let mut out = Vec::new();
+            resampler.process(&packet, 2, 0, &mut out);
+            counts.push(out.len() / 2);
+        }
+        // First packet pays the constant latency once.
+        assert_eq!(counts[0], 480 - 17, "counts={counts:?}");
+        // +-2000 ppm sinc packets differ by at most the drift
+        // itself (~1 frame per packet); no 17-frame step.
+        for count in &counts[1..] {
+            assert!((478..=482).contains(count), "counts={counts:?}");
+        }
+        // Small packets after a sinc stretch neither lose nor
+        // duplicate frames: total out is total in minus the
+        // constant latency (drift 0 here).
+        let mut resampler = Resampler::new(48_000);
+        resampler.set_drift_ppm(2000.0);
+        let mut out = Vec::new();
+        resampler.process(&vec![0.1f32; 480 * 2], 2, 0, &mut out);
+        resampler.set_drift_ppm(0.0);
+        let before = out.len() / 2;
+        for _ in 0..100 {
+            resampler.process(&vec![0.1f32; 10 * 2], 2, 0, &mut out);
+        }
+        let small_total = out.len() / 2 - before;
+        assert!((995..=1000).contains(&small_total), "small_total={small_total}");
+    }
+
+    #[test]
+    fn drift_closed_loop_settles_without_limit_cycle() {
+        // Closed loop at the real ring target: 480-frame
+        // packets, engine consumes 480 per packet, one +60
+        // frame jitter bump, perfect capture clock. The
+        // zero-latency fast path limit-cycled at ~1 Hz forever
+        // (each sinc->fast release stepped fill +17, outside
+        // the +-4.8 deadband, re-engaging sinc); constant
+        // latency settles: correction decays to zero, stays
+        // fast, fill steady inside the deadband.
+        let packet = vec![0.1f32; 480 * 2];
+        let mut resampler = Resampler::new(48_000);
+        let mut warmup = Vec::new();
+        resampler.process(&packet, 2, 0, &mut warmup);
+        let mut controller = DriftController::new(240);
+        let mut fill: i64 = 240;
+        let mut transitions = 0usize;
+        let mut was_fast = true;
+        let mut ppm = 0.0;
+        for interval in 0..20_000 {
+            if interval == 10 {
+                fill += 60;
+            }
+            ppm = controller.update(fill.max(0) as usize);
+            resampler.set_drift_ppm(ppm);
+            let fast = ppm.abs() < 1.0;
+            if fast != was_fast {
+                transitions += 1;
+                was_fast = fast;
+            }
+            let mut out = Vec::new();
+            resampler.process(&packet, 2, 0, &mut out);
+            fill += out.len() as i64 / 2 - 480;
+        }
+        assert!(transitions <= 4, "transitions={transitions}");
+        assert!(ppm.abs() < 1.0, "ppm={ppm}");
+        assert!((232..=248).contains(&fill), "fill={fill}");
     }
 
     fn sine_stereo(freq: f32, amp: f32, frames: usize) -> Vec<f32> {
@@ -3397,6 +3608,41 @@ mod tests {
         assert_eq!(invalid.sections[2].slope, 24);
     }
 
+
+    #[test]
+    #[ignore = "bench: cargo test --release bench_pan_and_ceiling -- --ignored --nocapture"]
+    fn bench_pan_and_ceiling() {
+        // Median of 5 runs; pan matrix construction (config/plan
+        // rate) and the per-block Master ceiling.
+        let mut pan_times = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for i in 0..200_000 {
+                let pan = (i % 201) as f32 / 100.0 - 1.0;
+                let m = dual_pan_matrix(pan, -pan, pan * 0.5);
+                acc += m.ll + m.rr;
+            }
+            std::hint::black_box(acc);
+            pan_times.push(t.elapsed());
+        }
+        pan_times.sort();
+        eprintln!("dual_pan_matrix median {:?} per call", pan_times[2] / 200_000);
+        let mut ceiling_times = Vec::new();
+        for _ in 0..5 {
+            let mut block: Vec<f32> = (0..480).map(|i| (i as f32 / 480.0) - 0.5).collect();
+            let t = std::time::Instant::now();
+            for _ in 0..200_000 {
+                std::hint::black_box(apply_master_final_ceiling(&mut block));
+            }
+            ceiling_times.push(t.elapsed());
+        }
+        ceiling_times.sort();
+        eprintln!(
+            "apply_master_final_ceiling median {:?} per 480-sample block",
+            ceiling_times[2] / 200_000
+        );
+    }
 
     #[test]
     #[ignore]
