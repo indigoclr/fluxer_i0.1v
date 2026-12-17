@@ -119,12 +119,21 @@ export interface StudioVoiceHopCounters {
 	readonly pcmStaleSelfRecoveryTicks: number;
 	readonly getStateRefetches: number;
 	readonly getStateRefetchFailures: number;
-	/** Forced bridge restarts after sustained no-publication:
-	 * replaying deduped intents (activity re-report, state
-	 * refetch, same-key reconcile) cannot revive a wedged
-	 * bridge/context/track, so recovery escalates to a fresh
-	 * bridge instead of ticking forever. */
+	/** Forced bridge restarts after sustained no-publication
+	 * or published-but-not-ready Master: replaying deduped
+	 * intents (activity re-report, state refetch, same-key
+	 * reconcile) cannot revive a wedged bridge/context/
+	 * track, so recovery escalates to a fresh bridge
+	 * instead of ticking forever. */
 	readonly forceBridgeRestarts: number;
+	/** Self-recovery ticks where Master was published with
+	 * fresh PCM but never became ready (activation proof /
+	 * unmute failing) while the gate was open: publication
+	 * existence must not stop escalation either. */
+	readonly publishedNotReadySelfRecoveryTicks: number;
+	/** Forced restarts from the published-but-not-ready
+	 * path (subset of forceBridgeRestarts). */
+	readonly forceBridgeRestartsPublishedNotReady: number;
 	/** Master->publish arrival proof from the bridge. */
 	readonly masterPublishAttempts: number;
 	readonly gateBypassPublishes: number;
@@ -150,6 +159,8 @@ const hopCounters = {
 	getStateRefetches: 0,
 	getStateRefetchFailures: 0,
 	forceBridgeRestarts: 0,
+	publishedNotReadySelfRecoveryTicks: 0,
+	forceBridgeRestartsPublishedNotReady: 0,
 };
 /** Last activation-block reason counted (transition-only). */
 let lastGateRefusalReason: string | null = null;
@@ -246,9 +257,38 @@ export function shouldStudioSelfRecover(input: {
  * dedupe when nothing changed, so a wedged bridge/context/
  * publish path otherwise ticks forever at no-publication. */
 export const STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS = 5;
-/** Minimum spacing between forced restarts while still
- * unpublished (bounded churn; each restart re-proves PCM). */
+/** Minimum spacing between forced restarts (bounded
+ * churn; each restart re-proves PCM and sender proof). */
 export const STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS = 15_000;
+/** Consecutive published-but-not-ready ticks (1 s each:
+ * Master published, PCM fresh, gate open, masterReady
+ * still false) before escalation. Longer than the
+ * unpublished bound: activation proof (2 s) plus unmute
+ * backoff retries get a real chance on this bridge first. */
+export const STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS = 10;
+/** Send-active (unmute/proof) failures on this handle that
+ * escalate sooner than the tick bound: the proof loop is
+ * demonstrably failing, not merely slow. */
+export const STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES = 3;
+
+/** Activation blocks a fresh bridge can plausibly clear
+ * (its own context/rate measurement). Every other block
+ * (gate ack, fixed-input capture, mic sync, not routed,
+ * PCM stopped, restart/stop in flight, unknown reasons)
+ * is external or already handled elsewhere: forcing a
+ * bridge there is churn, never recovery. */
+const STUDIO_BRIDGE_LOCAL_ACTIVATION_BLOCKS: ReadonlySet<string> = new Set([
+	'master-context-sample-rate-mismatch',
+	'master-context-not-running',
+	'studio-pcm-rate-invalid',
+	'studio-pcm-rate-unmeasured',
+]);
+
+export function isStudioBridgeLocalActivationBlockReason(
+	reason: string | null | undefined,
+): boolean {
+	return reason != null && STUDIO_BRIDGE_LOCAL_ACTIVATION_BLOCKS.has(reason);
+}
 
 export function shouldStudioForceBridgeRestart(input: {
 	readonly hasParticipant: boolean;
@@ -257,13 +297,61 @@ export function shouldStudioForceBridgeRestart(input: {
 	readonly masterPublished: boolean | null;
 	readonly consecutiveUnpublishedTicks: number;
 	readonly msSinceLastForceRestart: number | null;
+	/** Published-but-not-ready evidence (all optional so
+	 * the unpublished decision keeps its old shape). */
+	readonly masterReady?: boolean;
+	readonly publishMaster?: boolean;
+	readonly masterPcmFresh?: boolean | null;
+	/** Desired gate intentionally closed (user muted /
+	 * PTT-gated / send-blocked): silence is intended. */
+	readonly masterGateClosed?: boolean;
+	readonly consecutivePublishedNotReadyTicks?: number;
+	/** Send-active failures latched against this handle. */
+	readonly sendActiveFailureCount?: number;
+	readonly sendActiveFailureReason?: string | null;
+	readonly activationBlockReason?: string | null;
 }): boolean {
 	if (!input.hasParticipant || !input.hasHandle || !input.bridgeWanted) return false;
-	if (input.masterPublished !== false) return false;
-	if (input.consecutiveUnpublishedTicks < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS) return false;
+	if (
+		input.msSinceLastForceRestart != null &&
+		input.msSinceLastForceRestart < STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS
+	) {
+		return false;
+	}
+	if (input.masterPublished === false) {
+		return input.consecutiveUnpublishedTicks >= STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS;
+	}
+	// Published-but-dead Master: a muted/wedged publication
+	// with fresh PCM whose activation proof keeps failing
+	// used to retry the same bridge forever, because
+	// escalation required no-publication. Escalate only on
+	// sustained evidence and never against intended
+	// silence: gate closed, PCM absent/stale (upstream
+	// self-recovery owns that), Master not routed, an
+	// external activation block, or a media-adapter
+	// listener timeout (a fresh bridge cannot clear it)
+	// all stay put.
+	if (input.masterPublished !== true) return false;
+	if (input.publishMaster !== true || input.masterReady !== false) return false;
+	if (input.masterPcmFresh !== true || input.masterGateClosed === true) return false;
+	if (
+		input.activationBlockReason != null &&
+		!isStudioBridgeLocalActivationBlockReason(input.activationBlockReason)
+	) {
+		return false;
+	}
+	if (
+		(input.sendActiveFailureCount ?? 0) > 0 &&
+		input.sendActiveFailureReason === 'voice-send-listener-timeout'
+	) {
+		return false;
+	}
+	const ticks = input.consecutivePublishedNotReadyTicks ?? 0;
+	if (ticks >= STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS) return true;
 	return (
-		input.msSinceLastForceRestart == null ||
-		input.msSinceLastForceRestart >= STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS
+		ticks >= 1 &&
+		(input.sendActiveFailureCount ?? 0) >=
+			STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES
 	);
 }
 
@@ -334,6 +422,8 @@ export interface StudioScreenShareReportState {
 	readonly intent: StudioScreenShareIntent | null;
 	readonly lastAckSeq: number | null;
 	readonly lastFailure: string | null;
+	/** Lease-renewal interval armed (live intent only). */
+	readonly periodicTimerArmed: boolean;
 	readonly counters: {
 		readonly attempts: number;
 		readonly successes: number;
@@ -385,6 +475,7 @@ export function getStudioScreenShareReportState(): StudioScreenShareReportState 
 		intent: screenIntent,
 		lastAckSeq: screenLastAckSeq,
 		lastFailure: screenLastFailure,
+		periodicTimerArmed: screenPeriodicTimer != null,
 		counters: {...screenCounters},
 	};
 }
@@ -518,6 +609,12 @@ function armScreenPeriodicReport(): void {
 	}, 1_000);
 }
 
+function disarmScreenPeriodicReport(): void {
+	if (screenPeriodicTimer == null) return;
+	clearInterval(screenPeriodicTimer);
+	screenPeriodicTimer = null;
+}
+
 /**
  * Report a screen-share suppression intent and wait for the
  * engine-applied ack (complete echo + main seq) within the
@@ -532,7 +629,11 @@ export function reportStudioScreenShareIntent(
 ): Promise<StudioScreenShareReportAck> {
 	const intent = normalizeScreenIntent(active, audioDirect, audioOutput);
 	screenIntent = intent;
+	// The 1 s lease-renewal interval exists only while live:
+	// it used to stay armed (waking every second, guarded to
+	// a no-op) for the rest of the session after first share.
 	if (intent.liveSharing) armScreenPeriodicReport();
+	else disarmScreenPeriodicReport();
 	const run = screenReportQueue.then(() => sendScreenIntentOnce(intent, deadlineMs));
 	screenReportQueue = run.catch(() => undefined);
 	return run;
@@ -567,6 +668,11 @@ let unsubscribeState: (() => void) | null = null;
  * next reconcile consumes (same-key handle is stopped and a
  * fresh bridge started instead of reusing the wedged one). */
 let consecutiveUnpublishedTicks = 0;
+/** Consecutive published-but-not-ready ticks against one
+ * handle (reset on handle change so a fresh bridge never
+ * inherits its predecessor's escalation evidence). */
+let consecutivePublishedNotReadyTicks = 0;
+let publishedNotReadyHandle: StudioBridgeHandle | null = null;
 let lastForceBridgeRestartAtMs = 0;
 let forceBridgeRestartPending = false;
 // Reconciles are serialized AND coalesced by one owner: at
@@ -4191,6 +4297,8 @@ export function notifyStudioRoomConnected(
 	hopCounters.joinAttempts += 1;
 	ensureSelfRecoveryTimer();
 	consecutiveUnpublishedTicks = 0;
+	consecutivePublishedNotReadyTicks = 0;
+	publishedNotReadyHandle = null;
 	forceBridgeRestartPending = false;
 	participant = localParticipant;
 	generation++;
@@ -4292,6 +4400,8 @@ export function notifyStudioRoomDisconnected(): void {
 	// next join's self-recovery until its deadline.
 	selfRecoveryRefetchInFlight = false;
 	consecutiveUnpublishedTicks = 0;
+	consecutivePublishedNotReadyTicks = 0;
+	publishedNotReadyHandle = null;
 	forceBridgeRestartPending = false;
 	if (activateInFlight != null && activateInFlight.epoch === activationEpoch) {
 		activationCounters.aborts += 1;
@@ -4439,6 +4549,12 @@ ensureShareProofTimer();
 // publication with absent/stale PCM keeps recovering:
 // existence is not arrival, and the upstream hops
 // (activity, PCM claim, engine) only re-drive from here.
+// A published Master with fresh PCM that never becomes
+// ready (activation proof failing, gate open) is tracked
+// on the same tick and escalates to a forced fresh bridge
+// on sustained evidence; intended silence (muted / PTT /
+// send-blocked), absent PCM and external blocks reset the
+// tracking instead of churning restarts.
 export const STUDIO_SELF_RECOVERY_INTERVAL_MS = 1_000;
 let selfRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 let selfRecoveryRefetchInFlight = false;
@@ -4459,16 +4575,110 @@ function ensureSelfRecoveryTimer(): void {
 				? null
 				: handle.lastMasterPcmAtMs() > 0 &&
 					Date.now() - handle.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS;
+		const wanted = bridgeWanted(latestState);
+		const gateClosed = masterGateClosed();
+		const activationBlockReason =
+			handle != null && handle.publishMaster
+				? masterActivationBlockReasonInner(handle, {requirePcmFresh: true})
+				: null;
+		const failureCount =
+			handle != null && sendActiveFailureHandle === handle ? sendActiveFailureCount : 0;
+		// Published-but-not-ready tracking: only ticks where
+		// Master should be sending (wanted, routed, gate
+		// open, PCM fresh, no external block) count toward
+		// escalation; anything else resets, so unmuting /
+		// PTT press / PCM return / block clearing each get
+		// a fresh grace period on this bridge.
+		if (handle !== publishedNotReadyHandle) {
+			publishedNotReadyHandle = handle;
+			consecutivePublishedNotReadyTicks = 0;
+		}
+		const publishedNotReadyQualifying =
+			wanted &&
+			handle != null &&
+			masterPublished === true &&
+			handle.publishMaster &&
+			!masterReady &&
+			masterPcmFresh === true &&
+			!gateClosed &&
+			(activationBlockReason == null ||
+				isStudioBridgeLocalActivationBlockReason(activationBlockReason)) &&
+			!(failureCount > 0 && sendActiveFailureReason === 'voice-send-listener-timeout');
+		consecutivePublishedNotReadyTicks = publishedNotReadyQualifying
+			? consecutivePublishedNotReadyTicks + 1
+			: 0;
+		if (publishedNotReadyQualifying) {
+			hopCounters.publishedNotReadySelfRecoveryTicks += 1;
+		}
+		// Escalation: sustained no-publication despite replayed
+		// intents, or a sustained published-but-not-ready
+		// Master, means a hop is wedged (bridge/context/
+		// track/publish/proof), not merely lost. Force a
+		// fresh bridge via the next reconcile; also reconcile
+		// the latest state directly so escalation never
+		// depends on the refetch below landing.
+		const maybeForceBridgeRestart = (): void => {
+			if (
+				!shouldStudioForceBridgeRestart({
+					hasParticipant: true,
+					hasHandle: handle != null,
+					bridgeWanted: wanted,
+					masterPublished,
+					consecutiveUnpublishedTicks,
+					msSinceLastForceRestart:
+						lastForceBridgeRestartAtMs > 0 ? Date.now() - lastForceBridgeRestartAtMs : null,
+					masterReady,
+					publishMaster: handle?.publishMaster === true,
+					masterPcmFresh,
+					masterGateClosed: gateClosed,
+					consecutivePublishedNotReadyTicks,
+					sendActiveFailureCount: failureCount,
+					sendActiveFailureReason: failureCount > 0 ? sendActiveFailureReason : null,
+					activationBlockReason,
+				})
+			) {
+				return;
+			}
+			lastForceBridgeRestartAtMs = Date.now();
+			forceBridgeRestartPending = true;
+			hopCounters.forceBridgeRestarts += 1;
+			if (masterPublished === true) {
+				hopCounters.forceBridgeRestartsPublishedNotReady += 1;
+			}
+			resetSendActiveFailure();
+			console.warn(
+				masterPublished === true
+					? '[studio] sustained published-but-not-ready Master; forcing fresh bridge restart'
+					: '[studio] sustained no-publication; forcing fresh bridge restart',
+				{
+					consecutiveUnpublishedTicks,
+					consecutivePublishedNotReadyTicks,
+					sendActiveFailureCount: failureCount,
+					sendActiveFailureReason: failureCount > 0 ? sendActiveFailureReason : null,
+					activationBlockReason,
+					forceBridgeRestarts: hopCounters.forceBridgeRestarts,
+					forceBridgeRestartsPublishedNotReady:
+						hopCounters.forceBridgeRestartsPublishedNotReady,
+					hopCounters: getStudioVoiceHopCounters(),
+				},
+			);
+			consecutivePublishedNotReadyTicks = 0;
+			if (latestState != null) void reconcile(latestState);
+		};
 		if (
 			!shouldStudioSelfRecover({
 				hasParticipant: true,
 				masterPublished,
-				bridgeWanted: bridgeWanted(latestState),
+				bridgeWanted: wanted,
 				publishMaster: handle?.publishMaster === true,
 				masterPcmFresh,
 			})
 		) {
 			consecutiveUnpublishedTicks = 0;
+			// Published + PCM fresh is not self-recovery
+			// (no activity/refetch churn), but it can still
+			// escalate: that was the wedged-forever gap.
+			maybeForceBridgeRestart();
 			return;
 		}
 		hopCounters.selfRecoveryTicks += 1;
@@ -4477,34 +4687,7 @@ function ensureSelfRecoveryTimer(): void {
 		}
 		consecutiveUnpublishedTicks = masterPublished === false ? consecutiveUnpublishedTicks + 1 : 0;
 		reportCallActivity(true, true);
-		// Escalation: sustained no-publication despite replayed
-		// intents means a hop is wedged (bridge/context/track/
-		// publish), not merely lost. Force a fresh bridge via
-		// the next reconcile; also reconcile the latest state
-		// directly so escalation never depends on the refetch
-		// below landing.
-		if (
-			shouldStudioForceBridgeRestart({
-				hasParticipant: true,
-				hasHandle: handle != null,
-				bridgeWanted: bridgeWanted(latestState),
-				masterPublished,
-				consecutiveUnpublishedTicks,
-				msSinceLastForceRestart:
-					lastForceBridgeRestartAtMs > 0 ? Date.now() - lastForceBridgeRestartAtMs : null,
-			})
-		) {
-			lastForceBridgeRestartAtMs = Date.now();
-			forceBridgeRestartPending = true;
-			hopCounters.forceBridgeRestarts += 1;
-			resetSendActiveFailure();
-			console.warn('[studio] sustained no-publication; forcing fresh bridge restart', {
-				consecutiveUnpublishedTicks,
-				forceBridgeRestarts: hopCounters.forceBridgeRestarts,
-				hopCounters: getStudioVoiceHopCounters(),
-			});
-			if (latestState != null) void reconcile(latestState);
-		}
+		maybeForceBridgeRestart();
 		if (selfRecoveryRefetchInFlight) return;
 		const globalPcm = studioGlobal();
 		if (globalPcm?.getState == null) return;
