@@ -645,12 +645,30 @@ const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
  * could pick devtools/auxiliary/stale windows.
  */
 let pcmTargetWebContentsId: number | null = null;
+/** PCM routing evidence (M2/D5): frames forwarded, frames
+ * dropped with no live target, and non-voice registrations
+ * prevented from stealing the target. Master bus 1 and
+ * Discord receive bus 252 share this destination, so a
+ * steal silences both with no error anywhere. */
+let pcmForwardedFrames = 0;
+let pcmDroppedNoTargetFrames = 0;
+let pcmTargetStealsPrevented = 0;
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
-function registerStudioWindow(webContentsId: number): void {
+function registerStudioWindow(webContentsId: number, claimPcmTarget = false): void {
 	registeredWindowIds.add(webContentsId);
-	pcmTargetWebContentsId = webContentsId;
+	// Only the voice-activity owner claims the PCM target.
+	// Settings/mixer/DM/auxiliary windows registering later
+	// used to steal Master + Discord-receive PCM into a
+	// window with no bridge/worklet: silent loss (M2/D5).
+	// An unclaimed target is claimed by the first registrant
+	// (Discord-only use before any Fluxer call).
+	if (claimPcmTarget || pcmTargetWebContentsId == null) {
+		pcmTargetWebContentsId = webContentsId;
+	} else if (pcmTargetWebContentsId !== webContentsId) {
+		pcmTargetStealsPrevented += 1;
+	}
 }
 
 /**
@@ -704,6 +722,7 @@ function queuePcmForRenderer(
 		// Registered window is gone: drop frames rather than
 		// retargeting audio to an arbitrary window.
 		pcmTargetWebContentsId = null;
+		pcmDroppedNoTargetFrames += 1;
 		return false;
 	}
 	if (target == null) {
@@ -714,7 +733,11 @@ function queuePcmForRenderer(
 				(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
 			) ?? null;
 	}
-	if (target == null) return false;
+	if (target == null) {
+		pcmDroppedNoTargetFrames += 1;
+		return false;
+	}
+	pcmForwardedFrames += 1;
 	target.webContents.send(PCM_FORWARD_CHANNEL, {
 		bus,
 		channels,
@@ -849,6 +872,12 @@ function bridgeState(): unknown {
 	const diag = studioEngine.getLatencyDiagnostics();
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
+		pcmRouting: {
+			targetWebContentsId: pcmTargetWebContentsId,
+			forwardedFrames: pcmForwardedFrames,
+			droppedNoTargetFrames: pcmDroppedNoTargetFrames,
+			targetStealsPrevented: pcmTargetStealsPrevented,
+		},
 		// Retiring capture evidence at top level (renderer
 		// reach): source, count, reaped, pending age, named
 		// no-send sources, episode/expiry/recovery/discarded
@@ -2454,8 +2483,8 @@ export function registerStudioIpcHandlers(): void {
 		// Per-source ownership (ActivityAggregator): the voice
 		// connection owns inCall, mixer/settings own their UI
 		// visibility, unknown sources are ignored.
-		registerStudioWindow(event.sender.id);
 		const report = (raw ?? {}) as ActivityReport;
+		registerStudioWindow(event.sender.id, report.source === 'voice');
 		if (typeof report.metersVisible === 'boolean') {
 			const bySource = metersVisibleByWindow.get(event.sender.id) ?? new Map<string, boolean>();
 			bySource.set(report.source ?? 'legacy', report.metersVisible);
