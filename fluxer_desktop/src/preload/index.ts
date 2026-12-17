@@ -1003,6 +1003,8 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 		ipcRenderer.send('fluxer-studio:discord-receive-playback', report),
 	discordValidate: () => ipcRenderer.invoke('fluxer-studio:discord-validate'),
 	discordNotifications: () => ipcRenderer.invoke('fluxer-studio:discord-notifications'),
+	discordNotificationsMarkRead: (selector: unknown) =>
+		ipcRenderer.invoke('fluxer-studio:discord-notifications-mark-read', selector),
 	onDiscordNotification: (callback: (notification: unknown) => void) => {
 		const listener = (_event: unknown, notification: unknown) => callback(notification);
 		ipcRenderer.on('fluxer-studio:discord-notification', listener as never);
