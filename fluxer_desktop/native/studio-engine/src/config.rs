@@ -8,6 +8,7 @@ use crate::dsp::{
     GateParams, Strip,
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 /// Display name of the one stereo Bus, mirroring
 /// STEREO_BUS_DISPLAY_NAME in
@@ -646,6 +647,11 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
         return Vec::new();
     };
     let mut inputs: Vec<CaptureInputConfig> = Vec::new();
+    // HashSet dedupe: a linear scan per source is O(n^2) and a
+    // hand-edited/corrupt profile with tens of thousands of
+    // sources blocked the command loop for seconds (measured
+    // 30,000 sources -> 5.1 s pong latency, 2026-12-17 fuzz).
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for source in sources {
         if source.get("kind").and_then(Value::as_str) != Some("mixer-input") {
             continue;
@@ -654,7 +660,7 @@ fn parse_mixer_input_sources(profile: &Value) -> Vec<CaptureInputConfig> {
             &str_of(source.get("id"))
                 .unwrap_or_else(|| format!("input-{}", inputs.len() + 1)),
         );
-        if inputs.iter().any(|input| input.source_id == source_id) {
+        if !seen_ids.insert(source_id.clone()) {
             continue;
         }
         let mut parsed = CaptureInputConfig {
@@ -909,9 +915,16 @@ impl EngineConfig {
             Vec::new()
         };
         let (mut additional_capture, additional_saved) = {
+            // Indexed lookup: strips x captures linear search
+            // is the same O(n^2) command-loop block as the
+            // source dedupe above on huge profiles.
+            let capture_by_id: HashMap<&str, &CaptureInputConfig> = mixer_captures
+                .iter()
+                .map(|input| (input.source_id.as_str(), input))
+                .collect();
             let by_strip = strips_raw.iter().find_map(|strip| {
                 let id = norm_id(&str_of(strip.get("sourceId"))?);
-                mixer_captures.iter().find(|input| input.source_id == id).cloned()
+                capture_by_id.get(id.as_str()).map(|input| (*input).clone())
             });
             if let Some(capture) = by_strip.or_else(|| mixer_captures.first().cloned()) {
                 (capture, true)
@@ -3515,5 +3528,32 @@ mod tests {
         assert!(config.voice_capture_needed(&call));
         assert!(config.mixer_input_capture_needed(&call, "input-2"));
         assert!(!config.mixer_input_capture_needed(&call, "input-9"));
+    }
+
+    #[test]
+    fn huge_profile_parse_keeps_first_duplicate_and_strip_selection() {
+        // Fuzz regression (2026-12-17): duplicate-id dedupe and
+        // strip->capture selection were O(n^2); 30,000 sources
+        // blocked the command loop 5.1 s. Semantics unchanged:
+        // duplicate ids keep the first, additional input is the
+        // first mixer-input strip in strip order.
+        let mut sources = vec![json!({"id":"voice-mic","kind":"voice-mic"})];
+        for i in 0..5000 {
+            sources.push(json!({"id":format!("input-{i}"),"kind":"mixer-input",
+                "inputKind":"asio-loopback","deviceId":format!("dev-{i}")}));
+        }
+        // Duplicate of input-7 later in the list must not win.
+        sources.push(json!({"id":"input-7","kind":"mixer-input",
+            "inputKind":"asio-loopback","deviceId":"dev-duplicate"}));
+        let profile = json!({
+            "sources": sources,
+            "strips": [{"sourceId":"input-7","gainDb":0}],
+            "buses": [{"id":"bus-1"}],
+            "routes": []
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.additional_input_id.as_deref(), Some("input-7"));
+        assert_eq!(config.mixer_inputs.len(), 1);
+        assert_eq!(config.mixer_inputs[0].device_id.as_deref(), Some("dev-7"));
     }
 }
