@@ -110,7 +110,9 @@ import {
 	shouldStudioSelfRecover,
 	shouldStudioForceBridgeRestart,
 	STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
+	STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES,
 	STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
+	STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS,
 	studioBridgeNotWantedReason,
 	STUDIO_SELF_RECOVERY_INTERVAL_MS,
 	isStudioSendActiveRetryBlocked,
@@ -1797,12 +1799,16 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 		};
 		try {
 			await reportStudioScreenShareIntent(true, false, null);
+			expect(getStudioScreenShareReportState().periodicTimerArmed).toBe(true);
 			const afterFirst = calls;
 			await vi.waitFor(() => expect(calls).toBeGreaterThan(afterFirst), {
 				timeout: 3_000,
 			});
 			expect(getStudioScreenShareReportState().counters.periodicReports).toBeGreaterThan(0);
 			await clearStudioScreenShareReport();
+			// Stopping disarms the 1 s interval instead of leaving
+			// it waking (guarded to a no-op) for the session.
+			expect(getStudioScreenShareReportState().periodicTimerArmed).toBe(false);
 		} finally {
 			delete (globalThis as Record<string, unknown>).window;
 		}
@@ -1973,6 +1979,103 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 		).toBe(true);
 	});
 
+	it('decision: sustained published-but-not-ready escalates, intended silence does not', () => {
+		const published = {
+			hasParticipant: true,
+			hasHandle: true,
+			bridgeWanted: true,
+			masterPublished: true as boolean | null,
+			consecutiveUnpublishedTicks: 0,
+			msSinceLastForceRestart: null as number | null,
+			masterReady: false,
+			publishMaster: true,
+			masterPcmFresh: true as boolean | null,
+			masterGateClosed: false,
+			consecutivePublishedNotReadyTicks:
+				STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS,
+			sendActiveFailureCount: 0,
+			sendActiveFailureReason: null as string | null,
+			activationBlockReason: null as string | null,
+		};
+		// Sustained ticks alone escalate; one tick short does not.
+		expect(shouldStudioForceBridgeRestart(published)).toBe(true);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				consecutivePublishedNotReadyTicks:
+					STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS - 1,
+			}),
+		).toBe(false);
+		// Repeated send-active/proof failures escalate sooner.
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				consecutivePublishedNotReadyTicks: 1,
+				sendActiveFailureCount: STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES,
+				sendActiveFailureReason: 'master-sender-unproven',
+			}),
+		).toBe(true);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				consecutivePublishedNotReadyTicks: 1,
+				sendActiveFailureCount: STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES - 1,
+				sendActiveFailureReason: 'master-sender-unproven',
+			}),
+		).toBe(false);
+		// Intended silence / not actually expected to send: no churn.
+		expect(shouldStudioForceBridgeRestart({...published, masterGateClosed: true})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, masterReady: true})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, publishMaster: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, bridgeWanted: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, hasHandle: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, hasParticipant: false})).toBe(false);
+		// PCM absent/stale is upstream self-recovery's job.
+		expect(shouldStudioForceBridgeRestart({...published, masterPcmFresh: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...published, masterPcmFresh: null})).toBe(false);
+		// External blocks and adapter timeouts cannot be
+		// cleared by a fresh bridge; bridge-local blocks can.
+		for (const activationBlockReason of [
+			'gate-ack-failed',
+			'fixed-input-capture-failed',
+			'standard-mic-unresolved',
+			'master-not-routed',
+			'bridge-not-wanted',
+			'studio-pcm-stopped',
+			'bridge-stop-failed',
+		]) {
+			expect(shouldStudioForceBridgeRestart({...published, activationBlockReason})).toBe(false);
+		}
+		for (const activationBlockReason of [
+			'master-context-not-running',
+			'master-context-sample-rate-mismatch',
+			'studio-pcm-rate-invalid',
+			'studio-pcm-rate-unmeasured',
+		]) {
+			expect(shouldStudioForceBridgeRestart({...published, activationBlockReason})).toBe(true);
+		}
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				sendActiveFailureCount: STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES,
+				sendActiveFailureReason: 'voice-send-listener-timeout',
+			}),
+		).toBe(false);
+		// Bounded churn: same minimum interval as unpublished.
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS - 1,
+			}),
+		).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
+			}),
+		).toBe(true);
+	});
+
 	it('escalates to a fresh bridge when replayed intents never publish', async () => {
 		vi.useFakeTimers();
 		const before = getStudioVoiceHopCounters();
@@ -2018,6 +2121,99 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			notifyStudioRoomDisconnected();
 			delete (globalThis as Record<string, unknown>).window;
 			vi.useRealTimers();
+		}
+	});
+
+	it('escalates to a fresh bridge when published Master never becomes ready', async () => {
+		const before = getStudioVoiceHopCounters();
+		let stops = 0;
+		const wanted = {
+			activity: {inCall: true, liveSharing: false},
+			settings: {masterRouted: true, fixedInputError: null, audioShare: {enabled: false}},
+		};
+		bridgeMock.startStudioPcmBridge.mockReset();
+		bridgeMock.startStudioPcmBridge.mockImplementation(async () => ({
+			stop: async () => {
+				stops += 1;
+			},
+			voiceSend: 'master',
+			publishMaster: true,
+			firstMasterPcm: Promise.resolve(true),
+			// PCM fresh, publication present, but unmute/proof
+			// keeps failing: the published-but-dead gap.
+			lastMasterPcmAtMs: () => Date.now(),
+			setSendActive: async (active: boolean) => {
+				if (active) throw new Error('unmute wedged');
+			},
+			updateSettings: async () => undefined,
+			masterPublished: () => true,
+		}));
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				// Echo a successful gate ack so activation is
+				// not blocked by gate-ack-failed.
+				updateActivity: async (activity: Record<string, unknown>) => ({
+					gateAck: {
+						ok: true,
+						engineAcked: true,
+						error: null,
+						voiceSendMuted: activity.voiceSendMuted ?? false,
+						pushToTalkGated: activity.pushToTalkGated ?? false,
+						masterSendBlocked: activity.masterSendBlocked ?? false,
+						playbackRoute: activity.playbackRoute,
+						failed: false,
+						snapshot: {
+							failed: false,
+							desired: {
+								voiceSendMuted: activity.voiceSendMuted ?? false,
+								pushToTalkGated: activity.pushToTalkGated ?? false,
+								masterSendBlocked: activity.masterSendBlocked ?? false,
+								playbackRoute: activity.playbackRoute,
+							},
+							lastEngineAckAtMs: Date.now(),
+							lastError: null,
+							counters: {attempts: 1, successes: 1, failures: 0, recoveries: 0, superseded: 0},
+						},
+					},
+				}),
+			},
+			fluxerStudioPcm: {
+				getState: async () => wanted,
+				onState: () => () => undefined,
+			},
+		};
+		// Gate open: silence is not intended.
+		await reportMasterSendBlocked(false);
+		await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
+		vi.useFakeTimers();
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1);
+			// Advance past both the published-not-ready tick
+			// bound and the shared forced-restart minimum
+			// interval (a prior test's forced restart shares
+			// the module clock).
+			await vi.advanceTimersByTimeAsync(
+				STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS +
+					STUDIO_SELF_RECOVERY_INTERVAL_MS *
+						STUDIO_FORCE_BRIDGE_RESTART_PUBLISHED_NOT_READY_AFTER_TICKS,
+			);
+			expect(stops).toBeGreaterThanOrEqual(1);
+			expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBeGreaterThanOrEqual(2);
+			const after = getStudioVoiceHopCounters();
+			expect(after.publishedNotReadySelfRecoveryTicks).toBeGreaterThan(
+				before.publishedNotReadySelfRecoveryTicks,
+			);
+			expect(after.forceBridgeRestartsPublishedNotReady).toBeGreaterThan(
+				before.forceBridgeRestartsPublishedNotReady,
+			);
+			expect(after.forceBridgeRestarts).toBeGreaterThan(before.forceBridgeRestarts);
+		} finally {
+			notifyStudioRoomDisconnected();
+			vi.useRealTimers();
+			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+			delete (globalThis as Record<string, unknown>).window;
 		}
 	});
 });
