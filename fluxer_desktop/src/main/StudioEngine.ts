@@ -195,6 +195,9 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly audioShareProofResumedEvents?: number;
 	readonly audioShareProofAgeMs?: number | null;
 	readonly audioShareProofStaleEvents?: number;
+	readonly audioShareCeilingBlocks?: number;
+	readonly audioShareCeilingOverSamples?: number;
+	readonly audioShareCeilingPrePeakMax?: number;
 	/** Native proof generation the verdict is bound to +
 	 * verdicts discarded for generation mismatch (cumulative). */
 	readonly audioShareProofGeneration?: number;
@@ -307,6 +310,9 @@ export interface StudioSuppressionState {
 	readonly audioShareProofResumedEvents?: number;
 	readonly audioShareProofAgeMs?: number | null;
 	readonly audioShareProofStaleEvents?: number;
+	readonly audioShareCeilingBlocks?: number;
+	readonly audioShareCeilingOverSamples?: number;
+	readonly audioShareCeilingPrePeakMax?: number;
 	/** Native proof generation the verdict is bound to +
 	 * verdicts discarded for generation mismatch (cumulative). */
 	readonly audioShareProofGeneration?: number;
@@ -1511,8 +1517,10 @@ export function withSuppressionFreshness(
  * flag disagrees (a partial/merged report must not resurrect
  * an old shareable=true over a new blocked code, or the
  * reverse); only a fresh proven tuple does not block.
- * 'not-evaluated' and no verdict keep the saved intent: the
- * engine evaluates before capturing anything.
+ * 'not-evaluated' and no verdict are not a block verdict,
+ * but they are not proof either: effective enable below
+ * requires the proven tuple, so unevaluated intent alone
+ * never reads enabled=true.
  */
 export function audioShareProofBlockedState(
 	proof: StudioSuppressionState | null | undefined,
@@ -1559,6 +1567,26 @@ export function audioShareProofProvenState(
 		proof.audioShareSuppressed !== true &&
 		!audioShareProofBlockedState(proof)
 	);
+}
+
+/**
+ * Effective audio-share enable for the bridge:
+ * enabled = intent AND proven. Intent alone (saved toggle,
+ * proof not yet evaluated / no verdict yet) must not read
+ * enabled=true: the renderer would publish the direct
+ * audio track before separation is proven. The placeholder
+ * card / self_stream follow intentEnabled separately, and
+ * the engine evaluates proof from activity intent, so
+ * enabled=false while unevaluated cannot deadlock proof;
+ * the proven tuple flips enabled on and republishes audio
+ * beside the still-present card. Blocked, stale,
+ * not-evaluated and unknown all stay disabled.
+ */
+export function audioShareEffectiveEnabled(
+	intentEnabled: boolean,
+	proof: StudioSuppressionState | null | undefined,
+): boolean {
+	return intentEnabled && audioShareProofProvenState(proof);
 }
 
 /**
@@ -2471,6 +2499,9 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.audioShareProofEpisode) != null
 					? {audioShareProofEpisode: parseSuppressionCount(raw.audioShareProofEpisode) as number}
 					: {}),
+				...(parseSuppressionCount(raw.audioShareCeilingOverSamples) != null ? {audioShareCeilingOverSamples: parseSuppressionCount(raw.audioShareCeilingOverSamples) as number} : {}),
+				...(typeof raw.audioShareCeilingPrePeakMax === 'number' && Number.isFinite(raw.audioShareCeilingPrePeakMax) && raw.audioShareCeilingPrePeakMax >= 0 ? {audioShareCeilingPrePeakMax: raw.audioShareCeilingPrePeakMax} : {}),
+				...(parseSuppressionCount(raw.audioShareCeilingBlocks) != null ? {audioShareCeilingBlocks: parseSuppressionCount(raw.audioShareCeilingBlocks) as number} : {}),
 				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
 					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
 					: {}),
@@ -2732,6 +2763,9 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.audioShareProofEpisode) != null
 					? {audioShareProofEpisode: parseSuppressionCount(raw.audioShareProofEpisode) as number}
 					: {}),
+				...(parseSuppressionCount(raw.audioShareCeilingOverSamples) != null ? {audioShareCeilingOverSamples: parseSuppressionCount(raw.audioShareCeilingOverSamples) as number} : {}),
+				...(typeof raw.audioShareCeilingPrePeakMax === 'number' && Number.isFinite(raw.audioShareCeilingPrePeakMax) && raw.audioShareCeilingPrePeakMax >= 0 ? {audioShareCeilingPrePeakMax: raw.audioShareCeilingPrePeakMax} : {}),
+				...(parseSuppressionCount(raw.audioShareCeilingBlocks) != null ? {audioShareCeilingBlocks: parseSuppressionCount(raw.audioShareCeilingBlocks) as number} : {}),
 				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
 					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
 					: {}),
@@ -4518,6 +4552,9 @@ export class StudioEngine {
 		readonly audioShareProofBlockedEvents?: number;
 		readonly audioShareProofResumedEvents?: number;
 		readonly audioShareProofStaleEvents?: number;
+	readonly audioShareCeilingBlocks?: number;
+	readonly audioShareCeilingOverSamples?: number;
+	readonly audioShareCeilingPrePeakMax?: number;
 		readonly audioShareProofGeneration?: number;
 		readonly audioShareProofDiscardedEvents?: number;
 		readonly audioShareSpawnAttempts?: number;
@@ -5051,6 +5088,9 @@ export class StudioEngine {
 		readonly audioShareProofBlockedEvents?: number;
 		readonly audioShareProofResumedEvents?: number;
 		readonly audioShareProofStaleEvents?: number;
+	readonly audioShareCeilingBlocks?: number;
+	readonly audioShareCeilingOverSamples?: number;
+	readonly audioShareCeilingPrePeakMax?: number;
 		readonly audioShareProofDiscardedEvents?: number;
 		readonly audioShareSpawnAttempts?: number;
 		readonly audioShareSpawnFailures?: number;
@@ -5093,6 +5133,9 @@ export class StudioEngine {
 		readonly audioShareProofBlockedEvents?: number;
 		readonly audioShareProofResumedEvents?: number;
 		readonly audioShareProofStaleEvents?: number;
+	readonly audioShareCeilingBlocks?: number;
+	readonly audioShareCeilingOverSamples?: number;
+	readonly audioShareCeilingPrePeakMax?: number;
 		readonly audioShareProofDiscardedEvents?: number;
 		readonly audioShareSpawnAttempts?: number;
 		readonly audioShareSpawnFailures?: number;
