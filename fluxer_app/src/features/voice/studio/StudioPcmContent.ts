@@ -50,6 +50,16 @@ export const STUDIO_PCM_JITTER_MAX_GAP_MS = 50;
  * jitterValid=false until a full clean window completes. */
 export const STUDIO_PCM_JITTER_INVALID_GAPS_PER_WINDOW = 5;
 export const STUDIO_PCM_JITTER_SEVERE_GAP_MS = 250;
+/** Shared audible threshold (-80 dBFS): ONE definition for
+ * PCM content, worklet drawn and worklet rendered proof.
+ * Non-zero residue below it is counted (nonSilentFrames)
+ * but never audible proof: residue proved PCM while
+ * rendered audible stayed 0 and activation failed unnamed. */
+export const STUDIO_PCM_AUDIBLE_PEAK = 0.0001;
+/** Rate-invalid needs this many CONSECUTIVE invalid windows:
+ * one burst/catch-up window read 51915 Hz (+8.15%) and cut
+ * a live share in seconds. Tolerance itself is unchanged. */
+export const STUDIO_PCM_RATE_INVALID_CONSECUTIVE_WINDOWS = 2;
 
 export interface StudioPcmContentCounters {
 	readonly frames: number;
@@ -60,6 +70,14 @@ export interface StudioPcmContentCounters {
 	 * distinct state, not audible proof) unless the caller
 	 * proves silence is intentional (gate closed). */
 	readonly nonSilentFrames: number;
+	/** Frames at/above STUDIO_PCM_AUDIBLE_PEAK. */
+	readonly audibleFrames: number;
+	readonly lastAudibleFrameAtMs: number;
+	/** Frame-peak buckets: silent, (0,-80dB), [-80,-40),
+	 * [-40,-12), [-12,inf). */
+	readonly peakBuckets: ReadonlyArray<number>;
+	/** Peak over the trailing ~1 s window. */
+	readonly recentPeak: number;
 	readonly lastNonSilentFrameAtMs: number;
 	readonly nonFiniteSamples: number;
 	readonly peak: number;
@@ -80,6 +98,12 @@ export interface StudioPcmContentCounters {
 	readonly measuredRateHz: number | null;
 	readonly rateWindows: number;
 	readonly invalidRateWindows: number;
+	readonly consecutiveInvalidRateWindows: number;
+	/** Seq discontinuities (missing/duplicate/reset frames)
+	 * counted separately from the rate verdict. */
+	readonly seqGaps: number;
+	readonly seqDuplicates: number;
+	readonly seqResets: number;
 	/** null = rate not yet measured (unknown, not valid). */
 	readonly rateValid: boolean | null;
 	/** When the last measured rate/jitter window completed
@@ -95,6 +119,10 @@ const EMPTY_COUNTERS: StudioPcmContentCounters = {
 	samplesPerChannel: 0,
 	silentFrames: 0,
 	nonSilentFrames: 0,
+	audibleFrames: 0,
+	lastAudibleFrameAtMs: 0,
+	peakBuckets: [0, 0, 0, 0, 0],
+	recentPeak: 0,
 	lastNonSilentFrameAtMs: 0,
 	nonFiniteSamples: 0,
 	peak: 0,
@@ -107,12 +135,16 @@ const EMPTY_COUNTERS: StudioPcmContentCounters = {
 	measuredRateHz: null,
 	rateWindows: 0,
 	invalidRateWindows: 0,
+	consecutiveInvalidRateWindows: 0,
+	seqGaps: 0,
+	seqDuplicates: 0,
+	seqResets: 0,
 	rateValid: null,
 	windowCompletedAtMs: 0,
 };
 
 export function emptyStudioPcmContentCounters(): StudioPcmContentCounters {
-	return {...EMPTY_COUNTERS};
+	return {...EMPTY_COUNTERS, peakBuckets: [...EMPTY_COUNTERS.peakBuckets]};
 }
 
 export function isStudioPcmRateValid(rateHz: number | null): boolean | null {
@@ -135,6 +167,11 @@ export class StudioPcmContentMeter {
 	private samplesPerChannel = 0;
 	private silentFrames = 0;
 	private nonSilentFrames = 0;
+	private audibleFrames = 0;
+	private lastAudibleFrameAtMs = 0;
+	private peakBuckets = [0, 0, 0, 0, 0];
+	private recentPeak = 0;
+	private recentPeakWindowStartMs = 0;
 	private lastNonSilentFrameAtMs = 0;
 	private nonFiniteSamples = 0;
 	private peak = 0;
@@ -150,6 +187,12 @@ export class StudioPcmContentMeter {
 	private measuredRateHz: number | null = null;
 	private rateWindows = 0;
 	private invalidRateWindows = 0;
+	private consecutiveInvalidRateWindows = 0;
+	private seqGaps = 0;
+	private seqDuplicates = 0;
+	private seqResets = 0;
+	private lastSeq: number | null = null;
+	private windowSeqBased = false;
 	private rateValid: boolean | null = null;
 	private windowStartMs = 0;
 	private windowSamples = 0;
@@ -169,10 +212,35 @@ export class StudioPcmContentMeter {
 	 * charged a gap against the previous episode (flip). */
 	private episodeResetPending = false;
 
-	note(samples: Float32Array, channels: number, nowMs: number = performance.now()): void {
+	note(samples: Float32Array, channels: number, nowMs: number = performance.now(), seq?: number): void {
 		if (channels <= 0 || samples.length === 0) return;
 		const perChannel = Math.floor(samples.length / channels);
 		if (perChannel <= 0) return;
+		// Seq basis: production count, not arrival count.
+		// A catch-up burst of queued frames must not read
+		// as a high rate; duplicates add nothing; missing
+		// seqs are production the window still credits
+		// (loss counted separately); a reset/backwards seq
+		// starts a fresh unmeasured episode.
+		let seqSamples = perChannel;
+		if (seq != null && Number.isFinite(seq)) {
+			if (this.lastSeq != null) {
+				const delta = seq - this.lastSeq;
+				if (delta === 0) {
+					this.seqDuplicates += 1;
+					seqSamples = 0;
+				} else if (delta < 0) {
+					this.seqResets += 1;
+					this.resetEpisode();
+					seqSamples = 0;
+				} else {
+					if (delta > 1) this.seqGaps += delta - 1;
+					seqSamples = delta * perChannel;
+				}
+			}
+			this.lastSeq = seq;
+			this.windowSeqBased = true;
+		}
 		let countInWindow = true;
 		if (this.episodeResetPending) {
 			this.episodeResetPending = false;
@@ -220,6 +288,10 @@ export class StudioPcmContentMeter {
 				countInWindow = false;
 				this.measuredRateHz = null;
 				this.rateValid = null;
+				// New episode: an invalid window from before
+				// the stall must not pair with the first
+				// post-stall window as "consecutive".
+				this.consecutiveInvalidRateWindows = 0;
 				this.jitterValid = null;
 				this.windowCompletedAtMs = 0;
 			}
@@ -240,7 +312,24 @@ export class StudioPcmContentMeter {
 			this.nonSilentFrames += 1;
 			this.lastNonSilentFrameAtMs = nowMs;
 		}
+		if (framePeak >= STUDIO_PCM_AUDIBLE_PEAK) {
+			this.audibleFrames += 1;
+			this.lastAudibleFrameAtMs = nowMs;
+		}
+		const bucket =
+			framePeak === 0 ? 0
+			: framePeak < STUDIO_PCM_AUDIBLE_PEAK ? 1
+			: framePeak < 0.01 ? 2
+			: framePeak < 0.25118864 ? 3
+			: 4;
+		this.peakBuckets[bucket] = (this.peakBuckets[bucket] ?? 0) + 1;
 		if (framePeak > this.peak) this.peak = framePeak;
+		if (this.recentPeakWindowStartMs === 0 || nowMs - this.recentPeakWindowStartMs >= 1000) {
+			this.recentPeakWindowStartMs = nowMs;
+			this.recentPeak = framePeak;
+		} else if (framePeak > this.recentPeak) {
+			this.recentPeak = framePeak;
+		}
 		this.frames += 1;
 		this.samplesPerChannel += perChannel;
 		this.lastFrameAtMs = nowMs;
@@ -252,7 +341,7 @@ export class StudioPcmContentMeter {
 		// interval: counting it would bias the measured rate
 		// high by one frame per window (44.1 kHz read as
 		// 44.54 kHz and passed an ±8% gate).
-		if (countInWindow) this.windowSamples += perChannel;
+		if (countInWindow) this.windowSamples += this.windowSeqBased ? seqSamples : perChannel;
 		const elapsedMs = nowMs - this.windowStartMs;
 		// Defer completion briefly after a counted gap so a
 		// queued catch-up burst lands inside this window
@@ -277,8 +366,24 @@ export class StudioPcmContentMeter {
 			const windowMs = Math.max(1, elapsedMs - lostMs);
 			this.measuredRateHz = (this.windowSamples * 1000) / windowMs;
 			this.rateWindows += 1;
-			this.rateValid = isStudioPcmRateValid(this.measuredRateHz);
-			if (this.rateValid === false) this.invalidRateWindows += 1;
+			const windowValid = isStudioPcmRateValid(this.measuredRateHz);
+			if (windowValid === false) {
+				this.invalidRateWindows += 1;
+				this.consecutiveInvalidRateWindows += 1;
+				// One invalid window is evidence, not yet
+				// the named failure: keep the prior verdict
+				// (or unmeasured) until consecutive windows
+				// confirm a genuinely wrong rate.
+				if (
+					this.consecutiveInvalidRateWindows >=
+					STUDIO_PCM_RATE_INVALID_CONSECUTIVE_WINDOWS
+				) {
+					this.rateValid = false;
+				}
+			} else {
+				this.consecutiveInvalidRateWindows = 0;
+				this.rateValid = windowValid;
+			}
 			// Clean = no sustained/severe jitter in THIS
 			// window. Counted single gaps stay in the
 			// cumulative counters as evidence.
@@ -305,6 +410,7 @@ export class StudioPcmContentMeter {
 	resetEpisode(): void {
 		this.measuredRateHz = null;
 		this.rateValid = null;
+		this.consecutiveInvalidRateWindows = 0;
 		this.jitterValid = null;
 		this.windowCompletedAtMs = 0;
 		this.windowStartMs = 0;
@@ -323,6 +429,10 @@ export class StudioPcmContentMeter {
 			samplesPerChannel: this.samplesPerChannel,
 			silentFrames: this.silentFrames,
 			nonSilentFrames: this.nonSilentFrames,
+			audibleFrames: this.audibleFrames,
+			lastAudibleFrameAtMs: this.lastAudibleFrameAtMs,
+			peakBuckets: [...this.peakBuckets],
+			recentPeak: this.recentPeak,
 			lastNonSilentFrameAtMs: this.lastNonSilentFrameAtMs,
 			nonFiniteSamples: this.nonFiniteSamples,
 			peak: this.peak,
@@ -335,6 +445,10 @@ export class StudioPcmContentMeter {
 			measuredRateHz: this.measuredRateHz,
 			rateWindows: this.rateWindows,
 			invalidRateWindows: this.invalidRateWindows,
+			consecutiveInvalidRateWindows: this.consecutiveInvalidRateWindows,
+			seqGaps: this.seqGaps,
+			seqDuplicates: this.seqDuplicates,
+			seqResets: this.seqResets,
 			rateValid: this.rateValid,
 			windowCompletedAtMs: this.windowCompletedAtMs,
 		};
@@ -349,7 +463,8 @@ export type StudioPcmContentAdvanceReason =
 	| 'pcm-rate-invalid'
 	| 'pcm-jitter-unmeasured'
 	| 'pcm-jitter-invalid'
-	| 'content-silent';
+	| 'content-silent'
+	| 'content-residue-silent';
 
 /**
  * Named reason PCM content did NOT advance as proof after
@@ -399,8 +514,12 @@ export function studioPcmContentAdvanceReason(
 	// content is a separate proof (requireAudible) tracked by
 	// the caller; failing liveness on quiet dropped a healthy
 	// send after 2 s and then demanded speech to recover.
-	if (options?.requireAudible === true && current.nonSilentFrames <= baseline.nonSilentFrames) {
-		return 'content-silent';
+	if (options?.requireAudible === true && current.audibleFrames <= baseline.audibleFrames) {
+		// Residue advanced but nothing audible: name it,
+		// never fold into generic silence or audible proof.
+		return current.nonSilentFrames > baseline.nonSilentFrames
+			? 'content-residue-silent'
+			: 'content-silent';
 	}
 	return null;
 }
