@@ -113,8 +113,10 @@
 //! changes and shutdown.
 
 use super::{
-    emit_capture_recovered, CaptureActivity, CaptureHealthAnnouncer, CaptureKind, EventSink,
-    Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    emit_capture_recovered, record_identity_refusal, CaptureActivity, CaptureHealthAnnouncer,
+    CaptureKind, EventSink, Ring, TerminalCause, CAPTURE_REOPEN_BACKOFF_CAP_MS,
+    CAPTURE_REOPEN_BACKOFF_FLOOR_MS, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    CAPTURE_STALL_MS, CAPTURE_STALL_START_GRACE_MS,
 };
 use crate::dsp::{DriftController, Resampler};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -123,7 +125,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------
 // libpulse-simple FFI (pulse/simple.h, pulse/sample.h, pulse/error.h)
@@ -566,6 +568,11 @@ struct RetryState {
     backoff_ms: u64,
     last_error: Option<String>,
     health: CaptureHealthAnnouncer,
+    /// When the current healthy run was first observed;
+    /// dropped on failure. The re-open backoff clears only
+    /// when a failure ends a run sustained for
+    /// CAPTURE_REOPEN_BACKOFF_CAP_MS (see mark_failed_at).
+    healthy_since: Option<Instant>,
     /// ProcessLoopback only: the target process identity
     /// snapshotted when this capture generation started. Every
     /// retry and every validator tick must still see this exact
@@ -582,28 +589,116 @@ struct RetryState {
 impl RetryState {
     fn new() -> Self {
         Self {
-            backoff_ms: 250,
+            backoff_ms: CAPTURE_REOPEN_BACKOFF_FLOOR_MS,
             last_error: None,
             health: CaptureHealthAnnouncer::new(),
+            healthy_since: None,
             process_identity: None,
             warned_stream_count: None,
         }
     }
-    /// A stream opened and is delivering: clear retry state so a
-    /// later failure is reported again even if it repeats
-    /// verbatim. Returns true on the first healthy delivery of
-    /// this capture instance / healthy run — including a fresh
-    /// capture after a device change that never errored itself —
-    /// so the caller emits `capture-recovered` and main clears
-    /// any stale fixed-input error (explicit no-send) left by
-    /// the previous device.
+    /// A stream opened and is delivering. Returns true on the
+    /// first healthy delivery of this capture instance /
+    /// healthy run — including a fresh capture after a device
+    /// change that never errored itself — so the caller emits
+    /// `capture-recovered` and main clears any stale
+    /// fixed-input error (explicit no-send) left by the
+    /// previous device. The error dedupe clears here so a
+    /// later failure re-emits and re-latches that error in
+    /// main (the recovered announcement just cleared it);
+    /// the backoff does NOT clear here — only a healthy run
+    /// sustained for the backoff cap clears it, at failure
+    /// time (mark_failed_at), so an open -> healthy -> fail
+    /// flap keeps growing the backoff instead of re-opening
+    /// at the floor forever.
     fn mark_healthy(&mut self) -> bool {
-        self.backoff_ms = 250;
+        self.mark_healthy_at(Instant::now())
+    }
+    fn mark_healthy_at(&mut self, now: Instant) -> bool {
         self.last_error = None;
+        self.healthy_since.get_or_insert(now);
         self.health.on_healthy()
     }
     fn mark_failed(&mut self) {
+        self.mark_failed_at(Instant::now());
+    }
+    fn mark_failed_at(&mut self, now: Instant) {
+        if let Some(since) = self.healthy_since.take() {
+            if now.duration_since(since)
+                >= Duration::from_millis(CAPTURE_REOPEN_BACKOFF_CAP_MS)
+            {
+                self.backoff_ms = CAPTURE_REOPEN_BACKOFF_FLOOR_MS;
+            }
+        }
         self.health.on_error();
+    }
+}
+
+/// Capture failure disposition, mirroring capture_windows:
+/// identity refusal / target death is TERMINAL -- the thread
+/// ends (activity Terminal, reaped by the engine loop, spawn
+/// backoff owns any retry), so established drops, the send
+/// gate rejects, suppression and the additional-input
+/// exclusion release, and nothing parks in a retry loop over
+/// a dead target. Device/tool/stream failures are retryable
+/// (the device or stream may return under the same identity).
+///
+/// A zombie session is terminal the same way once it had
+/// established: the inner machinery (Pulse reader, pw-record
+/// child, target validator) finished without ending the
+/// session, or stopped answering its real proof signal
+/// (endpoint frame progress, validator heartbeat) past the
+/// finite deadline derived from that signal, while the
+/// outer thread parked with activity Opened/Running. Left
+/// parked it read established forever and held suppression /
+/// the additional-input exclusion over a capture delivering
+/// nothing. Before establishment nothing is held (activity
+/// Opening, established=false), so the same detection ends
+/// only the session and the retry loop re-opens. Silence is
+/// never the signal: a monitor / app-output capture in
+/// Opened/Running delivering no frames is empty-but-valid,
+/// and an endpoint delivering silent frames keeps advancing
+/// its frame counter; neither is killed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CaptureError {
+    Terminal { stage: &'static str, message: String },
+    Retryable(String),
+}
+
+impl CaptureError {
+    fn terminal(stage: &'static str, message: String) -> Self {
+        CaptureError::Terminal { stage, message }
+    }
+    /// Zombie session (see the enum note): terminal once the
+    /// session had established and was holding suppression /
+    /// exclusion; a plain session end + retry before that.
+    fn zombie(established: bool, message: String) -> Self {
+        if established {
+            CaptureError::terminal("capture-zombie", message)
+        } else {
+            CaptureError::Retryable(message)
+        }
+    }
+    fn message(&self) -> &str {
+        match self {
+            CaptureError::Terminal { message, .. } => message,
+            CaptureError::Retryable(message) => message,
+        }
+    }
+    fn is_terminal(&self) -> bool {
+        matches!(self, CaptureError::Terminal { .. })
+    }
+    fn stage(&self) -> Option<&'static str> {
+        match self {
+            CaptureError::Terminal { stage, .. } => Some(stage),
+            CaptureError::Retryable(_) => None,
+        }
+    }
+}
+
+impl From<String> for CaptureError {
+    fn from(message: String) -> Self {
+        CaptureError::Retryable(message)
     }
 }
 
@@ -614,7 +709,8 @@ pub fn run_capture(
     source_name: &str,
     stop: Arc<AtomicBool>,
 ) {
-    // Permanent refusals: report once, never capture, wait for stop.
+    // Permanent refusals: report once, never capture, end the
+    // thread (terminal; parking read as live/established).
     // Retrying these could only succeed by capturing the wrong thing.
     // (A non-first channel pair is not one: it is captured by
     // full-layout extraction, or refused explicitly per attempt in
@@ -632,35 +728,56 @@ pub fn run_capture(
         } else {
             process_identity_of(target_process_id)
         };
-        let refusal = if target_process_id == 0 {
-            Some("app-output capture has no target process selected".to_string())
+        let refusal: Option<(&'static str, String)> = if target_process_id == 0 {
+            Some((
+                "target-not-selected",
+                "app-output capture has no target process selected".to_string(),
+            ))
         } else if is_own_tree(target_process_id) {
-            Some(format!(
+            Some(("target-own-tree", format!(
                 "app-output target pid {target_process_id} is Fluxer's own process tree; \
                  refusing (echo prevention)"
-            ))
+            )))
+        } else if process_identity
+            .as_ref()
+            .is_some_and(|identity| identity.is_dead())
+        {
+            // Already a zombie/dead (state Z/X): still in
+            // /proc with the same start time, so identity
+            // alone read it as the live target and the retry
+            // loop parked Retryable over a corpse. Terminal
+            // like an exit; reselecting is the recovery.
+            Some(("target-exited", format!(
+                "app-output target pid {target_process_id} ('{}') has exited \
+                 (zombie, /proc state {}: its parent has not reaped it); \
+                 refusing to capture a dead process — reselect the app output",
+                process_identity.as_ref().map(|i| i.comm.as_str()).unwrap_or(""),
+                process_identity.as_ref().map(|i| i.state).unwrap_or('?'),
+            )))
         } else if process_identity.is_none() {
             // Already gone (or not in this pid namespace): any
             // node that later appears for this pid belongs to a
             // different process that reused it. Capturing it
             // would send the wrong app; reselecting creates a
             // fresh, validated capture generation.
-            Some(format!(
+            Some(("target-exited", format!(
                 "app-output target pid {target_process_id} was not found in /proc \
                  when capture started (the app exited, or its pid is not in this \
                  namespace); refusing to capture whatever later reuses that pid — \
                  reselect the app output"
-            ))
+            )))
         } else {
             None
         };
-        if let Some(message) = refusal {
+        if let Some((stage, message)) = refusal {
+            ring.set_terminal(TerminalCause::Refusal);
+            record_identity_refusal(stage, None);
             events(serde_json::json!({
                 "type": "error",
                 "source": source_name,
+                "stage": stage,
                 "message": format!("capture '{source_name}': {message}"),
             }));
-            wait_for_stop(&stop);
             return;
         }
     }
@@ -674,7 +791,38 @@ pub fn run_capture(
         ring.set_activity(CaptureActivity::Opening);
         match capture_once(&kind, &ring, &events, source_name, &stop, &mut state) {
             Ok(()) => break, // stopped cleanly
-            Err(error) => {
+            Err(CaptureError::Terminal { stage, message }) => {
+                // Identity refused / target dead mid-session:
+                // end the thread like Windows instead of
+                // parking in Retrying over a dead capture
+                // (which held the handle stored, blocked any
+                // respawn, and left suppression / additional
+                // exclusion to decay by other paths). The
+                // engine loop reaps the finished thread;
+                // established=false from here, so the send
+                // gate rejects and suppression releases. A
+                // zombie terminal is not an identity refusal
+                // and must not pollute that breakdown.
+                ring.set_terminal(if stage == "capture-zombie" {
+                    TerminalCause::Zombie
+                } else {
+                    TerminalCause::Refusal
+                });
+                if stage != "capture-zombie" {
+                    record_identity_refusal(stage, None);
+                }
+                state.mark_failed();
+                if !stop.load(Ordering::SeqCst) {
+                    events(serde_json::json!({
+                        "type": "error",
+                        "source": source_name,
+                        "stage": stage,
+                        "message": format!("capture '{source_name}': {message}"),
+                    }));
+                }
+                return;
+            }
+            Err(CaptureError::Retryable(error)) => {
                 ring.set_activity(CaptureActivity::Retrying);
                 state.mark_failed();
                 if stop.load(Ordering::SeqCst) {
@@ -702,15 +850,9 @@ pub fn run_capture(
                     state.last_error = Some(error);
                 }
                 sleep_interruptible(state.backoff_ms, &stop);
-                state.backoff_ms = (state.backoff_ms * 2).min(5000);
+                state.backoff_ms = (state.backoff_ms * 2).min(CAPTURE_REOPEN_BACKOFF_CAP_MS);
             }
         }
-    }
-}
-
-fn wait_for_stop(stop: &Arc<AtomicBool>) {
-    while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -729,7 +871,7 @@ fn capture_once(
     source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     match kind {
         CaptureKind::Endpoint { device_id, channel_pair_start } => {
             // Resolve the exact source layout first; a pair that
@@ -1064,6 +1206,258 @@ fn pulse_reader_registry() -> &'static Arc<Mutex<ReaderRegistry>> {
     REGISTRY.get_or_init(|| Arc::new(Mutex::new(ReaderRegistry::default())))
 }
 
+/// Grace for a session-teardown join/wait to prove itself
+/// before the waiter detaches instead of parking. The threads
+/// and children waited on here have already been told to end
+/// (reader gate closed / Failed sent, validator stop set,
+/// child killed): a healthy teardown lands in milliseconds.
+/// Parking past this on an unresponsive teardown held the
+/// outer capture thread -- and with it activity Opened/
+/// Running, established, suppression and the additional-input
+/// exclusion -- for as long as the wedge lasted, and stop was
+/// never observed. Detaching is safe in each case: a Pulse
+/// reader is charged to its detached-reader cap and its gate
+/// is closed, a validator only touches its own atomics, and a
+/// child is handed to a reaper thread that still waits it, so
+/// no zombie process is left behind.
+const SESSION_TEARDOWN_GRACE: Duration = Duration::from_millis(250);
+
+/// Join `handle` if it finishes within `grace`; otherwise
+/// return it still running for the caller to detach (drop).
+/// `None` means reaped (join returned, panic included).
+fn join_bounded(
+    handle: std::thread::JoinHandle<()>,
+    grace: Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Some(handle);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Kill `child` and reap it within `grace`. A child that does
+/// not die in the grace (uninterruptible sleep) is handed to
+/// a detached reaper thread that keeps waiting, so the caller
+/// never parks on `wait()` and the child is still reaped the
+/// moment it does die -- never left as a zombie process.
+fn kill_and_reap_bounded(
+    mut child: std::process::Child,
+    grace: Duration,
+) -> Option<std::process::ExitStatus> {
+    let _ = child.kill();
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                // Fail-soft: if even the reaper cannot spawn,
+                // dropping the child beats parking the capture
+                // thread (or panicking it) in teardown.
+                let _ = std::thread::Builder::new()
+                    .name("capture-child-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return None;
+            }
+        }
+    }
+}
+
+/// Which frame-progress deadline an endpoint session broke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameStall {
+    /// No frame at all within the start grace (the same
+    /// deadline the engine stall tracker faults on).
+    StartGrace,
+    /// Frames flowed, then stopped for the stall deadline.
+    /// Silent frames count as frames, so this is a wedged
+    /// reader/device, never a quiet room.
+    Stalled,
+}
+
+/// Frame-progress proof for one endpoint session, on the
+/// ring's delivered-frame counter with the engine stall
+/// tracker's own deadlines. Only endpoints get one: a
+/// monitor (proof on open) legitimately delivers no frames
+/// while its sink is idle, so frame absence there is
+/// empty-but-valid silence and must never kill the session.
+struct FrameWatchdog {
+    start_grace_ms: u64,
+    stall_ms: u64,
+    last_frames: u64,
+    last_advance_ms: Option<u64>,
+}
+
+impl FrameWatchdog {
+    fn new(baseline_frames: u64, start_grace_ms: u64, stall_ms: u64) -> Self {
+        Self {
+            start_grace_ms,
+            stall_ms,
+            last_frames: baseline_frames,
+            last_advance_ms: None,
+        }
+    }
+
+    fn observe(&mut self, now_ms: u64, frames: u64) -> Option<FrameStall> {
+        if frames != self.last_frames {
+            self.last_frames = frames;
+            self.last_advance_ms = Some(now_ms);
+            return None;
+        }
+        match self.last_advance_ms {
+            Some(last) if now_ms.saturating_sub(last) >= self.stall_ms => {
+                Some(FrameStall::Stalled)
+            }
+            None if now_ms >= self.start_grace_ms => Some(FrameStall::StartGrace),
+            _ => None,
+        }
+    }
+}
+
+/// Supervise one Pulse reader thread until it fails, ends,
+/// stops, or proves zombie. Returns the session outcome and,
+/// when the reader is still running and must be detached by
+/// the caller (gate stop + detached-slot charge), its handle.
+///
+/// Zombie proofs, all real signals, never silence:
+/// - reader finished while the session was still parked
+///   waiting for its next message (finished-unreaped: queued
+///   Established/Failed messages are drained first, so a
+///   reader that reported its failure is not misclassified);
+/// - reader channel disconnected without a Failed report
+///   (panic / unexpected end);
+/// - endpoint frame progress stopped past the stall
+///   deadlines (monitor sessions pass no watchdog: idle-sink
+///   silence is normal there).
+fn pulse_supervise(
+    rx: mpsc::Receiver<SessionMsg>,
+    inner: std::thread::JoinHandle<()>,
+    stop: &Arc<AtomicBool>,
+    ring: &Arc<Ring>,
+    mut watchdog: Option<FrameWatchdog>,
+    mut on_established: impl FnMut(),
+) -> (Result<(), CaptureError>, Option<std::thread::JoinHandle<()>>) {
+    let started = std::time::Instant::now();
+    let mut established = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(SessionMsg::Established) => {
+                established = true;
+                on_established();
+            }
+            Ok(SessionMsg::Failed(error)) => {
+                // The reader reported its failure; only its
+                // teardown (pa_simple_free) remains. Join it
+                // bounded: wedging there parked the session
+                // established over a dead stream.
+                let detached = join_bounded(inner, SESSION_TEARDOWN_GRACE);
+                return (Err(CaptureError::Retryable(error)), detached);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::SeqCst) {
+                    return (Ok(()), Some(inner));
+                }
+                if inner.is_finished() {
+                    // Finished-unreaped reader: drain anything
+                    // it queued before dying so a reported
+                    // failure keeps its retryable class.
+                    loop {
+                        match rx.try_recv() {
+                            Ok(SessionMsg::Established) => {
+                                established = true;
+                                on_established();
+                            }
+                            Ok(SessionMsg::Failed(error)) => {
+                                let detached =
+                                    join_bounded(inner, SESSION_TEARDOWN_GRACE);
+                                return (Err(CaptureError::Retryable(error)), detached);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let detached = join_bounded(inner, SESSION_TEARDOWN_GRACE);
+                    if stop.load(Ordering::SeqCst) {
+                        return (Ok(()), detached);
+                    }
+                    return (
+                        Err(CaptureError::zombie(
+                            established,
+                            "capture reader thread finished without ending the \
+                             session (no failure reported); the session was parked \
+                             over a dead reader"
+                                .to_string(),
+                        )),
+                        detached,
+                    );
+                }
+                if let Some(watchdog) = watchdog.as_mut() {
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    if let Some(stall) = watchdog.observe(now_ms, ring.frames_pushed()) {
+                        // Wedged reader: detach it (caller
+                        // closes the gate and charges the
+                        // detached cap) instead of parking
+                        // established over a stream delivering
+                        // no frames. Frames had flowed for
+                        // Stalled, so that session had
+                        // established even if its Established
+                        // message is still in flight.
+                        let (established_now, message) = match stall {
+                            FrameStall::Stalled => (
+                                true,
+                                format!(
+                                    "endpoint capture delivered no frame for \
+                                     {CAPTURE_STALL_MS} ms after frames had flowed \
+                                     (silent frames would still count); the reader \
+                                     is wedged, not a quiet room"
+                                ),
+                            ),
+                            FrameStall::StartGrace => (
+                                established,
+                                format!(
+                                    "endpoint capture delivered no frame within the \
+                                     {CAPTURE_STALL_START_GRACE_MS} ms start grace; \
+                                     the reader is wedged in open/read on a \
+                                     suspended or dead source"
+                                ),
+                            ),
+                        };
+                        return (
+                            Err(CaptureError::zombie(established_now, message)),
+                            Some(inner),
+                        );
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let detached = join_bounded(inner, SESSION_TEARDOWN_GRACE);
+                if stop.load(Ordering::SeqCst) {
+                    return (Ok(()), detached);
+                }
+                return (
+                    Err(CaptureError::zombie(
+                        established,
+                        "capture reader thread ended unexpectedly without reporting \
+                         a failure"
+                            .to_string(),
+                    )),
+                    detached,
+                );
+            }
+        }
+    }
+}
+
 fn pulse_session(
     device: Option<String>,
     layout: Option<SourceLayout>,
@@ -1073,7 +1467,7 @@ fn pulse_session(
     source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     // Reader budget is keyed by source + device: toggling the
     // same suspended source is the accumulation case, while a
     // different source must keep its own chance to capture.
@@ -1107,44 +1501,37 @@ fn pulse_session(
             // releasing the slot; nothing accumulates.
             .map_err(|e| format!("spawn capture thread: {e}"))?
     };
-    loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SessionMsg::Established) => {
-                ring.set_activity(CaptureActivity::Running);
-                if state.mark_healthy() {
-                    emit_capture_recovered(events, source_name);
-                }
-            }
-            Ok(SessionMsg::Failed(error)) => {
-                gate.stop();
-                let _ = inner.join();
-                return Err(error);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if stop.load(Ordering::SeqCst) {
-                    // Detach: the reader may be blocked in
-                    // pa_simple_read (or pa_simple_new) on a
-                    // suspended source. Closing the gate first
-                    // guarantees no fragment is pushed after this
-                    // point; marking the slot detached charges it
-                    // against the per-source cap until it wakes,
-                    // frees the stream and exits.
-                    gate.stop();
-                    slot.mark_detached();
-                    drop(inner);
-                    return Ok(());
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                gate.stop();
-                let _ = inner.join();
-                if stop.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                return Err("capture thread ended unexpectedly".to_string());
-            }
+    // Endpoint sessions carry the frame-progress watchdog;
+    // monitor sessions (proof on open) do not: an idle sink
+    // legitimately delivers no frames, and that silence must
+    // never be read as a wedged reader.
+    let watchdog = if proof_on_open {
+        None
+    } else {
+        Some(FrameWatchdog::new(
+            ring.frames_pushed(),
+            CAPTURE_STALL_START_GRACE_MS,
+            CAPTURE_STALL_MS,
+        ))
+    };
+    let (result, detached) = pulse_supervise(rx, inner, stop, ring, watchdog, || {
+        ring.set_activity(CaptureActivity::Opened);
+        if state.mark_healthy() {
+            emit_capture_recovered(events, source_name);
         }
+    });
+    if let Some(inner) = detached {
+        // Detach: the reader may be blocked in pa_simple_read
+        // (or pa_simple_new / pa_simple_free) on a suspended
+        // source. Closing the gate first guarantees no
+        // fragment is pushed after this point; marking the
+        // slot detached charges it against the per-source cap
+        // until it wakes, frees the stream and exits.
+        gate.stop();
+        slot.mark_detached();
+        drop(inner);
     }
+    result
 }
 
 fn pulse_reader(
@@ -1289,6 +1676,24 @@ fn pulse_reader(
 /// at the cost of one `pw-dump` (~10 ms, tens of KB in the VM
 /// env) per second, only while app-output capture is active.
 const TARGET_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Timeout for one validator `pw-dump` run. Together with the
+/// interval this bounds one healthy validation cycle: a check
+/// completes (success, named invalid, or counted tool failure)
+/// within timeout + interval, however wedged the tool is.
+const TARGET_WATCH_TOOL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Validator heartbeat deadline: no completed validation cycle
+/// for three whole cycle bounds means the validator thread
+/// itself is unresponsive (wedged outside the tool timeout,
+/// e.g. in a /proc read or a child wait), not merely slow.
+/// Its last `confirmed` verdict is then stale proof: the
+/// session must end instead of capturing unguarded with
+/// activity Running. A silent app never trips this -- the
+/// validator keeps completing graph checks while no audio
+/// flows, which is exactly the real signal that separates
+/// empty-but-valid silence from a dead guard.
+const TARGET_WATCH_HEARTBEAT_DEADLINE: Duration = Duration::from_secs(
+    (TARGET_WATCH_INTERVAL.as_secs() + TARGET_WATCH_TOOL_TIMEOUT.as_secs()) * 3,
+);
 /// Consecutive validator tool failures (pw-dump wedged/missing/
 /// unparseable) that end the session. One transient failure must
 /// not kill a healthy capture; a persistently broken validator
@@ -1314,12 +1719,29 @@ const MAX_PENDING_PW_CHUNKS: usize = 32;
 
 /// A target process identity: pid plus its `/proc` start time.
 /// The start time distinguishes the validated process from a
-/// later process that reused its pid after it exited.
+/// later process that reused its pid after it exited. The
+/// `/proc` state char rides along, never discarded: a zombie
+/// (Z) or dead (X/x) target keeps its pid, start time and
+/// /proc entry until its parent reaps it, so dropping the
+/// state read a corpse as the live validated target -- its
+/// PipeWire node gone, the session ended Retryable and the
+/// retry loop parked over it forever instead of terminal.
 #[derive(Clone, Debug, PartialEq)]
 struct ProcessIdentity {
     pid: u32,
     start_time: u64,
     comm: String,
+    state: char,
+}
+
+impl ProcessIdentity {
+    /// Zombie/dead: exited, only the /proc entry remains.
+    /// Other states (R/S/D/T/t/W/K/I/P) are a live process,
+    /// however quiet: a stopped (T) or idle (I) app is still
+    /// the selected target and must not be terminalized.
+    fn is_dead(&self) -> bool {
+        matches!(self.state, 'Z' | 'X' | 'x')
+    }
 }
 
 fn display_comm(comm: &str) -> String {
@@ -1338,11 +1760,12 @@ fn parse_proc_start_time(stat: &str) -> Option<u64> {
 
 fn process_identity_of(pid: u32) -> Option<ProcessIdentity> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (comm, _) = parse_proc_stat(&stat)?;
+    let (comm, _, state) = parse_proc_stat(&stat)?;
     Some(ProcessIdentity {
         pid,
         start_time: parse_proc_start_time(&stat)?,
         comm: display_comm(&comm),
+        state,
     })
 }
 
@@ -1351,20 +1774,36 @@ fn process_identity_of(pid: u32) -> Option<ProcessIdentity> {
 /// ever captured, and a restarted app (new pid, same name) is
 /// not auto-captured — capture is pid-bound by design, because
 /// a same-name instance need not be the selected one.
-fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), String> {
+fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), CaptureError> {
     match process_identity_of(snapshot.pid) {
-        None => Err(format!(
+        None => Err(CaptureError::terminal("target-exited", format!(
             "app-output target pid {} ('{}') has exited; no audio is captured. \
              If the app restarted it has a new pid and is not captured \
              automatically — reselect the app output",
             snapshot.pid, snapshot.comm
-        )),
-        Some(current) if current.start_time != snapshot.start_time => Err(format!(
+        ))),
+        Some(current) if current.is_dead() => {
+            // Established or not, a zombie target is terminal:
+            // the thread ends, the engine reaps it, established
+            // drops and suppression / the additional-input
+            // exclusion release. Classifying it by its vanished
+            // stream instead parked the capture Retryable.
+            Err(CaptureError::terminal("target-exited", format!(
+            "app-output target pid {} ('{}') has exited (zombie, /proc state {}: \
+             its parent has not reaped it); no audio is captured. If the app \
+             restarted it has a new pid and is not captured automatically — \
+             reselect the app output",
+            snapshot.pid, snapshot.comm, current.state
+        )))
+        }
+        Some(current) if current.start_time != snapshot.start_time => {
+            Err(CaptureError::terminal("target-pid-reused", format!(
             "app-output target pid {} was reused by a different process ('{}') \
              after '{}' exited; refusing to capture the wrong app — reselect \
              the app output",
             snapshot.pid, current.comm, snapshot.comm
-        )),
+        )))
+        }
         Some(_) => Ok(()),
     }
 }
@@ -1373,12 +1812,12 @@ fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), String> {
 /// validator tick, not only when the capture generation started:
 /// a target reparented under Fluxer (or a pid reused by a Fluxer
 /// helper, already caught by identity) must stop being captured.
-fn check_not_own_tree(pid: u32) -> Result<(), String> {
+fn check_not_own_tree(pid: u32) -> Result<(), CaptureError> {
     if is_own_tree(pid) {
-        Err(format!(
+        Err(CaptureError::terminal("target-own-tree", format!(
             "app-output target pid {pid} is now in Fluxer's own process tree; \
              refusing (echo prevention)"
-        ))
+        )))
     } else {
         Ok(())
     }
@@ -1402,16 +1841,18 @@ fn should_warn_stream_count(state: &mut RetryState, stream_count: usize) -> bool
 /// A `pw-record` child that is always reaped: every return path
 /// (stop, target vanished, reader failure, panic unwind) kills
 /// and waits it, so retries cannot accumulate orphaned capture
-/// processes or zombies.
+/// processes or zombies. The wait is bounded (see
+/// `kill_and_reap_bounded`): a child wedged in uninterruptible
+/// sleep must not park the capture thread established over a
+/// dead session; a reaper thread still waits it out.
 struct PwRecordChild {
     child: Option<std::process::Child>,
 }
 
 impl PwRecordChild {
     fn kill_and_wait(&mut self) -> Option<std::process::ExitStatus> {
-        let mut child = self.child.take()?;
-        let _ = child.kill();
-        child.wait().ok()
+        let child = self.child.take()?;
+        kill_and_reap_bounded(child, SESSION_TEARDOWN_GRACE)
     }
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self.child.as_mut() {
@@ -1428,8 +1869,12 @@ impl Drop for PwRecordChild {
 }
 
 enum TargetWatchError {
-    /// The target is definitively gone/replaced/forbidden: end
-    /// the session now with this named error.
+    /// Identity refused / target dead: terminal, the capture
+    /// thread ends (Windows discipline), never a retry park.
+    Terminal(CaptureError),
+    /// The target stream is gone but the process identity
+    /// holds (stopped playing / graph change): end the session
+    /// and re-resolve under the same identity.
     Invalid(String),
     /// The validation tool itself failed: bounded retries, then
     /// the session ends rather than running unguarded.
@@ -1439,14 +1884,26 @@ enum TargetWatchError {
 /// Background graph validator for one `pw-record` session. The
 /// capture loop only reads atomics, so a `pw-dump` (~10 ms, up
 /// to its 3 s timeout when wedged) never stalls audio delivery
-/// the way an in-loop dump would. Dropping the watch stops and
-/// joins the thread; the dump tool is stoppable through the
-/// same flag, so the join is bounded and watches cannot
-/// accumulate across retries.
+/// the way an in-loop dump would. Dropping the watch stops the
+/// thread and joins it bounded: the dump tool is stoppable
+/// through the same flag, so a healthy watch ends at once,
+/// while a wedged one is detached (it only ever touches its
+/// own atomics) instead of parking the capture thread
+/// established through session teardown.
+///
+/// The watch also carries a heartbeat -- the last completed
+/// validation cycle -- so the capture loop can tell a live
+/// guard over a silent app (cycles keep completing, no audio)
+/// from a zombie guard (thread finished without a verdict, or
+/// no cycle completed past the heartbeat deadline) whose
+/// stale `confirmed` would otherwise hold the session
+/// established and unguarded forever.
 struct TargetWatch {
     confirmed: Arc<AtomicBool>,
-    invalid: Arc<Mutex<Option<String>>>,
+    invalid: Arc<Mutex<Option<CaptureError>>>,
     stop: Arc<AtomicBool>,
+    heartbeat: Arc<Mutex<std::time::Instant>>,
+    heartbeat_deadline: Duration,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1454,8 +1911,41 @@ impl TargetWatch {
     fn is_confirmed(&self) -> bool {
         self.confirmed.load(Ordering::SeqCst)
     }
-    fn invalid_reason(&self) -> Option<String> {
+    fn invalid_reason(&self) -> Option<CaptureError> {
         self.invalid.lock().ok().and_then(|reason| reason.clone())
+    }
+    /// Zombie proof for the validator itself, or None while it
+    /// is answering. A finished thread that set an invalid
+    /// verdict is the normal invalid path, not a zombie; a
+    /// finished thread with no verdict (panic) or a heartbeat
+    /// older than the deadline is. Silence never appears
+    /// here: cycles complete whether or not audio flows.
+    fn zombie_reason(&self) -> Option<String> {
+        if self.stop.load(Ordering::SeqCst) || self.invalid_reason().is_some() {
+            return None;
+        }
+        if self.thread.as_ref().is_some_and(|thread| thread.is_finished()) {
+            return Some(
+                "app-output target validator thread finished without a verdict; \
+                 its last confirmation is stale and the capture is unguarded"
+                    .to_string(),
+            );
+        }
+        let heartbeat_age = self
+            .heartbeat
+            .lock()
+            .map(|last| last.elapsed())
+            .unwrap_or(Duration::MAX);
+        if heartbeat_age > self.heartbeat_deadline {
+            return Some(format!(
+                "app-output target validator completed no check for {} s \
+                 (deadline {} s: three validation-cycle bounds); it is \
+                 unresponsive and its last confirmation is stale",
+                heartbeat_age.as_secs(),
+                self.heartbeat_deadline.as_secs()
+            ));
+        }
+        None
     }
 }
 
@@ -1463,7 +1953,10 @@ impl Drop for TargetWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Bounded: a wedged validator detaches instead of
+            // parking session teardown (and established /
+            // suppression) behind an unbounded join.
+            drop(join_bounded(thread, SESSION_TEARDOWN_GRACE));
         }
     }
 }
@@ -1474,14 +1967,17 @@ fn spawn_target_watch(
     serial: u64,
     source_name: &str,
     interval: Duration,
+    heartbeat_deadline: Duration,
 ) -> Result<TargetWatch, String> {
     let confirmed = Arc::new(AtomicBool::new(false));
     let invalid = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
+    let heartbeat = Arc::new(Mutex::new(std::time::Instant::now()));
     let thread = {
         let confirmed = confirmed.clone();
         let invalid = invalid.clone();
         let stop = stop.clone();
+        let heartbeat = heartbeat.clone();
         std::thread::Builder::new()
             .name(format!("pw-target-watch-{source_name}"))
             .spawn(move || {
@@ -1507,7 +2003,7 @@ fn spawn_target_watch(
                             link_misses += 1;
                             if link_misses >= TARGET_WATCH_MAX_LINK_MISSES {
                                 if let Ok(mut slot) = invalid.lock() {
-                                    *slot = Some(format!(
+                                    *slot = Some(CaptureError::Retryable(format!(
                                         "app-output capture stream is no longer \
                                          linked to its target (pid {} '{}', \
                                          object.serial {serial}); the graph \
@@ -1515,14 +2011,20 @@ fn spawn_target_watch(
                                          the pw-record session and re-resolving \
                                          rather than capturing the wrong source",
                                         identity.pid, identity.comm
-                                    ));
+                                    )));
                                 }
                                 break;
                             }
                         }
+                        Err(TargetWatchError::Terminal(error)) => {
+                            if let Ok(mut slot) = invalid.lock() {
+                                *slot = Some(error);
+                            }
+                            break;
+                        }
                         Err(TargetWatchError::Invalid(reason)) => {
                             if let Ok(mut slot) = invalid.lock() {
-                                *slot = Some(reason);
+                                *slot = Some(CaptureError::Retryable(reason));
                             }
                             break;
                         }
@@ -1533,16 +2035,22 @@ fn spawn_target_watch(
                             tool_failures += 1;
                             if tool_failures >= TARGET_WATCH_MAX_TOOL_FAILURES {
                                 if let Ok(mut slot) = invalid.lock() {
-                                    *slot = Some(format!(
+                                    *slot = Some(CaptureError::Retryable(format!(
                                         "app-output target validation failed \
                                          {tool_failures} times ({detail}); ending \
                                          the capture session rather than capturing \
                                          unguarded — retrying"
-                                    ));
+                                    )));
                                 }
                                 break;
                             }
                         }
+                    }
+                    // One validation cycle completed (success
+                    // or counted tool failure): heartbeat proof
+                    // the guard is answering, audio or silence.
+                    if let Ok(mut last) = heartbeat.lock() {
+                        *last = std::time::Instant::now();
                     }
                     // Interruptible interval sleep.
                     let mut waited = Duration::ZERO;
@@ -1555,7 +2063,14 @@ fn spawn_target_watch(
             })
             .map_err(|e| format!("spawn pw-record target validator thread: {e}"))?
     };
-    Ok(TargetWatch { confirmed, invalid, stop, thread: Some(thread) })
+    Ok(TargetWatch {
+        confirmed,
+        invalid,
+        stop,
+        heartbeat,
+        heartbeat_deadline,
+        thread: Some(thread),
+    })
 }
 
 fn validate_target_once(
@@ -1564,9 +2079,9 @@ fn validate_target_once(
     serial: u64,
     watch_stop: &AtomicBool,
 ) -> Result<PwLinkState, TargetWatchError> {
-    check_process_identity(identity).map_err(TargetWatchError::Invalid)?;
-    check_not_own_tree(identity.pid).map_err(TargetWatchError::Invalid)?;
-    let dump = run_tool_stoppable(pw_dump, &[], Duration::from_secs(3), Some(watch_stop))
+    check_process_identity(identity).map_err(TargetWatchError::Terminal)?;
+    check_not_own_tree(identity.pid).map_err(TargetWatchError::Terminal)?;
+    let dump = run_tool_stoppable(pw_dump, &[], TARGET_WATCH_TOOL_TIMEOUT, Some(watch_stop))
         .map_err(TargetWatchError::Tool)?;
     if !dump.status_success {
         return Err(TargetWatchError::Tool(format!(
@@ -1621,6 +2136,38 @@ fn push_pw_bytes(
     !corrector.out().is_empty()
 }
 
+/// A `pw-record` child that exited while its stdout pipe
+/// stayed open (a helper it spawned inherited the pipe) and
+/// bytes keep arriving: the reader never disconnects, the
+/// timeout branch that reaps an exited child may never run
+/// while bytes flow, and the session parks established over
+/// a dead capture feeding on whoever holds the pipe. The
+/// grace separates that from the normal exit drain, where
+/// buffered pipe bytes legitimately arrive for a few
+/// milliseconds after the child exits before EOF ends the
+/// session as a plain retryable exit.
+struct ChildExitWatch {
+    exited_since: Option<std::time::Instant>,
+    grace: Duration,
+}
+
+impl ChildExitWatch {
+    fn new(grace: Duration) -> Self {
+        Self { exited_since: None, grace }
+    }
+
+    /// True once the child has been continuously exited for
+    /// the whole grace while the session is still receiving.
+    fn observe(&mut self, exited: bool, now: std::time::Instant) -> bool {
+        if !exited {
+            self.exited_since = None;
+            return false;
+        }
+        let since = *self.exited_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= self.grace
+    }
+}
+
 fn process_session(
     target_pid: u32,
     ring: &Arc<Ring>,
@@ -1628,13 +2175,14 @@ fn process_session(
     source_name: &str,
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let Some(identity) = state.process_identity.clone() else {
-        return Err(
+        return Err(CaptureError::terminal(
+            "target-identity-unverified",
             "app-output target identity was not verified; refusing to capture \
              by pid alone"
                 .to_string(),
-        );
+        ));
     };
     // Re-validate the process itself on every attempt, before
     // any graph lookup: exited / pid-reused / now-own-tree are
@@ -1645,21 +2193,24 @@ fn process_session(
     let pw_record = find_in_path("pw-record");
     let pw_dump = find_in_path("pw-dump");
     let (Some(pw_record), Some(pw_dump)) = (pw_record, pw_dump) else {
-        return Err(
+        return Err(CaptureError::Retryable(
             "per-app capture needs the PipeWire tools pw-record and pw-dump, \
              which were not found in PATH; not falling back to a sink monitor \
              (that would include Fluxer's own playback)"
                 .to_string(),
-        );
+        ));
     };
     let dump = run_tool_stoppable(&pw_dump, &[], Duration::from_secs(3), Some(stop))?;
     if !dump.status_success {
-        return Err(format!("pw-dump failed: {}", first_line(&dump.stderr)));
+        return Err(CaptureError::Retryable(format!(
+            "pw-dump failed: {}",
+            first_line(&dump.stderr)
+        )));
     }
     let parsed = parse_pw_dump(&dump.stdout)?;
     let lookup = find_pw_node_target(&parsed, target_pid);
     let Some(serial) = lookup.serial else {
-        return Err(if lookup.stream_count == 0 {
+        return Err(CaptureError::Retryable(if lookup.stream_count == 0 {
             format!(
                 "pid {target_pid} ('{}') is running but has no PipeWire audio \
                  output node (the app is not playing audio, or is not on \
@@ -1675,7 +2226,7 @@ fn process_session(
                  captured",
                 identity.comm, lookup.stream_count
             )
-        });
+        }));
     };
     if should_warn_stream_count(state, lookup.stream_count) {
         events(serde_json::json!({
@@ -1739,7 +2290,9 @@ fn process_session(
     // draining with a capped buffer. Neither can accumulate.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
     let Some(mut stdout) = stdout_pipe else {
-        return Err("pw-record stdout pipe missing".to_string());
+        return Err(CaptureError::Retryable(
+            "pw-record stdout pipe missing".to_string(),
+        ));
     };
     std::thread::Builder::new()
         .name(format!("pw-record-{source_name}"))
@@ -1796,6 +2349,7 @@ fn process_session(
         serial,
         source_name,
         TARGET_WATCH_INTERVAL,
+        TARGET_WATCH_HEARTBEAT_DEADLINE,
     )?;
 
     let mut carry: Vec<u8> = Vec::new();
@@ -1822,14 +2376,30 @@ fn process_session(
             }
         };
     }
+    let mut child_exit = ChildExitWatch::new(SESSION_TEARDOWN_GRACE);
+    // Target vanished/replaced/forbidden, validation
+    // persistently broken, or the validator itself zombie
+    // (finished without a verdict / heartbeat past deadline):
+    // end the session (child reaped by the guard) before
+    // pushing any further audio. Identity death keeps its
+    // terminal stage; a zombie guard over an established
+    // session is terminal capture-zombie, so established
+    // drops and suppression / additional exclusion release
+    // instead of parking on the validator's stale verdict.
+    macro_rules! check_watch {
+        () => {
+            if let Some(reason) = watch.invalid_reason() {
+                return Err(reason);
+            }
+            if let Some(zombie) = watch.zombie_reason() {
+                check_process_identity(&identity)?;
+                check_not_own_tree(target_pid)?;
+                return Err(CaptureError::zombie(healthy, zombie));
+            }
+        };
+    }
     loop {
-        // Target vanished/replaced/forbidden, or validation is
-        // persistently broken: end the session (child reaped by
-        // the guard) and let the retry loop re-resolve the same
-        // pid. Checked before pushing any further audio.
-        if let Some(reason) = watch.invalid_reason() {
-            return Err(reason);
-        }
+        check_watch!();
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(bytes) => {
                 // Check stop here too: with audio flowing the
@@ -1837,8 +2407,37 @@ fn process_session(
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                if let Some(reason) = watch.invalid_reason() {
-                    return Err(reason);
+                check_watch!();
+                // Exited child, pipe still feeding: zombie
+                // once the normal exit-drain grace passes
+                // (see ChildExitWatch). Checked here because
+                // flowing bytes starve the timeout branch
+                // that would otherwise reap the exit.
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if child_exit.observe(true, std::time::Instant::now()) {
+                            check_process_identity(&identity)?;
+                            check_not_own_tree(target_pid)?;
+                            return Err(CaptureError::zombie(
+                                healthy,
+                                format!(
+                                    "pw-record exited ({status}) for pid {target_pid} \
+                                     object.serial {serial} but its output pipe \
+                                     stayed open and kept feeding the session past \
+                                     the exit-drain grace; the capture is dead and \
+                                     whoever holds the pipe is not the target"
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(None) => {
+                        child_exit.observe(false, std::time::Instant::now());
+                    }
+                    Err(e) => {
+                        return Err(CaptureError::Retryable(format!(
+                            "pw-record wait: {e}"
+                        )));
+                    }
                 }
                 if !watch.is_confirmed() {
                     // Unconfirmed audio may be silence from a
@@ -1867,9 +2466,7 @@ fn process_session(
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                if let Some(reason) = watch.invalid_reason() {
-                    return Err(reason);
-                }
+                check_watch!();
                 // Confirmation landed while the stream was idle:
                 // buffered audio still goes out.
                 if watch.is_confirmed() {
@@ -1880,18 +2477,25 @@ fn process_session(
                         if stop.load(Ordering::SeqCst) {
                             return Ok(());
                         }
+                        // Capture death caused by target death
+                        // is terminal, not a retry park: recheck
+                        // identity before classifying the exit.
+                        check_process_identity(&identity)?;
+                        check_not_own_tree(target_pid)?;
                         // Give the stderr thread a moment to land.
                         std::thread::sleep(Duration::from_millis(50));
                         let detail =
                             stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
-                        return Err(format!(
+                        return Err(CaptureError::Retryable(format!(
                             "pw-record exited ({status}) for pid {target_pid} \
                              object.serial {serial}: {detail}"
-                        ));
+                        )));
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        return Err(format!("pw-record wait: {e}"));
+                        return Err(CaptureError::Retryable(format!(
+                            "pw-record wait: {e}"
+                        )));
                     }
                 }
             }
@@ -1914,11 +2518,13 @@ fn process_session(
                 }
                 // Give the stderr thread a moment to land.
                 std::thread::sleep(Duration::from_millis(50));
+                check_process_identity(&identity)?;
+                check_not_own_tree(target_pid)?;
                 let detail = stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
-                return Err(format!(
+                return Err(CaptureError::Retryable(format!(
                     "pw-record output ended ({status}) for pid {target_pid} \
                      object.serial {serial}: {detail}"
-                ));
+                )));
             }
         }
     }
@@ -2158,10 +2764,12 @@ fn ancestor_pids(pid: u32) -> Vec<u32> {
     out
 }
 
-/// Parse /proc/<pid>/stat into (comm, ppid). comm is
+/// Parse /proc/<pid>/stat into (comm, ppid, state). comm is
 /// parenthesized and may itself contain spaces and parens, so
-/// it spans the first '(' to the last ')'.
-fn parse_proc_stat(stat: &str) -> Option<(String, u32)> {
+/// it spans the first '(' to the last ')'. The state char is
+/// returned, not discarded: it is the only field that tells
+/// a zombie target (Z, still in /proc) from a live one.
+fn parse_proc_stat(stat: &str) -> Option<(String, u32, char)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     if close <= open {
@@ -2169,8 +2777,10 @@ fn parse_proc_stat(stat: &str) -> Option<(String, u32)> {
     }
     let comm = stat[open + 1..close].to_string();
     // Fields after comm: state, ppid, ...
-    let ppid = stat[close + 1..].split_whitespace().nth(1)?.parse().ok()?;
-    Some((comm, ppid))
+    let mut fields = stat[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    Some((comm, ppid, state))
 }
 
 fn basename_of(path: &str) -> Option<String> {
@@ -2199,9 +2809,16 @@ pub fn list_processes() -> Vec<crate::config::ProcessInfo> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((comm, parent_pid)) = parse_proc_stat(&stat) else {
+        let Some((comm, parent_pid, state)) = parse_proc_stat(&stat) else {
             continue;
         };
+        // A zombie/dead process is not a selectable target:
+        // listing it let validation pass a corpse whose
+        // capture then parked Retryable. Live-but-quiet
+        // states stay listed.
+        if matches!(state, 'Z' | 'X' | 'x') {
+            continue;
+        }
         let mut aliases: Vec<String> = Vec::new();
         let mut add_alias = |candidate: Option<String>| {
             if let Some(candidate) = candidate {
@@ -2361,8 +2978,7 @@ fn run_tool_stoppable(
     let (_stdout_thread, _stderr_thread) = match (stdout_thread, stderr_thread) {
         (Ok(stdout_thread), Ok(stderr_thread)) => (stdout_thread, stderr_thread),
         (stdout_result, stderr_result) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap_bounded(child, SESSION_TEARDOWN_GRACE);
             let error = stdout_result
                 .err()
                 .or_else(|| stderr_result.err())
@@ -2377,13 +2993,11 @@ fn run_tool_stoppable(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_bounded(child, SESSION_TEARDOWN_GRACE);
                     return Err(format!("{} stopped", path.display()));
                 }
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap_bounded(child, SESSION_TEARDOWN_GRACE);
                     return Err(format!("{} timed out", path.display()));
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -2391,8 +3005,7 @@ fn run_tool_stoppable(
             Err(e) => {
                 // Never leave the tool behind unreaped on an
                 // error return; retries would accumulate them.
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_bounded(child, SESSION_TEARDOWN_GRACE);
                 return Err(format!("wait {}: {e}", path.display()));
             }
         }
@@ -3076,11 +3689,11 @@ Sink Input #10
     fn proc_stat_parse_handles_parens_and_spaces_in_comm() {
         assert_eq!(
             parse_proc_stat("4242 (REAPER) S 100 4242 4242 0 -1 4194304"),
-            Some(("REAPER".to_string(), 100))
+            Some(("REAPER".to_string(), 100, 'S'))
         );
         assert_eq!(
             parse_proc_stat("777 (my (odd) app) R 1 777 777 0 -1 0"),
-            Some(("my (odd) app".to_string(), 1))
+            Some(("my (odd) app".to_string(), 1, 'R'))
         );
         assert_eq!(parse_proc_stat("garbage"), None);
     }
@@ -3513,15 +4126,24 @@ Source #55\n\
         // Same pid, different start time: a reuser, refused by name.
         let reused = ProcessIdentity { start_time: me.start_time + 1, ..me.clone() };
         let error = check_process_identity(&reused).unwrap_err();
-        assert!(error.contains("reused"), "{error}");
+        assert!(error.is_terminal());
+        assert_eq!(error.stage(), Some("target-pid-reused"));
+        assert!(error.message().contains("reused"), "{}", error.message());
         // Dead pid: exited, named, restart not auto-captured.
         let dead = ProcessIdentity {
             pid: u32::MAX - 1,
             start_time: 1,
             comm: "DAW".to_string(),
+            state: 'S',
         };
         let error = check_process_identity(&dead).unwrap_err();
-        assert!(error.contains("exited") && error.contains("reselect"), "{error}");
+        assert!(error.is_terminal());
+        assert_eq!(error.stage(), Some("target-exited"));
+        assert!(
+            error.message().contains("exited") && error.message().contains("reselect"),
+            "{}",
+            error.message()
+        );
         assert!(process_identity_of(u32::MAX - 1).is_none());
     }
 
@@ -3534,6 +4156,49 @@ Source #55\n\
         assert!(should_warn_stream_count(&mut state, 3));
         assert!(!should_warn_stream_count(&mut state, 1));
         assert!(should_warn_stream_count(&mut state, 2), "new episode re-warns");
+    }
+
+    #[test]
+    fn reopen_backoff_clears_only_after_sustained_healthy_run() {
+        // Regression: mark_healthy cleared the re-open
+        // backoff instantly, so open -> healthy -> fail
+        // flapping re-opened at the 250 ms floor forever.
+        // Now a brief healthy run keeps (and grows) the
+        // backoff; only a run sustained for the 5 s cap
+        // clears it — the zombie/share discipline.
+        let t0 = Instant::now();
+        let mut state = RetryState::new();
+        // Two open failures grow the backoff to 1000 ms
+        // (the loop sleeps backoff_ms, then doubles it).
+        state.mark_failed_at(t0);
+        state.backoff_ms = (state.backoff_ms * 2).min(CAPTURE_REOPEN_BACKOFF_CAP_MS);
+        state.mark_failed_at(t0);
+        state.backoff_ms = (state.backoff_ms * 2).min(CAPTURE_REOPEN_BACKOFF_CAP_MS);
+        assert_eq!(state.backoff_ms, 1000);
+        // Brief healthy blip, then fail: backoff kept, and
+        // the next wait is the kept 1000 ms, not the floor.
+        assert!(state.mark_healthy_at(t0));
+        state.mark_failed_at(t0 + Duration::from_millis(100));
+        assert_eq!(state.backoff_ms, 1000, "brief healthy keeps the backoff");
+        // Repeated flap keeps growing toward the cap.
+        state.backoff_ms = (state.backoff_ms * 2).min(CAPTURE_REOPEN_BACKOFF_CAP_MS);
+        assert!(state.mark_healthy_at(t0 + Duration::from_millis(200)));
+        state.mark_failed_at(t0 + Duration::from_millis(300));
+        assert_eq!(state.backoff_ms, 2000, "flap grows the backoff");
+        // One ms short of sustained still keeps it.
+        assert!(state.mark_healthy_at(t0 + Duration::from_secs(1)));
+        state.mark_failed_at(
+            t0 + Duration::from_secs(1)
+                + Duration::from_millis(CAPTURE_REOPEN_BACKOFF_CAP_MS - 1),
+        );
+        assert_eq!(state.backoff_ms, 2000);
+        // Sustained for the full cap clears to the floor.
+        assert!(state.mark_healthy_at(t0 + Duration::from_secs(10)));
+        state.mark_failed_at(
+            t0 + Duration::from_secs(10)
+                + Duration::from_millis(CAPTURE_REOPEN_BACKOFF_CAP_MS),
+        );
+        assert_eq!(state.backoff_ms, CAPTURE_REOPEN_BACKOFF_FLOOR_MS);
     }
 
     #[test]
@@ -3634,6 +4299,7 @@ Source #55\n\
             77,
             "test",
             Duration::from_millis(10),
+            TARGET_WATCH_HEARTBEAT_DEADLINE,
         )
         .expect("spawn watch");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3648,9 +4314,127 @@ Source #55\n\
             std::thread::sleep(Duration::from_millis(10));
         }
         let reason = watch.invalid_reason().expect("invalid reason");
-        assert!(reason.contains("exited"), "{reason}");
+        // Identity death through the watch is terminal, so
+        // run_capture ends the thread instead of parking.
+        assert!(reason.is_terminal());
+        assert_eq!(reason.stage(), Some("target-exited"));
+        assert!(reason.message().contains("exited"), "{}", reason.message());
         drop(watch); // stops + joins; must not hang
         let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn identity_death_mid_session_is_terminal_not_retry_park() {
+        // A session whose snapshotted target has died must
+        // classify terminal (thread ends, engine reaps,
+        // established/suppression/additional exclusion
+        // release) -- not the old all-String Retrying park.
+        let ring = Arc::new(Ring::new(1024));
+        let events: EventSink = Arc::new(|_| {});
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut state = RetryState::new();
+        state.process_identity = Some(ProcessIdentity {
+            pid: u32::MAX - 1,
+            start_time: 1,
+            comm: "DAW".to_string(),
+            state: 'S',
+        });
+        let error = process_session(u32::MAX - 1, &ring, &events, "audio-share", &stop, &mut state)
+            .unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        assert_eq!(error.stage(), Some("target-exited"));
+        // No verified identity at all is terminal too.
+        let mut state = RetryState::new();
+        let error = process_session(4242, &ring, &events, "audio-share", &stop, &mut state)
+            .unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        assert_eq!(error.stage(), Some("target-identity-unverified"));
+        // Own-tree is terminal with its refusal stage.
+        let error = check_not_own_tree(std::process::id()).unwrap_err();
+        assert!(error.is_terminal());
+        assert_eq!(error.stage(), Some("target-own-tree"));
+        // Device/tool-shaped failures stay retryable.
+        assert!(!CaptureError::from("pw-dump failed".to_string()).is_terminal());
+    }
+
+    #[test]
+    fn run_capture_identity_refusal_ends_thread_terminal() {
+        // Dead target pid: run_capture returns (thread ends,
+        // reapable) with Terminal activity instead of parking
+        // in a retry loop holding the capture stored.
+        let ring = Arc::new(Ring::new(1024));
+        let events: EventSink = Arc::new(|_| {});
+        let stop = Arc::new(AtomicBool::new(false));
+        run_capture(
+            CaptureKind::ProcessLoopback { target_process_id: u32::MAX - 1 },
+            ring.clone(),
+            events,
+            "audio-share",
+            stop,
+        );
+        assert_eq!(ring.activity(), CaptureActivity::Terminal);
+        assert!(!ring.activity().established());
+        // Identity refusal, not zombie: the engine must not
+        // respawn it under the same selection.
+        assert_eq!(ring.terminal_cause(), TerminalCause::Refusal);
+    }
+
+    #[test]
+    fn zombie_target_is_terminal_not_retryable_park() {
+        // Real zombie: child killed, deliberately not waited,
+        // so /proc keeps it with state Z, same pid/start time.
+        // Identity must classify terminal (thread ends, engine
+        // reaps, suppression/additional release), never the
+        // Retryable re-resolve park a vanished stream gave.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let identity = process_identity_of(pid).expect("live identity");
+        assert!(!identity.is_dead(), "state {}", identity.state);
+        assert!(check_process_identity(&identity).is_ok());
+        child.kill().expect("kill child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let zombie = loop {
+            let current = process_identity_of(pid).expect("zombie stays in /proc");
+            if current.is_dead() {
+                break current;
+            }
+            assert!(std::time::Instant::now() < deadline, "never became zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(zombie.state, 'Z');
+        assert_eq!(zombie.start_time, identity.start_time);
+        let error = check_process_identity(&identity).unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        assert_eq!(error.stage(), Some("target-exited"));
+        assert!(error.message().contains("zombie"), "{}", error.message());
+        // A session against the zombie is terminal too, and
+        // run_capture ends Terminal/Refusal (no respawn, no
+        // Retryable park) instead of re-resolving forever.
+        let ring = Arc::new(Ring::new(1024));
+        let events: EventSink = Arc::new(|_| {});
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut state = RetryState::new();
+        state.process_identity = Some(identity.clone());
+        let error = process_session(pid, &ring, &events, "audio-share", &stop, &mut state)
+            .unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        run_capture(
+            CaptureKind::ProcessLoopback { target_process_id: pid },
+            ring.clone(),
+            events,
+            "audio-share",
+            stop,
+        );
+        assert_eq!(ring.activity(), CaptureActivity::Terminal);
+        assert_eq!(ring.terminal_cause(), TerminalCause::Refusal);
+        assert!(
+            !list_processes().iter().any(|proc| proc.pid == pid),
+            "zombie listed as target candidate"
+        );
+        let _ = child.wait(); // finally reap our own zombie
     }
 
     #[test]
@@ -3667,6 +4451,7 @@ Source #55\n\
             77,
             "test",
             Duration::from_millis(10),
+            TARGET_WATCH_HEARTBEAT_DEADLINE,
         )
         .expect("spawn watch");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3676,8 +4461,336 @@ Source #55\n\
         }
         assert!(!watch.is_confirmed());
         let reason = watch.invalid_reason().expect("invalid reason");
-        assert!(reason.contains("validation failed"), "{reason}");
+        // Tool failure is retryable: identity still holds, the
+        // session re-resolves instead of ending the capture.
+        assert!(!reason.is_terminal());
+        assert!(reason.message().contains("validation failed"), "{}", reason.message());
         drop(watch);
         kill_pid(target_pid);
+    }
+
+    #[test]
+    fn zombie_classification_is_terminal_only_once_established() {
+        let established = CaptureError::zombie(true, "wedged".to_string());
+        assert!(established.is_terminal());
+        assert_eq!(established.stage(), Some("capture-zombie"));
+        // Before establishment nothing is held, so the session
+        // ends and the retry loop re-opens instead.
+        assert!(!CaptureError::zombie(false, "wedged".to_string()).is_terminal());
+    }
+
+    #[test]
+    fn pulse_supervisor_terminalizes_finished_unreaped_reader() {
+        // Reader established, then finished without reporting
+        // a failure, handle unreaped, channel still open (a
+        // clone is held here): the parked session must end
+        // terminal capture-zombie and reap the reader, not sit
+        // established over a dead thread holding suppression.
+        let ring = Arc::new(Ring::new(1024));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let inner_tx = tx.clone();
+        let inner = std::thread::spawn(move || {
+            let _ = inner_tx.send(SessionMsg::Established);
+        });
+        let established = Arc::new(AtomicBool::new(false));
+        let established_flag = established.clone();
+        let (result, detached) = pulse_supervise(rx, inner, &stop, &ring, None, move || {
+            established_flag.store(true, Ordering::SeqCst);
+        });
+        drop(tx);
+        assert!(established.load(Ordering::SeqCst));
+        let error = result.unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        assert_eq!(error.stage(), Some("capture-zombie"));
+        assert!(detached.is_none(), "finished reader must be reaped, not detached");
+
+        // A reader that reported its failure before finishing
+        // keeps the retryable device-error class.
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let inner_tx = tx.clone();
+        let inner = std::thread::spawn(move || {
+            let _ = inner_tx.send(SessionMsg::Failed("read source: gone".to_string()));
+        });
+        let (result, detached) = pulse_supervise(rx, inner, &stop, &ring, None, || {});
+        drop(tx);
+        let error = result.unwrap_err();
+        assert!(!error.is_terminal(), "{error:?}");
+        assert!(error.message().contains("gone"));
+        assert!(detached.is_none());
+    }
+
+    #[test]
+    fn pulse_supervisor_terminalizes_unresponsive_established_reader() {
+        // Endpoint reader established and delivered frames,
+        // then parked unresponsive (no failure, no finish, no
+        // further frames -- silent frames would still count):
+        // past the stall deadline the session is terminal
+        // capture-zombie and the wedged reader is handed back
+        // for detach instead of parking established.
+        let ring = Arc::new(Ring::new(4096));
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let inner = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SessionMsg::Established);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let pusher = {
+            let ring = ring.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                ring.push(&[0.0; 480]); // silent frames are frames
+            })
+        };
+        let watchdog = FrameWatchdog::new(ring.frames_pushed(), 10_000, 300);
+        let started = std::time::Instant::now();
+        let (result, detached) = pulse_supervise(rx, inner, &stop, &ring, Some(watchdog), || {});
+        pusher.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let error = result.unwrap_err();
+        assert!(error.is_terminal(), "{error:?}");
+        assert_eq!(error.stage(), Some("capture-zombie"));
+        assert!(error.message().contains("no frame"), "{}", error.message());
+        let detached = detached.expect("wedged reader returned for detach");
+        release.store(true, Ordering::SeqCst);
+        detached.join().unwrap();
+
+        // The same wedge before establishment (no frame within
+        // the start grace) ends only the session: retryable,
+        // reader detached, nothing was held.
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let release = Arc::new(AtomicBool::new(false));
+        let inner = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let _held_tx = tx;
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let watchdog = FrameWatchdog::new(ring.frames_pushed(), 150, 150);
+        let (result, detached) = pulse_supervise(rx, inner, &stop, &ring, Some(watchdog), || {});
+        let error = result.unwrap_err();
+        assert!(!error.is_terminal(), "{error:?}");
+        assert!(error.message().contains("start grace"), "{}", error.message());
+        let detached = detached.expect("wedged reader returned for detach");
+        release.store(true, Ordering::SeqCst);
+        detached.join().unwrap();
+    }
+
+    #[test]
+    fn pulse_supervisor_never_kills_normal_silence() {
+        // Monitor (no watchdog): established on open, then an
+        // idle sink delivers no frames at all. That silence is
+        // empty-but-valid; the session runs until stop.
+        let ring = Arc::new(Ring::new(1024));
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let inner = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SessionMsg::Established);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let stopper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let (result, detached) = pulse_supervise(rx, inner, &stop, &ring, None, || {});
+        stopper.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "silent monitor session ended early: {:?}",
+            started.elapsed()
+        );
+        release.store(true, Ordering::SeqCst);
+        detached.expect("reader detached on stop").join().unwrap();
+
+        // Endpoint silent room: zero-sample frames keep
+        // advancing the counter, so the watchdog never fires
+        // however long the silence lasts.
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<SessionMsg>();
+        let inner = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(SessionMsg::Established);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let pusher = {
+            let ring = ring.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    ring.push(&[0.0; 480]);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let stopper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(650));
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let watchdog = FrameWatchdog::new(ring.frames_pushed(), 200, 200);
+        let (result, detached) =
+            pulse_supervise(rx, inner, &stop, &ring, Some(watchdog), || {});
+        stopper.join().unwrap();
+        pusher.join().unwrap();
+        assert!(result.is_ok(), "silent endpoint killed: {result:?}");
+        release.store(true, Ordering::SeqCst);
+        detached.expect("reader detached on stop").join().unwrap();
+    }
+
+    #[test]
+    fn frame_watchdog_deadlines_follow_frame_progress() {
+        let mut watchdog = FrameWatchdog::new(100, 2_500, 1_500);
+        assert_eq!(watchdog.observe(2_499, 100), None);
+        assert_eq!(watchdog.observe(2_500, 100), Some(FrameStall::StartGrace));
+        // Silent frames advance: no stall however long.
+        let mut watchdog = FrameWatchdog::new(0, 2_500, 1_500);
+        for tick in 1..=100u64 {
+            assert_eq!(watchdog.observe(tick * 1_000, tick * 48_000), None);
+        }
+        // Progress stops: stall at last advance + deadline.
+        assert_eq!(watchdog.observe(101_499, 4_800_000), None);
+        assert_eq!(watchdog.observe(101_500, 4_800_000), Some(FrameStall::Stalled));
+    }
+
+    fn manual_watch(
+        thread: std::thread::JoinHandle<()>,
+        heartbeat: std::time::Instant,
+        invalid: Option<CaptureError>,
+    ) -> TargetWatch {
+        TargetWatch {
+            confirmed: Arc::new(AtomicBool::new(true)),
+            invalid: Arc::new(Mutex::new(invalid)),
+            stop: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::new(Mutex::new(heartbeat)),
+            heartbeat_deadline: Duration::from_millis(100),
+            thread: Some(thread),
+        }
+    }
+
+    #[test]
+    fn target_watch_zombie_detection_uses_heartbeat_not_silence() {
+        // Finished without a verdict: zombie, stale confirmed.
+        let watch = manual_watch(
+            std::thread::spawn(|| {}),
+            std::time::Instant::now(),
+            None,
+        );
+        while !watch.thread.as_ref().unwrap().is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(watch.is_confirmed());
+        assert!(watch.zombie_reason().is_some_and(|r| r.contains("finished")));
+        drop(watch);
+
+        // Unresponsive parked validator: heartbeat past the
+        // deadline is zombie even though the thread lives.
+        let release = Arc::new(AtomicBool::new(false));
+        let parked = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let watch = manual_watch(
+            parked,
+            std::time::Instant::now() - Duration::from_secs(1),
+            None,
+        );
+        assert!(watch.zombie_reason().is_some_and(|r| r.contains("unresponsive")));
+        release.store(true, Ordering::SeqCst);
+        drop(watch);
+
+        // Normal silence: validator alive, heartbeat fresh,
+        // confirmed over a silent app -- never zombie. And a
+        // finished watch that set its invalid verdict is the
+        // normal invalid path, not a zombie.
+        let release = Arc::new(AtomicBool::new(false));
+        let parked = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let watch = manual_watch(parked, std::time::Instant::now(), None);
+        assert!(watch.zombie_reason().is_none());
+        release.store(true, Ordering::SeqCst);
+        drop(watch);
+        let watch = manual_watch(
+            std::thread::spawn(|| {}),
+            std::time::Instant::now() - Duration::from_secs(1),
+            Some(CaptureError::Retryable("target gone".to_string())),
+        );
+        assert!(watch.zombie_reason().is_none());
+        drop(watch);
+    }
+
+    #[test]
+    fn child_exit_watch_separates_exit_drain_from_pipe_held_open() {
+        let start = std::time::Instant::now();
+        let mut watch = ChildExitWatch::new(Duration::from_millis(250));
+        // Normal drain: exited, bytes for a few ms, then EOF
+        // ends the session before the grace -- not zombie.
+        assert!(!watch.observe(true, start));
+        assert!(!watch.observe(true, start + Duration::from_millis(249)));
+        // Pipe held open past the grace while bytes keep
+        // arriving: zombie.
+        assert!(watch.observe(true, start + Duration::from_millis(250)));
+        // A live child resets the watch.
+        assert!(!watch.observe(false, start + Duration::from_millis(300)));
+        assert!(!watch.observe(true, start + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn bounded_join_reaps_finished_and_detaches_parked() {
+        // Finished: reaped inside the grace.
+        assert!(join_bounded(std::thread::spawn(|| {}), SESSION_TEARDOWN_GRACE).is_none());
+        // Parked unresponsive: returned for detach within the
+        // grace instead of parking the caller on join.
+        let release = Arc::new(AtomicBool::new(false));
+        let parked = {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let detached = join_bounded(parked, Duration::from_millis(100))
+            .expect("parked thread returned for detach");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        release.store(true, Ordering::SeqCst);
+        detached.join().unwrap();
     }
 }
