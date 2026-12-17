@@ -1439,16 +1439,17 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 					);
 				},
 			});
-			// Audio-path debug directly under "Debug user"
-			// (developer mode only): send track / Master OUT
-			// arrival / publication / engine state in place.
-			advancedActions.push({
-				id: 'audio-debug',
-				customContent: (
-					<AudioDebugMenuSection data-flx="ui.action-menu.items.voice-participant-menu-data.groups.audio-debug" />
-				),
-			});
 		}
+		// Audio-path debug directly under "Debug user" but NOT
+		// developer-gated: the popup carries no personal data
+		// and must be openable (and copyable) by a user who
+		// never enabled developer mode.
+		advancedActions.push({
+			id: 'audio-debug',
+			customContent: (
+				<AudioDebugMenuSection onClose={onClose} data-flx="ui.action-menu.items.voice-participant-menu-data.groups.audio-debug" />
+			),
+		});
 		advancedActions.push({
 			icon: <CopyIdIcon size={16} data-flx="ui.action-menu.items.voice-participant-menu-data.groups.copy-id-icon" />,
 			label: i18n._(COPY_USER_ID_DESCRIPTOR),
