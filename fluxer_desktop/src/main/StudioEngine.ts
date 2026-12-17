@@ -204,6 +204,35 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly audioShareProofDiscardedEvents?: number;
 	readonly audioShareSpawnAttempts?: number;
 	readonly audioShareSpawnFailures?: number;
+	/** Spawn-layer classification (kind-unresolved /
+	 * thread-not-started / thread-finished): the three sum
+	 * to audioShareSpawnFailures. Cumulative across engine
+	 * generations in main-owned state, like attempts. */
+	readonly audioShareSpawnKindUnresolved?: number;
+	readonly audioShareSpawnThreadNotStarted?: number;
+	readonly audioShareSpawnThreadFinished?: number;
+	readonly audioShareSpawnLastFailureReason?: string;
+	/** Wanted definitions, mutually explicit: engine intent
+	 * (enabled+designated+live send, screen-direct priority
+	 * NOT excluded) vs engine capture need (intent &&
+	 * !screen-direct; main's wanted definition). Legacy
+	 * audioShareWanted is intent in engine reports and
+	 * main wanted after main transport overwrites it. */
+	readonly audioShareEngineWantedIntent?: boolean;
+	readonly audioShareEngineCaptureNeeded?: boolean;
+	/** WASAPI open layer below spawn (a started thread
+	 * retrying open inside itself): stage counts sum to
+	 * the total; last stage/code are label-shaped. */
+	readonly audioShareWasapiOpenFailures?: number;
+	readonly audioShareWasapiOpenTargetIdentity?: number;
+	readonly audioShareWasapiOpenDeviceResolve?: number;
+	readonly audioShareWasapiOpenClientActivate?: number;
+	readonly audioShareWasapiOpenMixFormat?: number;
+	readonly audioShareWasapiOpenStreamInitialize?: number;
+	readonly audioShareWasapiOpenCaptureService?: number;
+	readonly audioShareWasapiOpenStreamStart?: number;
+	readonly audioShareWasapiOpenLastStage?: string;
+	readonly audioShareWasapiOpenLastErrorCode?: string;
 	/** Designated-output capture handle actually established. */
 	readonly audioShareCaptureLive?: boolean;
 	/** Capture stop requested but not yet proven (thread join
@@ -219,8 +248,16 @@ export interface StudioEngineLatencyDiagnostics {
 	 * forwards only frames of the current Proven episode. */
 	readonly audioShareProofEpisode?: number;
 	/** Engine wall-clock emission time of this snapshot.
-	 * Freshness anchors here, not pipe receipt. */
+	 * Display only: freshness DECIDES on the monotonic stamp
+	 * below (a wall step must not lock snapshot acceptance
+	 * or age a young proof stale). */
 	readonly suppressionReportEmittedAtMs?: number;
+	/** Engine monotonic emission stamp (ms since the engine
+	 * process first stamped a report; std::time::Instant, so
+	 * it cannot step). Absent only on an engine build that
+	 * predates it, where the wall stamp is the stated
+	 * fallback base. */
+	readonly suppressionReportEmittedMonoMs?: number;
 	/** True only when every suppression/proof field of the
 	 * complete snapshot is present and well-typed. A partial
 	 * report is discarded whole, never default-filled. */
@@ -319,6 +356,35 @@ export interface StudioSuppressionState {
 	readonly audioShareProofDiscardedEvents?: number;
 	readonly audioShareSpawnAttempts?: number;
 	readonly audioShareSpawnFailures?: number;
+	/** Spawn-layer classification (kind-unresolved /
+	 * thread-not-started / thread-finished): the three sum
+	 * to audioShareSpawnFailures. Cumulative across engine
+	 * generations in main-owned state, like attempts. */
+	readonly audioShareSpawnKindUnresolved?: number;
+	readonly audioShareSpawnThreadNotStarted?: number;
+	readonly audioShareSpawnThreadFinished?: number;
+	readonly audioShareSpawnLastFailureReason?: string;
+	/** Wanted definitions, mutually explicit: engine intent
+	 * (enabled+designated+live send, screen-direct priority
+	 * NOT excluded) vs engine capture need (intent &&
+	 * !screen-direct; main's wanted definition). Legacy
+	 * audioShareWanted is intent in engine reports and
+	 * main wanted after main transport overwrites it. */
+	readonly audioShareEngineWantedIntent?: boolean;
+	readonly audioShareEngineCaptureNeeded?: boolean;
+	/** WASAPI open layer below spawn (a started thread
+	 * retrying open inside itself): stage counts sum to
+	 * the total; last stage/code are label-shaped. */
+	readonly audioShareWasapiOpenFailures?: number;
+	readonly audioShareWasapiOpenTargetIdentity?: number;
+	readonly audioShareWasapiOpenDeviceResolve?: number;
+	readonly audioShareWasapiOpenClientActivate?: number;
+	readonly audioShareWasapiOpenMixFormat?: number;
+	readonly audioShareWasapiOpenStreamInitialize?: number;
+	readonly audioShareWasapiOpenCaptureService?: number;
+	readonly audioShareWasapiOpenStreamStart?: number;
+	readonly audioShareWasapiOpenLastStage?: string;
+	readonly audioShareWasapiOpenLastErrorCode?: string;
 	/** Main-owned wanted-but-unevaluated continuity (see
 	 * createShareProofNotEvaluatedTracker): episode age at
 	 * read time (null = no episode), cumulative episode and
@@ -347,8 +413,10 @@ export interface StudioSuppressionState {
 	 * generations for display; PCM stamps compare against the
 	 * current process's raw episode (owner-internal). */
 	readonly audioShareProofEpisode?: number;
-	/** Engine emission time the freshness age anchors to. */
+	/** Engine wall-clock emission time (display only; the
+	 * freshness age anchors to the monotonic stamp). */
 	readonly suppressionReportEmittedAtMs?: number;
+	readonly suppressionReportEmittedMonoMs?: number;
 	/** Partial/malformed suppression reports discarded whole
 	 * (main-owned): a partial report must not fabricate an
 	 * idle/proven state or refresh freshness. */
@@ -357,6 +425,23 @@ export interface StudioSuppressionState {
 	 * was blocked/expired when the frame arrived (in-flight
 	 * frames generated before the flip). */
 	readonly shareDirectPcmDroppedEvents?: number;
+	/** Retained last audio-share engine error + count (main-owned;
+	 * lastError cleared on recovery erased spawn-refusal evidence). */
+	readonly audioShareLastError?: string | null;
+	readonly audioShareErrorEvents?: number;
+	/** Main wanted (capture-need definition: intent &&
+	 * !screen-direct), transported beside the engine
+	 * intent/needed fields so the two definitions can be
+	 * told apart in one snapshot/copy. */
+	readonly audioShareMainWanted?: boolean;
+	/** Label-shaped halves of audioShareLastError (classified
+	 * kind / WASAPI open stage / HRESULT): the free-text
+	 * message itself never renders in the debug copy
+	 * (it became `other` and can carry device/process
+	 * names), these name the failure instead. */
+	readonly audioShareLastErrorStage?: string | null;
+	readonly audioShareLastErrorOpenStage?: string | null;
+	readonly audioShareLastErrorCode?: string | null;
 	/** Bus-252 (Discord mix containing direct share) frames
 	 * dropped whole in main for the same reason; Master-only
 	 * bus 253 is never dropped by this gate. */
@@ -444,7 +529,7 @@ export type StudioEngineEvent =
 	| ({readonly type: 'latency-diagnostics'} & StudioEngineLatencyDiagnostics)
 	| {readonly type: 'load-failed'; readonly slotId: string; readonly reason: string}
 	| {readonly type: 'plugin-loaded'; readonly slotId: string; readonly name: string; readonly classId: string; readonly path: string; readonly diagnostics: string}
-	| {readonly type: 'error'; readonly message: string; readonly slotId?: string; readonly source?: string}
+	| {readonly type: 'error'; readonly message: string; readonly slotId?: string; readonly source?: string; readonly stage?: string; readonly openStage?: string | null; readonly errorCode?: string}
 	| {readonly type: 'capture-recovered'; readonly source: string}
 	| ({readonly type: 'suppression-state'} & Omit<StudioSuppressionState, 'atMs'>)
 	| {readonly type: 'editor-opened'; readonly slotId: string; readonly name: string; readonly visible: boolean; readonly diagnostics: string}
@@ -1378,6 +1463,11 @@ export function withSuppressionFreshness(
 	overlays?: {
 		readonly incompleteReportsDiscarded?: number;
 		readonly shareDirectPcmDroppedEvents?: number;
+		readonly audioShareLastError?: string | null;
+		readonly audioShareLastErrorStage?: string | null;
+		readonly audioShareLastErrorOpenStage?: string | null;
+		readonly audioShareLastErrorCode?: string | null;
+		readonly audioShareErrorEvents?: number;
 		readonly discordSharePcmDroppedEvents?: number;
 		readonly staleEnginePcmChunksDropped?: number;
 		readonly notEvaluated?: ShareProofNotEvaluatedSnapshot;
@@ -1409,6 +1499,12 @@ export function withSuppressionFreshness(
 			suppressionStaleReportsDiscarded: staleReportsDiscarded,
 			suppressionIncompleteReportsDiscarded: overlays.incompleteReportsDiscarded,
 			shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents,
+			audioShareLastError: overlays.audioShareLastError,
+			audioShareLastErrorStage: overlays.audioShareLastErrorStage ?? null,
+			audioShareLastErrorOpenStage: overlays.audioShareLastErrorOpenStage ?? null,
+			audioShareLastErrorCode: overlays.audioShareLastErrorCode ?? null,
+			audioShareErrorEvents: overlays.audioShareErrorEvents,
+			audioShareMainWanted: notEvaluated.wantedState === 'wanted',
 			discordSharePcmDroppedEvents: overlays.discordSharePcmDroppedEvents,
 			staleEnginePcmChunksDropped: overlays.staleEnginePcmChunksDropped,
 			audioShareProofShareable: false,
@@ -1478,6 +1574,9 @@ export function withSuppressionFreshness(
 		...(overlays?.shareDirectPcmDroppedEvents != null
 			? {shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents}
 			: {}),
+		...(overlays?.audioShareErrorEvents != null
+			? {audioShareLastError: overlays.audioShareLastError ?? null, audioShareLastErrorStage: overlays.audioShareLastErrorStage ?? null, audioShareLastErrorOpenStage: overlays.audioShareLastErrorOpenStage ?? null, audioShareLastErrorCode: overlays.audioShareLastErrorCode ?? null, audioShareErrorEvents: overlays.audioShareErrorEvents}
+			: {}),
 		...(overlays?.discordSharePcmDroppedEvents != null
 			? {discordSharePcmDroppedEvents: overlays.discordSharePcmDroppedEvents}
 			: {}),
@@ -1496,6 +1595,10 @@ export function withSuppressionFreshness(
 					// false (fail-closed); audioShareWantedState
 					// keeps unknown distinct from measured idle.
 					audioShareWanted: overlays.notEvaluated.wantedState === 'wanted',
+					// Same value under its explicit definition
+					// name, beside the engine intent/needed
+					// fields retained from the report.
+					audioShareMainWanted: overlays.notEvaluated.wantedState === 'wanted',
 					audioShareNotEvaluatedAgeMs: overlays.notEvaluated.ageMs,
 					audioShareNotEvaluatedEpisodes: overlays.notEvaluated.episodes,
 					audioShareNotEvaluatedExpiries: overlays.notEvaluated.expiries,
@@ -1646,6 +1749,26 @@ export function suppressionMaterialKeyOf(
 		suppression.staleEnginePcmChunksDropped ?? '',
 		suppression.audioShareSpawnAttempts ?? '',
 		suppression.audioShareSpawnFailures ?? '',
+		suppression.audioShareSpawnKindUnresolved ?? '',
+		suppression.audioShareSpawnThreadNotStarted ?? '',
+		suppression.audioShareSpawnThreadFinished ?? '',
+		suppression.audioShareSpawnLastFailureReason ?? '',
+		suppression.audioShareEngineWantedIntent ?? '',
+		suppression.audioShareEngineCaptureNeeded ?? '',
+		suppression.audioShareMainWanted ?? '',
+		suppression.audioShareWasapiOpenFailures ?? '',
+		suppression.audioShareWasapiOpenTargetIdentity ?? '',
+		suppression.audioShareWasapiOpenDeviceResolve ?? '',
+		suppression.audioShareWasapiOpenClientActivate ?? '',
+		suppression.audioShareWasapiOpenMixFormat ?? '',
+		suppression.audioShareWasapiOpenStreamInitialize ?? '',
+		suppression.audioShareWasapiOpenCaptureService ?? '',
+		suppression.audioShareWasapiOpenStreamStart ?? '',
+		suppression.audioShareWasapiOpenLastStage ?? '',
+		suppression.audioShareWasapiOpenLastErrorCode ?? '',
+		suppression.audioShareLastErrorStage ?? '',
+		suppression.audioShareLastErrorOpenStage ?? '',
+		suppression.audioShareLastErrorCode ?? '',
 	].join('|');
 }
 
@@ -1745,6 +1868,10 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 		!count(raw.audioShareProofEpisode) ||
 		!count(raw.suppressionReportEmittedAtMs) ||
 		(raw.suppressionReportEmittedAtMs as number) <= 0 ||
+		// Monotonic stamp: absent = older engine (wall fallback),
+		// present-but-malformed = incomplete, never half-trusted.
+		(raw.suppressionReportEmittedMonoMs !== undefined &&
+			!count(raw.suppressionReportEmittedMonoMs)) ||
 		!(
 			raw.audioShareProofAgeMs === null ||
 			(typeof raw.audioShareProofAgeMs === 'number' &&
@@ -2166,6 +2293,86 @@ export function suppressionSnapshotComplete(raw: Record<string, unknown>): boole
 	) {
 		return false;
 	}
+	// Spawn classification + WASAPI open + wanted-definition
+	// tuple: absent entirely (old engine) stays unknown; any
+	// field present makes all required. Spawn shapes sum to
+	// spawn failures and the last reason names a shape that
+	// actually happened (empty exactly when none did); open
+	// stages sum to the open total with the same last-stage
+	// pairing (HRESULT present except target-identity, which
+	// has none); wanted intent is the legacy audioShareWanted
+	// and capture-needed is intent && !screen-direct, with
+	// suppressed/direct-live following those definitions.
+	const spawnOpenFields = [
+		'audioShareSpawnKindUnresolved',
+		'audioShareSpawnThreadNotStarted',
+		'audioShareSpawnThreadFinished',
+		'audioShareSpawnLastFailureReason',
+		'audioShareEngineWantedIntent',
+		'audioShareEngineCaptureNeeded',
+		'audioShareWasapiOpenFailures',
+		'audioShareWasapiOpenTargetIdentity',
+		'audioShareWasapiOpenDeviceResolve',
+		'audioShareWasapiOpenClientActivate',
+		'audioShareWasapiOpenMixFormat',
+		'audioShareWasapiOpenStreamInitialize',
+		'audioShareWasapiOpenCaptureService',
+		'audioShareWasapiOpenStreamStart',
+		'audioShareWasapiOpenLastStage',
+		'audioShareWasapiOpenLastErrorCode',
+	] as const;
+	if (spawnOpenFields.some((field) => raw[field] !== undefined)) {
+		const spawnShapes: Record<string, unknown> = {
+			'kind-unresolved': raw.audioShareSpawnKindUnresolved,
+			'thread-not-started': raw.audioShareSpawnThreadNotStarted,
+			'thread-finished': raw.audioShareSpawnThreadFinished,
+		};
+		const openStages: Record<string, unknown> = {
+			'target-identity': raw.audioShareWasapiOpenTargetIdentity,
+			'device-resolve': raw.audioShareWasapiOpenDeviceResolve,
+			'client-activate': raw.audioShareWasapiOpenClientActivate,
+			'mix-format': raw.audioShareWasapiOpenMixFormat,
+			'stream-initialize': raw.audioShareWasapiOpenStreamInitialize,
+			'capture-service': raw.audioShareWasapiOpenCaptureService,
+			'stream-start': raw.audioShareWasapiOpenStreamStart,
+		};
+		const sum = (values: ReadonlyArray<unknown>): number =>
+			values.reduce<number>((total, value) => total + (value as number), 0);
+		if (
+			spawnOpenFields.some(
+				(field) =>
+					field.endsWith('Intent') || field.endsWith('Needed')
+						? typeof raw[field] !== 'boolean'
+						: field.endsWith('Reason') ||
+								field.endsWith('LastStage') ||
+								field.endsWith('LastErrorCode')
+							? typeof raw[field] !== 'string'
+							: !count(raw[field]),
+			) ||
+			sum(Object.values(spawnShapes)) !== (raw.audioShareSpawnFailures as number) ||
+			sum(Object.values(openStages)) !== (raw.audioShareWasapiOpenFailures as number) ||
+			((raw.audioShareSpawnFailures as number) === 0
+				? raw.audioShareSpawnLastFailureReason !== ''
+				: !((spawnShapes[raw.audioShareSpawnLastFailureReason as string] as number) > 0)) ||
+			((raw.audioShareWasapiOpenFailures as number) === 0
+				? raw.audioShareWasapiOpenLastStage !== '' ||
+					raw.audioShareWasapiOpenLastErrorCode !== ''
+				: !((openStages[raw.audioShareWasapiOpenLastStage as string] as number) > 0) ||
+					(raw.audioShareWasapiOpenLastStage === 'target-identity'
+						? raw.audioShareWasapiOpenLastErrorCode !== ''
+						: !/^0x[0-9a-f]{8}$/.test(raw.audioShareWasapiOpenLastErrorCode as string))) ||
+			raw.audioShareEngineWantedIntent !== raw.audioShareWanted ||
+			raw.audioShareEngineCaptureNeeded !==
+				(raw.audioShareEngineWantedIntent === true && raw.screenShareDirect !== true) ||
+			raw.audioShareSuppressed !==
+				(raw.audioShareEngineWantedIntent === true &&
+					raw.screenShareDirect === true &&
+					raw.audioShareDirectLive !== true) ||
+			(raw.audioShareDirectLive === true && raw.audioShareEngineCaptureNeeded !== true)
+		) {
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -2487,6 +2694,22 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.audioShareSpawnFailures) != null
 					? {audioShareSpawnFailures: parseSuppressionCount(raw.audioShareSpawnFailures) as number}
 					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnKindUnresolved) != null ? {audioShareSpawnKindUnresolved: parseSuppressionCount(raw.audioShareSpawnKindUnresolved) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareSpawnThreadNotStarted) != null ? {audioShareSpawnThreadNotStarted: parseSuppressionCount(raw.audioShareSpawnThreadNotStarted) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareSpawnThreadFinished) != null ? {audioShareSpawnThreadFinished: parseSuppressionCount(raw.audioShareSpawnThreadFinished) as number} : {}),
+				...(typeof raw.audioShareSpawnLastFailureReason === 'string' ? {audioShareSpawnLastFailureReason: raw.audioShareSpawnLastFailureReason} : {}),
+				...(typeof raw.audioShareEngineWantedIntent === 'boolean' ? {audioShareEngineWantedIntent: raw.audioShareEngineWantedIntent} : {}),
+				...(typeof raw.audioShareEngineCaptureNeeded === 'boolean' ? {audioShareEngineCaptureNeeded: raw.audioShareEngineCaptureNeeded} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenFailures) != null ? {audioShareWasapiOpenFailures: parseSuppressionCount(raw.audioShareWasapiOpenFailures) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenTargetIdentity) != null ? {audioShareWasapiOpenTargetIdentity: parseSuppressionCount(raw.audioShareWasapiOpenTargetIdentity) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenDeviceResolve) != null ? {audioShareWasapiOpenDeviceResolve: parseSuppressionCount(raw.audioShareWasapiOpenDeviceResolve) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenClientActivate) != null ? {audioShareWasapiOpenClientActivate: parseSuppressionCount(raw.audioShareWasapiOpenClientActivate) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenMixFormat) != null ? {audioShareWasapiOpenMixFormat: parseSuppressionCount(raw.audioShareWasapiOpenMixFormat) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenStreamInitialize) != null ? {audioShareWasapiOpenStreamInitialize: parseSuppressionCount(raw.audioShareWasapiOpenStreamInitialize) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenCaptureService) != null ? {audioShareWasapiOpenCaptureService: parseSuppressionCount(raw.audioShareWasapiOpenCaptureService) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenStreamStart) != null ? {audioShareWasapiOpenStreamStart: parseSuppressionCount(raw.audioShareWasapiOpenStreamStart) as number} : {}),
+				...(typeof raw.audioShareWasapiOpenLastStage === 'string' ? {audioShareWasapiOpenLastStage: raw.audioShareWasapiOpenLastStage} : {}),
+				...(typeof raw.audioShareWasapiOpenLastErrorCode === 'string' ? {audioShareWasapiOpenLastErrorCode: raw.audioShareWasapiOpenLastErrorCode} : {}),
 				...(typeof raw.audioShareCaptureLive === 'boolean'
 					? {audioShareCaptureLive: raw.audioShareCaptureLive}
 					: {}),
@@ -2504,6 +2727,9 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.audioShareCeilingBlocks) != null ? {audioShareCeilingBlocks: parseSuppressionCount(raw.audioShareCeilingBlocks) as number} : {}),
 				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
 					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
+					: {}),
+				...(parseSuppressionCount(raw.suppressionReportEmittedMonoMs) != null
+					? {suppressionReportEmittedMonoMs: parseSuppressionCount(raw.suppressionReportEmittedMonoMs) as number}
 					: {}),
 				suppressionReportComplete: suppressionSnapshotComplete(raw),
 			};
@@ -2751,6 +2977,22 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.audioShareSpawnFailures) != null
 					? {audioShareSpawnFailures: parseSuppressionCount(raw.audioShareSpawnFailures) as number}
 					: {}),
+				...(parseSuppressionCount(raw.audioShareSpawnKindUnresolved) != null ? {audioShareSpawnKindUnresolved: parseSuppressionCount(raw.audioShareSpawnKindUnresolved) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareSpawnThreadNotStarted) != null ? {audioShareSpawnThreadNotStarted: parseSuppressionCount(raw.audioShareSpawnThreadNotStarted) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareSpawnThreadFinished) != null ? {audioShareSpawnThreadFinished: parseSuppressionCount(raw.audioShareSpawnThreadFinished) as number} : {}),
+				...(typeof raw.audioShareSpawnLastFailureReason === 'string' ? {audioShareSpawnLastFailureReason: raw.audioShareSpawnLastFailureReason} : {}),
+				...(typeof raw.audioShareEngineWantedIntent === 'boolean' ? {audioShareEngineWantedIntent: raw.audioShareEngineWantedIntent} : {}),
+				...(typeof raw.audioShareEngineCaptureNeeded === 'boolean' ? {audioShareEngineCaptureNeeded: raw.audioShareEngineCaptureNeeded} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenFailures) != null ? {audioShareWasapiOpenFailures: parseSuppressionCount(raw.audioShareWasapiOpenFailures) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenTargetIdentity) != null ? {audioShareWasapiOpenTargetIdentity: parseSuppressionCount(raw.audioShareWasapiOpenTargetIdentity) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenDeviceResolve) != null ? {audioShareWasapiOpenDeviceResolve: parseSuppressionCount(raw.audioShareWasapiOpenDeviceResolve) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenClientActivate) != null ? {audioShareWasapiOpenClientActivate: parseSuppressionCount(raw.audioShareWasapiOpenClientActivate) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenMixFormat) != null ? {audioShareWasapiOpenMixFormat: parseSuppressionCount(raw.audioShareWasapiOpenMixFormat) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenStreamInitialize) != null ? {audioShareWasapiOpenStreamInitialize: parseSuppressionCount(raw.audioShareWasapiOpenStreamInitialize) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenCaptureService) != null ? {audioShareWasapiOpenCaptureService: parseSuppressionCount(raw.audioShareWasapiOpenCaptureService) as number} : {}),
+				...(parseSuppressionCount(raw.audioShareWasapiOpenStreamStart) != null ? {audioShareWasapiOpenStreamStart: parseSuppressionCount(raw.audioShareWasapiOpenStreamStart) as number} : {}),
+				...(typeof raw.audioShareWasapiOpenLastStage === 'string' ? {audioShareWasapiOpenLastStage: raw.audioShareWasapiOpenLastStage} : {}),
+				...(typeof raw.audioShareWasapiOpenLastErrorCode === 'string' ? {audioShareWasapiOpenLastErrorCode: raw.audioShareWasapiOpenLastErrorCode} : {}),
 				...(typeof raw.audioShareCaptureLive === 'boolean'
 					? {audioShareCaptureLive: raw.audioShareCaptureLive}
 					: {}),
@@ -2769,6 +3011,9 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				...(parseSuppressionCount(raw.suppressionReportEmittedAtMs) != null
 					? {suppressionReportEmittedAtMs: parseSuppressionCount(raw.suppressionReportEmittedAtMs) as number}
 					: {}),
+				...(parseSuppressionCount(raw.suppressionReportEmittedMonoMs) != null
+					? {suppressionReportEmittedMonoMs: parseSuppressionCount(raw.suppressionReportEmittedMonoMs) as number}
+					: {}),
 				suppressionReportComplete: suppressionSnapshotComplete(raw),
 				suppressionReportPresent: suppressionSnapshotPresent(raw),
 			};
@@ -2777,10 +3022,20 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 		case 'plugin-loaded':
 			return {type: 'plugin-loaded', slotId: str(raw.slotId), name: str(raw.name), classId: str(raw.classId), path: str(raw.path),
 				diagnostics: `path=${str(raw.path)} inputBuses=${num(raw.inputBuses)} outputBuses=${num(raw.outputBuses)} inChannels=${num(raw.inChannels)} outChannels=${num(raw.outChannels)} latencySamples=${num(raw.latencySamples)} hostContext=${str(raw.hostContext)}`};
-		case 'error':
+		case 'error': {
+			const label = (value: unknown): string | undefined =>
+				typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$/.test(value)
+					? value
+					: undefined;
 			return {type: 'error', message: str(raw.message),
 				...(str(raw.slotId) ? {slotId: str(raw.slotId)} : {}),
-				...(str(raw.source) ? {source: str(raw.source)} : {})};
+				...(str(raw.source) ? {source: str(raw.source)} : {}),
+				...(label(raw.stage) ? {stage: label(raw.stage)} : {}),
+				...(raw.openStage === null || label(raw.openStage)
+					? {openStage: raw.openStage === null ? null : label(raw.openStage)}
+					: {}),
+				...(label(raw.errorCode) ? {errorCode: label(raw.errorCode)} : {})};
+		}
 		case 'capture-recovered':
 			return {type: 'capture-recovered', source: str(raw.source)};
 		case 'editor-opened':
@@ -2984,19 +3239,28 @@ export class StudioEngine {
 	 * synthesis used to re-derive it from activity flags, so
 	 * a lagging activity report split the placeholder from
 	 * the snapshot the renderer consumes. */
-	private computeShareWanted(): boolean | null {
+	/** Main wanted = the CAPTURE-NEED definition (intent &&
+	 * !screen-direct), equal to the engine's
+	 * audioShareEngineCaptureNeeded. It is NOT the engine
+	 * intent definition (audioShareEngineWantedIntent),
+	 * which keeps a screen-suppressed share wanted. */
+	private computeShareMainWanted(): boolean | null {
 		const settings = this.profile?.settings;
 		return settings == null
 			? null
 			: settings.audioShareEnabled === true &&
 					settings.audioShareOutput != null &&
+					// Screen-direct wins (one direct track);
+					// wanted without this sat not-evaluated
+					// and expired.
+					this.activity.screenShareAudioDirect !== true &&
 					(this.activity.inCall ||
 						this.activity.liveSharing ||
 						this.activity.discordSending);
 	}
 	private nextWantedSnapshot(): ShareProofWantedSnapshot {
 		this.wantedSnapshotSeq += 1;
-		const wanted = this.computeShareWanted();
+		const wanted = this.computeShareMainWanted();
 		return {
 			wanted,
 			generation: this.engineGeneration,
@@ -3008,13 +3272,24 @@ export class StudioEngine {
 		const snapshot = this.nextWantedSnapshot();
 		this.notEvaluatedTracker.observe(this.suppression, snapshot.receivedMonoMs, snapshot);
 	}
-	private setSuppression(state: StudioSuppressionState | null): void {
+	private setSuppression(
+		state: StudioSuppressionState | null,
+		monoAgeAtReceiptMs?: number | null,
+	): void {
 		this.suppression = state;
 		this.suppressionAnchor =
 			state == null
 				? null
 				: {
-						ageAtReceiptMs: Math.max(0, Date.now() - state.atMs),
+						// Monotonic-measured age when the report
+						// carried the engine mono stamp; the wall
+						// difference is only the older-engine /
+						// main-synthesized-state fallback (synthesized
+						// states stamp atMs=now, so age zero either way).
+						ageAtReceiptMs:
+							monoAgeAtReceiptMs != null
+								? Math.max(0, monoAgeAtReceiptMs)
+								: Math.max(0, Date.now() - state.atMs),
 						monoAtReceiptMs: performance.now(),
 					};
 		const wantedSnapshot = this.nextWantedSnapshot();
@@ -3181,13 +3456,13 @@ export class StudioEngine {
 	 * generations: native counters reset per process, so main
 	 * (the external owner) keeps offsets and never lets the
 	 * published counters go backwards or vanish on exit. */
-	private shareProofCounterBase = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, discarded: 0, proofStops: 0, episode: 0};
+	private shareProofCounterBase = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, spawnKindUnresolved: 0, spawnThreadNotStarted: 0, spawnThreadFinished: 0, wasapiOpenFailures: 0, wasapiOpenTargetIdentity: 0, wasapiOpenDeviceResolve: 0, wasapiOpenClientActivate: 0, wasapiOpenMixFormat: 0, wasapiOpenStreamInitialize: 0, wasapiOpenCaptureService: 0, wasapiOpenStreamStart: 0, discarded: 0, proofStops: 0, episode: 0};
 	/** Which proof counters any accepted report has actually
 	 * carried: a never-reported counter is unknown (undefined),
 	 * never a fabricated measured 0. Once seen, the cumulative
 	 * value is retained across reports/generations as evidence. */
-	private shareProofCounterSeen = {evaluations: false, blocked: false, resumed: false, stale: false, spawnAttempts: false, spawnFailures: false, discarded: false, proofStops: false, episode: false};
-	private shareProofCounterRaw = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, discarded: 0, proofStops: 0, episode: 0};
+	private shareProofCounterSeen = {evaluations: false, blocked: false, resumed: false, stale: false, spawnAttempts: false, spawnFailures: false, spawnKindUnresolved: false, spawnThreadNotStarted: false, spawnThreadFinished: false, wasapiOpenFailures: false, wasapiOpenTargetIdentity: false, wasapiOpenDeviceResolve: false, wasapiOpenClientActivate: false, wasapiOpenMixFormat: false, wasapiOpenStreamInitialize: false, wasapiOpenCaptureService: false, wasapiOpenStreamStart: false, discarded: false, proofStops: false, episode: false};
+	private shareProofCounterRaw = {evaluations: 0, blocked: 0, resumed: 0, stale: 0, spawnAttempts: 0, spawnFailures: 0, spawnKindUnresolved: 0, spawnThreadNotStarted: 0, spawnThreadFinished: 0, wasapiOpenFailures: 0, wasapiOpenTargetIdentity: 0, wasapiOpenDeviceResolve: 0, wasapiOpenClientActivate: 0, wasapiOpenMixFormat: 0, wasapiOpenStreamInitialize: 0, wasapiOpenCaptureService: 0, wasapiOpenStreamStart: 0, discarded: 0, proofStops: 0, episode: 0};
 	/** Cumulative suppression episode counters (started /
 	 * released / unproven), same main-owned offset scheme. */
 	private suppressionCounterBase = {started: 0, released: 0, unproven: 0, overlapStarted: 0, overlapReleased: 0};
@@ -3225,6 +3500,20 @@ export class StudioEngine {
 	 * discarded as stale so freshness never moves backwards
 	 * onto an older tuple. */
 	private lastSuppressionEmittedAtMs: number | null = null;
+	/** Monotonic entrance state (current engine generation):
+	 * last accepted engine-mono stamp, the smallest
+	 * receipt-minus-emission offset seen (pipe transit
+	 * calibration: a queued snapshot's offset exceeds it by
+	 * exactly its queue delay), the proof-evaluation anchor on
+	 * the mono timeline, and the last accepted report's
+	 * mono-measured age at receipt for setSuppression. The
+	 * first report of a generation calibrates transit as zero
+	 * (its true transit is unmeasurable cross-process; stated
+	 * limit, bounded by spawn-to-first-report pipe time). */
+	private lastSuppressionEmittedMonoMs: number | null = null;
+	private suppressionMonoMinOffsetMs: number | null = null;
+	private lastShareProofEvalAnchorMonoMs: number | null = null;
+	private lastAcceptedSuppressionAgeAtReceiptMs: number | null = null;
 	/** Material fingerprint + proof code of the last accepted
 	 * report: a duplicate seq carrying different content is
 	 * not a replay but contradictory evidence under the same
@@ -3279,6 +3568,11 @@ export class StudioEngine {
 	private retiringReapedRaw = 0;
 	private retiringReapedSeen = false;
 	private shareDirectPcmDroppedEvents = 0;
+	private audioShareLastError: string | null = null;
+	private audioShareLastErrorStage: string | null = null;
+	private audioShareLastErrorOpenStage: string | null = null;
+	private audioShareLastErrorCode: string | null = null;
+	private audioShareErrorEvents = 0;
 	private discordSharePcmDroppedEvents = 0;
 	private staleEnginePcmChunksDropped = 0;
 	/** Spawn-failure retry backoff count (separate from the
@@ -3378,7 +3672,7 @@ export class StudioEngine {
 		// of serving the previous wanted until the next
 		// report. Observe only on a category change so the
 		// PCM gate's per-frame reads do not churn seq.
-		const wantedNow = this.computeShareWanted();
+		const wantedNow = this.computeShareMainWanted();
 		const wantedStateNow =
 			wantedNow === true ? 'wanted' : wantedNow === false ? 'idle' : 'unknown';
 		if (this.notEvaluatedTracker.snapshot(performance.now()).wantedState !== wantedStateNow) {
@@ -3399,6 +3693,11 @@ export class StudioEngine {
 			{
 				incompleteReportsDiscarded: this.suppressionIncompleteReportsDiscarded,
 				shareDirectPcmDroppedEvents: this.shareDirectPcmDroppedEvents,
+				audioShareLastError: this.audioShareLastError,
+				audioShareLastErrorStage: this.audioShareLastErrorStage,
+				audioShareLastErrorOpenStage: this.audioShareLastErrorOpenStage,
+				audioShareLastErrorCode: this.audioShareLastErrorCode,
+				audioShareErrorEvents: this.audioShareErrorEvents,
 				discordSharePcmDroppedEvents: this.discordSharePcmDroppedEvents,
 				staleEnginePcmChunksDropped: this.staleEnginePcmChunksDropped,
 				// Same monotonic effective clock as the
@@ -4429,6 +4728,104 @@ export class StudioEngine {
 	 * a new generation, so the previous raw folds into the
 	 * main-owned base. Published counters never go backwards
 	 * and never vanish on engine exit. */
+	/** Raw spawn-classification + WASAPI-open counters from
+	 * one engine report, keyed for cumulativeShareProofCounters
+	 * (classification sums to spawn failures and open stages
+	 * sum to the open total in the raw tuple, and folding
+	 * every part keeps both sums cumulative too). */
+	private shareSpawnOpenCounterRaw(report: {
+		readonly audioShareSpawnKindUnresolved?: number;
+		readonly audioShareSpawnThreadNotStarted?: number;
+		readonly audioShareSpawnThreadFinished?: number;
+		readonly audioShareWasapiOpenFailures?: number;
+		readonly audioShareWasapiOpenTargetIdentity?: number;
+		readonly audioShareWasapiOpenDeviceResolve?: number;
+		readonly audioShareWasapiOpenClientActivate?: number;
+		readonly audioShareWasapiOpenMixFormat?: number;
+		readonly audioShareWasapiOpenStreamInitialize?: number;
+		readonly audioShareWasapiOpenCaptureService?: number;
+		readonly audioShareWasapiOpenStreamStart?: number;
+	}): Record<string, number | undefined> {
+		return {
+			spawnKindUnresolved: report.audioShareSpawnKindUnresolved,
+			spawnThreadNotStarted: report.audioShareSpawnThreadNotStarted,
+			spawnThreadFinished: report.audioShareSpawnThreadFinished,
+			wasapiOpenFailures: report.audioShareWasapiOpenFailures,
+			wasapiOpenTargetIdentity: report.audioShareWasapiOpenTargetIdentity,
+			wasapiOpenDeviceResolve: report.audioShareWasapiOpenDeviceResolve,
+			wasapiOpenClientActivate: report.audioShareWasapiOpenClientActivate,
+			wasapiOpenMixFormat: report.audioShareWasapiOpenMixFormat,
+			wasapiOpenStreamInitialize: report.audioShareWasapiOpenStreamInitialize,
+			wasapiOpenCaptureService: report.audioShareWasapiOpenCaptureService,
+			wasapiOpenStreamStart: report.audioShareWasapiOpenStreamStart,
+		};
+	}
+
+	/** Cumulative spawn-classification + open fields for a
+	 * stored snapshot; last reason/stage/code are retained
+	 * evidence (a fresh engine generation reporting empty
+	 * must not erase the previous generation's last failure
+	 * while its counters remain in the cumulative totals). */
+	private shareSpawnOpenCounterFields(
+		counters: Readonly<Record<string, number | undefined>>,
+		last: {
+			readonly audioShareSpawnLastFailureReason?: string;
+			readonly audioShareWasapiOpenLastStage?: string;
+			readonly audioShareWasapiOpenLastErrorCode?: string;
+		},
+	): Record<string, number | string | undefined> {
+		return {
+			audioShareSpawnKindUnresolved: counters.spawnKindUnresolved,
+			audioShareSpawnThreadNotStarted: counters.spawnThreadNotStarted,
+			audioShareSpawnThreadFinished: counters.spawnThreadFinished,
+			audioShareSpawnLastFailureReason: last.audioShareSpawnLastFailureReason,
+			audioShareWasapiOpenFailures: counters.wasapiOpenFailures,
+			audioShareWasapiOpenTargetIdentity: counters.wasapiOpenTargetIdentity,
+			audioShareWasapiOpenDeviceResolve: counters.wasapiOpenDeviceResolve,
+			audioShareWasapiOpenClientActivate: counters.wasapiOpenClientActivate,
+			audioShareWasapiOpenMixFormat: counters.wasapiOpenMixFormat,
+			audioShareWasapiOpenStreamInitialize: counters.wasapiOpenStreamInitialize,
+			audioShareWasapiOpenCaptureService: counters.wasapiOpenCaptureService,
+			audioShareWasapiOpenStreamStart: counters.wasapiOpenStreamStart,
+			audioShareWasapiOpenLastStage: last.audioShareWasapiOpenLastStage,
+			audioShareWasapiOpenLastErrorCode: last.audioShareWasapiOpenLastErrorCode,
+		};
+	}
+
+	private shareSpawnOpenLast(
+		report: {
+			readonly audioShareSpawnLastFailureReason?: string;
+			readonly audioShareWasapiOpenLastStage?: string;
+			readonly audioShareWasapiOpenLastErrorCode?: string;
+		},
+		previous: {
+			readonly audioShareSpawnLastFailureReason?: string;
+			readonly audioShareWasapiOpenLastStage?: string;
+			readonly audioShareWasapiOpenLastErrorCode?: string;
+		} | null | undefined,
+	): {
+		audioShareSpawnLastFailureReason?: string;
+		audioShareWasapiOpenLastStage?: string;
+		audioShareWasapiOpenLastErrorCode?: string;
+	} {
+		return {
+			audioShareSpawnLastFailureReason:
+				report.audioShareSpawnLastFailureReason ||
+				previous?.audioShareSpawnLastFailureReason,
+			...(report.audioShareWasapiOpenLastStage
+				? {
+						audioShareWasapiOpenLastStage: report.audioShareWasapiOpenLastStage,
+						audioShareWasapiOpenLastErrorCode:
+							report.audioShareWasapiOpenLastErrorCode ?? '',
+					}
+				: {
+						audioShareWasapiOpenLastStage: previous?.audioShareWasapiOpenLastStage,
+						audioShareWasapiOpenLastErrorCode:
+							previous?.audioShareWasapiOpenLastErrorCode,
+					}),
+		};
+	}
+
 	private cumulativeShareProofCounters(raw: {
 		evaluations?: number;
 		blocked?: number;
@@ -4436,10 +4833,21 @@ export class StudioEngine {
 		stale?: number;
 		spawnAttempts?: number;
 		spawnFailures?: number;
+		spawnKindUnresolved?: number;
+		spawnThreadNotStarted?: number;
+		spawnThreadFinished?: number;
+		wasapiOpenFailures?: number;
+		wasapiOpenTargetIdentity?: number;
+		wasapiOpenDeviceResolve?: number;
+		wasapiOpenClientActivate?: number;
+		wasapiOpenMixFormat?: number;
+		wasapiOpenStreamInitialize?: number;
+		wasapiOpenCaptureService?: number;
+		wasapiOpenStreamStart?: number;
 		discarded?: number;
 		proofStops?: number;
 		episode?: number;
-	}): {evaluations: number | undefined; blocked: number | undefined; resumed: number | undefined; stale: number | undefined; spawnAttempts: number | undefined; spawnFailures: number | undefined; discarded: number | undefined; proofStops: number | undefined; episode: number | undefined} {
+	}): {evaluations: number | undefined; blocked: number | undefined; resumed: number | undefined; stale: number | undefined; spawnAttempts: number | undefined; spawnFailures: number | undefined; spawnKindUnresolved: number | undefined; spawnThreadNotStarted: number | undefined; spawnThreadFinished: number | undefined; wasapiOpenFailures: number | undefined; wasapiOpenTargetIdentity: number | undefined; wasapiOpenDeviceResolve: number | undefined; wasapiOpenClientActivate: number | undefined; wasapiOpenMixFormat: number | undefined; wasapiOpenStreamInitialize: number | undefined; wasapiOpenCaptureService: number | undefined; wasapiOpenStreamStart: number | undefined; discarded: number | undefined; proofStops: number | undefined; episode: number | undefined} {
 		type Key = keyof typeof this.shareProofCounterRaw;
 		const fold = (key: Key, value: number | undefined): number | undefined => {
 			if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
@@ -4462,6 +4870,17 @@ export class StudioEngine {
 			stale: fold('stale', raw.stale),
 			spawnAttempts: fold('spawnAttempts', raw.spawnAttempts),
 			spawnFailures: fold('spawnFailures', raw.spawnFailures),
+			spawnKindUnresolved: fold('spawnKindUnresolved', raw.spawnKindUnresolved),
+			spawnThreadNotStarted: fold('spawnThreadNotStarted', raw.spawnThreadNotStarted),
+			spawnThreadFinished: fold('spawnThreadFinished', raw.spawnThreadFinished),
+			wasapiOpenFailures: fold('wasapiOpenFailures', raw.wasapiOpenFailures),
+			wasapiOpenTargetIdentity: fold('wasapiOpenTargetIdentity', raw.wasapiOpenTargetIdentity),
+			wasapiOpenDeviceResolve: fold('wasapiOpenDeviceResolve', raw.wasapiOpenDeviceResolve),
+			wasapiOpenClientActivate: fold('wasapiOpenClientActivate', raw.wasapiOpenClientActivate),
+			wasapiOpenMixFormat: fold('wasapiOpenMixFormat', raw.wasapiOpenMixFormat),
+			wasapiOpenStreamInitialize: fold('wasapiOpenStreamInitialize', raw.wasapiOpenStreamInitialize),
+			wasapiOpenCaptureService: fold('wasapiOpenCaptureService', raw.wasapiOpenCaptureService),
+			wasapiOpenStreamStart: fold('wasapiOpenStreamStart', raw.wasapiOpenStreamStart),
 			discarded: fold('discarded', raw.discarded),
 			proofStops: fold('proofStops', raw.proofStops),
 			episode: fold('episode', raw.episode),
@@ -4559,6 +4978,22 @@ export class StudioEngine {
 		readonly audioShareProofDiscardedEvents?: number;
 		readonly audioShareSpawnAttempts?: number;
 		readonly audioShareSpawnFailures?: number;
+		readonly audioShareSpawnKindUnresolved?: number;
+		readonly audioShareSpawnThreadNotStarted?: number;
+		readonly audioShareSpawnThreadFinished?: number;
+		readonly audioShareSpawnLastFailureReason?: string;
+		readonly audioShareEngineWantedIntent?: boolean;
+		readonly audioShareEngineCaptureNeeded?: boolean;
+		readonly audioShareWasapiOpenFailures?: number;
+		readonly audioShareWasapiOpenTargetIdentity?: number;
+		readonly audioShareWasapiOpenDeviceResolve?: number;
+		readonly audioShareWasapiOpenClientActivate?: number;
+		readonly audioShareWasapiOpenMixFormat?: number;
+		readonly audioShareWasapiOpenStreamInitialize?: number;
+		readonly audioShareWasapiOpenCaptureService?: number;
+		readonly audioShareWasapiOpenStreamStart?: number;
+		readonly audioShareWasapiOpenLastStage?: string;
+		readonly audioShareWasapiOpenLastErrorCode?: string;
 		readonly audioShareCaptureLive?: boolean;
 		readonly audioShareCaptureStopping?: boolean;
 		readonly audioShareProofStopEvents?: number;
@@ -4599,6 +5034,22 @@ export class StudioEngine {
 			report.audioShareProofDiscardedEvents,
 			report.audioShareSpawnAttempts,
 			report.audioShareSpawnFailures,
+			report.audioShareSpawnKindUnresolved,
+			report.audioShareSpawnThreadNotStarted,
+			report.audioShareSpawnThreadFinished,
+			report.audioShareSpawnLastFailureReason,
+			report.audioShareEngineWantedIntent,
+			report.audioShareEngineCaptureNeeded,
+			report.audioShareWasapiOpenFailures,
+			report.audioShareWasapiOpenTargetIdentity,
+			report.audioShareWasapiOpenDeviceResolve,
+			report.audioShareWasapiOpenClientActivate,
+			report.audioShareWasapiOpenMixFormat,
+			report.audioShareWasapiOpenStreamInitialize,
+			report.audioShareWasapiOpenCaptureService,
+			report.audioShareWasapiOpenStreamStart,
+			report.audioShareWasapiOpenLastStage,
+			report.audioShareWasapiOpenLastErrorCode,
 			report.audioShareCaptureLive,
 			report.audioShareCaptureStopping,
 			report.audioShareProofStopEvents,
@@ -4635,6 +5086,7 @@ export class StudioEngine {
 		readonly proofAgeMs?: number | null;
 		readonly fingerprint?: string;
 		readonly emittedAtMs?: number;
+		readonly emittedMonoMs?: number;
 		readonly counters: ReadonlyArray<readonly [number | undefined, number]>;
 		readonly counterValues: {
 			readonly started?: number;
@@ -4652,14 +5104,21 @@ export class StudioEngine {
 			readonly proofStops?: number;
 		};
 	}): boolean {
-		// Emission stamp from the future (clock stepped back
-		// while the report queued): its age is unmeasurable,
-		// so it is incomplete evidence, never fresh proof.
-		// No tolerance: same machine, same wall clock, and
-		// both stamps truncate to ms, so a genuine emission
-		// never reads after its receipt; the old +250 ms
-		// tolerance forwarded share PCM up to 250 ms past
-		// the proof deadline on a future-stamped tuple.
+		const receiptMonoMs = performance.now();
+		const emittedMonoMs = report.emittedMonoMs ?? null;
+		// Entrance clock: with the engine monotonic stamp, NO
+		// wall-clock gate decides acceptance. The old future-
+		// stamp gate (emittedAtMs > Date.now()) plus the wall
+		// regression check below locked acceptance for the
+		// whole size of a backwards clock step (every later
+		// report regressed against the pre-step stamp) and a
+		// forwards step aged a young snapshot stale at receipt.
+		// Instant cannot step: ordering is the mono regression
+		// check, age is transit-calibrated mono, wall is
+		// display. The future-stamp gate survives ONLY as the
+		// older-engine fallback (no mono stamp): same machine,
+		// same wall clock, both stamps truncate to ms, so a
+		// genuine emission never reads after its receipt.
 		if (
 			!report.complete ||
 			report.seq == null ||
@@ -4667,7 +5126,7 @@ export class StudioEngine {
 			report.proofGeneration == null ||
 			report.proofEpisode == null ||
 			report.emittedAtMs == null ||
-			report.emittedAtMs > Date.now()
+			(emittedMonoMs == null && report.emittedAtMs > Date.now())
 		) {
 			if (
 				report.seq != null &&
@@ -4728,8 +5187,11 @@ export class StudioEngine {
 			(this.lastSuppressionReportSeq != null && report.seq <= this.lastSuppressionReportSeq) ||
 			(this.lastSuppressionGeneration != null && report.generation < this.lastSuppressionGeneration) ||
 			(this.lastShareProofGeneration != null && report.proofGeneration < this.lastShareProofGeneration) ||
-			(this.lastSuppressionEmittedAtMs != null &&
-				report.emittedAtMs < this.lastSuppressionEmittedAtMs) ||
+			(emittedMonoMs != null
+				? this.lastSuppressionEmittedMonoMs != null &&
+					emittedMonoMs < this.lastSuppressionEmittedMonoMs
+				: this.lastSuppressionEmittedAtMs != null &&
+					report.emittedAtMs < this.lastSuppressionEmittedAtMs) ||
 			report.counters.some(([value, raw]) => value != null && value < raw);
 		if (regresses) {
 			this.suppressionStaleReportsDiscarded += 1;
@@ -4978,10 +5440,14 @@ export class StudioEngine {
 				// on fabricated freshness and forwarded
 				// bus-2/252 PCM past it.
 				(evaluationsDelta <= 0 &&
-					this.lastShareProofEvalAnchorMs != null &&
 					report.proofAgeMs != null &&
-					report.emittedAtMs - report.proofAgeMs >
-						this.lastShareProofEvalAnchorMs + 10) ||
+					(emittedMonoMs != null
+						? this.lastShareProofEvalAnchorMonoMs != null &&
+							emittedMonoMs - report.proofAgeMs >
+								this.lastShareProofEvalAnchorMonoMs + 10
+						: this.lastShareProofEvalAnchorMs != null &&
+							report.emittedAtMs - report.proofAgeMs >
+								this.lastShareProofEvalAnchorMs + 10)) ||
 				// The episode advances only on an effective
 				// verdict transition or a proof-generation
 				// change, and each such advance is funded by
@@ -5027,6 +5493,22 @@ export class StudioEngine {
 		this.lastShareProofGeneration = report.proofGeneration;
 		this.lastShareProofEpisodeRaw = report.proofEpisode;
 		this.lastSuppressionEmittedAtMs = report.emittedAtMs;
+		if (emittedMonoMs != null) {
+			this.lastSuppressionEmittedMonoMs = emittedMonoMs;
+			const offsetMs = receiptMonoMs - emittedMonoMs;
+			this.suppressionMonoMinOffsetMs =
+				this.suppressionMonoMinOffsetMs == null
+					? offsetMs
+					: Math.min(this.suppressionMonoMinOffsetMs, offsetMs);
+			// Queue delay past the fastest transit seen this
+			// generation: a snapshot queued behind a stalled
+			// main loop / full pipe is exactly this old, on a
+			// clock no system step can move.
+			this.lastAcceptedSuppressionAgeAtReceiptMs =
+				offsetMs - this.suppressionMonoMinOffsetMs;
+		} else {
+			this.lastAcceptedSuppressionAgeAtReceiptMs = null;
+		}
 		this.lastSuppressionReportFingerprint = report.fingerprint ?? null;
 		this.lastShareProofCode = report.proofCode ?? null;
 		this.lastSuppressionVerdict = report.verdict ?? null;
@@ -5067,12 +5549,19 @@ export class StudioEngine {
 		// cleared verdict (age null) drops the anchor.
 		if (report.proofAgeMs == null) {
 			this.lastShareProofEvalAnchorMs = null;
+			this.lastShareProofEvalAnchorMonoMs = null;
 		} else if (
-			this.lastShareProofEvalAnchorMs == null ||
+			(emittedMonoMs != null
+				? this.lastShareProofEvalAnchorMonoMs == null
+				: this.lastShareProofEvalAnchorMs == null) ||
 			report.counterValues.evaluations == null ||
 			report.counterValues.evaluations > this.shareProofCounterRaw.evaluations
 		) {
-			this.lastShareProofEvalAnchorMs = report.emittedAtMs - report.proofAgeMs;
+			if (emittedMonoMs != null) {
+				this.lastShareProofEvalAnchorMonoMs = emittedMonoMs - report.proofAgeMs;
+			} else {
+				this.lastShareProofEvalAnchorMs = report.emittedAtMs - report.proofAgeMs;
+			}
 		}
 		return true;
 	}
@@ -5094,6 +5583,17 @@ export class StudioEngine {
 		readonly audioShareProofDiscardedEvents?: number;
 		readonly audioShareSpawnAttempts?: number;
 		readonly audioShareSpawnFailures?: number;
+		readonly audioShareSpawnKindUnresolved?: number;
+		readonly audioShareSpawnThreadNotStarted?: number;
+		readonly audioShareSpawnThreadFinished?: number;
+		readonly audioShareWasapiOpenFailures?: number;
+		readonly audioShareWasapiOpenTargetIdentity?: number;
+		readonly audioShareWasapiOpenDeviceResolve?: number;
+		readonly audioShareWasapiOpenClientActivate?: number;
+		readonly audioShareWasapiOpenMixFormat?: number;
+		readonly audioShareWasapiOpenStreamInitialize?: number;
+		readonly audioShareWasapiOpenCaptureService?: number;
+		readonly audioShareWasapiOpenStreamStart?: number;
 		readonly audioShareProofStopEvents?: number;
 		readonly audioShareProofEpisode?: number;
 		readonly retiringCaptureReapedEvents?: number;
@@ -5111,6 +5611,17 @@ export class StudioEngine {
 			[report.audioShareProofDiscardedEvents, this.shareProofCounterRaw.discarded],
 			[report.audioShareSpawnAttempts, this.shareProofCounterRaw.spawnAttempts],
 			[report.audioShareSpawnFailures, this.shareProofCounterRaw.spawnFailures],
+			[report.audioShareSpawnKindUnresolved, this.shareProofCounterRaw.spawnKindUnresolved],
+			[report.audioShareSpawnThreadNotStarted, this.shareProofCounterRaw.spawnThreadNotStarted],
+			[report.audioShareSpawnThreadFinished, this.shareProofCounterRaw.spawnThreadFinished],
+			[report.audioShareWasapiOpenFailures, this.shareProofCounterRaw.wasapiOpenFailures],
+			[report.audioShareWasapiOpenTargetIdentity, this.shareProofCounterRaw.wasapiOpenTargetIdentity],
+			[report.audioShareWasapiOpenDeviceResolve, this.shareProofCounterRaw.wasapiOpenDeviceResolve],
+			[report.audioShareWasapiOpenClientActivate, this.shareProofCounterRaw.wasapiOpenClientActivate],
+			[report.audioShareWasapiOpenMixFormat, this.shareProofCounterRaw.wasapiOpenMixFormat],
+			[report.audioShareWasapiOpenStreamInitialize, this.shareProofCounterRaw.wasapiOpenStreamInitialize],
+			[report.audioShareWasapiOpenCaptureService, this.shareProofCounterRaw.wasapiOpenCaptureService],
+			[report.audioShareWasapiOpenStreamStart, this.shareProofCounterRaw.wasapiOpenStreamStart],
 			[report.audioShareProofStopEvents, this.shareProofCounterRaw.proofStops],
 			[report.audioShareProofEpisode, this.shareProofCounterRaw.episode],
 			// Retiring reaped joins are cumulative evidence:
@@ -5202,7 +5713,7 @@ export class StudioEngine {
 		}
 		const screenDirect =
 			previous?.screenShareDirect ?? this.activity.screenShareAudioDirect === true;
-		const shareWanted = this.computeShareWanted() === true;
+		const shareWanted = this.computeShareMainWanted() === true;
 		if (previous == null && !screenDirect && !shareWanted && !this.audioDestinationLive()) return;
 		if (
 			previous != null &&
@@ -5249,6 +5760,10 @@ export class StudioEngine {
 			audioShareProofDiscardedEvents: counters.discarded,
 			audioShareSpawnAttempts: counters.spawnAttempts,
 			audioShareSpawnFailures: counters.spawnFailures,
+			...this.shareSpawnOpenCounterFields(counters, this.shareSpawnOpenLast({}, previous)),
+			audioShareEngineWantedIntent: previous?.audioShareEngineWantedIntent,
+			audioShareEngineCaptureNeeded: previous?.audioShareEngineCaptureNeeded,
+			audioShareMainWanted: shareWanted,
 			// Capture liveness is unknown here (the engine is
 			// alive, its report was partial): claiming stopped
 			// fabricated stop proof. Absent = unknown.
@@ -5280,6 +5795,10 @@ export class StudioEngine {
 		this.lastShareProofGeneration = null;
 		this.lastShareProofEpisodeRaw = null;
 		this.lastSuppressionEmittedAtMs = null;
+		this.lastSuppressionEmittedMonoMs = null;
+		this.suppressionMonoMinOffsetMs = null;
+		this.lastShareProofEvalAnchorMonoMs = null;
+		this.lastAcceptedSuppressionAgeAtReceiptMs = null;
 		this.lastSuppressionReportFingerprint = null;
 		this.lastShareProofCode = null;
 		this.lastSuppressionVerdict = null;
@@ -5336,7 +5855,7 @@ export class StudioEngine {
 		if (hadProof || latched) this.gateAckCounters.proofDiscards += 1;
 		const previous = this.suppression;
 		const activityScreenDirect = this.activity.screenShareAudioDirect === true;
-		const activityShareWanted = this.computeShareWanted() === true;
+		const activityShareWanted = this.computeShareMainWanted() === true;
 		if (
 			(previous != null && (previous.audioShareWanted || live)) ||
 			(previous == null && (activityScreenDirect || activityShareWanted))
@@ -5383,6 +5902,10 @@ export class StudioEngine {
 				audioShareProofDiscardedEvents: counters.discarded,
 				audioShareSpawnAttempts: counters.spawnAttempts,
 				audioShareSpawnFailures: counters.spawnFailures,
+				...this.shareSpawnOpenCounterFields(counters, this.shareSpawnOpenLast({}, previous)),
+				audioShareEngineWantedIntent: previous?.audioShareEngineWantedIntent,
+				audioShareEngineCaptureNeeded: previous?.audioShareEngineCaptureNeeded,
+				audioShareMainWanted: activityShareWanted,
 				audioShareCaptureLive: false,
 				audioShareCaptureStopping: false,
 				audioShareProofStopEvents: counters.proofStops,
@@ -5917,7 +6440,7 @@ export class StudioEngine {
 						overlapExcluded: event.overlapExcluded,
 						proofAgeMs: event.audioShareProofAgeMs ?? null,
 						fingerprint: this.suppressionReportFingerprint(event),
-						emittedAtMs: event.suppressionReportEmittedAtMs,
+						emittedAtMs: event.suppressionReportEmittedAtMs, emittedMonoMs: event.suppressionReportEmittedMonoMs,
 						counters: this.suppressionCounterPairs(event),
 						counterValues: this.suppressionCounterValues(event),
 					})
@@ -5952,6 +6475,7 @@ export class StudioEngine {
 					discarded: event.audioShareProofDiscardedEvents,
 					spawnAttempts: event.audioShareSpawnAttempts,
 					spawnFailures: event.audioShareSpawnFailures,
+					...this.shareSpawnOpenCounterRaw(event),
 					proofStops: event.audioShareProofStopEvents,
 					episode: event.audioShareProofEpisode,
 				});
@@ -5987,17 +6511,25 @@ export class StudioEngine {
 					audioShareProofDiscardedEvents: proofCounters.discarded,
 					audioShareSpawnAttempts: proofCounters.spawnAttempts,
 					audioShareSpawnFailures: proofCounters.spawnFailures,
+					...this.shareSpawnOpenCounterFields(
+						proofCounters,
+						this.shareSpawnOpenLast(event, this.suppression),
+					),
+					audioShareEngineWantedIntent: event.audioShareEngineWantedIntent,
+					audioShareEngineCaptureNeeded: event.audioShareEngineCaptureNeeded,
 					audioShareCaptureLive: event.audioShareCaptureLive,
 					audioShareCaptureStopping: event.audioShareCaptureStopping,
 					audioShareProofStopEvents: proofCounters.proofStops,
 					audioShareProofEpisode: proofCounters.episode,
 					suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
+					suppressionReportEmittedMonoMs: event.suppressionReportEmittedMonoMs,
 					engineGeneration: this.engineGeneration,
 					// Freshness anchors to engine emission, not
 					// pipe receipt: a queued snapshot is as old
 					// as its emission stamp says.
+					// Wall stamp is display; age decides on mono.
 					atMs: Math.min(event.suppressionReportEmittedAtMs ?? Date.now(), Date.now()),
-				});
+				}, this.lastAcceptedSuppressionAgeAtReceiptMs);
 				break;
 			}
 			case 'latency':
@@ -6070,7 +6602,7 @@ export class StudioEngine {
 						sharePendingMs: event.shareCaptureStopPendingMs,
 						proofAgeMs: event.audioShareProofAgeMs ?? null,
 						fingerprint: this.suppressionReportFingerprint(event),
-						emittedAtMs: event.suppressionReportEmittedAtMs,
+						emittedAtMs: event.suppressionReportEmittedAtMs, emittedMonoMs: event.suppressionReportEmittedMonoMs,
 						counters: this.suppressionCounterPairs(event),
 						counterValues: this.suppressionCounterValues(event),
 					});
@@ -6084,6 +6616,7 @@ export class StudioEngine {
 								discarded: event.audioShareProofDiscardedEvents,
 								spawnAttempts: event.audioShareSpawnAttempts,
 								spawnFailures: event.audioShareSpawnFailures,
+								...this.shareSpawnOpenCounterRaw(event),
 								proofStops: event.audioShareProofStopEvents,
 								episode: event.audioShareProofEpisode,
 							}
@@ -6266,6 +6799,16 @@ export class StudioEngine {
 					...(reportAccepted && event.audioShareWanted != null
 						? {audioShareWanted: event.audioShareWanted}
 						: {}),
+					...(reportAccepted && event.audioShareEngineWantedIntent != null
+						? {audioShareEngineWantedIntent: event.audioShareEngineWantedIntent}
+						: prevDiag?.audioShareEngineWantedIntent != null
+							? {audioShareEngineWantedIntent: prevDiag.audioShareEngineWantedIntent}
+							: {}),
+					...(reportAccepted && event.audioShareEngineCaptureNeeded != null
+						? {audioShareEngineCaptureNeeded: event.audioShareEngineCaptureNeeded}
+						: prevDiag?.audioShareEngineCaptureNeeded != null
+							? {audioShareEngineCaptureNeeded: prevDiag.audioShareEngineCaptureNeeded}
+							: {}),
 					...(reportAccepted && event.suppressedSourceIds != null
 						? {suppressedSourceIds: event.suppressedSourceIds}
 						: {}),
@@ -6311,6 +6854,10 @@ export class StudioEngine {
 					audioShareProofDiscardedEvents: proofCounters.discarded,
 					audioShareSpawnAttempts: proofCounters.spawnAttempts,
 					audioShareSpawnFailures: proofCounters.spawnFailures,
+					...this.shareSpawnOpenCounterFields(
+						proofCounters,
+						this.shareSpawnOpenLast(reportAccepted ? event : {}, prevDiag),
+					),
 					...(reportAccepted && event.audioShareCaptureLive != null
 						? {audioShareCaptureLive: event.audioShareCaptureLive}
 						: {}),
@@ -6407,14 +6954,21 @@ export class StudioEngine {
 						audioShareProofDiscardedEvents: proofCounters.discarded,
 						audioShareSpawnAttempts: proofCounters.spawnAttempts,
 						audioShareSpawnFailures: proofCounters.spawnFailures,
+						...this.shareSpawnOpenCounterFields(
+							proofCounters,
+							this.shareSpawnOpenLast(event, this.suppression),
+						),
+						audioShareEngineWantedIntent: event.audioShareEngineWantedIntent,
+						audioShareEngineCaptureNeeded: event.audioShareEngineCaptureNeeded,
 						audioShareCaptureLive: event.audioShareCaptureLive,
 						audioShareCaptureStopping: event.audioShareCaptureStopping,
 						audioShareProofStopEvents: proofCounters.proofStops,
 						audioShareProofEpisode: proofCounters.episode,
 						suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
+						suppressionReportEmittedMonoMs: event.suppressionReportEmittedMonoMs,
 						engineGeneration: this.engineGeneration,
 						atMs: Math.min(event.suppressionReportEmittedAtMs ?? Date.now(), Date.now()),
-					});
+					}, this.lastAcceptedSuppressionAgeAtReceiptMs);
 				}
 				const nowMs = Date.now();
 				if (nowMs - this.lastLatencyLogAtMs >= 10000) {
@@ -6508,6 +7062,7 @@ export class StudioEngine {
 			case 'error':
 				this.lastError = event.message;
 				this.lastErrorSource = event.source ?? event.slotId ?? null;
+				if (event.source === 'audio-share') { this.audioShareLastError = event.message; this.audioShareLastErrorStage = event.stage ?? null; this.audioShareLastErrorOpenStage = event.openStage ?? null; this.audioShareLastErrorCode = event.errorCode ?? null; this.audioShareErrorEvents += 1; }
 				if (event.source === 'voice-mic' && this.fixedInputError !== event.message) {
 					this.fixedInputError = event.message;
 					this.sendActivity();
