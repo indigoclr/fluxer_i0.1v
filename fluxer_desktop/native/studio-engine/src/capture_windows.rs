@@ -41,8 +41,9 @@
 #![cfg(windows)]
 
 use crate::capture::{
-    emit_capture_recovered, CaptureActivity, CaptureHealthAnnouncer, CaptureKind, EventSink,
-    Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
+    emit_capture_recovered, record_share_wasapi_open_failure, CaptureActivity,
+    CaptureHealthAnnouncer, CaptureKind, EventSink, Ring, ShareWasapiOpenStage,
+    CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
@@ -312,14 +313,39 @@ impl TargetRefusal {
 /// Capture failure split: a WASAPI error retries with backoff
 /// (device invalidation, exclusive-mode contention, ...); a
 /// target refusal is terminal for the generation.
+/// `open_stage` names the WASAPI open stage that failed, or
+/// None for a failure after the stream started (read loop):
+/// only open-stage failures of the audio-share capture are
+/// counted in the share open-failure counters (the spawn
+/// counters cannot see inside this thread's retry loop).
 enum CaptureError {
-    Windows(windows::core::Error),
-    Terminal(TargetRefusal),
+    Windows {
+        error: windows::core::Error,
+        open_stage: Option<ShareWasapiOpenStage>,
+    },
+    Terminal {
+        refusal: TargetRefusal,
+        open_stage: Option<ShareWasapiOpenStage>,
+    },
 }
 
 impl From<windows::core::Error> for CaptureError {
     fn from(error: windows::core::Error) -> Self {
-        CaptureError::Windows(error)
+        // Untagged = read-loop failure (stream already open).
+        CaptureError::Windows { error, open_stage: None }
+    }
+}
+
+impl CaptureError {
+    fn open(error: windows::core::Error, stage: ShareWasapiOpenStage) -> Self {
+        CaptureError::Windows { error, open_stage: Some(stage) }
+    }
+
+    fn open_stage(&self) -> Option<ShareWasapiOpenStage> {
+        match self {
+            CaptureError::Windows { open_stage, .. } => *open_stage,
+            CaptureError::Terminal { open_stage, .. } => *open_stage,
+        }
     }
 }
 
@@ -620,11 +646,17 @@ fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), TargetRefusa
     check_not_own_tree(snapshot.pid)
 }
 
-fn emit_target_refusal(events: &EventSink, source_name: &str, refusal: &TargetRefusal) {
+fn emit_target_refusal(
+    events: &EventSink,
+    source_name: &str,
+    refusal: &TargetRefusal,
+    open_stage: Option<ShareWasapiOpenStage>,
+) {
     events(serde_json::json!({
         "type": "error",
         "source": source_name,
         "stage": refusal.stage,
+        "openStage": open_stage.map(|stage| stage.as_str()),
         "message": format!("capture '{source_name}': {}", refusal.message),
     }));
 }
@@ -731,17 +763,24 @@ fn open_client(
                     // capture; never fall back to a default.
                     let Some(identity) = identity.filter(|id| id.pid == *target_process_id)
                     else {
-                        return Err(CaptureError::Terminal(TargetRefusal::new(
+                        return Err(CaptureError::Terminal {
+                            refusal: TargetRefusal::new(
                             "target-identity-unverified",
                             format!(
                                 "app-output target pid {target_process_id} identity was \
                                  not verified; refusing to capture unverified — \
                                  reselect the app output"
                             ),
-                        )));
+                            ),
+                            open_stage: Some(ShareWasapiOpenStage::TargetIdentity),
+                        });
                     };
-                    check_process_identity(identity).map_err(CaptureError::Terminal)?;
-                    let client = activate_process_loopback(*target_process_id)?;
+                    check_process_identity(identity).map_err(|refusal| CaptureError::Terminal {
+                        refusal,
+                        open_stage: Some(ShareWasapiOpenStage::TargetIdentity),
+                    })?;
+                    let client = activate_process_loopback(*target_process_id)
+                        .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::ClientActivate))?;
                     // Process loopback has no mix format; request 48 kHz float stereo.
                     let format = Box::new(WAVEFORMATEX {
                         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -768,16 +807,29 @@ fn open_client(
                 }
                 CaptureKind::Endpoint { device_id, channel_pair_start } => {
                     let enumerator: IMMDeviceEnumerator =
-                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| {
+                            CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve)
+                        })?;
                     let device = match device_id {
-                        Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
-                        None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)?,
+                        Some(id) => enumerator
+                            .GetDevice(&HSTRING::from(id.as_str()))
+                            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve))?,
+                        None => enumerator
+                            .GetDefaultAudioEndpoint(eCapture, eConsole)
+                            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve))?,
                     };
-                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                    let mix = client.GetMixFormat()?;
+                    let client: IAudioClient = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::ClientActivate))?;
+                    let mix = client
+                        .GetMixFormat()
+                        .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::MixFormat))?;
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
-                        return Err(windows::core::Error::from_win32().into());
+                        return Err(CaptureError::open(
+                            windows::core::Error::from_win32(),
+                            ShareWasapiOpenStage::MixFormat,
+                        ));
                     };
                     Ok(ActivatedClient {
                         client,
@@ -791,16 +843,29 @@ fn open_client(
                 }
                 CaptureKind::RenderLoopback { device_id } => {
                     let enumerator: IMMDeviceEnumerator =
-                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| {
+                            CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve)
+                        })?;
                     let device = match device_id {
-                        Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
-                        None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+                        Some(id) => enumerator
+                            .GetDevice(&HSTRING::from(id.as_str()))
+                            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve))?,
+                        None => enumerator
+                            .GetDefaultAudioEndpoint(eRender, eConsole)
+                            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::DeviceResolve))?,
                     };
-                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                    let mix = client.GetMixFormat()?;
+                    let client: IAudioClient = device
+                        .Activate(CLSCTX_ALL, None)
+                        .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::ClientActivate))?;
+                    let mix = client
+                        .GetMixFormat()
+                        .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::MixFormat))?;
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
-                        return Err(windows::core::Error::from_win32().into());
+                        return Err(CaptureError::open(
+                            windows::core::Error::from_win32(),
+                            ShareWasapiOpenStage::MixFormat,
+                        ));
                     };
                     Ok(ActivatedClient {
                         client,
@@ -837,7 +902,7 @@ fn open_client(
         )
     };
     let opened = activated.finish();
-    init?;
+    init.map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::StreamInitialize))?;
     Ok(opened)
 }
 
@@ -868,7 +933,13 @@ pub fn run_capture(
             Ok(identity) => process_identity = Some(identity),
             Err(refusal) => {
                 ring.set_activity(CaptureActivity::Retrying);
-                emit_target_refusal(&events, source_name, &refusal);
+                if source_name == "audio-share" {
+                    record_share_wasapi_open_failure(
+                        ShareWasapiOpenStage::TargetIdentity,
+                        None,
+                    );
+                }
+                emit_target_refusal(&events, source_name, &refusal, Some(ShareWasapiOpenStage::TargetIdentity));
                 wait_for_stop(&stop);
                 if let Some(handle) = mmcss {
                     unsafe {
@@ -901,7 +972,13 @@ pub fn run_capture(
         ring.set_activity(CaptureActivity::Opening);
         match capture_once(&kind, process_identity.as_ref(), &ring, &stop, &events, source_name, &mut last_error_message, &mut health) {
             Ok(()) => break, // stopped cleanly
-            Err(CaptureError::Terminal(refusal)) => {
+            Err(error @ CaptureError::Terminal { .. }) => {
+                let CaptureError::Terminal { refusal, .. } = &error else { unreachable!() };
+                if source_name == "audio-share" {
+                    if let Some(stage) = error.open_stage() {
+                        record_share_wasapi_open_failure(stage, None);
+                    }
+                }
                 // Target exited / pid reused / identity lost /
                 // own tree: stop with the named error instead
                 // of retrying the bare pid (which could only
@@ -912,12 +989,17 @@ pub fn run_capture(
                 ring.set_activity(CaptureActivity::Retrying);
                 health.on_error();
                 if !stop.load(Ordering::SeqCst) {
-                    emit_target_refusal(&events, source_name, &refusal);
+                    emit_target_refusal(&events, source_name, refusal, error.open_stage());
                 }
                 wait_for_stop(&stop);
                 break;
             }
-            Err(CaptureError::Windows(error)) => {
+            Err(CaptureError::Windows { error, open_stage }) => {
+                if source_name == "audio-share" {
+                    if let Some(stage) = open_stage {
+                        record_share_wasapi_open_failure(stage, Some(error.code().0));
+                    }
+                }
                 ring.set_activity(CaptureActivity::Retrying);
                 health.on_error();
                 if stop.load(Ordering::SeqCst) {
@@ -939,7 +1021,16 @@ pub fn run_capture(
                     events(serde_json::json!({
                         "type": "error",
                         "source": source_name,
+                        // stage = classified error kind;
+                        // openStage = WASAPI open stage that
+                        // failed (null after stream start);
+                        // errorCode = HRESULT. All three are
+                        // label-shaped: main retains them so
+                        // the debug copy names the failure
+                        // without the free-text message.
                         "stage": stage,
+                        "openStage": open_stage.map(|stage| stage.as_str()),
+                        "errorCode": format!("0x{:08x}", error.code().0 as u32),
                         "message": message,
                     }));
                 }
@@ -1000,8 +1091,12 @@ fn capture_once(
         }
     };
     unsafe {
-        let capture: IAudioCaptureClient = client.GetService()?;
-        client.Start()?;
+        let capture: IAudioCaptureClient = client
+            .GetService()
+            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::CaptureService))?;
+        client
+            .Start()
+            .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::StreamStart))?;
         let mut resampler = Resampler::new(format.sample_rate);
         // Clock-drift correction: target 5 ms trough ring fill
         // (~7.5-10 ms mean standing latency; was 10 ms trough /
@@ -1026,7 +1121,10 @@ fn capture_once(
             while !stop.load(Ordering::SeqCst) {
                 if let Some(identity) = identity {
                     if last_identity_check.elapsed() >= std::time::Duration::from_secs(1) {
-                        check_process_identity(identity).map_err(CaptureError::Terminal)?;
+                        check_process_identity(identity).map_err(|refusal| CaptureError::Terminal {
+                            refusal,
+                            open_stage: None,
+                        })?;
                         last_identity_check = std::time::Instant::now();
                     }
                 }
