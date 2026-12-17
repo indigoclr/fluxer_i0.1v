@@ -113,12 +113,14 @@ import {
 	TURN_OFF_STREAM_DESCRIPTOR,
 	UNFOCUS_DESCRIPTOR,
 } from '@app/features/ui/action_menu/items/voice_participant_menu_data/shared';
+import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
 import * as SoundCommands from '@app/features/ui/commands/SoundCommands';
 import * as TextCopyCommands from '@app/features/ui/commands/TextCopyCommands';
 import type {
 	MenuCheckboxType,
+	MenuCustomType,
 	MenuGroupType,
 	MenuItemType,
 	MenuSliderType,
@@ -207,7 +209,7 @@ const ENTRANCE_SOUND_VOLUME_DESCRIPTOR = msg({
 	comment: "Voice menu slider label for a user's entrance sound playback volume.",
 });
 
-type VoiceParticipantMenuLeafItem = MenuItemType | MenuCheckboxType | MenuSliderType | MenuSubmenuItemType;
+type VoiceParticipantMenuLeafItem = MenuItemType | MenuCheckboxType | MenuSliderType | MenuSubmenuItemType | MenuCustomType;
 
 export interface VoiceParticipantMenuDataOptions extends VoiceParticipantMenuRequest {
 	user: User;
@@ -1436,6 +1438,15 @@ export function useVoiceParticipantMenuData(options: VoiceParticipantMenuDataOpt
 						)),
 					);
 				},
+			});
+			// Audio-path debug directly under "Debug user"
+			// (developer mode only): send track / Master OUT
+			// arrival / publication / engine state in place.
+			advancedActions.push({
+				id: 'audio-debug',
+				customContent: (
+					<AudioDebugMenuSection data-flx="ui.action-menu.items.voice-participant-menu-data.groups.audio-debug" />
+				),
 			});
 		}
 		advancedActions.push({
