@@ -319,3 +319,42 @@ describe('batch A: saved designated-output canonicalization', () => {
 		).toMatchObject({group: 'capture', inputKind: 'hardware-loopback'});
 	});
 });
+
+describe('TotalMix ordinary-name IF pair candidate', () => {
+	it('keeps the 2ch RME pair (hardware-loopback + wasapi-loopback kind) shareable', () => {
+		// Exact shape classifyWindowsEndpoint+captureShareInput
+		// now emit for 'Analog 1+2 (RME Fireface UCX)': TotalMix
+		// loopback does not rename the WDM endpoint.
+		const candidates = audioShareOutputCandidates({
+			capture: [
+				{
+					id: '{rme-an12}',
+					name: 'Analog 1+2 (RME Fireface UCX)',
+					channels: 2,
+					kind: 'wasapi-loopback',
+					inputKind: 'hardware-loopback',
+					group: 'capture',
+				},
+			],
+			render: [],
+			processes: [],
+		});
+		expect(candidates).toHaveLength(1);
+		expect(isAudioShareOutputShareable(toAudioShareOutputSelection(candidates[0]!))).toBe(true);
+	});
+});
+
+describe('brand-unknown IF candidate (04)', () => {
+	it('warning-bearing other is selectable+labelled; unwarned other excluded', () => {
+		const candidates = audioShareOutputCandidates({capture: [
+			{id: '{xyz}', name: 'Analog 1+2 (XYZ)', channels: 2, kind: 'other', inputKind: 'hardware-loopback', group: 'capture', shareCandidateWarning: 'ブランド不明・IF側Loopback要確認'},
+			{id: '{mono}', name: 'Analog 1 (XYZ)', channels: 1, kind: 'other', inputKind: 'hardware-loopback', group: 'capture'},
+		], render: [], processes: []});
+		expect(candidates.map((c) => c.id)).toEqual(['{xyz}']);
+		expect(audioShareCandidateLabel(candidates[0]!)).toContain('⚠ブランド不明');
+		// Proof gate unchanged: capture shareability as before,
+		// engine proof/capture/silence still decide sounding.
+		expect(isAudioShareOutputShareable(toAudioShareOutputSelection(candidates[0]!))).toBe(true);
+		expect(toAudioShareOutputSelection(candidates[0]!)).not.toHaveProperty('shareCandidateWarning');
+	});
+});
