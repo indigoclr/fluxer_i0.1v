@@ -80,12 +80,14 @@ import {
 	sendDiscordMessage,
 	setDiscordSending,
 } from '@electron/main/DiscordBotAdapter';
-import {audioShareProofBlockedState, audioShareProofProvenState, locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine, suppressionMaterialKeyOf} from '@electron/main/StudioEngine';
+import {audioShareEffectiveEnabled, audioShareProofProvenState, locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine, suppressionMaterialKeyOf} from '@electron/main/StudioEngine';
 import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
-import {PcmCreditGate} from '@electron/studio/PcmCreditGate';
-import {PcmTargetClaim, type PcmTargetClaimKind} from '@electron/studio/PcmTargetClaim';
+import {forgetKindOwnedCreditLanes, PCM_CREDIT_EXPIRY_MS, PcmCreditGate} from '@electron/studio/PcmCreditGate';
+import {PcmTargetClaim, ShareOnlyVoiceClaim, type PcmHubDestinations, type PcmTargetClaimKind, type PcmTargetClaimResult} from '@electron/studio/PcmTargetClaim';
+import {normalizePcmAckOutcome, PcmConsumerLease, type PcmExplicitOperation, type PcmKindActivity, type PcmLeaseEvent} from '@electron/studio/PcmConsumerLease';
+import {Bus2ShareGate, DiscordSendTapCounters, scopedFirstZeroHops} from '@electron/studio/PcmChainDiagnostics';
 import {DiscordPcmDeferredQueue, handleDeferredDiscordPcmFrame, type DiscordPcmFrameDeps} from '@electron/studio/DiscordPcmDeferredQueue';
 import type {StudioPcmRoutingSnapshot} from '@fluxer/desktop_ipc/src/StudioPcmRoutingContract';
 import type {MasterPcmStamp} from '@electron/studio/MasterPcmStamp';
@@ -475,6 +477,25 @@ const screenReportLease = new ScreenReportLease();
 const screenLeaseBoundWindows = new Set<number>();
 function clearScreenReportContribution(reason: string): void {
 	logger.warn('Studio screen report cleared', {reason});
+	const destinationsBeforeClear = pcmTargetClaim.destinations();
+	const shareOnlyReleased = shareOnlyVoiceClaim.noteShareEnded();
+	if (shareOnlyReleased != null && !lastActivity.inCall) {
+		// C-4: go through the release helper, never a raw
+		// claim release: the raw path bypassed lane forget,
+		// so up to PCM_CREDIT_QUEUE_FRAMES (4) queued frames
+		// per displaced lane could stale-flush on the next
+		// ack / re-claim after the share episode ended.
+		releasePcmTargetClaim('voice', shareOnlyReleased);
+	}
+	// The screen episode is over even when the voice claim
+	// stays for a live call: queued direct-share (bus 2)
+	// frames are stale screen audio and must not flush into
+	// the next episode (max 4 queued, counted by the gate).
+	// Bus 1 Master / bus 252 lanes of a continuing call are
+	// untouched.
+	if (destinationsBeforeClear.bus2.webContentsId != null) {
+		pcmCreditGate.forgetLane(destinationsBeforeClear.bus2.webContentsId, 2);
+	}
 	studioEngine.noteScreenReportSeq(screenReportLease.snapshot(Date.now()).seq);
 	applyActivityReport({
 		source: 'screen',
@@ -719,6 +740,10 @@ interface PcmForwardPayload {
 	readonly sampleRate: number;
 	readonly samples: Float32Array;
 	readonly localMonitor?: boolean;
+	/** C-2 silent explicit-recovery probe: samples are zeroed,
+	 * localMonitor stripped, and forwarded counters exclude it.
+	 * Only its accepted ack (consumer proof) opens forwarding. */
+	readonly preProofProbe?: boolean;
 	readonly sentAtMs: number;
 	readonly [key: string]: unknown;
 }
@@ -731,7 +756,8 @@ const pcmCreditGate = new PcmCreditGate<PcmForwardPayload>();
  */
 /**
  * PCM target claim owner (PcmTargetClaim), entry matrix
- * per-bus hub: bus1 voice>mic-test, bus2 voice, bus252 discord>voice;
+ * per-bus hub: bus1 voice>mic-test>monitor(non-claim fallback),
+ * bus2 voice, bus252 discord>voice;
  * discord (join/receiving owner) claims next so Discord-only
  * receive (bus 252, no Fluxer call) has a destination instead
  * of dropping every frame, and a mic test or a Fluxer voice
@@ -741,8 +767,41 @@ const pcmCreditGate = new PcmCreditGate<PcmForwardPayload>();
  * auxiliary and bridgeState registrations never claim
  * (M2/D5/A8/B5: they stole Master + Discord-receive PCM into
  * a window with no bridge/worklet). No title-guess fallback.
+ * Monitor alone (mixer/settings Monitor surface open, no
+ * call/mic-test) registers only the non-claim bus-1 fallback:
+ * localMonitor-flagged frames arrive there, it cannot steal
+ * from voice/mic-test or absorb bus 2/252, and voice return
+ * (leave/stop) hands bus 1 back to it automatically.
  */
 const pcmTargetClaim = new PcmTargetClaim();
+const shareOnlyVoiceClaim = new ShareOnlyVoiceClaim();
+/** C-4: a destination transition must not leave the displaced
+ * window's credit lane queued: its next ack would flush stale
+ * frames to a window that no longer owns the bus. Forget every
+ * lane whose destination window changed (same-window kind
+ * changes keep the lane: the window still owns the bus). */
+function forgetDisplacedPcmLanes(before: PcmHubDestinations): void {
+	const after = pcmTargetClaim.destinations();
+	const pairs = [
+		[1, before.bus1, after.bus1],
+		[2, before.bus2, after.bus2],
+		[252, before.bus252, after.bus252],
+	] as const;
+	for (const [bus, previous, current] of pairs) {
+		if (previous.webContentsId != null && previous.webContentsId !== current.webContentsId) {
+			pcmCreditGate.forgetLane(previous.webContentsId, bus);
+		}
+	}
+}
+/** H-1/H-2/H-3: real consumer proof (truthful preload acks),
+ * lease expiry with standby promotion, and claim/activity
+ * binding. Claim decisions stay in PcmTargetClaim; evidence
+ * and deadlines live here. */
+const pcmConsumerLease = new PcmConsumerLease(pcmTargetClaim);
+/** H-6: bus-2 five conditions counted individually. */
+const bus2ShareGate = new Bus2ShareGate();
+/** H-7: Discord send tap hops (generated -> gate -> adapter). */
+const discordSendTap = new DiscordSendTapCounters();
 /** PCM routing hop evidence: frames forwarded, frames
  * dropped with no live target. Master bus 1 and Discord
  * receive bus 252 share this destination, so a steal or an
@@ -760,6 +819,7 @@ let pcmDroppedNoTargetFrames = 0;
 let bus1ForwardedFrames = 0;
 let bus1ForwardedVoiceTargetFrames = 0;
 let bus1ForwardedMicTestTargetFrames = 0;
+let bus1ForwardedMonitorTargetFrames = 0;
 let bus1DroppedNoTargetFrames = 0;
 let bus1DroppedNoTargetWhileMicTestFrames = 0;
 let bus1DroppedActivityGateFrames = 0;
@@ -799,18 +859,117 @@ const discordPcmDeferred = new DiscordPcmDeferredQueue({
 	},
 });
 function deferDiscordPcm(frame: () => void): void {
-	discordPcmDeferred.defer(frame);
+	if (!discordPcmDeferred.defer(frame)) discordSendTap.noteDeferredCapDropped();
 }
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
+const pcmLifecycleBoundIds = new Set<number>();
+
+/** Reload / renderer-crash evidence for the consumer lease.
+ * A reload keeps the webContents id and the claim, so without
+ * this the lease could not tell "page re-running" from "dead
+ * consumer"; a gone renderer can consume nothing at all. */
+function bindPcmWindowLifecycle(webContentsId: number): void {
+	if (pcmLifecycleBoundIds.has(webContentsId)) return;
+	const win = windowByWebContentsId(webContentsId);
+	if (win == null) return;
+	pcmLifecycleBoundIds.add(webContentsId);
+	win.webContents.on(
+		'did-start-navigation',
+		(_event: Electron.Event, _url: string, isSameDoc: boolean, isMainFrame: boolean) => {
+			if (isMainFrame && !isSameDoc) {
+				pcmConsumerLease.noteReload(webContentsId, Date.now());
+				// The Monitor surface that registered the non-claim
+				// fallback is gone until the reloaded page reopens
+				// it and re-reports; a stale registration would
+				// absorb Monitor frames into a page with no player.
+				pcmTargetClaim.clearMonitorDestinations(webContentsId);
+				// C-4: the preload that owed the acks is gone;
+				// stale in-flight/queued credit must not flush
+				// old audio into the reloaded page.
+				pcmCreditGate.forget(webContentsId);
+			}
+		},
+	);
+	win.webContents.on('render-process-gone', () => {
+		const monitorCleared = pcmTargetClaim.clearMonitorDestinations(webContentsId);
+		const events = pcmConsumerLease.noteRendererGone(webContentsId, Date.now());
+		pcmCreditGate.forget(webContentsId);
+		pcmConsumerLease.forgetWindow(webContentsId);
+		if (activityAggregator.windowDestroyed(webContentsId)) {
+			lastActivity = activityAggregator.state;
+			studioEngine.setActivity(lastActivity, cachedProfile ?? defaultStudioProfile(), true);
+		}
+		if (events.length > 0 || monitorCleared) {
+			logger.warn('Studio PCM consumer renderer gone; claims expired', {webContentsId});
+			broadcastBridgeState();
+		}
+	});
+	win.webContents.once('destroyed', () => {
+		pcmLifecycleBoundIds.delete(webContentsId);
+		// Monitor fallback of a destroyed window must promote
+		// the next registered Monitor window at once, not on
+		// the next dropped frame.
+		if (pcmTargetClaim.clearMonitorDestinations(webContentsId)) {
+			pcmCreditGate.forgetLane(webContentsId, 1);
+		}
+	});
+}
+
 function registerStudioWindow(
 	webContentsId: number,
 	claimKind: PcmTargetClaimKind | null = null,
-): void {
+	options?: {readonly explicitOperation?: PcmExplicitOperation},
+): PcmTargetClaimResult | null {
 	registeredWindowIds.add(webContentsId);
+	bindPcmWindowLifecycle(webContentsId);
 	if (claimKind != null) {
+		// C-2: consumer-disqualified windows must not undo a
+		// lease expiry through an automatic re-assert
+		// (activity report, retry, re-election request,
+		// Discord state poll): that looped expiry -> reclaim
+		// -> dead bus forever with no standby. Only an
+		// explicit user operation bound to this kind+window
+		// (voice join, mic-test start, share start, Discord
+		// join / receiving on) opens a new episode. It does
+		// NOT clear the disqualification: the window is
+		// re-elected provisionally, real forwarding stays
+		// zero (counted) behind silent probes, and primary-
+		// bus accepted proof is what makes it valid again.
+		if (options?.explicitOperation != null) {
+			const episode = pcmConsumerLease.beginExplicitEpisode(
+				claimKind,
+				webContentsId,
+				options.explicitOperation,
+				Date.now(),
+			);
+			if (episode.provisional) {
+				logger.warn('Studio PCM explicit episode awaiting consumer proof', {
+					claimKind,
+					webContentsId,
+					operation: episode.operation,
+					episode: episode.episode,
+				});
+			}
+		} else if (
+			pcmConsumerLease.isDisqualified(claimKind, webContentsId) &&
+			!pcmConsumerLease.isProvisional(claimKind, webContentsId) &&
+			pcmTargetClaim.claimantId(claimKind) !== webContentsId
+		) {
+			pcmConsumerLease.noteAutomaticClaimRefused(claimKind, webContentsId, Date.now());
+			logger.warn('Studio PCM automatic claim refused: consumer-disqualified', {
+				claimKind,
+				webContentsId,
+			});
+			return null;
+		}
+		const destinationsBeforeClaim = pcmTargetClaim.destinations();
 		const result = pcmTargetClaim.claim(claimKind, webContentsId);
+		// Voice/mic-test/discord arrival displaces the Monitor
+		// fallback (or mic-test / voice fallback): the displaced
+		// window keeps no queued lane to stale-flush on ack.
+		forgetDisplacedPcmLanes(destinationsBeforeClaim);
 		// Once per denial episode: activity reports re-assert
 		// claims and a truthful denial must not warn per report.
 		if (!result.claimed && !result.denialRepeated) {
@@ -822,20 +981,30 @@ function registerStudioWindow(
 				targetKind: result.targetKind,
 			});
 		}
-	} else {
-		pcmTargetClaim.noteNonClaimantRegistration(webContentsId);
+		// H-1: the refusal (owner, reason, standby) is returned
+		// to the claimant through its IPC reply, not only logged.
+		return result;
 	}
+	pcmTargetClaim.noteNonClaimantRegistration(webContentsId);
+	return null;
 }
 
 /** Release a voice / mic-test PCM claim (leave / test stop). */
 function releasePcmTargetClaim(kind: PcmTargetClaimKind, webContentsId: number): void {
+	const before = pcmTargetClaim.destinations();
 	pcmTargetClaim.release(kind, webContentsId);
+	// Voice return: bus 1 hands back to mic-test/Monitor; the
+	// released window's queued lane is forgotten, not flushed.
+	forgetDisplacedPcmLanes(before);
 }
 
 /** Global episode end (Discord leave/disconnect/off): release
  * the kind even from a non-claimant window. */
 function releasePcmTargetClaimKind(kind: PcmTargetClaimKind): void {
+	const before = pcmTargetClaim.destinations();
 	pcmTargetClaim.releaseKind(kind);
+	pcmConsumerLease.endExplicitEpisodesForKind(kind);
+	forgetDisplacedPcmLanes(before);
 }
 
 /**
@@ -888,6 +1057,7 @@ function pruneRegisteredWindows(): void {
 
 function notePcmDroppedNoTarget(bus: 1 | 2 | 252, targetDestroyed: boolean): void {
 	pcmDroppedNoTargetFrames += 1;
+	pcmConsumerLease.noteDrop(bus, targetDestroyed ? 'target-destroyed' : 'no-target');
 	if (bus === 1) {
 		bus1DroppedNoTargetFrames += 1;
 		if (lastActivity.micTestMonitor === true) {
@@ -901,13 +1071,83 @@ function notePcmDroppedNoTarget(bus: 1 | 2 | 252, targetDestroyed: boolean): voi
 	}
 }
 
+/** H-2: "forwarded" counts only after webContents.send actually
+ * returned for that frame (queued credit-gate frames count when
+ * they flush, dropped-oldest never count). It used to increment
+ * before the credit offer, so a wedged consumer dropping most
+ * frames still read as fully forwarded. */
+function sendPcmFrame(target: BrowserWindow, frame: PcmForwardPayload): void {
+	const bus = frame.bus;
+	const kind = frame.claimKind;
+	try {
+		target.webContents.send(PCM_FORWARD_CHANNEL, frame);
+	} catch {
+		pcmConsumerLease.noteDrop(bus, 'ipc-send-exception');
+		return;
+	}
+	pcmConsumerLease.noteIpcSent(target.webContents.id, bus, Date.now(), {
+		probe: frame.preProofProbe === true,
+	});
+	// C-2: a silent pre-proof probe is not audio forwarding;
+	// forwarded counters stay zero until consumer proof.
+	if (frame.preProofProbe === true) return;
+	pcmForwardedFrames += 1;
+	if (bus === 1) {
+		bus1ForwardedFrames += 1;
+		if (kind === 'mic-test') {
+			bus1ForwardedMicTestTargetFrames += 1;
+		} else if (kind === 'voice') {
+			bus1ForwardedVoiceTargetFrames += 1;
+		} else if (kind === 'monitor') {
+			// Monitor-alone arrival evidence: flagged Master
+			// frames actually sent to the non-claim fallback.
+			bus1ForwardedMonitorTargetFrames += 1;
+		} else if (kind === 'discord') {
+			// Hub invariant: never happens (discord claim does
+			// not decide bus 1); counted so a regression names
+			// itself instead of silently absorbing Fluxer PCM.
+			bus1ForwardedDiscordTargetFrames += 1;
+		}
+	} else if (bus === 2) {
+		bus2ForwardedFrames += 1;
+	} else if (bus === 252) {
+		bus252ForwardedFrames += 1;
+		if (kind === 'voice') {
+			bus252ForwardedVoiceTargetFrames += 1;
+		} else if (kind === 'discord') {
+			bus252ForwardedDiscordTargetFrames += 1;
+		} else if (kind === 'mic-test') {
+			bus252ForwardedMicTestTargetFrames += 1;
+		}
+	}
+}
+
+/** A credit-queued frame older than the credit lease is
+ * stale audio from a displaced/paused lane (a live stall
+ * keeps offering, so its newest queued frames stay young).
+ * Dropping it counted beats flushing episode-old audio when
+ * the lane's window becomes destination again. */
+function isStaleCreditFrame(frame: PcmForwardPayload): boolean {
+	return Date.now() - frame.sentAtMs > PCM_CREDIT_EXPIRY_MS;
+}
+
 function queuePcmForRenderer(
 	bus: 1 | 2 | 252,
 	channels: number,
 	samples: Float32Array,
-	options?: {readonly localMonitor?: boolean; readonly masterStamp?: MasterPcmStamp},
+	options?: {readonly localMonitor?: boolean; readonly masterStamp?: MasterPcmStamp; readonly offeredAlreadyCounted?: boolean},
 ): boolean {
+	if (options?.offeredAlreadyCounted !== true) pcmConsumerLease.noteOffered(bus, Date.now());
 	const destination = pcmTargetClaim.destinationFor(bus);
+	if (destination.kind === 'monitor' && options?.localMonitor !== true) {
+		// The non-claim Monitor fallback receives ONLY
+		// localMonitor-flagged Master frames. Unflagged bus-1
+		// frames (publish/share while the voice claim is
+		// missing/disqualified) drop counted as no-target:
+		// Monitor must never absorb the publish circuit.
+		notePcmDroppedNoTarget(bus, false);
+		return false;
+	}
 	const targetId = destination.webContentsId;
 	let target = targetId != null ? windowByWebContentsId(targetId) : null;
 	if (target == null && targetId != null) {
@@ -929,41 +1169,35 @@ function queuePcmForRenderer(
 		notePcmDroppedNoTarget(bus, false);
 		return false;
 	}
-	pcmForwardedFrames += 1;
-	if (bus === 1) {
-		bus1ForwardedFrames += 1;
-		if (destination.kind === 'mic-test') {
-			bus1ForwardedMicTestTargetFrames += 1;
-		} else if (destination.kind === 'voice') {
-			bus1ForwardedVoiceTargetFrames += 1;
-		} else if (destination.kind === 'discord') {
-			// Hub invariant: never happens (discord claim does
-			// not decide bus 1); counted so a regression names
-			// itself instead of silently absorbing Fluxer PCM.
-			bus1ForwardedDiscordTargetFrames += 1;
-		}
-	} else if (bus === 2) {
-		bus2ForwardedFrames += 1;
-	} else if (bus === 252) {
-		bus252ForwardedFrames += 1;
-		if (destination.kind === 'voice') {
-			bus252ForwardedVoiceTargetFrames += 1;
-		} else if (destination.kind === 'discord') {
-			bus252ForwardedDiscordTargetFrames += 1;
-		} else if (destination.kind === 'mic-test') {
-			bus252ForwardedMicTestTargetFrames += 1;
-		}
-	}
+	// C-2 explicit-episode gate: a provisional (re-elected but
+	// unproven) destination gets ZERO real audio forwarding.
+	// Withheld frames drop counted ('pre-proof' in the lease
+	// snapshot); one throttled primary-bus frame crosses as a
+	// silent probe whose accepted ack is the proof that opens
+	// forwarding. Non-primary buses (share, Discord-receive
+	// fallback) stay at zero until that proof.
+	const forwarding = pcmConsumerLease.forwardingDecision(bus, destination.kind, target.webContents.id, Date.now());
+	if (forwarding === 'drop-pre-proof') return false;
+	const probe = forwarding === 'probe';
 	const payload: PcmForwardPayload = {
 		bus,
+		// Claim kind at routing time, so a credit-queued frame
+		// flushed later is still charged to its own destination.
+		claimKind: destination.kind,
 		channels,
 		sampleRate: 48000,
-		samples,
+		// Probe samples are zeroed: consumer proof must not
+		// leak pre-proof audio into publish/playback.
+		samples: probe ? new Float32Array(samples.length) : samples,
+		...(probe ? {preProofProbe: true} : {}),
 		// Master OUT frames only: true while a Monitor switch
 		// route is on, so the renderer local-monitor player
 		// plays this same bus-1 signal (publish/mic-test
 		// consumers ignore the flag). No separate monitor bus.
-		...(options?.localMonitor === true ? {localMonitor: true} : {}),
+		// A probe strips localMonitor: the Monitor player must
+		// not ack-accept it in place of the bridge/mic-test/
+		// Discord consumer that has to prove itself.
+		...(!probe && options?.localMonitor === true ? {localMonitor: true} : {}),
 		// Master integrity stamp (bus 1 only): engine seq +
 		// generation + main gate epoch/open. The publish
 		// bridge drops unstamped/duplicate/stale-epoch Master
@@ -976,14 +1210,40 @@ function queuePcmForRenderer(
 		sentAtMs: Date.now(),
 	};
 	for (const frame of pcmCreditGate.offer(target.webContents.id, bus, payload, Date.now())) {
-		target.webContents.send(PCM_FORWARD_CHANNEL, frame);
+		// Credit-lease reset can flush up to queueFrames
+		// previously queued frames here: recheck consumer
+		// proof/disqualification at flush time, not only
+		// the offer-time decision for the current payload.
+		if (!creditFlushAllowed(target, bus, frame)) continue;
+		sendPcmFrame(target, frame);
 	}
 	return true;
 }
 
-/** Renderer consumed PCM frames: release credit and flush the
- * drop-oldest queue in order. Sender id is the lane identity;
- * acks from a window with no lane are ignored by the gate. */
+/** Flush-time gate for credit-queued frames: stale age plus
+ * consumer proof/disqualification/destination recheck
+ * (PcmConsumerLease.creditFlushDecision, drops counted
+ * there). Offer-time approval never carries to flush. */
+function creditFlushAllowed(
+	target: BrowserWindow,
+	bus: 1 | 2 | 252,
+	frame: PcmForwardPayload,
+): boolean {
+	if (isStaleCreditFrame(frame)) {
+		pcmConsumerLease.noteDrop(bus, 'stale-credit-flush');
+		return false;
+	}
+	return (
+		pcmConsumerLease.creditFlushDecision(bus, frame, target.webContents.id) === 'send'
+	);
+}
+
+/** Preload acked PCM frames: release credit (the IPC queue
+ * drained, whatever the outcome) and flush the drop-oldest
+ * queue in order, while consumer health follows the truthful
+ * outcome in the ack, never the ack alone. Sender id is the
+ * lane identity; acks from a window with no lane are counted
+ * over-ack by the gate. */
 function handlePcmAck(senderId: number, raw: unknown): void {
 	if (typeof raw !== 'object' || raw == null) return;
 	const {bus, count} = raw as {bus?: unknown; count?: unknown};
@@ -994,22 +1254,285 @@ function handlePcmAck(senderId: number, raw: unknown): void {
 		pcmCreditGate.forget(senderId);
 		return;
 	}
-	for (const frame of pcmCreditGate.ack(senderId, bus, count, Date.now())) {
-		target.webContents.send(PCM_FORWARD_CHANNEL, frame);
+	pcmConsumerLease.noteAck(senderId, bus, normalizePcmAckOutcome(raw, count), Date.now());
+	// Evaluate BEFORE flushing the credit queue: this ack may
+	// be the one that expires/disqualifies the consumer, and
+	// flushing first leaked up to queueFrames real frames to
+	// it with no proof recheck. Lease events forget the dead
+	// lane (queued counted dropped); survivors are rechecked
+	// per frame below.
+	applyPcmLeaseEvents(pcmConsumerLease.evaluate(Date.now()));
+	if (pcmTargetClaim.destinationFor(bus).webContentsId !== senderId) {
+		// Stale-send barrier (C-4): the acking window no longer
+		// owns this bus (expired/released/preempted/Monitor
+		// displaced by voice). Its queued frames are stale
+		// audio for a dead destination: forget the lane (queued
+		// frames counted dropped by the gate) instead of
+		// flushing them to that window.
+		const queued = pcmCreditGate
+			.laneCounters()
+			.find((lane) => lane.webContentsId === senderId && lane.bus === bus)?.queuedNow ?? 0;
+		for (let i = 0; i < queued; i++) pcmConsumerLease.noteDrop(bus, 'no-target');
+		pcmCreditGate.forgetLane(senderId, bus);
+	} else {
+		for (const frame of pcmCreditGate.ack(senderId, bus, count, Date.now())) {
+			if (!creditFlushAllowed(target, bus, frame)) continue;
+			sendPcmFrame(target, frame);
+		}
 	}
 }
 
+/** Apply lease/binding changes: log by name, drop the expired
+ * window's credit lanes, and broadcast so renderers re-read the
+ * destination instead of assuming they still publish. */
+function applyPcmLeaseEvents(events: ReadonlyArray<PcmLeaseEvent>): void {
+	if (events.length === 0) return;
+	for (const event of events) {
+		logger.warn('Studio PCM consumer lease event', {...event});
+		if (event.scope === 'window' && event.webContentsId != null) {
+			pcmCreditGate.forget(event.webContentsId);
+			// Window proven consuming nothing on any bus: its
+			// Monitor fallback is dead too and must not absorb
+			// flagged frames or block the next Monitor window.
+			pcmTargetClaim.clearMonitorDestinations(event.webContentsId);
+		} else if (event.scope === 'kind' && event.webContentsId != null && event.kind != null) {
+			// C-4 residual: kind expiry forgets EVERY lane the
+			// kind owned (voice: bus 1+2+252), not only the dead
+			// bus that tripped the lease; a residual bus-2/252
+			// lane stale-flushed on the expired window's ack.
+			// Lanes the same window still owns under another
+			// kind are kept (forgetKindOwnedCreditLanes).
+			forgetKindOwnedCreditLanes(
+				pcmCreditGate,
+				event.kind,
+				event.webContentsId,
+				{
+					1: pcmTargetClaim.destinationFor(1),
+					2: pcmTargetClaim.destinationFor(2),
+					252: pcmTargetClaim.destinationFor(252),
+				},
+			);
+		} else if (event.scope === 'binding' && event.displacedWebContentsId != null) {
+			// C-4: displaced claimant (now standby) keeps no stale lane.
+			for (const bus of [1, 2, 252] as const) {
+				if (pcmTargetClaim.destinationFor(bus).webContentsId !== event.displacedWebContentsId) {
+					pcmCreditGate.forgetLane(event.displacedWebContentsId, bus);
+				}
+			}
+		} else if (event.scope === 'stale' && event.webContentsId != null && event.kind != null) {
+			// Same kind-owned all-bus forget as kind expiry;
+			// a lane another live kind of the same window owns
+			// is kept.
+			forgetKindOwnedCreditLanes(pcmCreditGate, event.kind, event.webContentsId, {
+				1: pcmTargetClaim.destinationFor(1),
+				2: pcmTargetClaim.destinationFor(2),
+				252: pcmTargetClaim.destinationFor(252),
+			});
+		}
+	}
+	broadcastBridgeState();
+}
+
+let pcmDiscordLiveCache: {atMs: number; live: boolean} | null = null;
+function pcmKindActivity(): Readonly<Record<PcmTargetClaimKind, PcmKindActivity>> {
+	const owners = activityAggregator.activityOwners();
+	// Activity reports can be frequent; Discord liveness changes
+	// on join/leave, not per report.
+	if (pcmDiscordLiveCache == null || Date.now() - pcmDiscordLiveCache.atMs > 500) {
+		const discord = getDiscordBotState();
+		pcmDiscordLiveCache = {
+			atMs: Date.now(),
+			live:
+				discord.receiving ||
+				discord.voiceStatus === 'ready' ||
+				discord.voiceStatus === 'connecting',
+		};
+	}
+	const discordLive = pcmDiscordLiveCache.live;
+	return {
+		voice: {
+			// Share-only liveSharing keeps its destination too;
+			// with no voice owner it reads live-main-owned.
+			live: lastActivity.inCall || lastActivity.liveSharing,
+			ownerKnown: true,
+			ownerWebContentsId: owners.voiceOwnerWindowId,
+		},
+		'mic-test': {
+			live: lastActivity.micTestMonitor === true,
+			ownerKnown: true,
+			ownerWebContentsId: owners.micTestOwnerWindowId,
+		},
+		discord: {
+			live: discordLive,
+			ownerKnown: false,
+			ownerWebContentsId: null,
+		},
+	};
+}
+
+/** Finite deadlines need a clock even when frames stop: ack
+ * spans are frame-measured, but stale-claim and binding repair
+ * must run without traffic. 1 Hz, unref'd, no audio work. */
+let pcmConsumerWatchdog: ReturnType<typeof setInterval> | null = null;
+function armPcmConsumerWatchdog(): void {
+	if (pcmConsumerWatchdog != null) return;
+	pcmConsumerWatchdog = setInterval(() => {
+		try {
+			applyPcmLeaseEvents(pcmConsumerLease.evaluate(Date.now()));
+			applyPcmLeaseEvents(pcmConsumerLease.reconcile(pcmKindActivity(), Date.now()));
+		} catch (error) {
+			logger.warn('Studio PCM consumer watchdog failed', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}, 1000);
+	pcmConsumerWatchdog.unref?.();
+}
+
 /**
- * Engine separation-proof verdict is blocking only when it
- * actually evaluated and blocked; 'not-evaluated' (no send
- * needs the share yet) and no verdict keep the saved intent,
- * and the engine evaluates before capturing anything.
+ * One debug body for the whole PCM chain (engineStatus; the
+ * renderer debug popup dumps every field). Per bus: offered /
+ * IPC sent / preload acked / consumer accepted / dropped by
+ * reason, credit per (window, bus), lease and binding state,
+ * bus-2 gate conditions beside proof verdict/age/episode/
+ * capture, and both Discord chains with the first zero hop
+ * named. Numeric counters, enums and opaque small window ints
+ * only: no device names, titles, ids of people or proof reason
+ * strings (which can carry a device name).
  */
-function audioShareProofBlocked(): boolean {
-	// Shared verdict rule (StudioEngine owner): any named
-	// blocked code blocks even if shareable disagrees, and an
-	// expired/unmeasured-age Proven blocks as proof-stale.
-	return audioShareProofBlockedState(studioEngine.getSuppressionState());
+function pcmConsumerDebugSnapshot(): unknown {
+	const nowMs = Date.now();
+	const lease = pcmConsumerLease.snapshot(nowMs) as {
+		bus252Receive: Record<string, unknown>;
+		[key: string]: unknown;
+	};
+	const discord = getDiscordBotState();
+	const suppression = studioEngine.getSuppressionState();
+	const tap = discordSendTap.snapshot(nowMs);
+	const receive = lease.bus252Receive;
+	// Every hop names its counter scope; firstZeroHop is the
+	// EPISODE chain only (adapter hops reset per join /
+	// receiving enable, lease/tap episode hops reset with
+	// them). Cumulative hops live in firstZeroByScope and can
+	// no longer mask this episode's zero.
+	const receiveEpisode = receive.episode as Record<string, number>;
+	const receiveHops: Array<readonly [string, number | null, string]> = [
+		['udpPackets', discord.receiveUdpPackets, 'episode'],
+		['reorderReleasedPackets', discord.receiveUdpReleasedPackets, 'episode'],
+		['decodedPackets', discord.decodedPackets, 'episode'],
+		['mainSinkFrames', discord.receiveSinkFrames, 'episode'],
+		['bus252RoutingOffered', receiveEpisode.routingOfferedFrames ?? null, 'episode'],
+		['bus252IpcSent', receiveEpisode.ipcSentFrames ?? null, 'episode'],
+		['bus252PreloadAcked', receiveEpisode.preloadAckedFrames ?? null, 'episode'],
+		['bus252ConsumerAccepted', receiveEpisode.consumerAcceptedFrames ?? null, 'episode'],
+		['rendererWorkletSinkFrames', discord.receiveRendererSinkFrames, 'episode'],
+		['bus252RoutingOfferedCumulative', receive.routingOfferedFrames as number, 'cumulative-main'],
+		['bus252ConsumerAcceptedCumulative', receive.consumerAcceptedFrames as number, 'cumulative-main'],
+	];
+	const sendHops: Array<readonly [string, number | null, string]> = [
+		['engineTapGenerated', tap.episode.generatedFrames, 'episode'],
+		['adapterPushAttempted', tap.episode.adapterPushAttemptedFrames, 'episode'],
+		['adapterAccepted', tap.episode.adapterAcceptedFrames, 'episode'],
+		['adapterSentFrames', discord.sentFrames, 'episode'],
+		['opusPacketsSent', discord.opusPacketsSent, 'connection-cumulative'],
+		['engineTapGeneratedCumulative', tap.generatedFrames, 'cumulative-main'],
+		['adapterAcceptedCumulative', tap.adapterAcceptedFrames, 'cumulative-main'],
+	];
+	return {
+		...lease,
+		bus252Receive: {
+			...receive,
+			// The one worklet-consumption report main actually has.
+			workletConsumedFrames: discord.receiveRendererSinkFrames,
+			workletConsumedSource: 'renderer-discord-receive-playback-report',
+		},
+		creditLanes: pcmCreditGate.laneCounters(),
+		bus2Share: {
+			gate: bus2ShareGate.snapshot(nowMs),
+			proof: {
+				code: suppression?.audioShareProofCode ?? null,
+				shareable: suppression?.audioShareProofShareable ?? null,
+				ageMs: suppression?.audioShareProofAgeMs ?? null,
+				episode: suppression?.audioShareProofEpisode ?? null,
+				generation: suppression?.audioShareProofGeneration ?? null,
+				engineGeneration: suppression?.engineGeneration ?? null,
+				evaluations: suppression?.audioShareProofEvaluations ?? null,
+				blockedEvents: suppression?.audioShareProofBlockedEvents ?? null,
+				resumedEvents: suppression?.audioShareProofResumedEvents ?? null,
+				staleEvents: suppression?.audioShareProofStaleEvents ?? null,
+				stopEvents: suppression?.audioShareProofStopEvents ?? null,
+				discardedEvents: suppression?.audioShareProofDiscardedEvents ?? null,
+				wantedState: suppression?.audioShareWantedState ?? null,
+				directLive: suppression?.audioShareDirectLive ?? null,
+			},
+			capture: {
+				live: suppression?.audioShareCaptureLive ?? null,
+				stopping: suppression?.audioShareCaptureStopping ?? null,
+				screenShareDirect: suppression?.screenShareDirect ?? null,
+				shareDirectPcmDroppedEvents: suppression?.shareDirectPcmDroppedEvents ?? null,
+			},
+			activity: {
+				inCall: lastActivity.inCall,
+				liveSharing: lastActivity.liveSharing,
+				screenShareAudioDirect: lastActivity.screenShareAudioDirect === true,
+				audioShareEnabled: cachedProfile?.settings.audioShareEnabled === true,
+				outputDesignated: cachedProfile?.settings.audioShareOutput != null,
+				...shareOnlyVoiceClaim.counters(),
+			},
+			// Renderer/peer owned hops. Null with the owner named:
+			// main must not fabricate a placeholder or peer card.
+			placeholderPublished: null,
+			placeholderOwner: 'renderer-bridge-not-reported-to-main',
+			peerCardArrival: null,
+			peerCardOwner: 'peer-real-device-evidence-required',
+		},
+		discordChain: {
+			voiceStatus: discord.voiceStatus,
+			receiving: discord.receiving,
+			sending: discord.sending,
+			activityDiscordSending: lastActivity.discordSending,
+			sendGateOpen: isDiscordVoiceSendGateOpen(),
+			receive: {
+				udpPackets: discord.receiveUdpPackets,
+				reorderReleasedPackets: discord.receiveUdpReleasedPackets,
+				reorderDroppedPackets: discord.receiveReorderDroppedPackets,
+				receivedPackets: discord.receivedPackets,
+				decodedPackets: discord.decodedPackets,
+				decodeErrors: discord.decodeErrors,
+				lostPackets: discord.receivedLostPackets,
+				plcFrames: discord.receivedPlcFrames,
+				mainSinkFrames: discord.receiveSinkFrames,
+				mainSinkDroppedFrames: discord.receiveSinkDroppedFrames,
+				sinkFailures: discord.receiveSinkFailures,
+				rendererWorkletSinkFrames: discord.receiveRendererSinkFrames,
+				rendererContextState: discord.receiveRendererContextState,
+				playbackProof: discord.receivePlaybackProof,
+				arrivalStage: discord.receiveArrivalStage,
+				claim: pcmTargetClaim.status('discord', -1),
+				firstZeroHop: scopedFirstZeroHops(receiveHops).episode ?? null,
+				firstZeroByScope: scopedFirstZeroHops(receiveHops),
+				firstZeroNote:
+					'episode scope (join/receiving enable); udpPackets=0 also means nobody spoke yet; cumulative hops are in firstZeroByScope only',
+			},
+			sendBus253: {
+				...tap,
+				droppedNotSendingFrames: discordPcmDroppedNotSendingFrames,
+				adapterSentFrames: discord.sentFrames,
+				adapterSentPcmBytes: discord.sentPcmBytes,
+				adapterDroppedSendBytes: discord.droppedSendBytes,
+				opusPacketsSent: discord.opusPacketsSent,
+				lastOpusSentAgeMs:
+					discord.lastOpusSentAtMs == null ? null : Math.max(0, nowMs - discord.lastOpusSentAtMs),
+				sendProof: discord.sendProof,
+				ipcSentFrames: null,
+				preloadAckedFrames: null,
+				transportNote: 'main-side tap: no renderer IPC; adapterAccepted -> opusPacketsSent is consumption',
+				playerStatus: discord.playerStatus,
+				firstZeroHop: scopedFirstZeroHops(sendHops).episode ?? null,
+				firstZeroByScope: scopedFirstZeroHops(sendHops),
+			},
+		},
+	};
 }
 
 /**
@@ -1130,6 +1653,7 @@ function pcmRoutingSnapshot(): StudioPcmRoutingSnapshot {
 		bus1ForwardedFrames,
 		bus1ForwardedVoiceTargetFrames,
 		bus1ForwardedMicTestTargetFrames,
+		bus1ForwardedMonitorTargetFrames,
 		bus1DroppedNoTargetFrames,
 		bus1DroppedNoTargetWhileMicTestFrames,
 		bus1DroppedActivityGateFrames,
@@ -1216,14 +1740,27 @@ function bridgeState(): unknown {
 			// routing/master/PTT; other audio exits via Master
 			// OUT. No destination/track-name choice.
 			audioShare: {
-				// Effective enable = saved intent AND the engine
-				// separation-proof owner's latest verdict. A
-				// blocked proof (explicit playback, designated =
-				// current default after an OS switch, unprovable)
-				// unpublishes the direct track instead of sending
-				// own playback; proof return republishes it. No
-				// verdict yet (share not needed) keeps intent.
-				enabled: (settings?.audioShareEnabled ?? false) && !audioShareProofBlocked(),
+				// Intent vs effective are separate fields: a
+				// single enabled made a blocked proof drop the
+				// placeholder card + self_stream with the audio.
+				// intentEnabled = saved intent (card/self_stream
+				// follow it, fail-open black). enabled =
+				// effective audio enable = intent AND proven
+				// (audioShareEffectiveEnabled): unevaluated /
+				// no-verdict intent never reads enabled=true, so
+				// the direct audio track cannot publish before
+				// separation proof. Blocked/stale proof likewise
+				// unpublishes/mutes it instead of sending own
+				// playback, bus-2 PCM forwarding stays proof-gated
+				// fail-closed (onShareDirectPcm), and the proven
+				// tuple republishes audio beside the card. Proof
+				// evaluation is activity-driven, so disabled-while-
+				// unevaluated cannot deadlock it.
+				intentEnabled: settings?.audioShareEnabled ?? false,
+				enabled: audioShareEffectiveEnabled(
+					settings?.audioShareEnabled ?? false,
+					studioEngine.getSuppressionState(),
+				),
 				// Session-boundary init evidence: resets>0 with
 				// enabled=false at app start names the persisted-ON
 				// reset; outputPreservedResets proves the
@@ -1406,10 +1943,20 @@ const discordPcmFrameDeps: DiscordPcmFrameDeps = {
 	setLastContainedShare: (value) => {
 		lastDiscordPcmContainedShare = value;
 	},
-	push: (frame, share) =>
-		pushDiscordPcm(scaleDiscordSendPcm(frame, cachedProfile?.discord.gainDb ?? 0), share),
+	push: (frame, share) => {
+		const accepted = pushDiscordPcm(
+			scaleDiscordSendPcm(frame, cachedProfile?.discord.gainDb ?? 0),
+			share,
+		);
+		discordSendTap.noteAdapterPush(accepted, Date.now());
+		return accepted;
+	},
 	noteDroppedNotSending: () => {
 		discordPcmDroppedNotSendingFrames += 1;
+		discordSendTap.noteDroppedNotSending(
+			isDiscordVoiceSendGateOpen(),
+			lastActivity.discordSending,
+		);
 	},
 };
 function handleDiscordPcm(samples: Float32Array, containsShare: boolean): void {
@@ -1431,6 +1978,7 @@ const studioEngine = new StudioEngine({
 		// While the mic test runs its own player renders Master
 		// OUT (with test gain/delay); suppress the Monitor flag
 		// so the same signal is not played twice locally.
+		pcmConsumerLease.noteOffered(1, Date.now());
 		const localMonitor =
 			lastActivity.micTestMonitor !== true &&
 			cachedProfile != null &&
@@ -1441,13 +1989,14 @@ const studioEngine = new StudioEngine({
 			lastActivity.micTestMonitor === true ||
 			localMonitor
 		) {
-			queuePcmForRenderer(1, 2, samples, {localMonitor, masterStamp: stamp});
+			queuePcmForRenderer(1, 2, samples, {localMonitor, masterStamp: stamp, offeredAlreadyCounted: true});
 		} else {
 			// Engine emitted Master PCM but main's activity
 			// aggregate has no live listener: counted, never
 			// silent — this drop was indistinguishable from
 			// engine PCM absence in every counter.
 			bus1DroppedActivityGateFrames += 1;
+			pcmConsumerLease.noteDrop(1, 'activity-gate');
 		}
 	},
 	onShareDirectPcm: (samples) => {
@@ -1456,16 +2005,25 @@ const studioEngine = new StudioEngine({
 		// forward both directs. Fresh Proven tuple required
 		// (not merely unblocked): not-evaluated / unknown
 		// proof forwards nothing.
+		// H-6: same five conditions, each counted individually
+		// (Bus2ShareGate) instead of one all-stop counter.
+		pcmConsumerLease.noteOffered(2, Date.now());
 		if (
-			(lastActivity.liveSharing || lastActivity.inCall) &&
-			cachedProfile?.settings.audioShareEnabled === true &&
-			cachedProfile?.settings.audioShareOutput != null &&
-			audioShareProofProvenState(studioEngine.getSuppressionState()) &&
-			lastActivity.screenShareAudioDirect !== true
+			bus2ShareGate.evaluate(
+				{
+					inCallOrSharing: lastActivity.liveSharing || lastActivity.inCall,
+					audioShareEnabled: cachedProfile?.settings.audioShareEnabled === true,
+					outputDesignated: cachedProfile?.settings.audioShareOutput != null,
+					proofProven: audioShareProofProvenState(studioEngine.getSuppressionState()),
+					screenDirectAbsent: lastActivity.screenShareAudioDirect !== true,
+				},
+				Date.now(),
+			)
 		) {
-			queuePcmForRenderer(2, 2, samples);
+			queuePcmForRenderer(2, 2, samples, {offeredAlreadyCounted: true});
 		} else {
 			bus2DroppedGateFrames += 1;
+			pcmConsumerLease.noteDrop(2, 'share-gate');
 		}
 	},
 	onDiscordPcm: (samples, containsShare) => {
@@ -1473,6 +2031,7 @@ const studioEngine = new StudioEngine({
 		// synchronously in this chunk; Discord tap queues
 		// one microtask later, order preserved, Master not
 		// duplicated (same engine master stage, gain only).
+		discordSendTap.noteGenerated(containsShare, Date.now());
 		deferDiscordPcm(() => handleDiscordPcm(samples, containsShare));
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
@@ -1835,6 +2394,7 @@ export function registerStudioIpcHandlers(): void {
 	autoLoginTimer.unref?.();
 
 	ipcMain.on(PCM_ACK_CHANNEL, (event, raw: unknown) => handlePcmAck(event.sender.id, raw));
+	armPcmConsumerWatchdog();
 
 	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => {
 		// Screen transition flush: a surface opening (settings tab,
@@ -2782,18 +3342,21 @@ export function registerStudioIpcHandlers(): void {
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, (event) => {
 		const state = getDiscordBotState();
-		// Self-recovery: receiving/joined with no discord
-		// claimant (owner window destroyed, claim released by
-		// an async path) reclaims from the Discord surface
-		// polling state. Only when unclaimed: a state poll
-		// from another window never steals a held claim.
-		if (
-			(state.receiving || state.voiceStatus === 'ready') &&
-			pcmTargetClaim.claimantId('discord') == null
-		) {
+		// Self-recovery: RECEIVING with no discord claimant
+		// (owner window destroyed, claim released by an async
+		// path) reclaims from the Discord surface polling
+		// state. Only when unclaimed (a poll never steals a
+		// held claim), only while actually receiving (a
+		// ready-but-not-receiving poll claiming bus 252 stole
+		// it from the voice fallback player), and never for a
+		// consumer-disqualified poller (registerStudioWindow
+		// refuses automatic claims; explicit join/receiving
+		// is the fresh attempt).
+		if (state.receiving && pcmTargetClaim.claimantId('discord') == null) {
 			registerStudioWindow(event.sender.id, 'discord');
 		}
-		return state;
+		// H-1/H-7: who actually receives bus 252, in the poll reply.
+		return {...state, pcmClaim: pcmTargetClaim.status('discord', event.sender.id)};
 	});
 	// Audio-debug read: state only, with none of the
 	// discordState poll's PCM-claim self-recovery side effect
@@ -2811,11 +3374,18 @@ export function registerStudioIpcHandlers(): void {
 		// Claim before joining: auto-receive starts inside the
 		// join, so bus-252 frames need a destination from the
 		// first keepalive/utterance, not after the IPC reply.
-		registerStudioWindow(event.sender.id, 'discord');
+		const pcmClaim = registerStudioWindow(event.sender.id, 'discord', {explicitOperation: 'discord-join'});
+		// Episode scopes reset BEFORE the join so auto-receive
+		// keepalive/utterance frames land in the new episode.
+		pcmConsumerLease.resetBusEpisode(252);
+		discordSendTap.resetEpisode();
 		const result = await joinDiscordVoice(guildId, channelId);
-		if (!result.ok) releasePcmTargetClaim('discord', event.sender.id);
+		if (!result.ok) {
+			releasePcmTargetClaim('discord', event.sender.id);
+			pcmConsumerLease.endExplicitEpisode('discord', event.sender.id);
+		}
 		syncDiscordActivity();
-		return result;
+		return {...result, pcmClaim: result.ok ? pcmClaim : pcmTargetClaim.status('discord', event.sender.id)};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLeaveVoice, () => {
 		flushQueuedDiscordShareBacklog();
@@ -2871,15 +3441,20 @@ export function registerStudioIpcHandlers(): void {
 			// failure restore the previous claimant (deafen
 			// auto-resume owner) instead of losing it.
 			const previousDiscordClaimant = pcmTargetClaim.claimantId('discord');
-			registerStudioWindow(event.sender.id, 'discord');
+			const pcmClaim = registerStudioWindow(event.sender.id, 'discord', {explicitOperation: 'discord-receiving-on'});
+			pcmConsumerLease.resetBusEpisode(252);
 			const result = setDiscordReceiving(enabled);
 			if (!result.ok) {
 				releasePcmTargetClaim('discord', event.sender.id);
+				pcmConsumerLease.endExplicitEpisode('discord', event.sender.id);
 				if (previousDiscordClaimant != null && previousDiscordClaimant !== event.sender.id) {
-					registerStudioWindow(previousDiscordClaimant, 'discord');
+					// C-2: restoring another window is not that
+						// window's explicit user action; a
+						// disqualified previous claimant stays refused.
+						registerStudioWindow(previousDiscordClaimant, 'discord');
 				}
 			}
-			return result;
+			return {...result, pcmClaim: result.ok ? pcmClaim : pcmTargetClaim.status('discord', event.sender.id)};
 		}
 		const result = setDiscordReceiving(enabled);
 		if (result.ok) releasePcmTargetClaimKind('discord');
@@ -2907,16 +3482,66 @@ export function registerStudioIpcHandlers(): void {
 		// (settings/DM/popout) otherwise reroutes Master PCM
 		// away from the bridge window on a mute toggle. Leave
 		// (inCall false) releases only the voice claim and
-		// restores a still-running mic test; mic-test stop
-		// releases only the mic-test claim.
+		// restores a still-running mic test, else the Monitor
+		// fallback (voice return); mic-test stop releases only
+		// the mic-test claim, likewise returning to Monitor.
+		let pcmClaim: PcmTargetClaimResult | null = null;
+		// Monitor-alone destination (non-claim): the mixer panel
+		// and the settings embedded mixer report studioUiVisible
+		// per source; while either surface is open its window is
+		// the bus-1 Monitor fallback, so flagged Master frames
+		// are audible with no voice/mic-test claim. Registration
+		// never steals (voice/mic-test keep bus 1, first Monitor
+		// window wins) and closing the surface unregisters only
+		// that source. BEFORE activity drives the engine, so the
+		// first Monitor frames are not dropped no-target.
+		if (
+			(report.source === 'mixer' || report.source === 'settings') &&
+			typeof report.studioUiVisible === 'boolean'
+		) {
+			const destinationsBeforeMonitor = pcmTargetClaim.destinations();
+			if (report.studioUiVisible) {
+				pcmTargetClaim.registerMonitorDestination(event.sender.id, report.source);
+			} else {
+				pcmTargetClaim.unregisterMonitorDestination(event.sender.id, report.source);
+			}
+			forgetDisplacedPcmLanes(destinationsBeforeMonitor);
+		}
 		if (report.source === 'voice' && report.inCall === true) {
-			registerStudioWindow(event.sender.id, 'voice');
+			shareOnlyVoiceClaim.noteInCall(event.sender.id);
+			// C-2 explicit binding: only the join operation
+			// itself (never retry / re-election / self-recovery
+			// re-reports, which carry no explicitOperation) and
+			// only from the voice activity owner (or unowned)
+			// may open a provisional recovery episode.
+			const voiceOwner = activityAggregator.activityOwners().voiceOwnerWindowId;
+			pcmClaim = registerStudioWindow(event.sender.id, 'voice', {
+				explicitOperation:
+					report.explicitOperation === 'voice-join' &&
+					(voiceOwner == null || voiceOwner === event.sender.id)
+						? 'voice-join'
+						: undefined,
+			});
 		} else if (report.source === 'mic-test' && report.micTestMonitor === true) {
-			registerStudioWindow(event.sender.id, 'mic-test');
+			const micTestOwner = activityAggregator.activityOwners().micTestOwnerWindowId;
+			pcmClaim = registerStudioWindow(event.sender.id, 'mic-test', {
+				explicitOperation:
+					report.explicitOperation === 'mic-test-start' &&
+					(micTestOwner == null || micTestOwner === event.sender.id)
+						? 'mic-test-start'
+						: undefined,
+			});
 		} else {
 			registerStudioWindow(event.sender.id);
 			if (report.source === 'voice' && report.inCall === false) {
-				releasePcmTargetClaim('voice', event.sender.id);
+				// Share-only continuation: a still-live share
+				// keeps (and adopts) the bus-1/2 destination.
+				if (lastActivity.liveSharing) {
+					shareOnlyVoiceClaim.noteLiveSharing(event.sender.id, pcmTargetClaim.claimantId('voice'), false);
+				}
+				if (!shareOnlyVoiceClaim.holdsDespiteLeave(event.sender.id, lastActivity.liveSharing)) {
+					releasePcmTargetClaim('voice', event.sender.id);
+				}
 			}
 			if (report.source === 'mic-test' && report.micTestMonitor === false) {
 				releasePcmTargetClaim('mic-test', event.sender.id);
@@ -2961,6 +3586,7 @@ export function registerStudioIpcHandlers(): void {
 				broadcastBridgeState();
 				return {
 					...plan,
+					pcmClaim,
 					screenAck: {
 						ok: false,
 						engineAcked: false,
@@ -2976,8 +3602,33 @@ export function registerStudioIpcHandlers(): void {
 					},
 				};
 			}
+			// Share-only entry (04): lease-accepted liveSharing
+			// claims bus 1/2 BEFORE activity drives the engine,
+			// only when no voice claimant exists; bus-2 proof
+			// still gates sounding. Monitor never claims (non-claim fallback only).
+			if (report.liveSharing === true) {
+				// C-2 explicit binding: share start (transition
+				// only, never the 1 s lease renewal) from the
+				// screen-lease owner opens a provisional voice
+				// recovery episode when disqualified, whether
+				// share-only claiming or already the in-call
+				// voice claimant. Another window's live voice
+				// claim is never stolen by a share start.
+				const shareExplicit =
+					report.explicitOperation === 'share-start' ? ('share-start' as const) : undefined;
+				if (shareOnlyVoiceClaim.noteLiveSharing(event.sender.id, pcmTargetClaim.claimantId('voice'), lastActivity.inCall)) {
+					pcmClaim = registerStudioWindow(event.sender.id, 'voice', {explicitOperation: shareExplicit});
+					if (pcmClaim?.claimed !== true) shareOnlyVoiceClaim.noteShareEnded(event.sender.id);
+				} else if (shareExplicit != null && pcmTargetClaim.claimantId('voice') === event.sender.id) {
+					pcmClaim = registerStudioWindow(event.sender.id, 'voice', {explicitOperation: shareExplicit});
+				}
+			}
 			studioEngine.noteScreenReportSeq(seq);
 			applyActivityReport(report, undefined, event.sender.id);
+			if (report.liveSharing === false && !lastActivity.inCall) {
+				const released = shareOnlyVoiceClaim.noteShareEnded(event.sender.id);
+				if (released != null) releasePcmTargetClaim('voice', released);
+			}
 			const desired = {
 				liveSharing: lastActivity.liveSharing === true,
 				screenShareAudioDirect:
@@ -2998,6 +3649,7 @@ export function registerStudioIpcHandlers(): void {
 			broadcastBridgeState();
 			return {
 				...plan,
+				pcmClaim,
 				screenAck: {
 					ok: ack.ok,
 					engineAcked: ack.engineAcked,
@@ -3010,6 +3662,12 @@ export function registerStudioIpcHandlers(): void {
 			};
 		}
 		applyActivityReport(report, undefined, event.sender.id);
+		// H-3: claim and activity are bound in the same report,
+		// not left to drift until frames drop. A live activity
+		// owner gets the claim unless consumer-disqualified; the
+		// reply below then carries the FINAL claim truth.
+		applyPcmLeaseEvents(pcmConsumerLease.reconcile(pcmKindActivity(), Date.now()));
+		if (pcmClaim != null) pcmClaim = pcmTargetClaim.claim(pcmClaim.kind, event.sender.id);
 		const plan = powerManager.update(lastActivity, Date.now());
 		// Gate reports (mute/PTT/masterSendBlocked, source
 		// 'voice') are acked only after main applied them and
@@ -3035,7 +3693,7 @@ export function registerStudioIpcHandlers(): void {
 				report.playbackRoute === 'default' ||
 				report.playbackRoute === 'explicit' ||
 				report.playbackRoute === 'unknown');
-		if (!isGateReport) return plan;
+		if (!isGateReport) return {...plan, pcmClaim};
 		const desired = {
 			voiceSendMuted: lastActivity.voiceSendMuted === true,
 			pushToTalkGated: lastActivity.pushToTalkGated === true,
@@ -3058,6 +3716,7 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return {
 			...plan,
+			pcmClaim,
 			gateAck: {
 				ok: ack.ok,
 				engineAcked: ack.engineAcked,
@@ -3131,6 +3790,9 @@ export function registerStudioIpcHandlers(): void {
 		// reach the UI without a second poll or a window
 		// registration side effect.
 		pcmRouting: pcmRoutingSnapshot(),
+		// H-1/H-2/H-3/H-6/H-7/D-2: whole-chain consumer proof in
+		// the same body the debug popup already dumps.
+		pcmConsumerDebug: pcmConsumerDebugSnapshot(),
 	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
 		if (!isPluginGateOpen()) {
