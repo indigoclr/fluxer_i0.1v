@@ -27,7 +27,7 @@ import {BUILTIN_PARAM_RANGES, createBuiltinSlot, DEFAULT_BUILTIN_PARAMS, default
 import {describe, expect, it} from 'vitest';
 
 const repoRoot = path.resolve(__dirname, '../../..');
-const read = (relative: string): string => fs.readFileSync(path.join(repoRoot, relative), 'utf8');
+const read = (relative: string): string => fs.readFileSync(path.join(repoRoot, relative), 'utf8').replace(/\r\n/g, '\n');
 
 function legacyRaw(mutate: (raw: Record<string, any>) => void): Record<string, any> {
 	const raw = structuredClone(defaultStudioProfile()) as unknown as Record<string, any>;
