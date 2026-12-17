@@ -75,28 +75,46 @@ export function createAudioSharePlaceholderVideo(
 	if (track == null) {
 		throw new Error('audio-share placeholder video unavailable (capture produced no track)');
 	}
+	if (typeof track.requestFrame !== 'function') {
+		// captureStream(0) emits nothing on its own: without
+		// requestFrame the published placeholder would stay
+		// frameless forever (peers get a card with no picture,
+		// silently). Fail closed by name like every other
+		// capture-unavailable case, and do not leak the track.
+		track.stop();
+		throw new Error('audio-share placeholder video unavailable (track.requestFrame missing)');
+	}
 	try {
 		track.contentHint = 'detail';
 	} catch {
 		// Content hint is advisory only.
 	}
 	let stopped = false;
+	let timer: ReturnType<typeof setInterval> | null = null;
 	const requestFrame = (): void => {
-		if (stopped || track.readyState === 'ended') return;
+		if (stopped) return;
+		if (track.readyState === 'ended') {
+			// Ended outside stop() (SFU/browser): the frame timer
+			// must not keep firing until an unrelated teardown.
+			if (timer != null) clearInterval(timer);
+			timer = null;
+			return;
+		}
 		// Repaint before requesting: a resized/cleared canvas
 		// must never send a transparent or stale picture.
 		context.fillStyle = '#000000';
 		context.fillRect(0, 0, canvas.width, canvas.height);
 		track.requestFrame?.();
 	};
-	const timer = setInterval(requestFrame, AUDIO_SHARE_PLACEHOLDER_FRAME_INTERVAL_MS);
+	timer = setInterval(requestFrame, AUDIO_SHARE_PLACEHOLDER_FRAME_INTERVAL_MS);
 	return {
 		track,
 		requestFrame,
 		stop(): void {
 			if (stopped) return;
 			stopped = true;
-			clearInterval(timer);
+			if (timer != null) clearInterval(timer);
+			timer = null;
 			track.stop();
 		},
 	};
