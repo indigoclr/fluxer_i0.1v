@@ -21,6 +21,7 @@ import Relationships from '@app/features/relationship/state/Relationships';
 import {getRemovableThread, RemoveFromThreadMenuItem} from '@app/features/threads/components/RemoveFromThreadMenuItem';
 import {BanMemberIcon, KickMemberIcon, TimeoutIcon} from '@app/features/ui/action_menu/ContextMenuIcons';
 import {OpenUserInAdminPanelMenuItem} from '@app/features/ui/action_menu/items/AdminPanelMenuItems';
+import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import {StartVoiceCallMenuItem} from '@app/features/ui/action_menu/items/CallMenuItems';
 import {CopyUserIdMenuItem} from '@app/features/ui/action_menu/items/CopyMenuItems';
 import {DebugGuildMemberMenuItem, DebugUserMenuItem} from '@app/features/ui/action_menu/items/DebugMenuItems';
@@ -334,6 +335,8 @@ export const GuildMemberContextMenu: React.FC<GuildMemberContextMenuProps> = obs
 							data-flx="ui.action-menu.guild-member-context-menu.debug-guild-member-menu-item"
 						/>
 					)}
+					{/* 音声デバッグ: developer mode不要（個人情報なし）。Debug userだけ開発者モード限定。 */}
+					<AudioDebugMenuSection onClose={onClose} data-flx="ui.action-menu.guild-member-context-menu.audio-debug" />
 					<CopyUserIdMenuItem
 						user={user}
 						onClose={onClose}
