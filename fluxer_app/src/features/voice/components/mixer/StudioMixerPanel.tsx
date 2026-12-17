@@ -58,6 +58,7 @@ import {
 	parseAudioShareOutput,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {PlaybackOutputSelect} from '@app/features/voice/components/mixer/PlaybackOutputSelect';
+import {mixerPanelStatusMaterialKey} from '@app/features/voice/components/mixer/MixerRenderStability';
 import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
 import {
 	getStudioShareDirectState,
@@ -1159,78 +1160,20 @@ function StudioMixerPanel() {
 					throw new Error('engine-status-malformed');
 				}
 				const next = raw;
-				const key = next == null ? 'null' : [
-					next.running, next.ready, next.version, next.restartCount,
-					next.desiredRunning, next.stopReason, next.monitorMode,
-					next.lastError, next.silenceWarning?.silent, next.silenceWarning?.message,
-					(next.silenceWarnings ?? []).map((w) => `${w.source}:${w.kind ?? ''}:${w.message}`).join(','),
-					(next.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(','),
-					(next.loadingSlotIds ?? []).join(','),
-					next.latency == null ? '' : [next.latency.path?.estimatedLiveMs ?? next.latency.totalMs, next.latency.totalMs, next.latency.path?.compensationMs ?? 0, next.levels?.captureRingMs ?? -1, next.levels?.tickLateMs ?? -1].map((v) => Math.round(v * 10)).join(','),
-					(next.activeSources ?? []).join(','),
-					next.fixedInputError ?? '',
-					next.suppression == null
-						? ''
-						: [
-								next.suppression.screenShareDirect,
-								// Wanted/shareable/reason drive the proof chip
-								// and warning; without them in the key a verdict
-								// flip with unchanged counters waited for the
-								// 1 Hz fallback instead of applying at once.
-								next.suppression.audioShareWantedState ?? next.suppression.audioShareWanted,
-								next.suppression.audioShareWantedSeq ?? '',
-								next.suppression.audioShareSuppressed,
-								next.suppression.audioShareDirectLive,
-								(next.suppression.suppressedSourceIds ?? []).join(','),
-								next.suppression.suppressedPeakDb == null ? '' : Math.round(next.suppression.suppressedPeakDb),
-								next.suppression.suppressedEpisodePeakDb == null ? '' : Math.round(next.suppression.suppressedEpisodePeakDb),
-								next.suppression.audioShareProofShareable ?? '',
-								next.suppression.audioShareProofCode ?? '',
-								next.suppression.audioShareProofReason ?? '',
-								next.suppression.audioShareProofEvaluations ?? '',
-								next.suppression.audioShareProofBlockedEvents ?? '',
-								next.suppression.audioShareProofResumedEvents ?? '',
-								next.suppression.audioShareProofAgeMs ?? '',
-								next.suppression.audioShareProofStaleEvents ?? '',
-								next.suppression.audioShareSpawnAttempts ?? '',
-								next.suppression.audioShareSpawnFailures ?? '',
-								next.suppression.audioShareProofGeneration ?? '',
-								next.suppression.audioShareProofDiscardedEvents ?? '',
-								next.suppression.audioShareNotEvaluatedAgeMs ?? '',
-						next.suppression.suppressionAgeMs ?? '',
-						next.suppression.audioShareNotEvaluatedExpiries ?? '',
-								next.suppression.audioShareNotEvaluatedEpisodes ?? '',
-								next.suppression.engineGeneration ?? '',
-								next.suppression.suppressionVerdict ?? '',
-								next.suppression.suppressionReason ?? '',
-								next.suppression.suppressedRoutes ?? '',
-								next.suppression.suppressionGeneration ?? '',
-								next.suppression.suppressionReportSeq ?? '',
-								next.suppression.suppressionStartedEvents ?? '',
-								next.suppression.suppressionReleasedEvents ?? '',
-								next.suppression.suppressionUnprovenEvents ?? '',
-						next.suppression.overlapExcluded ?? '',
-						next.suppression.overlapExcludedStartedEvents ?? '',
-						next.suppression.overlapExcludedReleasedEvents ?? '',
-						next.suppression.retiringCaptureCount ?? '',
-						next.suppression.retiringCaptureSource ?? '',
-						(next.suppression.retiringNoSendSources ?? []).join(','),
-						next.suppression.retiringExpiryEvents ?? '',
-						next.suppression.retiringDiscardedEvents ?? '',
-								next.suppression.suppressionStaleReportsDiscarded ?? '',
-								next.suppression.suppressionStale ?? '',
-								// Report-age expiry must apply at once even
-								// if the stale flag is absent/wrong.
-								studioSuppressionReportExpired(next.suppression) ? 'report-expired' : '',
-								next.suppression.suppressionIncompleteReportsDiscarded ?? '',
-								next.suppression.audioShareCaptureLive ?? '',
-								next.suppression.audioShareCaptureStopping ?? '',
-								next.suppression.audioShareProofStopEvents ?? '',
-								next.suppression.audioShareProofEpisode ?? '',
-								next.suppression.shareDirectPcmDroppedEvents ?? '',
-								next.suppression.discordSharePcmDroppedEvents ?? '',
-							].join(','),
-				].join('|');
+				// Material gate (MixerRenderStability): the old
+				// inline delimiter key included volatile counters
+				// and ages (proof/report age ms, event counters,
+				// suppressed peaks, ring/tick at 0.1 ms), so this
+				// 250 ms poll applied setStatus at 4 Hz and
+				// re-rendered the whole panel continuously.
+				// Volatile counters refresh on the 1 s fallback
+				// below, which also keeps the snapshot receipt
+				// inside the report-freshness window; verdict
+				// flips and report expiry stay material.
+				const key = mixerPanelStatusMaterialKey(
+					next,
+					studioSuppressionReportExpired(next.suppression),
+				);
 				const now = Date.now();
 				if (key !== lastStatusKey || now - lastStatusAt >= 1000) {
 					lastStatusKey = key;
