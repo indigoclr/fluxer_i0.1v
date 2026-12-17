@@ -402,9 +402,34 @@ export function vst3ModuleFingerprint(modulePath: string): Vst3ModuleFingerprint
 				// .so left the fingerprint unchanged across updates.
 				const lowerEntry = entry.toLowerCase();
 				if (!lowerEntry.endsWith('.vst3') && !lowerEntry.endsWith('.so')) continue;
-				const inner = fs.statSync(path.join(dir, entry));
+				let inner: fs.Stats;
+				try {
+					inner = fs.statSync(path.join(dir, entry));
+				} catch {
+					// One unreadable/dangling entry (e.g. another
+					// arch's broken .so symlink) must not null the
+					// whole fingerprint: null is never cacheable,
+					// so the module stayed an unscanned placeholder
+					// and rescanned on every explicit pass.
+					continue;
+				}
 				size += inner.size;
 				mtimeMs = Math.max(mtimeMs, Math.round(inner.mtimeMs));
+			}
+		}
+		// moduleinfo.json carries the class list the cache
+		// serves; a vendor update that only changes it (binary
+		// and bundle-root mtime untouched) must invalidate too.
+		for (const candidate of [
+			path.join(contents, 'Resources', 'moduleinfo.json'),
+			path.join(contents, 'moduleinfo.json'),
+		]) {
+			try {
+				const info = fs.statSync(candidate);
+				size += info.size;
+				mtimeMs = Math.max(mtimeMs, Math.round(info.mtimeMs));
+			} catch {
+				// No moduleinfo at this location.
 			}
 		}
 		return {size, mtimeMs};
@@ -577,6 +602,10 @@ export function storeVst3ScanCache(
 	plugins: Vst3ScanCacheEntry['plugins'],
 ): Vst3ScanCache {
 	const entries = {...cache.entries};
+	// Delete first: assigning an existing key keeps its original
+	// insertion slot, so a just-rescanned module stayed "oldest"
+	// and the next new module evicted it at the cap.
+	delete entries[vst3ScanCacheKey(modulePath)];
 	entries[vst3ScanCacheKey(modulePath)] = {
 		path: modulePath,
 		size: fingerprint.size,
@@ -603,7 +632,12 @@ export function storeVst3ScanCache(
  * current contents.
  */
 export function mergeVst3ScanCaches(base: Vst3ScanCache, overlay: Vst3ScanCache): Vst3ScanCache {
-	const entries = {...base.entries, ...overlay.entries};
+	// Overlay keys move to the newest end (see storeVst3ScanCache):
+	// spread alone kept a rescanned module in its base slot, so
+	// cap eviction below could drop the entry this scan produced.
+	const entries = {...base.entries};
+	for (const key of Object.keys(overlay.entries)) delete entries[key];
+	Object.assign(entries, overlay.entries);
 	const keys = Object.keys(entries);
 	for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SCAN_CACHE_ENTRIES))) {
 		delete entries[key];
@@ -620,14 +654,37 @@ export function loadVst3ScanCache(dataBase: string): Vst3ScanCache {
 	}
 }
 
-/** Persist atomically (tmp + rename); failure is non-fatal. */
-export function saveVst3ScanCache(dataBase: string, cache: Vst3ScanCache): void {
+/**
+ * Path a saved slot should re-point to, or null to keep it.
+ * Duplicate copies of one classId (old/new WaveShell, copied
+ * folder) are common: while the slot's own path is still in
+ * the catalog it must never be moved to whichever duplicate
+ * happens to list first. Only a vanished path re-points.
+ */
+export function vst3RepointedPath(
+	slot: {readonly classId: string | null; readonly path: string},
+	catalog: ReadonlyArray<{readonly classId: string | null; readonly path: string}>,
+): string | null {
+	if (slot.classId == null || slot.path === '') return null;
+	const matches = catalog.filter(
+		(plugin) => plugin.classId != null && plugin.classId.toLowerCase() === slot.classId!.toLowerCase(),
+	);
+	if (matches.some((plugin) => vst3ScanCacheKey(plugin.path) === vst3ScanCacheKey(slot.path))) return null;
+	return matches[0]?.path ?? null;
+}
+
+/** Persist atomically (tmp + rename). Failure is non-fatal to
+ * scanning but reported: a silent force-clear failure let the
+ * next merge resurrect the discarded cache from the file. */
+export function saveVst3ScanCache(dataBase: string, cache: Vst3ScanCache): boolean {
 	try {
 		const target = path.join(dataBase, VST3_SCAN_CACHE_FILE);
 		const tmp = `${target}.${process.pid}.tmp`;
 		fs.writeFileSync(tmp, JSON.stringify(cache));
 		fs.renameSync(tmp, target);
+		return true;
 	} catch {
 		// A read-only portable folder must not break scanning.
+		return false;
 	}
 }
