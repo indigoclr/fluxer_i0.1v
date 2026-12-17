@@ -9,6 +9,12 @@ import {
 	isMicTestMonitorActive,
 	localPlaybackGain,
 	setMicTestMonitorActive,
+	accumulateDiscordReceiveWorkletStats,
+	discordReceiveWorkletOverflowFrameCount,
+	discordReceiveWorkletTrimmedFrameCount,
+	discordReceiveWorkletNonFiniteSampleCount,
+	discordReceiveWorkletUnderrunFrameCount,
+	discordReceiveWorkletReprimeCount,
 } from './StudioLocalMonitor';
 
 const NONE = {
@@ -151,5 +157,34 @@ describe('Monitor playback proof (Master OUT return)', () => {
 		);
 		expect(evaluateStudioMonitorProof({...base, wanted: false}).mode).toBe('inactive');
 		expect(evaluateStudioMonitorProof(base).mode).toBe('playing');
+	});
+});
+
+
+describe('Discord receive worklet stats forwarding to main', () => {
+	it('accumulates every ring discard delta, ignores invalid deltas', () => {
+		const before = {
+			underrun: discordReceiveWorkletUnderrunFrameCount(),
+			reprimes: discordReceiveWorkletReprimeCount(),
+			overflow: discordReceiveWorkletOverflowFrameCount(),
+			trimmed: discordReceiveWorkletTrimmedFrameCount(),
+			nonFinite: discordReceiveWorkletNonFiniteSampleCount(),
+		};
+		accumulateDiscordReceiveWorkletStats({
+			underrunFramesDelta: 480, reprimesDelta: 1, overflowFramesDelta: 7,
+			trimmedFramesDelta: 11, nonFiniteSamplesDelta: 2,
+		});
+		// Restarted player reports fresh deltas; invalid values
+		// never subtract from the cumulative evidence.
+		accumulateDiscordReceiveWorkletStats({
+			underrunFramesDelta: -5, overflowFramesDelta: Number.NaN,
+			trimmedFramesDelta: 'x', nonFiniteSamplesDelta: 1,
+		});
+		accumulateDiscordReceiveWorkletStats(null);
+		expect(discordReceiveWorkletUnderrunFrameCount()).toBe(before.underrun + 480);
+		expect(discordReceiveWorkletReprimeCount()).toBe(before.reprimes + 1);
+		expect(discordReceiveWorkletOverflowFrameCount()).toBe(before.overflow + 7);
+		expect(discordReceiveWorkletTrimmedFrameCount()).toBe(before.trimmed + 11);
+		expect(discordReceiveWorkletNonFiniteSampleCount()).toBe(before.nonFinite + 3);
 	});
 });
