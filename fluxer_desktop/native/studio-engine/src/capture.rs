@@ -136,6 +136,67 @@ pub struct ShareWasapiOpenFailureStats {
     pub last_error_code: Option<i32>,
 }
 
+/// Identity-refusal breakdown (counting only): refusal kind
+/// x HRESULT. Kinds are the TargetRefusal codes; HRESULT is
+/// present only when the refusal came from a Windows call.
+/// Label-shaped only, never free text / process names.
+pub const IDENTITY_REFUSAL_KINDS: [&str; 8] = [
+    "target-not-selected",
+    "target-exited",
+    "target-pid-reused",
+    "target-own-tree",
+    "target-identity-unverified",
+    "target-name-mismatch",
+    "target-name-missing",
+    "other",
+];
+static IDENTITY_REFUSALS: [AtomicU64; 8] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static IDENTITY_REFUSAL_LAST_KIND: AtomicU8 = AtomicU8::new(u8::MAX);
+static IDENTITY_REFUSAL_LAST_CODE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static IDENTITY_REFUSAL_LAST_CODE_PRESENT: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn record_identity_refusal(code: &str, error_code: Option<i32>) {
+    let index = IDENTITY_REFUSAL_KINDS
+        .iter()
+        .position(|kind| *kind == code)
+        .unwrap_or(7);
+    IDENTITY_REFUSALS[index].fetch_add(1, Ordering::SeqCst);
+    IDENTITY_REFUSAL_LAST_KIND.store(index as u8, Ordering::SeqCst);
+    IDENTITY_REFUSAL_LAST_CODE_PRESENT.store(error_code.is_some(), Ordering::SeqCst);
+    if let Some(code) = error_code {
+        IDENTITY_REFUSAL_LAST_CODE.store(code, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentityRefusalStats {
+    pub total: u64,
+    pub by_kind: [u64; 8],
+    pub last_kind: &'static str,
+    pub last_error_code: Option<i32>,
+}
+
+pub fn identity_refusal_stats() -> IdentityRefusalStats {
+    let mut by_kind = [0u64; 8];
+    for (slot, counter) in by_kind.iter_mut().zip(IDENTITY_REFUSALS.iter()) {
+        *slot = counter.load(Ordering::SeqCst);
+    }
+    let last = IDENTITY_REFUSAL_LAST_KIND.load(Ordering::SeqCst);
+    IdentityRefusalStats {
+        total: by_kind.iter().sum(),
+        by_kind,
+        last_kind: if (last as usize) < 8 { IDENTITY_REFUSAL_KINDS[last as usize] } else { "" },
+        last_error_code: IDENTITY_REFUSAL_LAST_CODE_PRESENT
+            .load(Ordering::SeqCst)
+            .then(|| IDENTITY_REFUSAL_LAST_CODE.load(Ordering::SeqCst)),
+    }
+}
+
 pub fn share_wasapi_open_failure_stats() -> ShareWasapiOpenFailureStats {
     let mut by_stage = [0u64; 7];
     for (slot, counter) in by_stage.iter_mut().zip(SHARE_WASAPI_OPEN_FAILURES.iter()) {
@@ -198,11 +259,18 @@ pub struct Ring {
     /// legitimate Windows re-open/backoff and overwrites the
     /// classified error with a generic stall message.
     activity: AtomicU8,
+    /// Why the capture went Terminal (see TerminalCause),
+    /// stored before the activity flips so the engine loop
+    /// never reads Terminal without its cause. Without this
+    /// the loop could not tell a zombie (reap + respawn) from
+    /// an identity refusal (park until reselect), so mic /
+    /// additional-input zombies parked in no-input/no-send.
+    terminal_cause: AtomicU8,
 }
 
 impl Ring {
     pub fn new(capacity_frames: usize) -> Self {
-        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2, frames_pushed: AtomicU64::new(0), activity: AtomicU8::new(CaptureActivity::Opening as u8) }
+        Self { inner: Mutex::new(VecDeque::with_capacity(capacity_frames * 2)), capacity_samples: capacity_frames * 2, frames_pushed: AtomicU64::new(0), activity: AtomicU8::new(CaptureActivity::Opening as u8), terminal_cause: AtomicU8::new(TerminalCause::None as u8) }
     }
 
     pub fn push(&self, interleaved_stereo: &[f32]) {
@@ -262,6 +330,19 @@ impl Ring {
         CaptureActivity::from_u8(self.activity.load(Ordering::Relaxed))
     }
 
+    /// Go Terminal with a named cause: cause first, then the
+    /// activity flip, so a reader that sees Terminal also
+    /// sees why (SeqCst pair with terminal_cause()).
+    pub fn set_terminal(&self, cause: TerminalCause) {
+        self.terminal_cause.store(cause as u8, Ordering::SeqCst);
+        self.activity
+            .store(CaptureActivity::Terminal as u8, Ordering::SeqCst);
+    }
+
+    pub fn terminal_cause(&self) -> TerminalCause {
+        TerminalCause::from_u8(self.terminal_cause.load(Ordering::SeqCst))
+    }
+
     /// Drop oldest whole frames until at most `max_frames` remain.
     /// Bounds standing latency after a stall: the newest audio is
     /// kept, the backlog is discarded instead of played out late.
@@ -304,6 +385,33 @@ pub enum CaptureActivity {
     Opening = 0,
     Running = 1,
     Retrying = 2,
+    /// Stream opened/started, no packet yet. Established
+    /// (with a live thread) even before the first packet: a
+    /// process-loopback source may legitimately deliver no
+    /// packets while silent.
+    Opened = 3,
+    /// Terminal refusal (identity/exit/own-tree): the thread
+    /// ends; never established, never live. Parking here
+    /// (wait-for-stop) read as a live capture and held
+    /// suppression/direct-live over a dead capture.
+    Terminal = 4,
+}
+
+impl CaptureActivity {
+    /// Capture actually established: stream opened or
+    /// delivering. Opening/Retrying/Terminal are not.
+    pub fn established(self) -> bool {
+        matches!(self, CaptureActivity::Opened | CaptureActivity::Running)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureActivity::Opening => "opening",
+            CaptureActivity::Running => "running",
+            CaptureActivity::Retrying => "retrying",
+            CaptureActivity::Opened => "opened",
+            CaptureActivity::Terminal => "terminal",
+        }
+    }
 }
 
 impl CaptureActivity {
@@ -311,7 +419,35 @@ impl CaptureActivity {
         match value {
             1 => CaptureActivity::Running,
             2 => CaptureActivity::Retrying,
+            3 => CaptureActivity::Opened,
+            4 => CaptureActivity::Terminal,
             _ => CaptureActivity::Opening,
+        }
+    }
+}
+
+/// Why a capture generation ended Terminal. The engine loop
+/// respawns only Zombie (and spawn-failed) mic / additional
+/// captures: the device/selection is unchanged and a fresh
+/// generation can capture again. Refusal (identity / target
+/// exited / own-tree) must NOT respawn under the same
+/// selection -- retrying could only capture the wrong app;
+/// it parks named until the user reselects, exactly like the
+/// share path's identity discipline. None is a clean stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TerminalCause {
+    None = 0,
+    Zombie = 1,
+    Refusal = 2,
+}
+
+impl TerminalCause {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => TerminalCause::Zombie,
+            2 => TerminalCause::Refusal,
+            _ => TerminalCause::None,
         }
     }
 }
@@ -324,6 +460,16 @@ pub const CAPTURE_STALL_START_GRACE_MS: u64 = 2_500;
 /// frame is a stalled capture (not silence: a healthy silent
 /// endpoint keeps delivering zero-sample frames).
 pub const CAPTURE_STALL_MS: u64 = 1_500;
+/// Capture re-open backoff floor / cap inside one capture
+/// thread: 250 ms doubling to 5 s, the same schedule as the
+/// engine loop's respawn / share-spawn backoff
+/// (RESPAWN_BACKOFF_* in main). A healthy run clears the
+/// backoff only once sustained for the cap: instant
+/// establishment used to clear it on Linux, so an
+/// open -> healthy -> fail flap re-opened at the 250 ms
+/// floor forever and the backoff never grew.
+pub const CAPTURE_REOPEN_BACKOFF_FLOOR_MS: u64 = 250;
+pub const CAPTURE_REOPEN_BACKOFF_CAP_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureStallTransition {
@@ -569,12 +715,31 @@ impl CaptureHandle {
             .is_some_and(|thread| !thread.is_finished())
     }
 
+    /// Established = thread alive AND stream opened/running.
+    /// A parked terminal refusal, an opening attempt and a
+    /// retry backoff are all not established, however long
+    /// the handle is stored.
+    pub fn established(&self, ring: &Ring) -> bool {
+        self.started() && ring.activity().established()
+    }
+
     /// True when no capture thread is running any more (never
     /// spawned, or finished). Joining then cannot block.
     /// The capture thread actually spawned (join evidence
     /// in reap counts only these).
     pub fn was_started(&self) -> bool {
         self.was_started
+    }
+
+    /// Finished and respawn-eligible: a terminal zombie (the
+    /// inner machinery died/wedged under an established
+    /// session, or the thread panicked) or a thread that
+    /// never spawned. An identity refusal is finished too
+    /// but must stay parked until reselect, and a clean stop
+    /// was requested by the engine itself.
+    pub fn finished_respawnable(&self, ring: &Ring) -> bool {
+        self.is_finished()
+            && (!self.was_started || ring.terminal_cause() == TerminalCause::Zombie)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -683,6 +848,57 @@ fn retiring_event_sink(
     })
 }
 
+/// Run one capture generation to its end and terminalize the
+/// ring on every exit path. A capture thread that finished
+/// (terminal refusal, clean stop, or panic) but whose handle
+/// has not been reaped yet is a zombie: its last activity
+/// (Opened/Running) must not keep reading as an established
+/// capture that holds share suppression / the additional-input
+/// exclusion over a dead thread. `CaptureHandle::established`
+/// already requires a live thread; setting Terminal here makes
+/// the activity itself truthful for every other reader (fixed
+/// missing check, stall tracker, diagnostics) in the window
+/// before the engine loop reaps the finished handle. A panic
+/// is additionally named: without it the generation died
+/// silently and only the absence of frames hinted at it.
+fn run_capture_guarded(
+    ring: &Arc<Ring>,
+    stop: &Arc<AtomicBool>,
+    events: &EventSink,
+    source_name: &str,
+    run: impl FnOnce(),
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    if result.is_err() {
+        // Panic is a zombie: respawn-eligible for mic /
+        // additional input, reaped + retried for share.
+        ring.set_terminal(TerminalCause::Zombie);
+    } else {
+        // Clean stop, or a platform terminal that already
+        // named its cause (zombie / refusal): keep that
+        // cause, only make the activity truthful.
+        ring.set_activity(CaptureActivity::Terminal);
+    }
+    if let Err(payload) = result {
+        if !stop.load(Ordering::SeqCst) {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|message| message.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            events(serde_json::json!({
+                "type": "error",
+                "source": source_name,
+                "stage": "capture-zombie",
+                "message": format!(
+                    "capture '{source_name}' thread panicked ({detail}); the capture \
+                     is terminal; the engine reaps it and restarts the capture"
+                ),
+            }));
+        }
+    }
+}
+
 pub fn spawn_capture(
     kind: CaptureKind,
     ring: Arc<Ring>,
@@ -699,22 +915,28 @@ pub fn spawn_capture(
     let thread = std::thread::Builder::new()
         .name(format!("capture-{source_name}"))
         .spawn(move || {
-            #[cfg(windows)]
-            crate::capture_windows::run_capture(kind, ring, events, &source_name, stop_thread);
-            #[cfg(target_os = "linux")]
-            capture_linux::run_capture(kind, ring, events, &source_name, stop_thread);
-            #[cfg(not(any(windows, target_os = "linux")))]
-            {
-                let _ = (kind, ring);
-                events(serde_json::json!({
-                    "type": "error",
-                    "source": source_name,
-                    "message": format!("capture '{source_name}' unsupported on this platform"),
-                }));
-                while !stop_thread.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+            let guard_ring = ring.clone();
+            let guard_stop = stop_thread.clone();
+            let guard_events = events.clone();
+            let guard_source = source_name.clone();
+            run_capture_guarded(&guard_ring, &guard_stop, &guard_events, &guard_source, move || {
+                #[cfg(windows)]
+                crate::capture_windows::run_capture(kind, ring, events, &source_name, stop_thread);
+                #[cfg(target_os = "linux")]
+                capture_linux::run_capture(kind, ring, events, &source_name, stop_thread);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                {
+                    let _ = (kind, ring);
+                    events(serde_json::json!({
+                        "type": "error",
+                        "source": source_name,
+                        "message": format!("capture '{source_name}' unsupported on this platform"),
+                    }));
+                    while !stop_thread.load(Ordering::SeqCst) {
+                        std::time::sleep(std::time::Duration::from_millis(50));
+                    }
                 }
-            }
+            });
         })
         .map_err(|error| {
             spawn_events(serde_json::json!({
@@ -799,6 +1021,94 @@ mod tests {
         }
         assert!(!handle.started());
         handle.reap();
+    }
+
+    #[test]
+    fn finished_unreaped_capture_is_terminal_and_not_established() {
+        // Zombie window: thread finished, handle not yet
+        // reaped, ring activity still Opened from when it was
+        // live. Established must already be false (live-thread
+        // requirement), so share suppression / additional
+        // exclusion release before the reap.
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        ring.set_activity(CaptureActivity::Opened);
+        let handle = CaptureHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            was_started: true,
+            event_gate: Arc::new(Mutex::new(())),
+            thread: Some(std::thread::spawn(|| {})),
+        };
+        while !handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!handle.established(&ring));
+        handle.reap();
+
+        // The spawn wrapper terminalizes the activity itself
+        // on every exit, panic included, and names the panic.
+        for (panic, stop_requested, expect_event) in
+            [(false, false, false), (true, false, true), (true, true, false)]
+        {
+            let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+            ring.set_activity(CaptureActivity::Running);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_sink = seen.clone();
+            let events: EventSink =
+                Arc::new(move |value| seen_sink.lock().unwrap().push(value));
+            let stop = Arc::new(AtomicBool::new(stop_requested));
+            let run_ring = ring.clone();
+            run_capture_guarded(&ring, &stop, &events, "audio-share", move || {
+                assert_eq!(run_ring.activity(), CaptureActivity::Running);
+                if panic {
+                    panic!("reader wedged");
+                }
+            });
+            assert_eq!(ring.activity(), CaptureActivity::Terminal);
+            assert!(!ring.activity().established());
+            // Panic names the zombie cause (respawn-eligible);
+            // a clean exit keeps None (engine-requested stop).
+            assert_eq!(
+                ring.terminal_cause(),
+                if panic { TerminalCause::Zombie } else { TerminalCause::None }
+            );
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), usize::from(expect_event));
+            if expect_event {
+                assert_eq!(seen[0]["stage"], "capture-zombie");
+                assert_eq!(seen[0]["source"], "audio-share");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_cause_gates_respawn_eligibility() {
+        // Zombie and spawn-failed finished captures respawn;
+        // an identity refusal stays parked until reselect
+        // even though its thread is equally finished.
+        for (cause, respawnable) in [
+            (TerminalCause::Zombie, true),
+            (TerminalCause::Refusal, false),
+            (TerminalCause::None, false),
+        ] {
+            let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+            ring.set_activity(CaptureActivity::Running);
+            ring.set_terminal(cause);
+            assert_eq!(ring.activity(), CaptureActivity::Terminal);
+            assert_eq!(ring.terminal_cause(), cause);
+            let handle = CaptureHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                was_started: true,
+                event_gate: Arc::new(Mutex::new(())),
+                thread: Some(std::thread::spawn(|| {})),
+            };
+            while !handle.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(handle.finished_respawnable(&ring), respawnable, "{cause:?}");
+            handle.reap();
+        }
+        let ring = Ring::new(CAPTURE_RING_CAPACITY_FRAMES);
+        assert!(CaptureHandle::for_test_not_started().finished_respawnable(&ring));
     }
 
     #[test]
@@ -1034,6 +1344,15 @@ mod tests {
         assert_eq!(ring.activity(), CaptureActivity::Retrying);
         ring.set_activity(CaptureActivity::Running);
         assert_eq!(ring.activity(), CaptureActivity::Running);
+        // Established only opened/running; terminal/opening/
+        // retrying never read as a live capture.
+        assert!(CaptureActivity::Opened.established());
+        assert!(CaptureActivity::Running.established());
+        assert!(!CaptureActivity::Opening.established());
+        assert!(!CaptureActivity::Retrying.established());
+        assert!(!CaptureActivity::Terminal.established());
+        ring.set_activity(CaptureActivity::Terminal);
+        assert_eq!(ring.activity(), CaptureActivity::Terminal);
     }
 
     #[test]
