@@ -331,6 +331,9 @@ describe('Discord receive player hops (H-7/D-2)', () => {
 });
 
 describe('truthful PCM ack (H-2 subscribe return)', () => {
+	// Inner waitFor budgets are 10 s (cold dynamic import);
+	// the test itself needs a larger explicit budget than
+	// the default 5 s or CPU load times it out first.
 	it('only a frame fed to the running player acks true; wrong bus/malformed/pending/suspended ack false', async () => {
 		if (localMonitorPcmCallback == null) {
 			// Filtered run: the latch test above was skipped,
@@ -438,5 +441,5 @@ describe('truthful PCM ack (H-2 subscribe return)', () => {
 				else globals[key] = value;
 			}
 		}
-	});
+	}, 30_000);
 });
