@@ -489,8 +489,13 @@ describe('Discord voice buffering', () => {
 	it('PLC frame decays and fades to zero, then silence', () => {
 		const last = new Float32Array(960 * 2).fill(1);
 		const plc = plcFrame(last, 0);
-		expect(plc[0]).toBeCloseTo(0.7, 6);
-		expect(plc[plc.length - 2]).toBeLessThan(0.001);
+		// Continuous decay: head continues the previous end
+		// sample, frame does NOT fade to zero then restart
+		// (the old 50 Hz click train on every pause tail).
+		expect(plc[0]).toBeCloseTo(1, 6);
+		expect(plc[plc.length - 2]).toBeGreaterThan(0.4);
+		expect(plcFrame(last, 1)[0]).toBeCloseTo(plc[plc.length - 2]!, 2);
+		expect(plcFrame(last, 2)[plc.length - 2]).toBeLessThan(0.001);
 		expect(plcFrame(last, 3).every((v) => v === 0)).toBe(true);
 		expect(plcFrame(null, 0).every((v) => v === 0)).toBe(true);
 	});
@@ -520,7 +525,7 @@ describe('Discord voice buffering', () => {
 		vi.advanceTimersByTime(100);
 		expect(out).toHaveLength(2 + 5);
 		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay of last frames
-		expect(out[2]![0]).toBeLessThan(0.625);
+		expect(out[2]![0]).toBeLessThanOrEqual(0.625); // head continues prev end sample, decay follows
 		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true); // silence tail
 		// Silence keepalive: the 20 ms timeline continues as
 		// silence so the renderer ring stays primed between
@@ -529,12 +534,15 @@ describe('Discord voice buffering', () => {
 		vi.advanceTimersByTime(100);
 		expect(out).toHaveLength(12);
 		expect(out.slice(7).every((chunk) => chunk.every((v) => v === 0))).toBe(true);
+		// Retained-speaker silence (500 ms) is not keepalive and
+		// never counts as sink/proof: only 2 real + 3 PLC did.
+		expect(getDiscordBotState().receiveSinkFrames).toBe(sinkBefore + 5);
+		expect(getDiscordBotState().receiveSpeakerSilenceFrames).toBeGreaterThan(0);
+		// Past retention the speaker drops and keepalive resumes.
+		vi.advanceTimersByTime(600);
 		expect(getDiscordBotState().receiveSilenceKeepaliveFrames)
 			.toBeGreaterThan(keepaliveBefore);
-		// Keepalive silence never counts as sink/proof frames:
-		// only the 2 real + 3 PLC + 2 silence-tail frames did.
-		// (user-b's tail overlaps user-a's, same 7 ticks.)
-		expect(getDiscordBotState().receiveSinkFrames).toBe(sinkBefore + 7);
+		expect(getDiscordBotState().receiveSpeakerTailDrops).toBeGreaterThan(0);
 		setDiscordReceiving(false); // stop the keepalive tick
 	});
 	it('late receive tick repays schedule debt as one burst chunk', () => {
@@ -825,7 +833,7 @@ describe('receive stream error queue retention', () => {
 		vi.advanceTimersByTime(100);
 		expect(out.length).toBe(2 + 5);
 		expect(out[2]![0]).toBeGreaterThan(0);
-		expect(out[2]![0]).toBeLessThan(0.5);
+		expect(out[2]![0]).toBeLessThanOrEqual(0.5); // head continues prev end sample, decay follows
 		expect(out[out.length - 1]!.every((v) => v === 0)).toBe(true);
 	});
 	it('resubscribe backoff grows, caps, and resets on real data', () => {
@@ -2562,7 +2570,7 @@ describe('audit B receive structural fixes', () => {
 		expect(out[1]![0]).toBeCloseTo(0.5, 6); // standing real frame first
 		vi.advanceTimersByTime(20);
 		expect(out[2]![0]).toBeGreaterThan(0); // PLC decay concealment
-		expect(out[2]![0]).toBeLessThan(0.25);
+		expect(out[2]![0]).toBeLessThanOrEqual(0.25); // head continues prev end sample, decay follows
 		vi.advanceTimersByTime(20);
 		expect(out[3]![0]).toBeGreaterThan(0);
 		expect(out[3]![0]).toBeLessThan(out[2]![0]!); // decaying
@@ -2932,7 +2940,7 @@ describe('Discord receive B-5 NACK ceiling + B-6 per-speaker sanitize', () => {
 			maxLostFramesPerPacket: 3,
 			queueCapFrames: RECEIVE_QUEUE_CAP_FRAMES,
 			plcDecayFrames: 3,
-			silenceTailFrames: 2,
+			retainedSilenceTicks: 25,
 		});
 		const state = getDiscordBotState();
 		expect(state.receiveNackAvailable).toBe(false);
