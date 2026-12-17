@@ -33,7 +33,11 @@ const AutoReconnectHandler = observer(() => {
 		const timerId = setTimeout(() => {
 			const stillShouldReconnect = MediaEngine.getShouldReconnect();
 			if (stillShouldReconnect) {
-				MediaEngine.connectToVoiceChannel(lastChannel.guildId, lastChannel.channelId);
+				// Automatic reconnect: not the user's explicit
+				// join, so no C-2 explicit voice-join binding.
+				MediaEngine.connectToVoiceChannel(lastChannel.guildId, lastChannel.channelId, {
+					explicitJoin: false,
+				});
 				MediaEngine.markReconnectionAttempted();
 			} else {
 				logger.debug('Reconnection was cancelled, skipping');
