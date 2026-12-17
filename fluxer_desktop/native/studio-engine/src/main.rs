@@ -65,7 +65,7 @@ use config::{
     BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
 };
 use dsp::{
-    apply_master_final_ceiling, apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, master_final_ceiling, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
+    apply_master_final_ceiling, apply_preamp, block_peak, block_rms, clipped, encode_pcm_frame, master_final_ceiling, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
     mix_bypass_frame, BypassMix, LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
     MAX_COMPENSATION_FRAMES,
 };
@@ -2178,6 +2178,10 @@ fn audio_loop(
     let mut voice_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut mixer_raw_block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut share_direct_block = vec![0.0f32; BLOCK_FRAMES * 2];
+    // Bus-2 ceiling engagement (04): counted, never silent.
+    let mut share_ceiling_blocks: u64 = 0;
+    let mut share_ceiling_over_samples: u64 = 0;
+    let mut share_ceiling_pre_peak_max: f32 = 0.0;
     let mut input_part = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut self_capture_warned = false;
     // Dynamic loop-gain guards for external VST3 internal gain
@@ -3708,7 +3712,12 @@ fn audio_loop(
         if share_direct_live {
             if let Some((_, ring)) = &captures.audio_share {
                 ring.pull(&mut share_direct_block);
-                clamp_output(&mut share_direct_block);
+                let (pre_peak, over) = dsp::apply_share_final_ceiling(&mut share_direct_block);
+                if over > 0 {
+                    share_ceiling_blocks += 1;
+                    share_ceiling_over_samples += over;
+                }
+                share_ceiling_pre_peak_max = share_ceiling_pre_peak_max.max(pre_peak);
             }
         }
         // ASIO blind spot / capture-not-established on the share
@@ -4028,6 +4037,9 @@ fn audio_loop(
                 "audioShareCaptureStopping": share_capture_stopping,
                 "audioShareProofStopEvents": share_proof_stop_events,
                 "audioShareProofEpisode": share_proof_episode,
+                "audioShareCeilingBlocks": share_ceiling_blocks,
+                "audioShareCeilingOverSamples": share_ceiling_over_samples,
+                "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
             }));
         }
@@ -4159,7 +4171,7 @@ fn audio_loop(
         engine_process_ms_max = engine_process_ms_max
             .max(tick_process_start.elapsed().as_secs_f64() * 1000.0);
         if now_ms >= next_latency_diag_ms {
-            next_latency_diag_ms = now_ms + 1000;
+            next_latency_diag_ms = now_ms + latency_diag_interval_ms(audio_share_wanted);
             let mic_ms = mic_ring.fill_frames() as f64 * 1000.0 / 48_000.0;
             let input_ms = captures
                 .mixer_inputs
@@ -4277,6 +4289,9 @@ fn audio_loop(
                 "audioShareCaptureStopping": share_capture_stopping,
                 "audioShareProofStopEvents": share_proof_stop_events,
                 "audioShareProofEpisode": share_proof_episode,
+                "audioShareCeilingBlocks": share_ceiling_blocks,
+                "audioShareCeilingOverSamples": share_ceiling_over_samples,
+                "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
             }));
             suppressed_peak_max = 0.0;
@@ -4659,6 +4674,28 @@ enum ShareProof {
 /// resending own playback until the query happens to return.
 const SHARE_PROOF_REEVAL_MS: u64 = 250;
 const SHARE_PROOF_MAX_AGE_MS: u64 = 1000;
+
+/// Diagnostics/suppression-snapshot cadence. The snapshot is
+/// the ONLY periodic carrier of the separation-proof verdict
+/// to main (suppression-state fires on change alone), and
+/// main expires Proven at SHARE_PROOF_MAX_AGE_MS measured
+/// from evaluation start (reported age + snapshot age). A
+/// 1 Hz snapshot therefore went proof-stale EVERY second for
+/// roughly the proof age it was born with (0-250 ms+): main
+/// dropped bus-2 PCM at its proof gate each second and its
+/// 250 ms expiry watchdog could broadcast the share disabled,
+/// unpublishing/republishing the placeholder+audio in a
+/// churn that never presented stably. While a share is wanted
+/// the snapshot rides the proof re-evaluation cadence, so a
+/// live Proven is always reported well inside its deadline
+/// (four missed snapshots still expire it, fail-closed).
+fn latency_diag_interval_ms(audio_share_wanted: bool) -> u64 {
+    if audio_share_wanted {
+        SHARE_PROOF_REEVAL_MS
+    } else {
+        1000
+    }
+}
 /// A retiring capture stop pending past this is a named
 /// unproven-stop failure (error event once per episode,
 /// pending age in diagnostics), never a silently growing
@@ -6284,6 +6321,25 @@ mod editor_slot_tests {
         // The deadline must tolerate several missed cycles,
         // not flap on one slow evaluation.
         assert!(SHARE_PROOF_MAX_AGE_MS >= SHARE_PROOF_REEVAL_MS * 3);
+    }
+
+    #[test]
+    fn proof_snapshot_cadence_never_expires_a_live_proven() {
+        // Regression (real device, audio share never stable):
+        // the suppression snapshot carrying the proof to main
+        // rode 1 Hz diagnostics while main expires Proven at
+        // 1000 ms from evaluation start, so every second the
+        // verdict went proof-stale in main (bus-2 PCM dropped,
+        // share possibly broadcast disabled) even though the
+        // watcher re-proved every 250 ms. Worst case a snapshot
+        // is born with proof age SHARE_PROOF_REEVAL_MS; the next
+        // must land before the deadline with margin.
+        let interval = latency_diag_interval_ms(true);
+        assert!(
+            SHARE_PROOF_REEVAL_MS + interval * 2 <= SHARE_PROOF_MAX_AGE_MS,
+            "wanted-share snapshot interval {interval} can expire a live Proven"
+        );
+        assert_eq!(latency_diag_interval_ms(false), 1000);
     }
 
     #[test]
