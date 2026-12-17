@@ -222,19 +222,19 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   let calls=0;
   const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
   expect((await g.run('c1',true,failLoader)).ok).toBe(false);
-  const started=Date.now();
+  const started=performance.now();
   const second=g.run('c1',true,failLoader);
   await sleep(10);
   expect(calls).toBe(1); // still backing off, no REST issued
   expect((await second).ok).toBe(false);
-  expect(Date.now()-started).toBeGreaterThanOrEqual(25);
+  expect(performance.now()-started).toBeGreaterThanOrEqual(25);
   expect(calls).toBe(2);
   // Deterministic local failure: next start is not delayed.
   const local=async():Promise<R>=>({ok:false,error:'permission'});
   expect((await g.run('c2',true,local)).ok).toBe(false);
-  const localStart=Date.now();
+  const localStart=performance.now();
   expect((await g.run('c2',true,local)).ok).toBe(false);
-  expect(Date.now()-localStart).toBeLessThan(25);
+  expect(performance.now()-localStart).toBeLessThan(25);
  });
  it('total deadline answers a waiter queued behind a hung load and drops its unissued trailing load',async()=>{
   // Individual bounds are generous (waiter 1000, abandon 5000):
@@ -299,11 +299,11 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   // ...but the explicit click coalesces into that trailing load,
   // wakes it at once instead of waiting out the backoff, and the
   // load actually issues and answers both waiters.
-  const started=Date.now();
+  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
   expect((await explicit).ok).toBe(true);
   expect((await quiet).ok).toBe(true);
-  expect(Date.now()-started).toBeLessThan(150);
+  expect(performance.now()-started).toBeLessThan(150);
   expect(calls).toBe(2);
   expect(g.isPending('c1')).toBe(false);
  });
@@ -331,9 +331,9 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   let calls=0;
   const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
   expect((await g.run('c1',true,failLoader)).ok).toBe(false);
-  const started=Date.now();
+  const started=performance.now();
   expect((await g.run('c1',true,async()=>{calls++;return{ok:true};},true)).ok).toBe(true);
-  expect(Date.now()-started).toBeLessThan(150);
+  expect(performance.now()-started).toBeLessThan(150);
   expect(calls).toBe(2);
  });
 });
@@ -400,12 +400,12 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   let calls=0;
   const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:120};};
   expect((await g.run('c1',true,limited)).error).toBe('429');
-  const started=Date.now();
+  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
   await sleep(30);
   expect(calls).toBe(1); // not issued inside retry_after
   expect((await explicit).ok).toBe(true);
-  expect(Date.now()-started).toBeGreaterThanOrEqual(100);
+  expect(performance.now()-started).toBeGreaterThanOrEqual(100);
   expect(calls).toBe(2);
  });
  it('retry_after beyond the bounded wait answers explicit rate-limit at once, never early or silent',async()=>{
@@ -413,12 +413,12 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   let calls=0;
   const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:60000};};
   expect((await g.run('c1',true,limited)).error).toBe('429');
-  const started=Date.now();
+  const started=performance.now();
   const explicit=await g.run('c1',true,async()=>{calls++;return{ok:true};},true);
   expect(explicit.ok).toBe(false);
   expect(explicit.error).toMatch(/^rate-limited:/);
   expect(explicit.retryAfterMs).toBeGreaterThan(59000);
-  expect(Date.now()-started).toBeLessThan(500); // answered, not loading
+  expect(performance.now()-started).toBeLessThan(500); // answered, not loading
   expect(calls).toBe(1); // never issued inside retry_after
   expect(g.isPending('c1')).toBe(false); // no zombie/queued residue
   // Quiet poll is bounded by its total deadline the same way.
@@ -438,12 +438,12 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   await sleep(0);
   expect(g.zombieCount).toBe(0);
   let calls=0;
-  const started=Date.now();
+  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
   await sleep(30);
   expect(calls).toBe(0); // zombie's retry_after honoured
   expect((await explicit).ok).toBe(true);
-  expect(Date.now()-started).toBeGreaterThanOrEqual(100);
+  expect(performance.now()-started).toBeGreaterThanOrEqual(100);
  });
  it('abandonAll clears the 429 wait and a late zombie cannot re-record it in the new session',async()=>{
   const g=gate({waiterTimeoutMs:20,abandonMs:40});
@@ -454,9 +454,9 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   g.abandonAll();
   resolveHung({ok:false,error:'429',transientFailure:true,retryAfterMs:60000});
   await sleep(0);
-  const started=Date.now();
+  const started=performance.now();
   expect((await g.run('c1',true,async()=>({ok:true}),true)).ok).toBe(true);
-  expect(Date.now()-started).toBeLessThan(200);
+  expect(performance.now()-started).toBeLessThan(200);
  });
 });
 
@@ -513,13 +513,13 @@ describe('SerializedLoadGate explicit deadline wall-clock + combined 429 queue',
   // by its deadline naming the remaining wait, not issue inside
   // retry_after and not hang in loading.
   resolveFirst({ok:false,error:'429',transientFailure:true,retryAfterMs:250});
-  const started=Date.now();
+  const started=performance.now();
   const answer=await explicit;
   expect(answer.ok).toBe(false);
   expect(answer.error).toMatch(/^rate-limited:/);
   expect(answer.retryAfterMs).toBeGreaterThan(0);
   expect(explicitCalls).toBe(0);
-  expect(Date.now()-started).toBeLessThan(600);
+  expect(performance.now()-started).toBeLessThan(600);
   expect((await second).error).toBe('timeout');
   resolveSecond({ok:true});
   await sleep(0);
@@ -558,12 +558,12 @@ describe('global 429 (wait + global flag on different nodes, gate-wide not-befor
   expect((await g.run('c1',true,limited)).error).toBe('429');
   expect(g.globalRateLimitCount).toBe(1);
   expect(g.globalRateLimitRemainingMs()).toBeGreaterThan(0);
-  const started=Date.now();
+  const started=performance.now();
   const other=g.run('c2',true,async()=>{calls++;return{ok:true};},true);
   await sleep(40);
   expect(calls).toBe(1); // other channel not issued inside the global wait
   expect((await other).ok).toBe(true);
-  expect(Date.now()-started).toBeGreaterThanOrEqual(120);
+  expect(performance.now()-started).toBeGreaterThanOrEqual(120);
   expect(calls).toBe(2);
  });
  it('a non-global 429 does not hold other keys',async()=>{
@@ -571,9 +571,9 @@ describe('global 429 (wait + global flag on different nodes, gate-wide not-befor
   const limited=async():Promise<R>=>({ok:false,error:'429',transientFailure:true,retryAfterMs:5000});
   expect((await g.run('c1',true,limited)).error).toBe('429');
   expect(g.globalRateLimitCount).toBe(0);
-  const started=Date.now();
+  const started=performance.now();
   expect((await g.run('c2',true,async()=>({ok:true}),true)).ok).toBe(true);
-  expect(Date.now()-started).toBeLessThan(200);
+  expect(performance.now()-started).toBeLessThan(200);
  });
  it('global wait beyond the bounded queue answers named rate-limit on other keys; abandonAll clears it',async()=>{
   const g=gate({maxRateLimitWaitMs:100});
