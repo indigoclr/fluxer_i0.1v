@@ -62,21 +62,27 @@ import {mixerPanelStatusMaterialKey} from '@app/features/voice/components/mixer/
 import {MASTER_IN_ID} from '@app/features/voice/components/mixer/MixerDestinations';
 import {
 	getStudioShareDirectState,
+	getStudioVoiceSendState,
 	onStudioShareDirectChange,
+	onStudioVoiceSendChange,
 	type StudioShareDirectState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {
-	formatStudioAudioShareProof,
+	shouldShowVoiceInputLevelReason,
+	VOICE_INPUT_LEVEL_REASON_LABELS,
+	VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS,
+} from '@app/features/voice/components/VoiceInputLevelReason';
+import {useVoiceInputLevel} from '@app/features/voice/components/useVoiceInputLevel';
+import {
 	observeStudioAudioShareNotEvaluated,
 	STUDIO_SHARE_PROOF_MAX_AGE_MS,
 	STUDIO_SUPPRESSION_REPORT_FRESH_MS,
 	studioAudioShareProofAgeMs,
-	studioAudioShareProofChipText,
-	studioAudioShareProofChipVisible,
 	studioAudioShareProofVerdict,
 	studioAudioShareProofWarning,
 	studioSuppressionReportAgeMs,
 	studioSuppressionReportExpired,
+	studioSuppressionChipVisible,
 	studioSuppressionVerdictState,
 } from '@app/features/voice/studio/StudioBridgeDiagnosticsFormat';
 import {
@@ -87,12 +93,10 @@ import {
 } from '@app/features/voice/studio/StudioLocalMonitor';
 import Keybind from '@app/features/input/state/InputKeybind';
 import {createDynamicDisplayRef} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {isStudioMixerUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
-	formatRegionCropDiagnostics,
 	getRegionCropDiagnostics,
 	regionCropBlackBadgeText,
 } from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
@@ -604,6 +608,53 @@ const mixerStatusPollOwner = {
 const notifyMixerStatusPollOwner = (): void => {
 	for (const listener of mixerStatusPollOwner.listeners) listener();
 };
+
+
+/**
+ * Input-level reason (e.g. 無音（入力なし）) in a fixed slot
+ * on the mixer's right side (2026-12-18 user instruction):
+ * an in-flow footer row under the strip bank, always the
+ * same height — visibility only toggles — so its appearance
+ * never shifts other UI, unlike the old call-bar chip. The
+ * earlier absolute bottom-right frame overlapped the
+ * right-pinned Master strip (the right side is not empty);
+ * the footer row reserves its range instead. Suppressed
+ * while the explicit no-send chip already names the failure.
+ * Reason name only, title/aria included (04 ruling): the
+ * per-reason counters live in 音声デバッグ (入力レベル理由).
+ */
+export function VoiceInputLevelReasonSlot() {
+	const {reason} = useVoiceInputLevel({trackLevel: false, sampleIntervalMs: 250});
+	const [visible, setVisible] = useState(false);
+	const [suppressed, setSuppressed] = useState(() => getStudioVoiceSendState().mode === 'unavailable');
+	useEffect(() => onStudioVoiceSendChange((state) => setSuppressed(state.mode === 'unavailable')), []);
+	useEffect(() => {
+		setVisible(false);
+		if (reason === 'audible') return undefined;
+		const sinceMs = performance.now();
+		const timer = setTimeout(() => {
+			setVisible(shouldShowVoiceInputLevelReason({reason, reasonSinceMs: sinceMs, nowMs: performance.now()}));
+		}, VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS);
+		return () => clearTimeout(timer);
+	}, [reason]);
+	const shown = visible && !suppressed;
+	const label = VOICE_INPUT_LEVEL_REASON_LABELS[reason];
+	return (
+		<div className={styles.inputReasonSlot} data-flx="voice.mixer.input-level-reason-slot">
+			<span
+				className={styles.inputReasonChip}
+				style={shown ? undefined : {visibility: 'hidden'}}
+				role="status"
+				aria-hidden={shown ? undefined : true}
+				aria-label={shown ? `入力レベル: ${label}` : undefined}
+				title={shown ? `入力レベル: ${label}` : undefined}
+				data-flx="voice.mixer.input-level-reason"
+			>
+				{label}
+			</span>
+		</div>
+	);
+}
 
 function StudioMixerPanel() {
 	const [profile, setProfile] = useState<StudioProfile | null>(null);
@@ -1399,16 +1450,6 @@ function StudioMixerPanel() {
 		statusReceivedMonoMs == null || statusReceivedMonoMs > performance.now()
 			? Number.POSITIVE_INFINITY
 			: performance.now() - statusReceivedMonoMs;
-	const suppressionReportExpired = studioSuppressionReportExpired(
-		suppression,
-		suppressionSnapshotAgeMs,
-	);
-	// Proven/structural suppression with an unmeasured report
-	// age is unproven on the chip face too, not only in the
-	// settings line (formatStudioSuppression).
-	const suppressionAgeUnmeasured =
-		suppression != null &&
-		studioSuppressionReportAgeMs(suppression, suppressionSnapshotAgeMs) == null;
 	// Verdict judged against its own evidence (shared with
 	// the settings line): a signal-proven/structural/none
 	// word contradicting its ids/routes/peak/direct flags,
@@ -1551,7 +1592,7 @@ function StudioMixerPanel() {
 		suppression != null &&
 		(suppression.screenShareDirect || suppression.audioShareWanted || suppression.audioShareDirectLive)
 			? [
-					`抑止未証明: 直接音声とミキサー経路が二重化している可能性があります（${suppressionReportExpired ? '報告が古い（期限切れ）' : `${suppressionVerdictState.verdict}・${suppression.suppressionReason ?? '理由不明'}`}）。`,
+					'抑止未証明: 直接音声と二重化の可能性',
 				]
 			: []),
 		// Overlap-unproven exclusion: separation from the
@@ -1561,14 +1602,14 @@ function StudioMixerPanel() {
 		// separation is proven.
 		...(suppression?.overlapExcluded === true
 			? [
-					`重なり未証明のため追加入力を停止中（direct-overlap-unproven-excluded）: 直接音声と分離を証明できないためMasterから除外しています。証明でき次第自動で戻ります。開始${suppression.overlapExcludedStartedEvents ?? '不明'}回・解除${suppression.overlapExcludedReleasedEvents ?? '不明'}回`,
+					'追加入力停止中: 直接音声と重なり未証明（自動復帰）',
 				]
 			: []),
 		// Retiring capture: replacement withheld behind an
 		// unproven join = named no-send for that source.
 		...((suppression?.retiringNoSendSources?.length ?? 0) > 0
 			? [
-					`キャプチャ停止未証明のため無送信中（${suppression?.retiringNoSendSources?.join('・')}）: 旧キャプチャの終了（join）が証明できるまで代替を開始しません。source ${suppression?.retiringCaptureSource ?? '不明'}・retiring ${suppression?.retiringCaptureCount ?? '不明'}件・reaped ${suppression?.retiringCaptureReapedEvents ?? '不明'}回・pending ${suppression?.retiringCapturePendingMs == null ? '不明' : `${Math.round(suppression.retiringCapturePendingMs / 1000)}秒`}・満了 ${suppression?.retiringExpiryEvents ?? '不明'}回・旧世代イベント破棄 ${suppression?.retiringDiscardedEvents ?? '不明'}件`,
+					`無送信中（${suppression?.retiringNoSendSources?.join('・')}）: キャプチャ停止未証明`,
 				]
 			: []),
 		// Separation-proof owner blocked the direct share
@@ -1595,18 +1636,12 @@ function StudioMixerPanel() {
 		statusPoll.status !== 'pending' &&
 		studioAudioShareProofVerdict(suppression, suppressionSnapshotAgeMs, notEvaluatedPending.ageMs) !== 'blocked'
 			? [
-					`分離証明未証明: エンジン状態取得${
-						statusPoll.status === 'timeout'
-							? '期限満了（engine-status-timeout）'
-							: statusPoll.status === 'absent-bridge'
-								? '不可（ブリッジ不在）'
-								: `失敗（${statusPoll.lastError ?? '理由不明'}）`
-					}・試行${statusPoll.attempts}回・失敗${statusPoll.failures}回・期限満了${statusPoll.timeouts}回・遅延破棄${statusPoll.discardedLate}回・ブリッジ不在確認${statusPoll.absentChecks}回・古いスナップショット${statusPoll.staleSnapshots}回`,
+					'分離証明未証明: エンジン状態取得失敗',
 				]
 			: []),
 		...(regionCropBlackBadge != null
 			? [
-					`${regionCropBlackBadge}: 相手には黒画面が届いています。範囲／表示を確認してください（有効な範囲に戻れば自動で復帰します）。${formatRegionCropDiagnostics(regionCropDiagnostics)}`,
+					`${regionCropBlackBadge}: 相手には黒画面が届いています。範囲／表示を確認してください（有効な範囲に戻れば自動で復帰します）。`,
 				]
 			: []),
 		...(error != null ? [error] : []),
@@ -1749,81 +1784,29 @@ function StudioMixerPanel() {
 				    state both ways (not Master OUT send, not the
 				    audio-share designated output above). */}
 				<PlaybackOutputSelect className={clsx(styles.select, styles.audioShareOutputSelect)} />
+				{/* 抑止中 only when proven and in force (04 ruling):
+				    unproven suppression is the warning badge's
+				    抑止未証明 reason above, never this chip. */}
 				{suppression != null &&
-					(suppression.audioShareSuppressed ||
-					suppressedNames.length > 0 ||
-					(suppressionUnproven &&
-						(suppression.screenShareDirect || suppression.audioShareDirectLive)) ||
-					(suppression?.suppressionVerdict != null && suppression.suppressionVerdict !== 'none')) && (
+					studioSuppressionChipVisible(suppression, suppressionSnapshotAgeMs) && (
 						<span
 							className={styles.engineStatus}
 							role="status"
-							title={[
-								`判定 ${suppression.suppressionVerdict ?? '不明'}${suppression.suppressionReason ? `（${suppression.suppressionReason}）` : ''}`,
-								// Episode peak is the signal proof; the window
-								// peak resets every second and reading it as
-								// 現在無音 contradicted a signal-proven verdict.
-								// Absent peak is 不明, not measured silence.
-								suppression.suppressedEpisodePeakDb == null &&
-								suppression.suppressedPeakDb == null
-									? '抑止ピーク 不明（未測定）'
-									: (suppression.suppressedEpisodePeakDb ?? -120) > -120
-										? `抑止中の実信号ピーク（エピソード） ${(suppression.suppressedEpisodePeakDb as number).toFixed(1)}dB（除外を実測）・直近 ${suppression.suppressedPeakDb == null ? '不明' : `${suppression.suppressedPeakDb.toFixed(1)}dB`}`
-										: '抑止対象は無音（構造的抑止のみ）',
-								`経路 ${suppression.suppressedRoutes ?? '不明'}・世代 ${suppression.suppressionGeneration ?? '不明'}・報告 ${suppression.suppressionReportSeq ?? '不明'}`,
-								`開始 ${suppression.suppressionStartedEvents ?? '不明'}回・解除 ${suppression.suppressionReleasedEvents ?? '不明'}回・未証明 ${suppression.suppressionUnprovenEvents ?? '不明'}回・重なり除外 ${suppression.overlapExcluded == null ? '不明' : suppression.overlapExcluded ? '停止中' : '解除'}（開始${suppression.overlapExcludedStartedEvents ?? '不明'}回・解除${suppression.overlapExcludedReleasedEvents ?? '不明'}回）・古い報告破棄 ${suppression.suppressionStaleReportsDiscarded ?? '不明'}回・不完全報告破棄 ${suppression.suppressionIncompleteReportsDiscarded ?? '不明'}回`,
-								`共有キャプチャ ${suppression.audioShareCaptureLive == null ? '不明' : suppression.audioShareCaptureLive ? (suppression.audioShareCaptureStopping === true ? '停止中（未完了）' : '稼働') : '停止済み'}・証明喪失停止 ${suppression.audioShareProofStopEvents ?? '不明'}回・証明世代 ${suppression.audioShareProofEpisode ?? '不明'}・直接PCM破棄 ${suppression.shareDirectPcmDroppedEvents ?? '不明'}・Discord共有PCM破棄 ${suppression.discordSharePcmDroppedEvents ?? '不明'}`,
-								(() => {
-									const ageMs = studioSuppressionReportAgeMs(
-										suppression,
-										suppressionSnapshotAgeMs,
-									);
-									return ageMs == null || !Number.isFinite(ageMs)
-										? '報告鮮度 不明'
-										: `報告鮮度 ${Math.round(ageMs)}ms${suppressionReportExpired ? '（古い・期限切れ）' : ''}`;
-								})(),
-							].join('／')}
-							aria-label={`画面共有抑止 ${suppressionUnproven ? `未証明（${suppressionReportExpired ? '古い報告・期限切れ' : '鮮度未測定'}）` : (suppression.suppressionVerdict ?? '判定不明')}・世代 ${suppression.suppressionGeneration ?? '不明'}・報告 ${suppression.suppressionReportSeq ?? '不明'}`}
+							// State only on the active surface (2026-12-18 user
+							// instruction: proof labels to 音声デバッグ). Verdict,
+							// peaks, generation and counters live in the debug
+							// popup's 分離証明・抑止 section; a stopped source
+							// still names itself here.
+							title="直接音声優先のため抑止中"
+							aria-label="画面共有抑止 抑止中"
 							tabIndex={0}
 							data-flx="voice.mixer.suppression-status"
 						>
-							{suppression.suppressionVerdict === 'unproven' || suppressionUnproven
-								? suppressionReportExpired
-									? '抑止未証明（古い報告）'
-									: suppressionAgeUnmeasured
-										? '抑止未証明（鮮度未測定）'
-										: '抑止未証明'
-								: '抑止中'}
+							{'抑止中'}
 							{suppression.audioShareSuppressed ? ': 音声共有' : ''}
 							{suppressedNames.length > 0 ? ` ${suppressedNames.join('・')}` : ''}
-							（{suppression.screenShareDirect ? '画面共有直接音声優先' : '直接音声優先'}・
-							{suppressionUnproven
-								? `unproven・最終判定 ${suppression.suppressionVerdict ?? '判定不明'}`
-								: (suppression.suppressionVerdict ?? '判定不明')}）
 						</span>
 					)}
-				{/* Separation-proof state is readable in normal
-				    operation (証明済み included), not only inside a
-				    blocked warning: the chip carries the verdict and
-				    its title the generation/discard/evaluation
-				    counters. Proven state never raises the warning
-				    badge; full diagnostics live in 音声デバッグポップアップ. */}
-				{studioAudioShareProofChipVisible(
-					suppression,
-					suppressionSnapshotAgeMs,
-					notEvaluatedPending,
-				) && (
-					<span
-						className={styles.engineStatus}
-						role="status"
-						tabIndex={0}
-						title={`${formatStudioAudioShareProof(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}／エンジン状態取得 ${statusPoll.status}・試行${statusPoll.attempts}回・失敗${statusPoll.failures}回・期限満了${statusPoll.timeouts}回・遅延破棄${statusPoll.discardedLate}回・ブリッジ不在確認${statusPoll.absentChecks}回・古いスナップショット${statusPoll.staleSnapshots}回`}
-						aria-label={`${formatStudioAudioShareProof(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}。エンジン状態取得 ${statusPoll.status}、試行${statusPoll.attempts}回、失敗${statusPoll.failures}回、期限満了${statusPoll.timeouts}回、遅延破棄${statusPoll.discardedLate}回、古いスナップショット${statusPoll.staleSnapshots}回`}
-						data-flx="voice.mixer.audio-share-proof-status"
-					>
-						{studioAudioShareProofChipText(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}
-					</span>
-				)}
 				{/* Sustained region-share black frame, named on the
 				    sender surface (warning badge carries the detail).
 				    State-only text; counters in the title. */}
@@ -1832,7 +1815,7 @@ function StudioMixerPanel() {
 						className={styles.engineStatus}
 						role="status"
 						tabIndex={0}
-						title={formatRegionCropDiagnostics(regionCropDiagnostics)}
+						title="範囲共有が黒画面です"
 						aria-label={`${regionCropBlackBadge}。相手には黒画面が届いています`}
 						data-flx="voice.mixer.region-crop-black-status"
 					>
@@ -1842,7 +1825,7 @@ function StudioMixerPanel() {
 				{/* The engine dot is a freshness claim too: a
 				    frozen 'ok' poll (panel hidden, hung IPC)
 				    kept ● lit on an ancient snapshot. */}
-				<span className={styles.engineStatus} role="status" aria-label={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : statusPoll.status === 'pending' ? 'エンジン状態未取得' : 'エンジン状態不明（取得失敗・期限切れ）'} title={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : `エンジン状態不明（取得 ${statusPoll.status}・古いスナップショット${statusPoll.staleSnapshots}回）`} data-flx="voice.mixer.engine-status">
+				<span className={styles.engineStatus} role="status" aria-label={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : statusPoll.status === 'pending' ? 'エンジン状態未取得' : 'エンジン状態不明（取得失敗・期限切れ）'} title={status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? 'エンジン稼働中' : 'エンジン状態不明'} data-flx="voice.mixer.engine-status">
 					{status?.running && statusPoll.status === 'ok' && suppressionSnapshotAgeMs <= STUDIO_SUPPRESSION_REPORT_FRESH_MS ? '●' : '○'}
 				</span>
 				<span
@@ -1874,7 +1857,6 @@ function StudioMixerPanel() {
 				>
 					<XIcon weight="bold" className={styles.icon} data-flx="voice.mixer.close-icon" />
 				</button>
-				<MixerMeterProofLine surface="call" />
 				{profile != null && <MixerViewControls profile={profile} onEdit={edit} />}
 			</header>
 
@@ -1888,11 +1870,11 @@ function StudioMixerPanel() {
 				</>
 			)}
 			{loading && profile == null ? (
-				<p className={styles.note} data-flx="voice.mixer.loading">
+				<p className={clsx(styles.note, styles.panelStateNote)} data-flx="voice.mixer.loading">
 					…
 				</p>
 			) : profile == null ? (
-				<p className={styles.note} data-flx="voice.mixer.unavailable">
+				<p className={clsx(styles.note, styles.panelStateNote)} data-flx="voice.mixer.unavailable">
 					—
 				</p>
 			) : (
@@ -1946,6 +1928,7 @@ function StudioMixerPanel() {
 					/>
 				</div>
 			)}
+			<VoiceInputLevelReasonSlot />
 		</aside>
 	);
 }
