@@ -141,6 +141,12 @@ export interface DiscordNotificationLike {
 	 * live Gateway event. Voice notices are non-retained, so a
 	 * replayed voice notice must never (re)create a badge. */
 	replayedHistory?: boolean;
+	/** Persisted read judgment from main's notification ledger:
+	 * a read notice never (re)badges, live or replayed. Unread
+	 * notices badge until their target is opened — including
+	 * notices that arrived while logged out (login catch-up).
+	 * Voice notices never carry this (non-retained, separate). */
+	read?: boolean;
 	/** Voice notices only: 'leave' clears that channel's live
 	 * voice badge instead of adding one (the presence it pointed
 	 * at is gone); 'join' (or absent, legacy) badges live. */
@@ -228,6 +234,7 @@ export function applyDiscordNotificationUnread(
 			previous = clearDiscordVoiceUnread(previous, notification.voicePreviousChannelId);
 		}
 	}
+	if (notification.kind !== 'voice' && notification.read === true) return previous;
 	if (isOpenDestination) return previous;
 	if (notification.channelId != null) {
 		return addDiscordUnread(
