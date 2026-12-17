@@ -7,6 +7,7 @@ import {
 	evaluateStudioSenderProof,
 	masterSenderProofAdvanced,
 	computeMeasuredBitrateBps,
+	evaluateStudioShareContextRecovery,
 	parseMasterSenderStats,
 	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
@@ -20,6 +21,7 @@ import {
 	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
 } from './StudioPcmBridge';
+import {STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS} from './StudioMasterSendIntegrity';
 
 describe('planStudioTrackPublish', () => {
 	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
@@ -928,5 +930,76 @@ describe('A-7 sender diagnostics: measured bitrate + negotiated RED', () => {
 				[{type: 'outbound-rtp', kind: 'audio', mimeType: 'audio/opus', bytesSent: 10, packetsSent: 1}].forEach(cb),
 		});
 		expect(opus.redNegotiated).toBe(false);
+	});
+});
+
+describe('evaluateStudioShareContextRecovery (bus-2 context health, mirrors Master)', () => {
+	const base = {
+		state: 'running',
+		sampleRate: 48000,
+		everRan: true,
+		nonRunningForMs: 0,
+		clockStalledForMs: 0,
+		rateRegenerations: 0,
+		nowMs: 100_000,
+		lastRegenAtMs: 0,
+	};
+	it('healthy running share context needs no recovery', () => {
+		expect(evaluateStudioShareContextRecovery(base)).toEqual({action: 'none', reason: 'ok'});
+		expect(evaluateStudioShareContextRecovery({...base, clockStalledForMs: 999})).toEqual({
+			action: 'none',
+			reason: 'ok',
+		});
+	});
+	it('closed, clock-frozen, and grace-expired suspended/interrupted regenerate', () => {
+		expect(evaluateStudioShareContextRecovery({...base, state: 'closed'})).toEqual({
+			action: 'regenerate',
+			reason: 'regenerate-closed',
+		});
+		expect(evaluateStudioShareContextRecovery({...base, clockStalledForMs: 1000})).toEqual({
+			action: 'regenerate',
+			reason: 'regenerate-clock-stalled',
+		});
+		expect(
+			evaluateStudioShareContextRecovery({...base, state: 'suspended', nonRunningForMs: 1500}),
+		).toEqual({action: 'regenerate', reason: 'regenerate-suspended'});
+		expect(
+			evaluateStudioShareContextRecovery({...base, state: 'interrupted', nonRunningForMs: 1500}),
+		).toEqual({action: 'regenerate', reason: 'regenerate-interrupted'});
+	});
+	it('never-ran suspended (autoplay) and in-grace suspension only resume, never regenerate', () => {
+		expect(
+			evaluateStudioShareContextRecovery({
+				...base,
+				state: 'suspended',
+				everRan: false,
+				nonRunningForMs: 60_000,
+			}),
+		).toEqual({action: 'resume', reason: 'resume'});
+		expect(
+			evaluateStudioShareContextRecovery({...base, state: 'suspended', nonRunningForMs: 100}),
+		).toEqual({action: 'resume', reason: 'resume'});
+	});
+	it('wrong rate: one regeneration, then explicit no-send (never wrong pitch)', () => {
+		expect(evaluateStudioShareContextRecovery({...base, sampleRate: 44100})).toEqual({
+			action: 'regenerate',
+			reason: 'regenerate-rate',
+		});
+		expect(
+			evaluateStudioShareContextRecovery({...base, sampleRate: 44100, rateRegenerations: 1}),
+		).toEqual({action: 'no-send-rate', reason: 'no-send-rate'});
+	});
+	it('regeneration is bounded by the minimum interval, then allowed again', () => {
+		const lastRegenAtMs = base.nowMs - STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS + 1;
+		expect(
+			evaluateStudioShareContextRecovery({...base, state: 'closed', lastRegenAtMs}),
+		).toEqual({action: 'wait-min-interval', reason: 'regenerate-closed'});
+		expect(
+			evaluateStudioShareContextRecovery({
+				...base,
+				state: 'closed',
+				lastRegenAtMs: base.nowMs - STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
+			}),
+		).toEqual({action: 'regenerate', reason: 'regenerate-closed'});
 	});
 });
