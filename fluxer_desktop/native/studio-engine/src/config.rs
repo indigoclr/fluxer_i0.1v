@@ -1910,6 +1910,14 @@ impl EngineConfig {
     /// while a send is live. Screen-share audio direct wins:
     /// only one direct ScreenShareAudio track sounds at a time.
     /// No designated output = no capture, nothing published.
+    /// This is the CAPTURE-NEED definition (intent &&
+    /// !screen-direct, reported as
+    /// audioShareEngineCaptureNeeded and equal to main's
+    /// wanted definition); the engine INTENT definition
+    /// (audio_share_wanted in main.rs, reported as
+    /// audioShareEngineWantedIntent) does not exclude
+    /// screen-direct, so a suppressed share still reads
+    /// wanted-intent=true with capture-needed=false.
     pub fn audio_share_capture_needed(&self, activity: &Activity) -> bool {
         self.settings.audio_share_enabled
             && self.settings.audio_share_output.is_some()
@@ -1932,15 +1940,19 @@ impl EngineConfig {
             return false;
         }
         if cat_a == "process" {
-            return (a.target_process_id.is_some()
-                && a.target_process_id == b.target_process_id)
-                || (a.target_process_name.is_some()
+            // Both PIDs known: PID-only (the exe name rides
+            // along for PID-reuse validation and must not
+            // suppress another instance of the same app).
+            if a.target_process_id.is_some() && b.target_process_id.is_some() {
+                return a.target_process_id == b.target_process_id;
+            }
+            return a.target_process_name.is_some()
                     && a.target_process_name
                         .as_deref()
                         .map(str::to_lowercase)
                         == b.target_process_name
                             .as_deref()
-                            .map(str::to_lowercase));
+                            .map(str::to_lowercase);
         }
         // Default render endpoint (no device id) may be the
         // specific endpoint on the other side: treat as same
@@ -2913,6 +2925,17 @@ mod tests {
         assert!(config.audio_share_self_captures());
         config.settings.audio_share_output = Some(capture);
         assert!(!config.audio_share_self_captures());
+        // Process: exe name rides with PID for validation, but
+        // both-PID suppression is PID-only (other instance of
+        // same app not suppressed); name-only still matches.
+        let mut a = input("wasapi-process-loopback", Some("process-loopback"), None);
+        a.target_process_id = Some(11); a.target_process_name = Some("DAW.exe".into());
+        let mut b = a.clone(); b.target_process_id = Some(22);
+        assert!(!EngineConfig::same_output(&a, &b));
+        b.target_process_id = Some(11);
+        assert!(EngineConfig::same_output(&a, &b));
+        b.target_process_id = None;
+        assert!(EngineConfig::same_output(&a, &b));
     }
 
     #[test]
