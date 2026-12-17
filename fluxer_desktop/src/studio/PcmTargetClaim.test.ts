@@ -135,12 +135,83 @@ describe('PCM destination hub entry matrix (per-bus, Fluxer priority)', () => {
 		expect(hub.destinationFor(252).webContentsId).toBe(21);
 	});
 
+	it('repeated non-claimant reads count once per window, not per poll', () => {
+		const hub = new PcmTargetClaim();
+		hub.claim('voice', 20);
+		// Bridge-state reads register the caller every time.
+		for (let read = 0; read < 50; read++) hub.noteNonClaimantRegistration(99);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(1);
+		// The destination window itself is never counted.
+		hub.noteNonClaimantRegistration(20);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(1);
+		// Destruction ends the episode: a reused id counts again.
+		hub.windowDestroyed(99);
+		hub.noteNonClaimantRegistration(99);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(2);
+		// Claiming also ends it; after release a registration
+		// without a destination is a new counted episode.
+		hub.claim('discord', 99);
+		hub.releaseKind('discord');
+		hub.noteNonClaimantRegistration(99);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(3);
+	});
+
 	it('repeated owner claims do not inflate counters', () => {
 		const hub = new PcmTargetClaim();
 		hub.claim('voice', 20);
 		hub.claim('voice', 20);
 		expect(hub.snapshot().counters.voiceClaims).toBe(1);
 		expect(hub.snapshot().counters.targetClaims).toBe(1);
+	});
+
+	it('re-claim repeats the live truth: denied/preempted mic test never reads claimed', () => {
+		// Voice first: mic test denied, and re-asserting the
+		// claim (settings re-register) must stay denied by name
+		// without inflating the denial counter per poll.
+		const hub = new PcmTargetClaim();
+		hub.claim('voice', 20);
+		expect(hub.claim('mic-test', 10).claimed).toBe(false);
+		const again = hub.claim('mic-test', 10);
+		expect(again).toMatchObject({claimed: false, reason: 'pcm-target-voice-priority', denialRepeated: true});
+		expect(hub.snapshot().counters.micTestClaimsDeniedVoicePriority).toBe(1);
+		expect(hub.destinationFor(1).webContentsId).toBe(20);
+		// Adjacent rows: the voice owner re-claims claimed, a
+		// discord claimant is untouched, and after voice exit
+		// the same mic-test re-claim is the live destination.
+		hub.claim('discord', 30);
+		expect(hub.claim('voice', 20).claimed).toBe(true);
+		expect(hub.claim('discord', 30).claimed).toBe(true);
+		hub.release('voice', 20);
+		expect(hub.claim('mic-test', 10)).toMatchObject({claimed: true, reason: 'pcm-target-claimed'});
+		expect(hub.destinationFor(252).webContentsId).toBe(30);
+		// Preempted order (mic test first, voice second) and
+		// same-window voice keep their named outcomes.
+		const hub2 = new PcmTargetClaim();
+		hub2.claim('mic-test', 10);
+		hub2.claim('voice', 20);
+		expect(hub2.claim('mic-test', 10).claimed).toBe(false);
+		const hub3 = new PcmTargetClaim();
+		hub3.claim('voice', 7);
+		hub3.claim('mic-test', 7);
+		expect(hub3.claim('mic-test', 7)).toMatchObject({claimed: true, reason: 'pcm-target-same-window-voice'});
+	});
+
+	it('claimant/standby reads are not steals; global voice end counts the restoration', () => {
+		const hub = new PcmTargetClaim();
+		hub.claim('mic-test', 10);
+		hub.claim('voice', 20); // mic test preempted, still claimant
+		hub.claim('voice', 21); // standby
+		hub.noteNonClaimantRegistration(10);
+		hub.noteNonClaimantRegistration(21);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(0);
+		hub.noteNonClaimantRegistration(99); // true non-claimant
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(1);
+		// Global episode end clears owner+standby and hands bus 1
+		// back to the mic test, counted like release/destroy.
+		hub.releaseKind('voice');
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'mic-test'});
+		expect(hub.snapshot().counters.micTestRestoredAfterVoice).toBe(1);
+		expect(hub.snapshot().voiceStandbyId).toBeNull();
 	});
 });
 
@@ -194,12 +265,30 @@ describe('StudioIpc hub wiring', () => {
 		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8');
 		expect(ipc).toContain('pcmTargetClaim.destinationFor(bus)');
 		expect(ipc).toContain('deferDiscordPcm(() => handleDiscordPcm(samples, containsShare))');
-		expect(ipc).toContain('queueMicrotask');
+		// Round 16: deferral + flush-time decisions are the
+		// behavior-tested DiscordPcmDeferredQueue, not inline.
+		expect(ipc).toContain('new DiscordPcmDeferredQueue({');
+		expect(ipc).toContain('handleDeferredDiscordPcmFrame(samples, containsShare, discordPcmFrameDeps)');
 		expect(ipc).toContain('applyActivityReport(report, undefined, event.sender.id)');
 		expect(ipc).toContain('activityAggregator.windowDestroyed(id)');
 		expect(ipc).toContain('bus2ForwardedFrames');
 		expect(ipc).toContain('discordPcmDeferredFrames');
 		expect(ipc).toContain("registerStudioWindow(event.sender.id, 'discord')");
-		expect(ipc).toContain('...pcmTargetClaim.snapshot()');
+		expect(ipc).toContain('function pcmRoutingSnapshot(): StudioPcmRoutingSnapshot {');
+		// One typed producer, both hops: bridge state and the
+		// 1 Hz engine-status read the settings diagnostics use.
+		expect(ipc.match(/pcmRouting: pcmRoutingSnapshot\(\),/g)).toHaveLength(2);
+		// Round 15: bus-253 parser drops + parser corruption
+		// counters reach pcmRouting beside bus 1, and the
+		// formerly silent IPC drops/exceptions are counted.
+		expect(ipc).toContain('engineDiscordMasterDroppedFrames: studioEngine.getDiscordMasterPcmDroppedFrames()');
+		expect(ipc).toContain('enginePcmCorruptHeaderResyncs: pcmParser.pcmCorruptHeaderResyncs');
+		expect(ipc).toContain('enginePcmResyncDiscardedBytes: pcmParser.pcmResyncDiscardedBytes');
+		expect(ipc).toContain('enginePcmUnknownBusFrames: pcmParser.pcmUnknownBusFrames');
+		expect(ipc).toContain('enginePcmCallbackExceptions: pcmParser.pcmCallbackExceptions');
+		expect(ipc).toContain('bus2DroppedGateFrames += 1');
+		expect(ipc).toContain('discordPcmDroppedNotSendingFrames += 1');
+		expect(ipc).toContain('discordPcmDeferredExceptions: deferred.exceptions');
+		expect(ipc).toContain('discordPcmDeferredDroppedFrames: deferred.droppedCapFrames');
 	});
 });
