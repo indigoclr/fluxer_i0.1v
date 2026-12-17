@@ -266,6 +266,16 @@ export interface ActivityReport extends Partial<ActivityState> {
 	 * renderer; diagnostic ordering only -- main assigns its
 	 * own seq for the engine ack echo and lease). */
 	readonly screenReportSeq?: number;
+	/** C-2 explicit operation binding: set ONLY by the user
+	 * operation that starts the episode (voice join click
+	 * landing, mic-test start, share start transition), never
+	 * by periodic/retry/self-recovery reports. Main validates
+	 * it against source+state+owner before honoring it; the
+	 * aggregator ignores it (not activity state). It permits
+	 * re-election of a consumer-disqualified window into a
+	 * provisional episode; validity still needs consumer
+	 * proof in main. */
+	readonly explicitOperation?: 'voice-join' | 'mic-test-start' | 'share-start';
 }
 
 /**
