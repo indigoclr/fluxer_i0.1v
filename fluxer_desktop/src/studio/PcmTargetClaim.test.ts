@@ -262,7 +262,7 @@ describe('activity window ownership', () => {
 describe('StudioIpc hub wiring', () => {
 	it('per-bus destination, Fluxer-first discord defer, activity owner', () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8');
+		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8').replace(/\r\n/g, '\n');
 		expect(ipc).toContain('pcmTargetClaim.destinationFor(bus)');
 		expect(ipc).toContain('deferDiscordPcm(() => handleDiscordPcm(samples, containsShare))');
 		// Round 16: deferral + flush-time decisions are the
