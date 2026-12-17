@@ -208,11 +208,11 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		feed(processor, new Array(960 * 2).fill(0.25));
 		const [left] = render(processor, 2, 128);
 		expect(Math.max(...[...left!].map(Math.abs))).toBeGreaterThan(0);
-		// Sustained outage (>60 ms continuous underrun) re-primes:
+		// Sustained outage (>300 ms continuous underrun) re-primes:
 		// standing fill is gone and realtime-rate input alone would
 		// never rebuild it, leaving every later jitter to underrun.
 		render(processor, 2, 960 - 128);
-		render(processor, 2, 2880 + 128);
+		render(processor, 2, 14400 + 128);
 		expect(processor.primed).toBe(false);
 		// The re-prime is counted in the stats report (once, not
 		// per underrun frame) so diagnostics can see it.
@@ -232,8 +232,8 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		feed(processor, new Array(2880 * 2).fill(0.5)); // 120 ms total
 		render(processor, 2, 5760); // drain exactly
 		expect(processor.primed).toBe(true);
-		// Stall: >60 ms continuous underrun re-arms the prebuffer.
-		render(processor, 2, 2880 + 128);
+		// Stall: >300 ms continuous underrun re-arms the prebuffer.
+		render(processor, 2, 14400 + 128);
 		expect(processor.primed).toBe(false);
 		// Main repays its schedule debt as one burst chunk (>= the
 		// prebuffer): playback resumes immediately, no extra
