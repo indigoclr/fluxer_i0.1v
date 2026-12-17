@@ -1586,3 +1586,5 @@
 - Master追加: ended trackはstaleとして再publish、signal-restart/E2EE再publishは同一MSTの新publicationをadoptし重複・停止を防ぎ、context resumeはsuspended以外も対象。
 
 - 2026-12-17 12:37 JST 敵対監査A/B通し修正（未コミット・未ビルド、HEAD cbb87f39）: 敵対監査A/B追加修正（未コミット・未ビルド）: A1 proof-stale×PCM不在でもM1 muted先行publish到達・episode開始固定、A2 bridge開始時publish kick＋worklet失敗時muted-only開始・rejection evict、A3 活性化連続失敗3回でバス再起動＋PCM不在中unmute阻止、A4 activeDesired実態再照合250ms、A8/B5 PCM宛先はvoice所有者のみclaim（初回登録claim・タイトル推測fallback廃止、未claimは計数drop）、B1 購読失敗の名前付き計数＋世代束縛backoff再試行、B2 再接続epoch境界クリア＋resync＋handler冪等化、B3 deliver例外は当該のみ計数し後続継続・released実数、B4 宣言lossへ正確位置PLC挿入（credit相殺）、B6 queue cap30・stall債務catchup返済・flush遅延。ホップ計数露出。証明: StudioPcmBridge 34・DiscordBotAdapter 121 tests、desktop tsc合格。 実機全門未了。
+
+- 2026-12-17 フェーズゼロ精査: Master H1/H2/MH1-3、Discord C1-C12修正（未コミット・未ビルド）。app94・Engine98・Discord129・Worklet15合格。実機全門未了。
