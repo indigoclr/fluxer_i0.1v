@@ -26,6 +26,16 @@ impl LoadedPlugin {
         }
     }
 
+    /// Dummy with a known process() behaviour (gain, polarity
+    /// flip, failure) for chain-level bypass/fault tests.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn dummy_with_process_for_test(process: fn(&mut [f32]) -> bool) -> Self {
+        LoadedPlugin {
+            latency_samples: 0,
+            inner: crate::vst3_linux::LinuxPlugin::dummy_with_process_for_test(process),
+        }
+    }
+
     /// Process interleaved stereo in place. Returns false on
     /// failure (caller silences that track; never dry pass
     /// unless the slot is manually bypassed).
@@ -159,6 +169,58 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
 /// profile; oversize state is rejected, never truncated silently
 /// into a corrupt restore.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Ceilings on counts a plug-in module declares about itself.
+/// The module runs in-process, so these are not a sandbox; they
+/// bound the BUGGY case, where a corrupt count turned into a
+/// multi-gigabyte allocation or an unbounded enumeration loop
+/// in the engine (vec![arrangement; input_buses] with an i32
+/// bus count, countClasses looped verbatim). Real modules sit
+/// far inside: a WaveShell carries hundreds of classes, a
+/// multi-out instrument tens of buses. Over the bus ceiling
+/// the load fails explicitly (that track silent, call
+/// continues); class enumeration stops at the ceiling.
+pub const MAX_PLUGIN_CLASSES: i32 = 8_192;
+pub const MAX_PLUGIN_BUSES: i32 = 256;
+
+/// True when declared audio bus counts are sane enough to
+/// allocate per-bus buffers for.
+pub fn plugin_bus_counts_sane(input_buses: i32, output_buses: i32) -> bool {
+    (0..=MAX_PLUGIN_BUSES).contains(&input_buses)
+        && (1..=MAX_PLUGIN_BUSES).contains(&output_buses)
+}
+
+/// Queued editor parameter edits between process blocks.
+pub const PARAM_EDIT_QUEUE_CAP: usize = 4_096;
+
+/// Queue one editor performEdit, latest intent wins.
+///
+/// The old `if len < 4096 { push }` kept the FIRST 4096 edits
+/// and silently discarded everything newer. While the track
+/// is not processing (bypassed, idle, editor open with no
+/// capture needed) nothing drains the queue, so a long knob
+/// drag filled it with intermediate values and the final
+/// position -- the one the editor shows -- never reached the
+/// processor. Edits coalesce per parameter (every queued
+/// point is delivered at sample 0 of the next block anyway,
+/// so only the latest value per id can sound), and a queue
+/// still full of distinct parameters evicts the oldest,
+/// never the edit just made.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn queue_param_edit(edits: &mut Vec<(u32, f64)>, id: u32, value: f64) {
+    // A non-finite normalized value is a vendor bug; queueing
+    // it would poison the processor (and its saved state) with
+    // NaN. Drop the edit, keep the last finite intent.
+    if !value.is_finite() {
+        return;
+    }
+    if let Some(position) = edits.iter().position(|(queued, _)| *queued == id) {
+        edits.remove(position);
+    } else if edits.len() >= PARAM_EDIT_QUEUE_CAP {
+        edits.remove(0);
+    }
+    edits.push((id, value));
+}
 
 /// Vendor `getState` runs in-process on the plug-in UI thread and
 /// cannot be killed safely if it hangs. The gate bounds the
@@ -475,8 +537,16 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut acc: u32 = 0;
     let mut bits = 0;
-    for byte in input.bytes() {
+    let mut bytes = input.bytes();
+    for byte in bytes.by_ref() {
         if byte == b'=' {
+            // Padding ends the blob: anything after it but more
+            // padding/whitespace is corruption (a spliced or
+            // truncated-then-appended profile field), not a
+            // shorter valid state to restore silently.
+            if bytes.any(|rest| rest != b'=' && !rest.is_ascii_whitespace()) {
+                return None;
+            }
             break;
         }
         if byte.is_ascii_whitespace() {
@@ -495,6 +565,12 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
                 return None;
             }
         }
+    }
+    // A lone trailing sextet (6 leftover bits) encodes no
+    // byte: the input was cut mid-quantum, so reject instead
+    // of returning the truncated prefix as a valid state.
+    if bits == 6 {
+        return None;
     }
     Some(out)
 }
@@ -933,5 +1009,63 @@ mod tests {
         ];
         assert_eq!(audio_classes(&classes).len(), 1);
         assert_eq!(choose_class(&classes, None).unwrap().name, "Odd Label EQ");
+    }
+
+    #[test]
+    fn base64_rejects_post_padding_garbage_and_cut_quanta() {
+        let blob = encode_state_blob(b"comp", b"ctrl").unwrap();
+        assert!(decode_state_blob(&blob).is_some());
+        // Spliced tail after padding was silently ignored,
+        // restoring a prefix as if it were the saved state.
+        assert_eq!(decode_state_blob(&format!("{blob}QUJD")), None);
+        assert_eq!(base64_decode("QQ==QQ"), None);
+        // Lone trailing sextet: cut mid-quantum.
+        assert_eq!(base64_decode("Q"), None);
+        assert_eq!(base64_decode("QUJDQ"), None);
+        // Padded, unpadded and whitespace forms still decode.
+        assert_eq!(base64_decode("QQ=="), Some(b"A".to_vec()));
+        assert_eq!(base64_decode("QQ"), Some(b"A".to_vec()));
+        assert_eq!(base64_decode(" QUJD\n"), Some(b"ABC".to_vec()));
+    }
+    #[test]
+    fn param_edit_queue_latest_intent_and_bus_count_ceiling() {
+        // Long drag while nothing drains: one parameter can
+        // never fill the queue, and the final value is the one
+        // queued.
+        let mut edits = Vec::new();
+        for step in 0..100_000 {
+            queue_param_edit(&mut edits, 7, step as f64 / 100_000.0);
+        }
+        assert_eq!(edits, vec![(7, 99_999.0 / 100_000.0)]);
+        // Distinct parameters past the cap: oldest evicted, the
+        // edit just made always present, order is recency.
+        let mut edits = Vec::new();
+        for id in 0..(PARAM_EDIT_QUEUE_CAP as u32 + 10) {
+            queue_param_edit(&mut edits, id, 0.5);
+        }
+        assert_eq!(edits.len(), PARAM_EDIT_QUEUE_CAP);
+        assert_eq!(edits.first().unwrap().0, 10);
+        assert_eq!(edits.last().unwrap().0, PARAM_EDIT_QUEUE_CAP as u32 + 9);
+        // Re-editing a queued parameter moves it to the end at
+        // its latest value without evicting anyone.
+        queue_param_edit(&mut edits, 10, 0.25);
+        assert_eq!(edits.len(), PARAM_EDIT_QUEUE_CAP);
+        assert_eq!(edits.last().copied(), Some((10, 0.25)));
+        // Non-finite edits never queue (NaN would poison the
+        // processor); the last finite intent stands.
+        queue_param_edit(&mut edits, 10, f64::NAN);
+        assert_eq!(edits.last().copied(), Some((10, 0.25)));
+        let mut fresh = Vec::new();
+        queue_param_edit(&mut fresh, 11, f64::INFINITY);
+        queue_param_edit(&mut fresh, 12, f64::NAN);
+        assert!(fresh.is_empty());
+        // Bus ceilings: real shapes pass, corrupt counts do not.
+        assert!(plugin_bus_counts_sane(0, 1));
+        assert!(plugin_bus_counts_sane(2, 32));
+        assert!(plugin_bus_counts_sane(MAX_PLUGIN_BUSES, MAX_PLUGIN_BUSES));
+        assert!(!plugin_bus_counts_sane(1, 0));
+        assert!(!plugin_bus_counts_sane(-1, 1));
+        assert!(!plugin_bus_counts_sane(i32::MAX, 1));
+        assert!(!plugin_bus_counts_sane(1, MAX_PLUGIN_BUSES + 1));
     }
 }
