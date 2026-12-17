@@ -54,6 +54,34 @@
  * packets and must not prove a send, and drawn non-silence
  * that never reaches the output at audible level (fade
  * residue, wrong output channel) is not audible proof.
+ *
+ * Opt-in clock servo (processorOptions.asrc, Master publish
+ * only): the engine capture clock and this AudioContext
+ * clock are different crystals. Open loop, +-100 ppm walks
+ * the standing ring by 4.8 frames/s until it underruns
+ * (slow engine) or hits the standing trim (fast engine) —
+ * a periodic hole or discard in a long call, invisible in
+ * short tests. The servo low-passes the standing fill and
+ * drives a PI controller clamped to +-500 ppm, consuming
+ * the ring at 1+ppm input frames per output frame through
+ * 4-point Catmull-Rom interpolation (linear interpolation
+ * audibly dulls HF at half-sample phase; sample slip
+ * clicks). The integral term learns the crystal offset so
+ * standing returns to the prebuffer target; integration
+ * freezes while unprimed/starved and anti-windup holds at
+ * saturation, so stalls and bursts never teach it a false
+ * clock. Gradual trim stays as the large-backlog safety
+ * only. Other paths (share, monitor, Discord receive)
+ * keep the exact integer-read behaviour.
+ *
+ * Opt-in frame envelopes ({type:'studio-pcm-frame', samples,
+ * gateEpoch}) and flush control ({type:'studio-flush',
+ * gateEpoch}), Master publish only: a gate-epoch change
+ * (mute/PTT/block, engine generation) flushes the standing
+ * ring, fade state and interpolation history and re-arms
+ * the prebuffer, so pre-mute audio cannot play out as a
+ * tail; frames stamped with an older epoch are dropped and
+ * counted. Raw Float32Array messages keep the old contract.
  */
 
 export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
@@ -67,6 +95,16 @@ export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
  * audible frame. Drawn non-silence alone counts any non-zero
  * ring sample, including fade residue no peer can hear. */
 export const STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK = 0.0001;
+/** Clock-servo authority. Real crystal offsets are tens of
+ * ppm; 500 ppm covers them with margin while staying far
+ * below audible pitch shift and refusing to chase stalls. */
+export const STUDIO_WORKLET_ASRC_MAX_PPM = 500;
+/** PI gains: proportional 0.5 ppm per frame of low-passed
+ * standing error, integral 0.05 ppm per frame-second.
+ * Synthetic +-100 ppm settles with standing back at target
+ * and no underrun/trim (worklet test, 600 s each way). */
+export const STUDIO_WORKLET_ASRC_KP_PPM_PER_FRAME = 0.5;
+export const STUDIO_WORKLET_ASRC_KI_PPM_PER_FRAME_SEC = 0.05;
 
 export interface StudioRingWorkletOptions {
 	readonly processorName: string;
@@ -94,6 +132,8 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			? processorOptions.processorOptions.jitterBufferMs
 			: undefined;
 		this.jitterBufferMs = typeof jitterMs === 'number' && jitterMs > 0 ? jitterMs : 0;
+		this.asrc = !!(processorOptions && processorOptions.processorOptions
+			&& processorOptions.processorOptions.asrc === true);
 		// Bounded standing latency: capacity 80 ms, backlog trimmed
 		// oldest-first to a 20 ms target (four 5 ms engine frames of
 		// jitter headroom) once it exceeds 40 ms. With a jitter
@@ -152,8 +192,46 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.renderedAudibleFramesTotal = 0;
 		this.renderedPeakTotal = 0;
 		this.renderedPeakSinceReport = 0;
+		// Clock servo state (asrc paths only). Target is the
+		// prebuffer fill the ring primes at, so steady state
+		// keeps exactly the designed jitter headroom.
+		this.asrcTargetFrames = prebufferFrames > 0 ? prebufferFrames : this.targetStanding / this.channels;
+		this.asrcStandingLp = this.asrcTargetFrames;
+		this.asrcIntegralPpm = 0;
+		this.asrcPpm = 0;
+		this.asrcFrac = 0;
+		this.asrcPrev = [0, 0];
+		this.asrcInputFramesTotal = 0;
+		// Gate-epoch flush evidence (envelope paths only).
+		this.gateEpoch = null;
+		this.flushesTotal = 0;
+		this.flushedFramesTotal = 0;
+		this.staleEpochFramesTotal = 0;
 		this.port.onmessage = (event) => {
-			const samples = event.data;
+			let samples = event.data;
+			if (samples && typeof samples === 'object' && !ArrayBuffer.isView(samples) && typeof samples.type === 'string') {
+				if (samples.type === 'studio-flush') {
+					this.flushRing(samples.gateEpoch);
+					return;
+				}
+				if (samples.type !== 'studio-pcm-frame') return;
+				const epoch = samples.gateEpoch;
+				if (typeof epoch === 'number') {
+					if (this.gateEpoch !== null && epoch < this.gateEpoch) {
+						// Pre-transition frame delivered late:
+						// sounding it would rebuild the tail
+						// the flush just removed.
+						this.staleEpochFramesTotal += Math.floor((samples.samples ? samples.samples.length : 0) / this.channels);
+						return;
+					}
+					// Epoch advance without an explicit flush
+					// (lost control message) still flushes.
+					if (this.gateEpoch !== null && epoch !== this.gateEpoch) this.flushRing(epoch);
+					else this.gateEpoch = epoch;
+				}
+				samples = samples.samples;
+				if (!samples || typeof samples.length !== 'number') return;
+			}
 			// Whole frames only: a partial frame would swap L/R forever.
 			const usable = samples.length - (samples.length % this.channels);
 			for (let i = 0; i < usable; i++) {
@@ -161,6 +239,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					// Drop the oldest whole frame, never a single sample.
 					this.read = (this.read + this.channels) % this.capacity;
 					this.available -= this.channels;
+					this.asrcFrac = 0;
 					if (i % this.channels === 0) {
 						this.overflowFramesTotal++;
 						this.overflowFramesSinceReport++;
@@ -186,6 +265,61 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			const standingFrames = this.available / this.channels;
 			if (standingFrames > this.maxStandingFrames) this.maxStandingFrames = standingFrames;
 		};
+	}
+	flushRing(epoch) {
+		if (typeof epoch === 'number') {
+			if (this.gateEpoch !== null && epoch < this.gateEpoch) return;
+			this.gateEpoch = epoch;
+		}
+		this.flushesTotal++;
+		this.flushedFramesTotal += Math.floor(this.available / this.channels);
+		this.available = 0;
+		this.read = this.write;
+		this.asrcFrac = 0;
+		this.asrcPrev = [0, 0];
+		this.lastOut = [0, 0];
+		this.fadeBase = [0, 0];
+		this.underrunning = false;
+		this.continuousUnderrunFrames = 0;
+		this.fadeInStep = ${STUDIO_WORKLET_FADE_IN_FRAMES};
+		// Re-arm the prebuffer: drawing the next frame the
+		// moment it lands would run the ring at zero standing
+		// and underrun on ordinary jitter. The learned clock
+		// integral survives; only the fill estimate resets.
+		this.primed = this.prebuffer === 0;
+		this.asrcStandingLp = this.asrcTargetFrames;
+	}
+	updateAsrc(blockFrames) {
+		if (!this.asrc || !this.primed || this.available === 0) return;
+		const standing = this.available / this.channels;
+		// ~2 s low-pass: 5 ms IPC chunk sawtooth and jitter
+		// must not modulate pitch; only crystal drift may.
+		const alpha = 1 - Math.exp(-blockFrames / 96000);
+		this.asrcStandingLp += (standing - this.asrcStandingLp) * alpha;
+		const err = this.asrcStandingLp - this.asrcTargetFrames;
+		const max = ${STUDIO_WORKLET_ASRC_MAX_PPM};
+		const proportional = ${STUDIO_WORKLET_ASRC_KP_PPM_PER_FRAME} * err;
+		const unsaturated = proportional + this.asrcIntegralPpm;
+		// Anti-windup: never integrate further into saturation
+		// (a burst backlog is the trim's job, not a clock).
+		if (!((unsaturated >= max && err > 0) || (unsaturated <= -max && err < 0))) {
+			this.asrcIntegralPpm += ${STUDIO_WORKLET_ASRC_KI_PPM_PER_FRAME_SEC} * err * (blockFrames / 48000);
+			this.asrcIntegralPpm = Math.max(-max, Math.min(max, this.asrcIntegralPpm));
+		}
+		this.asrcPpm = Math.max(-max, Math.min(max, proportional + this.asrcIntegralPpm));
+	}
+	asrcSample(ch) {
+		// Catmull-Rom through prev / current / +1 / +2 frames.
+		const t = this.asrcFrac;
+		if (t === 0) return this.ring[(this.read + ch) % this.capacity];
+		const p0 = this.asrcPrev[ch] || 0;
+		const p1 = this.ring[(this.read + ch) % this.capacity];
+		const p2 = this.ring[(this.read + this.channels + ch) % this.capacity];
+		const p3 = this.ring[(this.read + 2 * this.channels + ch) % this.capacity];
+		const t2 = t * t;
+		return 0.5 * (2 * p1 + (-p0 + p2) * t
+			+ (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
+			+ (-p0 + 3 * p1 - 3 * p2 + p3) * t2 * t);
 	}
 	noteRenderedFrame(peak) {
 		this.renderedFramesTotal++;
@@ -219,6 +353,13 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			renderedAudibleFrames: this.renderedAudibleFramesTotal,
 			renderedPeak: this.renderedPeakTotal,
 			renderedPeakSinceReport: this.renderedPeakSinceReport,
+			asrcPpm: this.asrc ? this.asrcPpm : 0,
+			asrcIntegralPpm: this.asrc ? this.asrcIntegralPpm : 0,
+			asrcInputFrames: this.asrcInputFramesTotal,
+			flushes: this.flushesTotal,
+			flushedFrames: this.flushedFramesTotal,
+			staleEpochFrames: this.staleEpochFramesTotal,
+			gateEpoch: this.gateEpoch,
 		});
 		this.renderedPeakSinceReport = 0;
 		this.maxStandingFrames = this.available / this.channels;
@@ -241,9 +382,11 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.available -= dropFrames * this.channels;
 				this.trimmedFramesTotal += dropFrames;
 				this.trimmedFramesSinceReport += dropFrames;
+				this.asrcFrac = 0;
 			}
 		}
 		if (!this.primed && this.available >= this.prebuffer) this.primed = true;
+		this.updateAsrc(frames);
 		if (!this.primed) {
 			// Prebuffering is not an underrun: plain silence, no
 			// fade state, no underrun diagnostics.
@@ -259,7 +402,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			return true;
 		}
 		for (let frame = 0; frame < frames; frame++) {
-			if (this.primed && this.available >= this.channels) {
+			// ASRC interpolation reads two frames ahead; the
+			// last two standing frames wait for the next chunk
+			// instead of interpolating past the write pointer.
+			if (this.primed && this.available >= this.channels * (this.asrc ? 3 : 1)) {
 				if (this.underrunning) {
 					this.underrunning = false;
 					this.fadeInStep = 0;
@@ -277,7 +423,9 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				let renderedPeak = 0;
 				for (let ch = 0; ch < output.length; ch++) {
 					const ringChannel = ch < this.channels ? ch : this.duplicateLastChannel ? this.channels - 1 : -1;
-					const sample = ringChannel >= 0 ? this.ring[(this.read + ringChannel) % this.capacity] : 0;
+					const sample = ringChannel < 0 ? 0
+						: this.asrc ? this.asrcSample(ringChannel)
+						: this.ring[(this.read + ringChannel) % this.capacity];
 					const last = ch < 2 ? this.lastOut[ch] : 0;
 					const value = crossfading ? last + (sample - last) * alpha : sample;
 					output[ch][frame] = value;
@@ -287,8 +435,22 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				}
 				this.noteRenderedFrame(renderedPeak);
 				if (crossfading) this.fadeInStep++;
-				this.read = (this.read + this.channels) % this.capacity;
-				this.available -= this.channels;
+				if (this.asrc) {
+					this.asrcFrac += 1 + this.asrcPpm / 1000000;
+					while (this.asrcFrac >= 1 && this.available >= this.channels) {
+						this.asrcFrac -= 1;
+						for (let ch = 0; ch < this.channels; ch++) {
+							this.asrcPrev[ch] = this.ring[(this.read + ch) % this.capacity];
+						}
+						this.read = (this.read + this.channels) % this.capacity;
+						this.available -= this.channels;
+						this.asrcInputFramesTotal++;
+					}
+					if (this.asrcFrac >= 1) this.asrcFrac = 0;
+				} else {
+					this.read = (this.read + this.channels) % this.capacity;
+					this.available -= this.channels;
+				}
 			} else {
 				// Single/short underrun: stay primed and resume the
 				// moment samples land. Only a sustained outage
