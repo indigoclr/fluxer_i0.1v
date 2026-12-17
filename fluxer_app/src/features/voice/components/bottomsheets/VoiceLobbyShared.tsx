@@ -8,16 +8,10 @@ import {
 	SettingsIcon,
 	UndeafenIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
-import {getFormattingLocale} from '@app/features/user/utils/LocaleUtils';
 import styles from '@app/features/voice/components/bottomsheets/VoiceLobbyShared.module.css';
-import {
-	formatMilliseconds,
-	formatPacketLossPercent,
-} from '@app/features/voice/components/voice_connection_status/shared';
 import {getOpenVoiceVideoSettingsLabel} from '@app/features/voice/utils/VoiceMessageDescriptors';
 import {useLingui} from '@lingui/react/macro';
 import {clsx} from 'clsx';
-import type React from 'react';
 
 interface VoiceLobbyControlsProps {
 	'data-flx': string;
@@ -134,61 +128,23 @@ export function VoiceLobbyControls({
 	);
 }
 
-function Row({
-	label,
-	value,
-	valueClassName,
-	dataFlx,
-}: {
-	label: string;
-	value: React.ReactNode;
-	valueClassName?: string;
-	dataFlx: string;
-}) {
-	return (
-		<div className={styles.statRow} data-flx={`${dataFlx}.row.stat-row`}>
-			<span className={styles.statLabel} data-flx={`${dataFlx}.row.stat-label`}>
-				{label}
-			</span>
-			<div className={clsx(styles.statValue, valueClassName)} data-flx={`${dataFlx}.row.stat-value`}>
-				{value}
-			</div>
-		</div>
-	);
-}
-
 interface VoiceLobbyConnectionStatsProps {
 	'data-flx': string;
 	title: string;
 	subtitle: string;
-	labels: {ping: string; endpoint: string; connectionId: string; packetLoss: string; jitter: string};
-	currentLatency: number | null;
-	voiceServerEndpoint: string | null;
-	connectionId: string | null;
-	audioPacketLoss: number | undefined;
-	jitter: number | undefined;
 }
 
+/**
+ * Short connection state only (04 ruling 2026-12-18 01:57
+ * JST ruling 1): ping / packet loss / jitter / endpoint /
+ * connection id rows are abolished here; connection details
+ * live in 音声デバッグ (接続詳細 section).
+ */
 export function VoiceLobbyConnectionStats({
 	'data-flx': dataFlx,
 	title,
 	subtitle,
-	labels,
-	currentLatency,
-	voiceServerEndpoint,
-	connectionId,
-	audioPacketLoss,
-	jitter,
 }: VoiceLobbyConnectionStatsProps) {
-	const prettyEndpoint = (() => {
-		if (!voiceServerEndpoint) return null;
-		try {
-			const url = new URL(voiceServerEndpoint);
-			return url.port ? `${url.hostname}:${url.port}` : url.hostname;
-		} catch {
-			return voiceServerEndpoint;
-		}
-	})();
 	return (
 		<div className={styles.connectionInfo} data-flx={`${dataFlx}.connection-info`}>
 			<div className={styles.connectionHeader} data-flx={`${dataFlx}.connection-header`}>
@@ -201,74 +157,6 @@ export function VoiceLobbyConnectionStats({
 					</div>
 				</div>
 				<div className={styles.connectionStatusDot} aria-hidden="true" data-flx={`${dataFlx}.connection-status-dot`} />
-			</div>
-			<div className={styles.statsGrid} data-flx={`${dataFlx}.stats-grid`}>
-				{currentLatency !== null && (
-					<Row
-						dataFlx={dataFlx}
-						label={labels.ping}
-						value={
-							<span className={styles.statValuePrimary} data-flx={`${dataFlx}.stat-value-primary`}>
-								{formatMilliseconds(currentLatency, getFormattingLocale())}
-							</span>
-						}
-						data-flx={`${dataFlx}.row`}
-					/>
-				)}
-				{prettyEndpoint && (
-					<Row
-						dataFlx={dataFlx}
-						label={labels.endpoint}
-						value={
-							<Tooltip text={prettyEndpoint} data-flx={`${dataFlx}.tooltip`}>
-								<span className={styles.endpointValue} data-flx={`${dataFlx}.endpoint-value`}>
-									{prettyEndpoint}
-								</span>
-							</Tooltip>
-						}
-						valueClassName={styles.maxWidth}
-						data-flx={`${dataFlx}.row--2`}
-					/>
-				)}
-				{connectionId && (
-					<Row
-						dataFlx={dataFlx}
-						label={labels.connectionId}
-						value={
-							<Tooltip text={connectionId} data-flx={`${dataFlx}.tooltip--2`}>
-								<span className={styles.connectionIdValue} data-flx={`${dataFlx}.connection-id-value`}>
-									{connectionId}
-								</span>
-							</Tooltip>
-						}
-						valueClassName={styles.maxWidth}
-						data-flx={`${dataFlx}.row--3`}
-					/>
-				)}
-				{typeof audioPacketLoss === 'number' && audioPacketLoss > 0 && (
-					<Row
-						dataFlx={dataFlx}
-						label={labels.packetLoss}
-						value={
-							<span className={styles.statValuePrimary} data-flx={`${dataFlx}.stat-value-primary--2`}>
-								{formatPacketLossPercent(audioPacketLoss, getFormattingLocale())}
-							</span>
-						}
-						data-flx={`${dataFlx}.row--4`}
-					/>
-				)}
-				{typeof jitter === 'number' && jitter > 0 && (
-					<Row
-						dataFlx={dataFlx}
-						label={labels.jitter}
-						value={
-							<span className={styles.statValuePrimary} data-flx={`${dataFlx}.stat-value-primary--3`}>
-								{formatMilliseconds(jitter, getFormattingLocale())}
-							</span>
-						}
-						data-flx={`${dataFlx}.row--5`}
-					/>
-				)}
 			</div>
 		</div>
 	);
