@@ -1807,8 +1807,7 @@ function StudioMixerPanel() {
 				    blocked warning: the chip carries the verdict and
 				    its title the generation/discard/evaluation
 				    counters. Proven state never raises the warning
-				    badge; full diagnostics live in 設定＞スタジオ＞
-				    音声ブリッジ診断. */}
+				    badge; full diagnostics live in 音声デバッグポップアップ. */}
 				{studioAudioShareProofChipVisible(
 					suppression,
 					suppressionSnapshotAgeMs,
