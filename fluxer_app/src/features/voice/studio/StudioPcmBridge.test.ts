@@ -12,6 +12,7 @@ import {
 	shouldBypassStudioPublishGate,
 	studioActivationBlockedByAbsentPcm,
 	studioActiveDesiredRecheck,
+	studioPlaceholderWanted,
 	STUDIO_ACTIVATION_RESTART_AFTER_FAILURES,
 	STUDIO_PUBLISH_GATE_BYPASS_MS,
 	studioShareDesignationKey,
@@ -777,6 +778,14 @@ describe('studioActiveDesiredRecheck (desired-vs-actual drift)', () => {
 		expect(
 			studioActiveDesiredRecheck({...live, activeDesired: false, publicationPresent: false, publicationMuted: null, trackEnabled: null}),
 		).toBe('none');
+	});
+	it('placeholder wanted from designation alone, before PCM/unmute', () => {
+		// No PCM/publication/active fields exist in this
+		// decision: designated+enabled presents the card first.
+		expect(studioPlaceholderWanted({stopped: false, desired: true, suppressed: false})).toBe(true);
+		expect(studioPlaceholderWanted({stopped: false, desired: false, suppressed: false})).toBe(false);
+		expect(studioPlaceholderWanted({stopped: false, desired: true, suppressed: true})).toBe(false);
+		expect(studioPlaceholderWanted({stopped: true, desired: true, suppressed: false})).toBe(false);
 	});
 	it('desired-active drift reactivates: missing/muted/disabled/placeholder', () => {
 		expect(studioActiveDesiredRecheck({...live, publicationPresent: false, publicationMuted: null})).toBe('activate');
