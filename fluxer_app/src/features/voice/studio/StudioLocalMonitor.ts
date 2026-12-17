@@ -256,6 +256,71 @@ interface Player {
 	elementDestination: MediaStreamAudioDestinationNode | null;
 	lastFrameAt: number;
 	stopTimer: ReturnType<typeof setInterval>;
+	/** Removes the one-shot gesture-resume listeners, if armed. */
+	disarmGestureResume: (() => void) | null;
+}
+
+/** Deadline for worklet registration / context resume during
+ * player start (same bound as the publish bridge's worklet
+ * deadline). A suspended context's resume() can stay pending
+ * forever without a gesture, and a hung addModule never
+ * settles: awaiting either unbounded latched `starting`, so no
+ * player was ever installed, the gesture retry below was never
+ * armed, and Monitor / Discord receive stayed silent while
+ * frames were dropped at the pending cap. */
+export const STUDIO_LOCAL_MONITOR_START_TIMEOUT_MS = 2_500;
+
+export async function boundLocalMonitorStart<T>(
+	promise: Promise<T>,
+	label: string,
+	timeoutMs: number = STUDIO_LOCAL_MONITOR_START_TIMEOUT_MS,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error(`local-monitor ${label} timed out after ${timeoutMs}ms`));
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer != null) clearTimeout(timer);
+	}
+}
+
+export interface GestureResumeTarget {
+	addEventListener(type: string, listener: () => void, options?: {once?: boolean}): void;
+	removeEventListener(type: string, listener: () => void): void;
+}
+
+/**
+ * Arm a one-shot resume on the next user gesture (either kind).
+ * The first gesture — or the returned disarm — removes BOTH
+ * listeners: previously each was `{once: true}` independently,
+ * so the unfired kind stayed registered for the session (one
+ * leaked listener per suspended player start, later resuming a
+ * context that had already stopped).
+ */
+export function armOneShotGestureResume(
+	target: GestureResumeTarget,
+	resume: () => void,
+): () => void {
+	let armed = true;
+	const disarm = (): void => {
+		if (!armed) return;
+		armed = false;
+		target.removeEventListener('pointerdown', retry);
+		target.removeEventListener('keydown', retry);
+	};
+	const retry = (): void => {
+		disarm();
+		resume();
+	};
+	target.addEventListener('pointerdown', retry, {once: true});
+	target.addEventListener('keydown', retry, {once: true});
+	return disarm;
 }
 
 let subscribed = false;
@@ -675,7 +740,10 @@ async function startPlayer(bus: number): Promise<void> {
 		}
 		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
 		const url = URL.createObjectURL(blob);
-		await context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+		await boundLocalMonitorStart(
+			context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url)),
+			'worklet registration',
+		);
 		const node = new AudioWorkletNode(context, 'fluxer-local-monitor', {
 			numberOfInputs: 0,
 			numberOfOutputs: 1,
@@ -719,7 +787,14 @@ async function startPlayer(bus: number): Promise<void> {
 				sinkId,
 			});
 		}
-		if (context.state === 'suspended') await context.resume().catch(() => undefined);
+		if (context.state === 'suspended') {
+			// Bounded short: resume() without a gesture may
+			// never settle, and pending frames only cover the
+			// cap while start waits. Install the player
+			// suspended instead of latching start; live frames
+			// and the gesture retry armed below re-drive resume.
+			await boundLocalMonitorStart(context.resume(), 'context resume', 250).catch(() => undefined);
+		}
 		const current: Player = {
 			sinkId: effectiveSinkId,
 			requestedSinkId: sinkId,
@@ -729,7 +804,12 @@ async function startPlayer(bus: number): Promise<void> {
 			element,
 			elementDestination,
 			lastFrameAt: Date.now(),
+			disarmGestureResume: null,
 			stopTimer: setInterval(() => {
+				if (current.context.state === 'running') {
+					current.disarmGestureResume?.();
+					current.disarmGestureResume = null;
+				}
 				// Follow the effective standard playback sink: a
 				// user switch, the selected device vanishing
 				// (next resolves to the default route) or a stale
@@ -775,6 +855,7 @@ async function startPlayer(bus: number): Promise<void> {
 			// switch, idle release): do not resurrect the player
 			// or flush queued frames into a second playback.
 			clearInterval(current.stopTimer);
+			current.disarmGestureResume?.();
 			current.node.disconnect();
 			current.outputGain.disconnect();
 			element?.pause();
@@ -796,11 +877,9 @@ async function startPlayer(bus: number): Promise<void> {
 		if (context.state !== 'running') {
 			// Autoplay policy: retry resume on the next gesture
 			// rather than silently holding a dead context.
-			const retry = (): void => {
+			current.disarmGestureResume = armOneShotGestureResume(window, () => {
 				void context.resume().catch(() => undefined);
-			};
-			window.addEventListener('pointerdown', retry, {once: true});
-			window.addEventListener('keydown', retry, {once: true});
+			});
 		}
 	} catch (error) {
 		const failed = busState(bus);
@@ -854,6 +933,8 @@ function stopPlayer(bus: number): void {
 	state.player = null;
 	if (current == null) return;
 	clearInterval(current.stopTimer);
+	current.disarmGestureResume?.();
+	current.disarmGestureResume = null;
 	current.node.disconnect();
 	current.outputGain.disconnect();
 	if (current.element != null) {
@@ -877,7 +958,11 @@ export function ensureStudioLocalMonitor(): void {
 			}
 		).fluxerStudioPcm;
 		if (globalPcm == null) return;
-		subscribed = true;
+		// Latch only after subscribe succeeds: setting it first
+		// made a throwing bridge permanent — the catch below
+		// swallowed the failure and every later ensure() (join,
+		// monitor toggle) no-opped, silently killing Discord
+		// receive + Monitor for the session.
 		globalPcm.subscribe((frame) => {
 			const isMonitorFrame =
 				!isMicTestMonitorActive() &&
@@ -948,7 +1033,9 @@ export function ensureStudioLocalMonitor(): void {
 				});
 			}
 		});
+		subscribed = true;
 	} catch {
-		// Desktop bridge absent (web): nothing to play.
+		// Desktop bridge absent (web) or subscribe threw:
+		// stay unlatched so a later ensure() can retry.
 	}
 }
