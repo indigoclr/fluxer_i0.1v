@@ -20,10 +20,8 @@ import {goBackOr} from '@app/features/platform/components/router/NavigationAdapt
 import {BottomSheet} from '@app/features/ui/bottom_sheet/BottomSheet';
 import * as ToastCommands from '@app/features/ui/commands/ToastCommands';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
-import {usePopout} from '@app/features/ui/hooks/usePopout';
 import {ArrowLeftIcon} from '@app/features/ui/icons/DirectionalIcons';
 import {PortalHostContext} from '@app/features/ui/overlay/PortalHostContext';
-import {Popout as PopoverPopout} from '@app/features/ui/popover/PopoverPopout';
 import ContextMenu, {isContextMenuNodeTarget} from '@app/features/ui/state/ContextMenu';
 import KeyboardMode from '@app/features/ui/state/KeyboardMode';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
@@ -65,7 +63,6 @@ import {
 	VoiceParticipantWrappedAvatarList,
 } from '@app/features/voice/components/VoiceParticipantAvatarList';
 import {VoiceRegionTeleportOverlay} from '@app/features/voice/components/VoiceRegionTeleportOverlay';
-import {VoiceDetailsPopout} from '@app/features/voice/components/voice_connection_status/VoiceDetailsPopout';
 import {VoiceDebugStatsForwarder} from '@app/features/voice/diagnostics/VoiceDebugStatsForwarder';
 import {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import {
@@ -89,7 +86,7 @@ import {
 import {ME} from '@fluxer/constants/src/AppConstants';
 import {msg, plural} from '@lingui/core/macro';
 import {useLingui} from '@lingui/react/macro';
-import {ChartBarIcon, CornersInIcon, CornersOutIcon, ListIcon, PhoneIcon, StarIcon} from '@phosphor-icons/react';
+import {CornersInIcon, CornersOutIcon, ListIcon, PhoneIcon, StarIcon} from '@phosphor-icons/react';
 import {clsx} from 'clsx';
 import {observer} from 'mobx-react-lite';
 import type React from 'react';
@@ -109,16 +106,10 @@ const BACK_TO_VOICE_CHANNEL_DESCRIPTOR = msg({
 	message: 'Back to voice channel',
 	comment: 'Tooltip / aria label on the back button that returns from the call view to the voice channel view.',
 });
-const CONNECTION_STATS_DESCRIPTOR = msg({
-	message: 'Connection stats',
-	comment:
-		'Tooltip / aria label on the connection-stats button in the voice call header. Opens the voice connection status popout.',
-});
 const VIEW_CALL_CONTROLS_DESCRIPTOR = msg({
 	message: 'View call controls',
 	comment: 'Aria label for the show-controls trigger when the call toolbar is auto-hidden.',
 });
-const VOICE_CALL_STATS_POPOUT_ID = 'voice-call-view-stats-popout';
 const VOICE_HUD_IDLE_TIMEOUT_MS = 2500;
 const VOICE_CHROME_PIN_RELEASE_DELAY_MS = 320;
 
@@ -172,9 +163,6 @@ const VoiceCallViewInner = observer(
 		const previousFullscreenRequestNonceRef = useRef<number | undefined>(undefined);
 		const isMobile = MobileLayout.isMobileLayout();
 		const {keyboardModeEnabled} = KeyboardMode;
-		const [isMobileStatsSheetOpen, setIsMobileStatsSheetOpen] = useState(false);
-		const {isOpen: isStatsPopoutOpen, openProps: statsPopoutProps} = usePopout(VOICE_CALL_STATS_POPOUT_ID);
-		const isStatsOpen = isMobile ? isMobileStatsSheetOpen : isStatsPopoutOpen;
 		const [isCallSheetOpen, setIsCallSheetOpen] = useState(false);
 		const [isSpectatorsPopoutOpen, setIsSpectatorsPopoutOpen] = useState(false);
 		const {
@@ -200,7 +188,7 @@ const VoiceCallViewInner = observer(
 		}, [ContextMenu.contextMenu]);
 		const isPoppedOut = !inPopout && PopoutWindowManager.isCallPopoutOpenForChannel(channel.id);
 		const poppedOutTransition = usePoppedOutTransition(isPoppedOut);
-		const wantsChromePinned = isAnyContextMenuOpen || isInboxPopoutOpen || isStatsOpen || isSpectatorsPopoutOpen;
+		const wantsChromePinned = isAnyContextMenuOpen || isInboxPopoutOpen || isSpectatorsPopoutOpen;
 		const [isChromePinned, setIsChromePinned] = useState(wantsChromePinned);
 		const [expandedUserIds, setExpandedUserIds] = useState<Set<string>>(() => new Set());
 		const handleExpandUser = useCallback((userId: string) => {
@@ -316,13 +304,6 @@ const VoiceCallViewInner = observer(
 		const handleSpectatorsPopoutOpenChange = useCallback((open: boolean) => {
 			setIsSpectatorsPopoutOpen(open);
 		}, []);
-		const handleOpenMobileStatsSheet = useCallback(() => setIsMobileStatsSheetOpen(true), []);
-		const handleCloseMobileStatsSheet = useCallback(() => setIsMobileStatsSheetOpen(false), []);
-		useEffect(() => {
-			if (!isMobile && isMobileStatsSheetOpen) {
-				setIsMobileStatsSheetOpen(false);
-			}
-		}, [isMobile, isMobileStatsSheetOpen]);
 		useEffect(() => {
 			if (!isMobile && isCallSheetOpen) {
 				setIsCallSheetOpen(false);
@@ -443,38 +424,6 @@ const VoiceCallViewInner = observer(
 			Icon.displayName = 'FavoriteIcon';
 			return Icon;
 		}, [isFavorited]);
-		const statsButton = isMobile ? (
-			<ChannelHeaderIcon
-				icon={ChartBarIcon}
-				label={i18n._(CONNECTION_STATS_DESCRIPTOR)}
-				isSelected={isStatsOpen}
-				onClick={handleOpenMobileStatsSheet}
-				aria-expanded={isStatsOpen}
-				aria-haspopup="dialog"
-				data-flx="voice.voice-call-view.voice-call-view-inner.channel-header-icon.stats-mobile"
-			/>
-		) : (
-			<PopoverPopout
-				{...statsPopoutProps}
-				position="bottom-end"
-				offsetMainAxis={8}
-				render={({onClose}) => (
-					<VoiceDetailsPopout
-						onClose={onClose}
-						data-flx="voice.voice-call-view.voice-call-view-inner.voice-details-popout"
-					/>
-				)}
-				data-flx="voice.voice-call-view.voice-call-view-inner.popover-popout.stats"
-			>
-				<ChannelHeaderIcon
-					icon={ChartBarIcon}
-					label={i18n._(CONNECTION_STATS_DESCRIPTOR)}
-					className={styles.voiceHeaderIconButton}
-					isSelected={isStatsPopoutOpen}
-					data-flx="voice.voice-call-view.voice-call-view-inner.channel-header-icon.stats-desktop"
-				/>
-			</PopoverPopout>
-		);
 		return (
 			<PortalHostContext.Provider value={effectivePortalHost ?? inheritedPortalHost}>
 				<div
@@ -653,7 +602,6 @@ const VoiceCallViewInner = observer(
 										{connectionStateText}
 									</div>
 								)}
-								{statsButton}
 								{isMobile && (
 									<ChannelHeaderIcon
 										icon={PhoneIcon}
@@ -752,21 +700,6 @@ const VoiceCallViewInner = observer(
 						}
 						data-flx="voice.voice-call-view.voice-call-view-inner.voice-call-corner-controls"
 					/>
-					{isMobile && (
-						<BottomSheet
-							isOpen={isMobileStatsSheetOpen}
-							onClose={handleCloseMobileStatsSheet}
-							title={i18n._(CONNECTION_STATS_DESCRIPTOR)}
-							snapPoints={[0.3, 0.65, 0.9]}
-							data-flx="voice.voice-call-view.voice-call-view-inner.bottom-sheet"
-						>
-							<VoiceDetailsPopout
-								hideHeader
-								onClose={handleCloseMobileStatsSheet}
-								data-flx="voice.voice-call-view.voice-call-view-inner.voice-details-popout.mobile"
-							/>
-						</BottomSheet>
-					)}
 					{isMobile && (
 						<BottomSheet
 							isOpen={isCallSheetOpen}
