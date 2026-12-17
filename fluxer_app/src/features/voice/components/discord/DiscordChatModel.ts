@@ -1458,6 +1458,8 @@ export function formatDiscordNotificationLedgerDiagnostics(
 	whenMoved('保存失敗', ledger.saveFailures);
 	whenMoved('追いつき失敗', ledger.catchupFailures);
 	whenMoved('上限で未判定チャンネル', ledger.catchupSkippedCapChannels);
+	whenMoved('上限で破棄した判定位置', ledger.watermarkEvictions);
+	whenMoved('上限で破棄したDM位置', ledger.dmChannelEvictions);
 	whenMoved('配信例外', ledger.sinkExceptions);
 	return parts.length === 0 ? '' : `通知台帳: ${parts.join('・')}`;
 }
