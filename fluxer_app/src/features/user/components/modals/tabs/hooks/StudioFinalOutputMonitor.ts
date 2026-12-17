@@ -8,6 +8,9 @@
  * path: this player subscribes only while the test runs, and
  * main forwards bus 1 while the test is live (in a call it is
  * forwarded for publish anyway; same signal, heard once here).
+ * The mic-test activity report claims main's PCM target when
+ * no voice claimant holds it (voice priority on conflict), so
+ * mic test alone is forwarded instead of dropped unclaimed.
  * No standard-graph fallback: when the studio bridge is
  * unavailable, the context cannot run, or the selected output
  * device cannot be routed, this returns null / never becomes
@@ -26,6 +29,7 @@ import {
 import {setMicTestMonitorActive} from '@app/features/voice/studio/StudioLocalMonitor';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
 import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
+import type {MicTestUnavailableReason} from '@app/features/user/components/modals/tabs/hooks/MicTestUnavailableReason';
 
 /** Master OUT bus: the mic test listens to it itself. */
 export const FINAL_OUTPUT_MONITOR_BUS = 1;
@@ -49,16 +53,47 @@ const WORKLET_SOURCE = studioRingWorkletSource({
 	duplicateLastChannel: true,
 });
 
+export type MicTestReadyReason =
+	| 'mic-test-pcm-ready'
+	| 'mic-test-ready-deadline-expired'
+	| 'mic-test-stopped-before-ready';
+
+/** Per-hop proof counters for the mic-test return. */
+export interface FinalOutputHopCounters {
+	readonly readyDeadlineMs: number;
+	readonly readyReason: MicTestReadyReason | null;
+	/** Subscribe -> first accepted bus-1 frame; null until ready. */
+	readonly firstFrameWaitMs: number | null;
+	readonly framesReceived: number;
+	/** Frames seen but rejected (wrong bus/channels/rate). */
+	readonly framesRejectedWrongBusOrFormat: number;
+	readonly workletRenderReports: number;
+	readonly lastFrameAtMs: number;
+}
+
 export interface FinalOutputMonitor {
 	analyser: AnalyserNode;
 	outputGain: GainNode;
 	/** Resolves true once final-output PCM actually arrives. */
 	ready: Promise<boolean>;
+	/** Named ready outcome; null while still waiting. */
+	readyReason(): MicTestReadyReason | null;
 	/** Proof counters: latest Master OUT frame / frame count. */
 	lastFrameAtMs(): number;
 	framesReceived(): number;
+	hopCounters(): FinalOutputHopCounters;
 	stop(): void;
 }
+
+/**
+ * Ready deadline for the first Master OUT PCM frame. Cold
+ * start spawns the native engine (main startup timeout is
+ * 15 s) and then starts capture, so the previous 2.5 s
+ * deadline expired during a healthy cold start and reported
+ * Master unavailable. 20 s covers engine spawn + capture +
+ * first frame with a finite, named expiry.
+ */
+export const FINAL_OUTPUT_READY_DEADLINE_MS = 20_000;
 
 /** Ready-then-stalled deadline for the mic-test return. */
 export const FINAL_OUTPUT_STALL_MS = 1_500;
@@ -84,9 +119,14 @@ export async function startFinalOutputMonitor(options: {
 	 * context leaving 'running', or worklet render stop. The
 	 * test must show unavailable, never keep claiming return. */
 	onPlaybackState?: (stalled: boolean, reason: string) => void;
+	/** Named start failure (bridge/context/route), never silent. */
+	onStartFailure?: (reason: MicTestUnavailableReason) => void;
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
-	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) return null;
+	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) {
+		options.onStartFailure?.('mic-test-bridge-unavailable');
+		return null;
+	}
 	// Effective sink: a stale selection (device unplugged)
 	// starts on the default route, matching the selectors'
 	// not-detected notice, with the stored selection preserved
@@ -103,6 +143,7 @@ export async function startFinalOutputMonitor(options: {
 	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
 	let element: HTMLAudioElement | null = null;
 	let elementDestination: MediaStreamAudioDestinationNode | null = null;
+	let startPhase: MicTestUnavailableReason = 'mic-test-monitor-start-failed';
 	try {
 		const blob = new Blob([WORKLET_SOURCE], {type: 'application/javascript'});
 		const url = URL.createObjectURL(blob);
@@ -114,9 +155,11 @@ export async function startFinalOutputMonitor(options: {
 			processorOptions: {channels: 2, jitterBufferMs: FINAL_OUTPUT_JITTER_MS},
 		});
 		let lastRenderedAtMs = 0;
+		let workletRenderReports = 0;
 		node.port.onmessage = (event) => {
 			recordStudioWorkletStats('mic-test', event.data);
 			lastRenderedAtMs = Date.now();
+			workletRenderReports += 1;
 		};
 		recordStudioContextLatency('mic-test', context);
 		const analyser = context.createAnalyser();
@@ -133,28 +176,50 @@ export async function startFinalOutputMonitor(options: {
 		// always played to the system default destination, so with a
 		// non-default output (e.g. an audio interface) the mic-test
 		// return was inaudible while the test reported running.
+		startPhase = 'mic-test-output-route-failed';
 		const routedSink = await routeOutputToSink({context, source: gain, sinkId});
 		element = routedSink.element;
 		elementDestination = routedSink.elementDestination;
 		if (context.state === 'suspended') await context.resume().catch(() => undefined);
 		// A suspended/interrupted context plays nothing; do not
 		// claim the Master OUT path.
-		if (context.state !== 'running') throw new Error(`AudioContext not running (${context.state})`);
+		if (context.state !== 'running') {
+			startPhase = 'mic-test-context-not-running';
+			throw new Error(`AudioContext not running (${context.state})`);
+		}
+		let readyReason: MicTestReadyReason | null = null;
 		let resolveReady: (value: boolean) => void = () => undefined;
 		const ready = new Promise<boolean>((resolve) => {
 			resolveReady = resolve;
 		});
-		const timeout = setTimeout(() => resolveReady(false), 2500);
+		const settleReady = (value: boolean, reason: MicTestReadyReason): void => {
+			if (readyReason != null) return;
+			readyReason = reason;
+			resolveReady(value);
+		};
+		const subscribedAtMs = Date.now();
+		let firstFrameWaitMs: number | null = null;
+		const timeout = setTimeout(
+			() => settleReady(false, 'mic-test-ready-deadline-expired'),
+			FINAL_OUTPUT_READY_DEADLINE_MS,
+		);
 		let lastFrameAtMs = 0;
 		let framesReceived = 0;
+		let framesRejectedWrongBusOrFormat = 0;
 		let playbackStalled = false;
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
-			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) return;
+			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) {
+				framesRejectedWrongBusOrFormat += 1;
+				return;
+			}
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs, Date.now(), 'mic-test');
 			lastFrameAtMs = Date.now();
 			framesReceived += 1;
+			if (firstFrameWaitMs == null) {
+				firstFrameWaitMs = lastFrameAtMs - subscribedAtMs;
+			}
 			clearTimeout(timeout);
-			resolveReady(true);
+			settleReady(true, 'mic-test-pcm-ready');
 			node.port.postMessage(frame.samples);
 		});
 		// Post-ready stall watchdog: ready once is not proof
@@ -185,11 +250,22 @@ export async function startFinalOutputMonitor(options: {
 			analyser,
 			outputGain: gain,
 			ready,
+			readyReason: () => readyReason,
 			lastFrameAtMs: () => lastFrameAtMs,
 			framesReceived: () => framesReceived,
+			hopCounters: () => ({
+				readyDeadlineMs: FINAL_OUTPUT_READY_DEADLINE_MS,
+				readyReason,
+				firstFrameWaitMs,
+				framesReceived,
+				framesRejectedWrongBusOrFormat,
+				workletRenderReports,
+				lastFrameAtMs,
+			}),
 			stop(): void {
 				if (stopped) return;
 				stopped = true;
+				settleReady(false, 'mic-test-stopped-before-ready');
 				clearInterval(stallWatchdog);
 				if (suppressionHeld) {
 					suppressionHeld = false;
@@ -218,6 +294,7 @@ export async function startFinalOutputMonitor(options: {
 			},
 		};
 	} catch {
+		options.onStartFailure?.(startPhase);
 		if (suppressionHeld) {
 			suppressionHeld = false;
 			setMicTestMonitorActive(false);
