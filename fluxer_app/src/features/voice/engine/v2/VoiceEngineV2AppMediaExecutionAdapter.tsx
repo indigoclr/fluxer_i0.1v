@@ -45,7 +45,7 @@ import {
 	transitionVoiceMicrophoneFailureLatchSnapshot,
 	type VoiceMicrophoneFailureLatchEvent,
 } from '@app/features/voice/engine/VoiceLocalAudioReconcilePolicy';
-import {isLocalSpeakingSuppressed} from '@app/features/voice/engine/VoiceLocalSpeakingGate';
+import {localSpeakingSuppressionReason} from '@app/features/voice/engine/VoiceLocalSpeakingGate';
 import {
 	disableCameraFromMediaEngine,
 	getRoomFromMediaEngine,
@@ -61,7 +61,7 @@ import {
 	type VoiceMediaEvent,
 	type VoiceMediaSnapshot,
 } from '@app/features/voice/engine/VoiceMediaStateMachine';
-import {VoiceSpeakingMeter} from '@app/features/voice/engine/VoiceSpeakingDetection';
+import {VoiceLocalSpeakingDetector} from '@app/features/voice/engine/VoiceSpeakingDetection';
 import type {VoiceStateSyncPartial} from '@app/features/voice/engine/VoiceStateSyncTypes';
 import {
 	enforceLocalMediaPublicationCap,
@@ -98,6 +98,7 @@ import type {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/en
 import {ensureNativeMediaPermission} from '@app/features/voice/engine/voice_screen_share_manager/NativePermissionGate';
 import {
 	ensureStudioRoomConnected,
+	getStudioMasterPostSendEvidence,
 	getStudioVoiceSendState,
 	isStandardVoiceSendActive,
 	isStudioVoiceSendActive,
@@ -207,7 +208,7 @@ function getEffectiveSelfMuteForVoiceStatePayloadFromV2AudioControls(): boolean 
 
 class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	private speakingDetectorCleanup: (() => void) | null = null;
-	private localSpeakingMeter: VoiceSpeakingMeter | null = null;
+	private localSpeakingMeter: VoiceLocalSpeakingDetector | null = null;
 	private mediaStateSnapshot: VoiceMediaSnapshot = createVoiceMediaSnapshot();
 	private microphoneEnablePromise: Promise<void> | null = null;
 	private microphoneEnableRoom: Room | null = null;
@@ -1825,7 +1826,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 		return true;
 	}
 
-	private shouldSuppressLocalSpeaking(room: Room): boolean {
+	private localSpeakingSuppression(room: Room): string | null {
 		const publications = room.localParticipant
 			? getLocalMicrophonePublications(room.localParticipant)
 			: [];
@@ -1837,7 +1838,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			) ??
 			publications[0] ??
 			null;
-		return isLocalSpeakingSuppressed({
+		return localSpeakingSuppressionReason({
 			selfDeaf: LocalVoiceState.getSelfDeaf(),
 			effectiveSelfMute: getEffectiveSelfMuteForVoiceStatePayloadFromV2AudioControls(),
 			hasMicrophonePublication: Boolean(publication),
@@ -1865,61 +1866,65 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 
 	private syncLocalSpeaking(room: Room | null): void {
 		if (!room?.localParticipant) return;
-		const speaking = !this.shouldSuppressLocalSpeaking(room) && (this.localSpeakingMeter?.speaking ?? false);
+		const speaking = this.localSpeakingSuppression(room) == null && (this.localSpeakingMeter?.speaking ?? false);
 		this.setLocalParticipantAudioLevelSpeaking(room, speaking);
 	}
 
 	private startLocalSpeakingDetector(room: Room): void {
 		this.stopLocalSpeakingDetector(room);
 		if (!room.localParticipant) return;
-		const track = this.getLocalAudioTrack(room);
-		if (track == null) {
-			// Studio voice is the send: meter its track directly so
-			// the speaking indicator follows the audible send.
-			const studioTrack = getLocalMicrophonePublications(room.localParticipant)
-				.map((publication) => publication.track?.mediaStreamTrack)
-				.find((mediaTrack) => isStudioBridgeTrack(mediaTrack));
-			if (studioTrack == null) return;
-			const meter = new VoiceSpeakingMeter(
-				() => studioTrack,
-				() => {
-					this.syncLocalSpeaking(room);
-					if (meter.speaking) {
-						noteLocalVoiceActivity(room.localParticipant, {force: true, speaking: true});
-					}
-				},
-				() => ({
-					suppressed: this.shouldSuppressLocalSpeaking(room),
-					open: true,
-				}),
-			);
-			this.localSpeakingMeter = meter;
-			this.speakingDetectorCleanup = () => meter.dispose();
-			meter.tick(performance.now());
-			this.transitionMediaState({type: 'speakingDetector.attach'});
-			return;
-		}
-		const meter = new VoiceSpeakingMeter(
-			() => track.mediaStreamTrack,
-			() => {
+		// One detector for the whole call, attached even
+		// before any send exists: it re-resolves the current
+		// Studio publication / standard track every tick, so
+		// a Master that publishes late, is replaced, or ends
+		// is followed without a restart — and the green is
+		// post-send evidence only (no fixed-open gate; see
+		// VoiceLocalSpeakingEvidence).
+		const meter = new VoiceLocalSpeakingDetector({
+			readStudio: () => {
+				if (!room.localParticipant) return null;
+				const track = getLocalMicrophonePublications(room.localParticipant)
+					.map((publication) => publication.track?.mediaStreamTrack)
+					.find((mediaTrack) => isStudioBridgeTrack(mediaTrack));
+				if (track == null) return null;
+				const evidence = getStudioMasterPostSendEvidence();
+				return {
+					track,
+					sample: evidence.worklet,
+					masterPublished: evidence.masterPublished,
+					destinationMuted: evidence.destinationTrackMuted,
+					contextState: evidence.contextState,
+				};
+			},
+			readStandardTrack: () => this.getLocalAudioTrack(room)?.mediaStreamTrack ?? null,
+			readContext: () => ({
+				suppressionReason: this.localSpeakingSuppression(room),
+				sfuSpeaking: room.localParticipant?.isSpeaking ?? null,
+			}),
+			onChange: () => {
 				this.syncLocalSpeaking(room);
 				if (meter.speaking) noteLocalVoiceActivity(room.localParticipant, {force: true, speaking: true});
 			},
-			() => ({
-				suppressed: this.shouldSuppressLocalSpeaking(room),
-				open: true,
-			}),
-		);
-		const reportRuntime = (): void => this.reportRawMicrophoneRuntime(track);
-		track.on(TrackEvent.TrackProcessorUpdate, reportRuntime);
+		});
 		this.localSpeakingMeter = meter;
-		this.speakingDetectorCleanup = () => {
-			track.off(TrackEvent.TrackProcessorUpdate, reportRuntime);
-			meter.dispose();
-			VoiceInputRuntime.clearVoiceInputRuntime(track);
-		};
-		reportRuntime();
-		meter.tick(performance.now());
+		// Standard-capture runtime reporting stays bound to
+		// the track present at start (its own lifecycle
+		// restarts this detector on republish); the speaking
+		// verdict above never depends on that closure.
+		const track = this.getLocalAudioTrack(room);
+		if (track == null) {
+			this.speakingDetectorCleanup = () => meter.dispose();
+		} else {
+			const reportRuntime = (): void => this.reportRawMicrophoneRuntime(track);
+			track.on(TrackEvent.TrackProcessorUpdate, reportRuntime);
+			this.speakingDetectorCleanup = () => {
+				track.off(TrackEvent.TrackProcessorUpdate, reportRuntime);
+				meter.dispose();
+				VoiceInputRuntime.clearVoiceInputRuntime(track);
+			};
+			reportRuntime();
+		}
+		meter.tick();
 		this.transitionMediaState({type: 'speakingDetector.attach'});
 	}
 
