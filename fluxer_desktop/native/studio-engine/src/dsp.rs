@@ -2109,6 +2109,7 @@ pub fn clamp_output(block: &mut [f32]) {
 /// safety ceiling, not a master insert/fader (Master stays
 /// meter-only).
 pub const MASTER_FINAL_CEILING_DB: f32 = -1.0;
+const _: () = assert!(MASTER_FINAL_CEILING_DB == -1.0);
 /// Soft-knee start (linear below): -2.5 dBFS.
 pub const MASTER_FINAL_CEILING_KNEE: f32 = 0.75;
 
