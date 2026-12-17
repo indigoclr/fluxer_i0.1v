@@ -76,6 +76,7 @@ import {
 	isReceiveResubscribeCurrent,
 	receiveStreamFailureCount,
 	RtpReorderBuffer,
+	installReceiveReorder,
 	rtpSeqDiff,
 	RECEIVE_REORDER_WINDOW_MS,
 	setDiscordReceivePcmSink,
@@ -607,6 +608,29 @@ describe('Discord voice buffering', () => {
 		expect(explicit.error).toBeTruthy();
 		expect(typeof explicit.historySessionGeneration).toBe('number');
 		expect(explicit.historyStale).toBe(false);
+	});
+	it('D2: deliver exception never re-pushes the current packet', () => {
+		const seen: Array<number> = [];
+		const receiver = {
+			onUdpMessage: (msg: Buffer) => {
+				seen.push(msg.readUInt16BE(2));
+				throw new Error('library handler failed');
+			},
+		};
+		installReceiveReorder(receiver as never);
+		const pkt = (seq: number) => {
+			const b = Buffer.alloc(12);
+			b[0] = 0x80;
+			b[1] = 120;
+			b.writeUInt16BE(seq, 2);
+			b.writeUInt32BE(4242, 8);
+			return b;
+		};
+		receiver.onUdpMessage(pkt(10));
+		receiver.onUdpMessage(pkt(11));
+		// Exactly once each: the old catch re-pushed msg after a
+		// deliver throw, double-delivering into decode.
+		expect(seen).toEqual([10, 11]);
 	});
 	it('RTP reorder: in-order passes immediately, reordered waits for the gap', () => {
 		// Same-host/LAN case must add zero latency: every in-order
