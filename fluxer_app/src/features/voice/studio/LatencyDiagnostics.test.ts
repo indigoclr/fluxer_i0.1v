@@ -90,6 +90,28 @@ describe('latency diagnostics recording', () => {
 		});
 	});
 
+	it('records ring discard counters (overflow/trim/non-finite/reprimes)', () => {
+		recordStudioWorkletStats(
+			'discord-receive',
+			{
+				type: 'studio-latency-stats', standingMs: 120, maxStandingMs: 140,
+				underrunFrames: 10, reprimes: 2, overflowFrames: 30,
+				trimmedFrames: 45, nonFiniteSamples: 3,
+			},
+			6000,
+		);
+		const entry = getStudioLatencySnapshot().find((e) => e.path === 'discord-receive');
+		expect(entry).toMatchObject({
+			reprimes: 2, overflowFrames: 30, trimmedFrames: 45, nonFiniteSamples: 3,
+		});
+		const lines = formatStudioLatencyDiagnostics({
+			latency, measured: null, snapshot: getStudioLatencySnapshot(), nowMs: 6000,
+		});
+		expect(lines.join('\n')).toContain('破棄累計 overflow 30 / trim 45フレーム');
+		expect(lines.join('\n')).toContain('非有限サンプル 3');
+		expect(lines.join('\n')).toContain('再プライム 2回');
+	});
+
 	it('logs at most once per 10 s per path', () => {
 		const lines: Array<string> = [];
 		setStudioLatencyLogSink((line) => lines.push(line));
