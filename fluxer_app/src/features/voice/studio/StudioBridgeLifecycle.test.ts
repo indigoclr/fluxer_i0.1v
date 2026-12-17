@@ -124,6 +124,11 @@ import {
 	getStudioVoiceHopCounters,
 	shouldStudioSelfRecover,
 	shouldStudioForceBridgeRestart,
+	isStudioUnpublishedTickEligible,
+	nextStudioUnpublishedTicks,
+	nextStudioUnpublishedTickState,
+	studioVoiceGateSendGuardReason,
+	studioForceBridgeRestartIntervalMs,
 	STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
 	STUDIO_FORCE_BRIDGE_RESTART_AFTER_SEND_ACTIVE_FAILURES,
 	STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
@@ -340,9 +345,11 @@ describe('direct share proof (bus 2, independent of Master)', () => {
 describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', () => {
 	const baseline = {
 		pcmNonSilentFrames: 100,
+		pcmAudibleFrames: 100,
 		pcmFrames: 200,
 		workletDrawnFrames: 10_000,
 		workletDrawnNonSilentFrames: 0,
+		workletDrawnAudibleFrames: 0,
 		workletRenderedFrames: 10_000,
 		workletRenderedAudibleFrames: 0,
 		contextCurrentTimeSec: 5,
@@ -351,6 +358,7 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		processFrames: 20_000,
 		drawnFrames: 10_960,
 		drawnNonSilentFrames: 960,
+		drawnAudibleFrames: 960,
 		renderedFrames: 10_960,
 		renderedNonSilentFrames: 960,
 		renderedAudibleFrames: 960,
@@ -364,6 +372,7 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150,
 				worklet: worklet(),
 				nowMs: 5_100,
 			}),
@@ -373,7 +382,8 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
-				worklet: worklet({drawnNonSilentFrames: 0}),
+				pcmAudibleFrames: 150,
+				worklet: worklet({drawnNonSilentFrames: 0, drawnAudibleFrames: 0}),
 				nowMs: 5_100,
 			}),
 		).toEqual({proven: false, quietAlive: false, reason: 'master-worklet-content-silent'});
@@ -382,6 +392,7 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150,
 				worklet: worklet({drawnFrames: 10_100}),
 				nowMs: 5_100,
 			}).reason,
@@ -389,6 +400,7 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150,
 				worklet: worklet(),
 				nowMs: 5_000 + 751,
 			}).reason,
@@ -396,12 +408,14 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(
 				{...baseline, workletDrawnFrames: null, workletDrawnNonSilentFrames: null},
-				{pcmNonSilentFrames: 150, worklet: worklet(), nowMs: 5_100},
+				{pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150, worklet: worklet(), nowMs: 5_100},
 			).reason,
 		).toBe('master-worklet-not-drawing');
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150,
 				worklet: null,
 				nowMs: 5_100,
 			}).reason,
@@ -415,8 +429,9 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 100,
+				pcmAudibleFrames: 100,
 				pcmFrames: 600,
-				worklet: worklet({drawnNonSilentFrames: 0}),
+				worklet: worklet({drawnNonSilentFrames: 0, drawnAudibleFrames: 0}),
 				nowMs: 5_100,
 			}),
 		).toEqual({proven: false, quietAlive: true, reason: null});
@@ -424,6 +439,7 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 150,
 				pcmFrames: 700,
 				worklet: worklet(),
 				nowMs: 5_200,
@@ -431,7 +447,8 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		).toBe(true);
 	});
 	it('drawn non-silence rendered inaudible / unrendered / muted destination fail by name', () => {
-		const at = {pcmNonSilentFrames: 150, nowMs: 5_100, contextCurrentTimeSec: 5.1};
+		const at = {pcmNonSilentFrames: 150, pcmAudibleFrames: 150,
+				pcmAudibleFrames: 150, nowMs: 5_100, contextCurrentTimeSec: 5.1};
 		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({renderedAudibleFrames: 0})}).reason).toBe('master-worklet-rendered-silent');
 		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({renderedFrames: 10_100})}).reason).toBe('master-worklet-not-rendering');
 		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet(), destinationTrackMuted: true}).reason).toBe('master-destination-track-muted');
@@ -439,12 +456,27 @@ describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', (
 		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet(), contextCurrentTimeSec: 5}).reason).toBe('master-context-clock-stalled');
 		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({drawnFrames: 100, renderedFrames: 100})}).reason).toBe('master-worklet-counters-reset');
 	});
+	it('residue-only PCM names itself and never proves audible', () => {
+		// Non-silent frames advance, audible frames do not
+		// (peak below -80 dBFS, e.g. -115 dB residue):
+		// quiet-alive with the named residue reason.
+		expect(
+			evaluateStudioGateOpenAudibleProof(baseline, {
+				pcmNonSilentFrames: 150,
+				pcmAudibleFrames: 100,
+				pcmFrames: 600,
+				worklet: worklet({drawnNonSilentFrames: 960, drawnAudibleFrames: 0, renderedAudibleFrames: 0}),
+				nowMs: 5_100,
+			}),
+		).toEqual({proven: false, quietAlive: true, reason: 'master-content-residue-silent'});
+	});
 	it('no PCM frame advance at all is content-silent (dead input hop)', () => {
 		expect(
 			evaluateStudioGateOpenAudibleProof(baseline, {
 				pcmNonSilentFrames: 100,
+				pcmAudibleFrames: 100,
 				pcmFrames: 200,
-				worklet: worklet({drawnNonSilentFrames: 0}),
+				worklet: worklet({drawnNonSilentFrames: 0, drawnAudibleFrames: 0}),
 				nowMs: 5_100,
 			}),
 		).toEqual({proven: false, quietAlive: false, reason: 'master-content-silent'});
@@ -958,6 +990,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 						failed: true,
 						desired: {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: false},
 						lastEngineAckAtMs: null,
+						lastEngineAck: null,
 						lastError: 'engine ack timeout',
 						counters: {attempts: 1000, successes: 0, failures: 1, recoveries: 0, superseded: 0},
 					},
@@ -996,6 +1029,12 @@ describe('Master claim ordering and parallel unmute latch', () => {
 							playbackRoute: activity.playbackRoute,
 						},
 						lastEngineAckAtMs: Date.now(),
+						lastEngineAck: {
+							voiceSendMuted: activity.voiceSendMuted,
+							pushToTalkGated: activity.pushToTalkGated,
+							masterSendBlocked: activity.masterSendBlocked,
+							playbackRoute: activity.playbackRoute,
+						},
 						lastError: null,
 						counters: {attempts: 1001, successes: 1, failures: 1, recoveries: 1, superseded: 0},
 					},
@@ -1005,6 +1044,71 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
 		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
+	it('voice gate acked-closed blocks the send guard (counted, no unmute) until a real ack opens', async () => {
+		const calls: Array<boolean> = [];
+		installBridge(async (active) => {
+			calls.push(active);
+		});
+		const gateReply = (attempts: number, ackedMuted: boolean) => ({
+			updateActivity: async (activity: Record<string, unknown>) => ({
+				gateAck: {
+					ok: true,
+					engineAcked: true,
+					error: null,
+					voiceSendMuted: activity.voiceSendMuted,
+					pushToTalkGated: activity.pushToTalkGated,
+					masterSendBlocked: activity.masterSendBlocked,
+					playbackRoute: activity.playbackRoute,
+					failed: false,
+					snapshot: {
+						failed: false,
+						desired: {
+							voiceSendMuted: activity.voiceSendMuted ?? false,
+							pushToTalkGated: activity.pushToTalkGated ?? false,
+							masterSendBlocked: activity.masterSendBlocked ?? false,
+							playbackRoute: activity.playbackRoute,
+						},
+						lastEngineAckAtMs: Date.now(),
+						// Engine gate still closed while desired
+						// opened: guard must block, not pass.
+						lastEngineAck: {
+							voiceSendMuted: ackedMuted,
+							pushToTalkGated: false,
+							masterSendBlocked: false,
+							playbackRoute: activity.playbackRoute,
+						},
+						lastError: null,
+						counters: {attempts, successes: attempts, failures: 0, recoveries: 0, superseded: 0},
+					},
+				},
+			}),
+		});
+		const windowRecord = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
+		windowRecord.fluxerStudio = gateReply(1500, true);
+		await reportMasterSendBlocked(false);
+		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
+		const refusalsBefore =
+			getStudioVoiceHopCounters().gateRefusalsByReason['voice-gate-closed'] ?? 0;
+		notifyStudioRoomConnected({} as never);
+		await vi.waitFor(() =>
+			expect(getStudioVoiceSendState()).toMatchObject({
+				mode: 'unavailable',
+				reason: 'voice-gate-closed',
+			}),
+		);
+		// Blocked before any unmute, and counted by reason.
+		expect(calls).not.toContain(true);
+		expect(
+			getStudioVoiceHopCounters().gateRefusalsByReason['voice-gate-closed'] ?? 0,
+		).toBeGreaterThan(refusalsBefore);
+		// A real acked-open engine gate lets the same guard
+		// pass; watchdog re-activation claims Master.
+		windowRecord.fluxerStudio = gateReply(1501, false);
+		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
+		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		expect(calls).toContain(true);
+	});
+
 	it('fixed-input failure during proving fails closed synchronously, then recovers', async () => {
 		let resolveUnmute: () => void = () => undefined;
 		const calls: Array<boolean> = [];
@@ -1070,6 +1174,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 						failed: true,
 						desired: {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: false},
 						lastEngineAckAtMs: null,
+						lastEngineAck: null,
 						lastError: 'engine ack timeout',
 						counters: {attempts: 2000, successes: 0, failures: 1, recoveries: 0, superseded: 0},
 					},
@@ -1112,6 +1217,12 @@ describe('Master claim ordering and parallel unmute latch', () => {
 							playbackRoute: activity.playbackRoute,
 						},
 						lastEngineAckAtMs: Date.now(),
+						lastEngineAck: {
+							voiceSendMuted: activity.voiceSendMuted,
+							pushToTalkGated: activity.pushToTalkGated,
+							masterSendBlocked: activity.masterSendBlocked,
+							playbackRoute: activity.playbackRoute,
+						},
 						lastError: null,
 						counters: {attempts: 2001, successes: 1, failures: 1, recoveries: 1, superseded: 0},
 					},
@@ -1309,7 +1420,10 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBe(startsBefore);
 	});
 
-	it('claimed Master sender abnormality fails closed on the probe, not the stall deadline', async () => {
+	// Inner waits 1 s + 2 s + 5 s: the 5 s recovery wait alone
+	// equals the default 5 s test timeout, so the outer budget
+	// is explicit and larger than every inner budget.
+	it('claimed Master sender abnormality fails closed on the probe, not the stall deadline', {timeout: 15_000}, async () => {
 		let abnormal = false;
 		const handle = installBridge(async () => undefined);
 		const probe = handle.probeMasterSender;
@@ -1319,7 +1433,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		};
 		notifyStudioRoomConnected({} as never);
 		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
-		const failuresBefore = getStudioMasterActivationCounters().failures;
+		const failuresBefore = getStudioMasterActivationCounters().outsideFailures ?? 0;
 		abnormal = true;
 		// Watchdog probe is 250 ms: named failure well inside
 		// the old 6 s stall deadline.
@@ -1331,7 +1445,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				}),
 			{timeout: 2_000},
 		);
-		expect(getStudioMasterActivationCounters().failures).toBeGreaterThan(failuresBefore);
+		expect(getStudioMasterActivationCounters().outsideFailures ?? 0).toBeGreaterThan(failuresBefore);
 		abnormal = false;
 		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'), {
 			timeout: 5_000,
@@ -1362,7 +1476,10 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioMasterActivationCounters().probeTimeouts).toBeGreaterThan(timeoutsBefore);
 	});
 
-	it('hung sender probe after claim still hits the stall deadline, then recovers', async () => {
+	// Inner waits 1 s + 4 s + 6 s: the 6 s recovery wait exceeds
+	// the default 5 s test timeout, so the outer budget is
+	// explicit and larger than every inner budget.
+	it('hung sender probe after claim still hits the stall deadline, then recovers', {timeout: 20_000}, async () => {
 		let hang = false;
 		const handle = installBridge(async () => undefined);
 		const probe = handle.probeMasterSender;
@@ -1419,7 +1536,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		// updateSettings: exactly one pending reconcile may
 		// accumulate, the rest coalesce latest-wins instead
 		// of queueing twenty full reconciles.
-		for (let i = 0; i < 20; i += 1) onState?.(state);
+		for (let i = 0; i < 20; i += 1) onState?.({...state, activity: {inCall: true, liveSharing: true}} as never);
 		await vi.advanceTimersByTimeAsync(100);
 		const during = getStudioBridgeReconcileCounters();
 		expect(during.requested - before.requested).toBe(20);
@@ -1511,11 +1628,11 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioVoiceSendState().mode).toBe('master');
 		const before = getStudioBridgeReconcileCounters();
 		hangUpdate = true;
-		onState?.(state);
+		onState?.({...state, activity: {inCall: true, liveSharing: true}} as never);
 		await vi.advanceTimersByTimeAsync(100);
 		// Stagnation is visible while it runs.
 		expect(getStudioBridgeReconcileCounters().runningAgeMs).toBeGreaterThan(0);
-		onState?.(state);
+		onState?.({...state, activity: {inCall: true, liveSharing: true}} as never);
 		await vi.advanceTimersByTimeAsync(100);
 		expect(getStudioBridgeReconcileCounters().pendingAgeMs).toBeGreaterThan(0);
 		// Past the overall deadline the chain abandons the
@@ -1564,7 +1681,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		// past the 10 s overall reconcile deadline.
 		hangFirstUpdate = true;
 		hangApplyTrue = true;
-		onState?.(state);
+		onState?.({...state, activity: {inCall: true, liveSharing: true}} as never);
 		await vi.advanceTimersByTimeAsync(100);
 		onState?.({...state, settings: {...state.settings, masterRouted: false}} as never);
 		expect(getStudioVoiceSendState()).toMatchObject({mode: 'unavailable', reason: 'master-not-routed'});
@@ -2179,8 +2296,49 @@ describe('voice publication self-recovery (no-publication latch)', () => {
 	});
 });
 
+describe('voice-gate send guard (guard consults StudioVoiceGate)', () => {
+	const open = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false};
+	const closed = {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: false};
+	it('desired-open passes only on a real acked-open engine gate', () => {
+		expect(studioVoiceGateSendGuardReason({desired: open, acked: open, failed: false})).toBeNull();
+		// Engine gate still closed (mute/PTT/block acked):
+		// the guard blocks instead of passing audible proof
+		// against a closed gate.
+		expect(studioVoiceGateSendGuardReason({desired: open, acked: closed, failed: false})).toBe(
+			'voice-gate-closed',
+		);
+		expect(
+			studioVoiceGateSendGuardReason({
+				desired: open,
+				acked: {...open, pushToTalkGated: true},
+				failed: false,
+			}),
+		).toBe('voice-gate-closed');
+		expect(
+			studioVoiceGateSendGuardReason({
+				desired: open,
+				acked: {...open, masterSendBlocked: true},
+				failed: false,
+			}),
+		).toBe('voice-gate-closed');
+		// No real ack at all never passes desired-open.
+		expect(studioVoiceGateSendGuardReason({desired: open, acked: null, failed: false})).toBe(
+			'voice-gate-unacked',
+		);
+		// Ack failure latch keeps its own name.
+		expect(studioVoiceGateSendGuardReason({desired: open, acked: open, failed: true})).toBe(
+			'gate-ack-failed',
+		);
+		// Desired-closed is intended silence: silent-path
+		// claim allowed whatever the acked state.
+		expect(studioVoiceGateSendGuardReason({desired: closed, acked: open, failed: false})).toBeNull();
+		expect(studioVoiceGateSendGuardReason({desired: closed, acked: null, failed: false})).toBeNull();
+	});
+});
+
 describe('forced bridge restart escalation (sustained no-publication)', () => {
 	it('decision: only sustained unpublished + wanted + handle, spaced', () => {
+		// Local-fault evidence: routed, gate open, PCM fresh.
 		const base = {
 			hasParticipant: true,
 			hasHandle: true,
@@ -2188,8 +2346,79 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			masterPublished: false as boolean | null,
 			consecutiveUnpublishedTicks: STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS,
 			msSinceLastForceRestart: null as number | null,
+			publishMaster: true,
+			masterPcmFresh: true as boolean | null,
+			masterGateClosed: false,
 		};
 		expect(shouldStudioForceBridgeRestart(base)).toBe(true);
+		// Not routed to publish is intentional no-publication:
+		// never restart-churn against it.
+		expect(shouldStudioForceBridgeRestart({...base, publishMaster: false})).toBe(false);
+		// Local faults only: upstream silence (PCM absent/
+		// stale/unknown), intended silence (gate closed),
+		// external activation blocks and non-local failures
+		// (upstream content/residue, adapter timeout) never
+		// force a restart — a fresh bridge cannot clear them.
+		expect(shouldStudioForceBridgeRestart({...base, masterPcmFresh: false})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, masterPcmFresh: null})).toBe(false);
+		expect(shouldStudioForceBridgeRestart({...base, masterGateClosed: true})).toBe(false);
+		for (const activationBlockReason of [
+			'studio-pcm-stopped',
+			'gate-ack-failed',
+			'voice-gate-closed',
+			'voice-gate-unacked',
+			'fixed-input-capture-failed',
+			'standard-mic-unresolved',
+			'bridge-stop-failed',
+			'activity-claim-refused',
+		]) {
+			expect(shouldStudioForceBridgeRestart({...base, activationBlockReason})).toBe(false);
+		}
+		for (const sendActiveFailureReason of [
+			'master-content-silent',
+			'master-content-residue-silent',
+			'voice-send-listener-timeout',
+			'studio-pcm-stopped',
+		]) {
+			expect(
+				shouldStudioForceBridgeRestart({
+					...base,
+					sendActiveFailureCount: 3,
+					sendActiveFailureReason,
+				}),
+			).toBe(false);
+		}
+		// Named local faults still escalate.
+		expect(
+			shouldStudioForceBridgeRestart({...base, activationBlockReason: 'master-context-not-running'}),
+		).toBe(true);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				sendActiveFailureCount: 3,
+				sendActiveFailureReason: 'master-sender-unproven',
+			}),
+		).toBe(true);
+		// Backoff cap holds on the unpublished path too:
+		// count 9 still waits the 120 s cap, not 15 s.
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				forceRestartCount: 9,
+				msSinceLastForceRestart: 119_999,
+			}),
+		).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...base,
+				forceRestartCount: 9,
+				msSinceLastForceRestart: 120_000,
+			}),
+		).toBe(true);
+		// Capped exponential spacing: 15s, 30s, 60s, 120s cap.
+		expect([0, 1, 2, 3, 9].map(studioForceBridgeRestartIntervalMs)).toEqual([
+			15_000, 30_000, 60_000, 120_000, 120_000,
+		]);
 		expect(
 			shouldStudioForceBridgeRestart({
 				...base,
@@ -2214,6 +2443,195 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 		).toBe(true);
 	});
 
+	it('unpublished ticks accumulate only in eligible local-fault periods', () => {
+		// Eligible: wanted, unpublished, routed, gate open,
+		// PCM fresh, no external block, no non-local failure.
+		const eligible = {
+			bridgeWanted: true,
+			masterPublished: false as boolean | null,
+			publishMaster: true,
+			masterPcmFresh: true as boolean | null,
+			masterGateClosed: false,
+			activationBlockReason: null as string | null,
+			sendActiveFailureCount: 0,
+			sendActiveFailureReason: null as string | null,
+		};
+		expect(isStudioUnpublishedTickEligible(eligible)).toBe(true);
+		// A named local block / local failure is the wedge
+		// itself, still eligible.
+		expect(
+			isStudioUnpublishedTickEligible({
+				...eligible,
+				activationBlockReason: 'master-context-not-running',
+			}),
+		).toBe(true);
+		expect(
+			isStudioUnpublishedTickEligible({
+				...eligible,
+				sendActiveFailureCount: 3,
+				sendActiveFailureReason: 'master-sender-unproven',
+			}),
+		).toBe(true);
+		// Every ineligible period: not wanted, published /
+		// unknown, not routed, gate closed (intended
+		// silence), PCM absent/stale/unknown, external
+		// activation blocks, non-local failures.
+		const ineligible = [
+			{...eligible, bridgeWanted: false},
+			{...eligible, masterPublished: true},
+			{...eligible, masterPublished: null},
+			{...eligible, publishMaster: false},
+			{...eligible, masterGateClosed: true},
+			{...eligible, masterPcmFresh: false},
+			{...eligible, masterPcmFresh: null},
+			{...eligible, activationBlockReason: 'gate-ack-failed'},
+			{...eligible, activationBlockReason: 'fixed-input-capture-failed'},
+			{...eligible, activationBlockReason: 'activity-claim-refused'},
+			{...eligible, activationBlockReason: 'bridge-stop-failed'},
+			{
+				...eligible,
+				sendActiveFailureCount: 3,
+				sendActiveFailureReason: 'master-content-silent',
+			},
+			{
+				...eligible,
+				sendActiveFailureCount: 3,
+				sendActiveFailureReason: 'voice-send-listener-timeout',
+			},
+			{...eligible, sendActiveFailureCount: 1, sendActiveFailureReason: null},
+		];
+		for (const evidence of ineligible) {
+			expect(isStudioUnpublishedTickEligible(evidence)).toBe(false);
+			// Ineligible ticks never accumulate and reset any
+			// count already built up.
+			expect(nextStudioUnpublishedTicks(0, evidence)).toBe(0);
+			expect(nextStudioUnpublishedTicks(4, evidence)).toBe(0);
+		}
+		// A long ineligible period cannot pre-charge the
+		// bound: after 60 muted/PCM-absent ticks the first
+		// eligible tick counts 1, and escalation still needs
+		// the full sustained eligible run.
+		let ticks = 0;
+		for (let i = 0; i < 60; i += 1) {
+			ticks = nextStudioUnpublishedTicks(ticks, {...eligible, masterGateClosed: true});
+		}
+		expect(ticks).toBe(0);
+		for (let i = 0; i < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS - 1; i += 1) {
+			ticks = nextStudioUnpublishedTicks(ticks, eligible);
+		}
+		expect(ticks).toBe(STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS - 1);
+		expect(
+			shouldStudioForceBridgeRestart({
+				hasParticipant: true,
+				hasHandle: true,
+				consecutiveUnpublishedTicks: ticks,
+				msSinceLastForceRestart: null,
+				...eligible,
+			}),
+		).toBe(false);
+		// One ineligible tick mid-run resets the grace period.
+		ticks = nextStudioUnpublishedTicks(ticks, {...eligible, masterPcmFresh: false});
+		expect(ticks).toBe(0);
+		for (let i = 0; i < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS; i += 1) {
+			ticks = nextStudioUnpublishedTicks(ticks, eligible);
+		}
+		expect(ticks).toBe(STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS);
+		// Sustained eligible evidence escalates, with the
+		// 15s-doubling-to-120s backoff spacing unchanged.
+		const decision = {
+			hasParticipant: true,
+			hasHandle: true,
+			consecutiveUnpublishedTicks: ticks,
+			msSinceLastForceRestart: null as number | null,
+			...eligible,
+		};
+		expect(shouldStudioForceBridgeRestart(decision)).toBe(true);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...decision,
+				forceRestartCount: 9,
+				msSinceLastForceRestart: 119_999,
+			}),
+		).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...decision,
+				forceRestartCount: 9,
+				msSinceLastForceRestart: 120_000,
+			}),
+		).toBe(true);
+	});
+
+	it('unpublished ticks are bound to handle identity and never inherited', () => {
+		const eligible = {
+			bridgeWanted: true,
+			masterPublished: false as boolean | null,
+			publishMaster: true,
+			masterPcmFresh: true as boolean | null,
+			masterGateClosed: false,
+			activationBlockReason: null as string | null,
+			sendActiveFailureCount: 0,
+			sendActiveFailureReason: null as string | null,
+		};
+		const decisionFor = (ticks: number, msSinceLastForceRestart: number | null = null) =>
+			shouldStudioForceBridgeRestart({
+				hasParticipant: true,
+				hasHandle: true,
+				consecutiveUnpublishedTicks: ticks,
+				msSinceLastForceRestart,
+				forceRestartCount: 9,
+				...eligible,
+			});
+		const oldHandle = {id: 'old'};
+		const newHandle = {id: 'new'};
+		// Same handle: eligible ticks accumulate to the bound.
+		let state = nextStudioUnpublishedTickState({handle: null, ticks: 0}, oldHandle, eligible);
+		expect(state).toEqual({handle: oldHandle, ticks: 1});
+		for (let i = 1; i < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS; i += 1) {
+			state = nextStudioUnpublishedTickState(state, oldHandle, eligible);
+		}
+		expect(state.ticks).toBe(STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS);
+		expect(decisionFor(state.ticks)).toBe(true);
+		// Handle replaced between ticks (forced restart /
+		// settings / participant change): the fresh bridge
+		// starts from zero, so its first eligible tick is 1
+		// — never the inherited bound — and even an expired
+		// 120 s-cap backoff cannot fire on the old evidence.
+		state = nextStudioUnpublishedTickState(state, newHandle, eligible);
+		expect(state).toEqual({handle: newHandle, ticks: 1});
+		expect(decisionFor(state.ticks)).toBe(false);
+		expect(decisionFor(state.ticks, 120_000)).toBe(false);
+		// The new handle needs its own full sustained
+		// eligible run; backoff spacing is unchanged.
+		for (let i = 1; i < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS - 1; i += 1) {
+			state = nextStudioUnpublishedTickState(state, newHandle, eligible);
+			expect(decisionFor(state.ticks, 120_000)).toBe(false);
+		}
+		state = nextStudioUnpublishedTickState(state, newHandle, eligible);
+		expect(state.ticks).toBe(STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS);
+		expect(decisionFor(state.ticks, 119_999)).toBe(false);
+		expect(decisionFor(state.ticks, 120_000)).toBe(true);
+		// Replacement observed through a null-handle tick:
+		// no accumulation while handle-less, next handle
+		// still starts at 1.
+		state = nextStudioUnpublishedTickState(state, null, eligible);
+		expect(state).toEqual({handle: null, ticks: 0});
+		state = nextStudioUnpublishedTickState(state, oldHandle, eligible);
+		expect(state).toEqual({handle: oldHandle, ticks: 1});
+		// Ineligible tick on the new handle resets, and a
+		// further swap during the ineligible period does
+		// not resurrect the old count either.
+		for (let i = 1; i < STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS; i += 1) {
+			state = nextStudioUnpublishedTickState(state, oldHandle, eligible);
+		}
+		expect(state.ticks).toBe(STUDIO_FORCE_BRIDGE_RESTART_AFTER_TICKS);
+		state = nextStudioUnpublishedTickState(state, newHandle, {...eligible, masterGateClosed: true});
+		expect(state).toEqual({handle: newHandle, ticks: 0});
+		state = nextStudioUnpublishedTickState(state, newHandle, eligible);
+		expect(state).toEqual({handle: newHandle, ticks: 1});
+		expect(decisionFor(state.ticks, 120_000)).toBe(false);
+	});
+
 	it('decision: sustained published-but-not-ready escalates, intended silence does not', () => {
 		const published = {
 			hasParticipant: true,
@@ -2232,8 +2650,15 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			sendActiveFailureReason: null as string | null,
 			activationBlockReason: null as string | null,
 		};
-		// Sustained ticks alone escalate; one tick short does not.
-		expect(shouldStudioForceBridgeRestart(published)).toBe(true);
+		// Local faults only: sustained ticks with no named
+		// local fault never restart (upstream/unknown).
+		expect(shouldStudioForceBridgeRestart(published)).toBe(false);
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				activationBlockReason: 'master-context-not-running',
+			}),
+		).toBe(true);
 		expect(
 			shouldStudioForceBridgeRestart({
 				...published,
@@ -2306,9 +2731,19 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 		expect(
 			shouldStudioForceBridgeRestart({
 				...published,
+				activationBlockReason: 'master-context-not-running',
 				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
 			}),
 		).toBe(true);
+		// Capped backoff: second restart waits 30 s.
+		expect(
+			shouldStudioForceBridgeRestart({
+				...published,
+				activationBlockReason: 'master-context-not-running',
+				forceRestartCount: 1,
+				msSinceLastForceRestart: STUDIO_FORCE_BRIDGE_RESTART_MIN_INTERVAL_MS,
+			}),
+		).toBe(false);
 	});
 
 	it('escalates to a fresh bridge when replayed intents never publish', async () => {
@@ -2326,19 +2761,59 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			},
 			voiceSend: 'master',
 			publishMaster: true,
-			firstMasterPcm: Promise.resolve(false),
-			lastMasterPcmMonoMs: () => 0,
+			firstMasterPcm: Promise.resolve(true),
+			// PCM fresh (upstream delivering) but never
+			// publishes, with a named bridge-local fault
+			// (context not running): the local publish wedge.
+			lastMasterPcmMonoMs: () => performance.now(),
+			contextSampleRate: () => 48_000,
+			contextState: () => 'suspended',
 			setSendActive: async () => undefined,
 			updateSettings: async () => undefined,
 			masterPublished: () => false,
 		}));
 		(globalThis as Record<string, unknown>).window = {
-			fluxerStudio: {updateActivity: async () => ({})},
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => ({
+					gateAck: {
+						ok: true,
+						engineAcked: true,
+						error: null,
+						voiceSendMuted: activity.voiceSendMuted ?? false,
+						pushToTalkGated: activity.pushToTalkGated ?? false,
+						masterSendBlocked: activity.masterSendBlocked ?? false,
+						playbackRoute: activity.playbackRoute,
+						failed: false,
+						snapshot: {
+							failed: false,
+							desired: {
+								voiceSendMuted: activity.voiceSendMuted ?? false,
+								pushToTalkGated: activity.pushToTalkGated ?? false,
+								masterSendBlocked: activity.masterSendBlocked ?? false,
+								playbackRoute: activity.playbackRoute,
+							},
+							lastEngineAckAtMs: Date.now(),
+							lastEngineAck: {
+								voiceSendMuted: activity.voiceSendMuted ?? false,
+								pushToTalkGated: activity.pushToTalkGated ?? false,
+								masterSendBlocked: activity.masterSendBlocked ?? false,
+								playbackRoute: activity.playbackRoute,
+							},
+							lastError: null,
+							counters: {attempts: 3000, successes: 1, failures: 0, recoveries: 0, superseded: 0},
+						},
+					},
+				}),
+			},
 			fluxerStudioPcm: {
 				getState: async () => wanted,
 				onState: () => () => undefined,
 			},
 		};
+		// Gate open with a real ack: silence is not intended,
+		// so sustained unpublished is a local wedge.
+		await reportMasterSendBlocked(false);
+		await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
 		try {
 			notifyStudioRoomConnected({} as never);
 			await vi.advanceTimersByTimeAsync(0);
@@ -2354,8 +2829,9 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			expect(after.forceBridgeRestarts).toBeGreaterThan(before.forceBridgeRestarts);
 		} finally {
 			notifyStudioRoomDisconnected();
-			delete (globalThis as Record<string, unknown>).window;
 			vi.useRealTimers();
+			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+			delete (globalThis as Record<string, unknown>).window;
 		}
 	});
 
@@ -2406,8 +2882,14 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 								playbackRoute: activity.playbackRoute,
 							},
 							lastEngineAckAtMs: Date.now(),
+							lastEngineAck: {
+								voiceSendMuted: activity.voiceSendMuted ?? false,
+								pushToTalkGated: activity.pushToTalkGated ?? false,
+								masterSendBlocked: activity.masterSendBlocked ?? false,
+								playbackRoute: activity.playbackRoute,
+							},
 							lastError: null,
-							counters: {attempts: 1, successes: 1, failures: 0, recoveries: 0, superseded: 0},
+							counters: {attempts: 3001, successes: 1, failures: 0, recoveries: 0, superseded: 0},
 						},
 					},
 				}),
