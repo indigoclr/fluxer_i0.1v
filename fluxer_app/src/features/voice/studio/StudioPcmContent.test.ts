@@ -8,6 +8,7 @@ import {
 	StudioPcmContentMeter,
 	studioPcmContentAdvanceReason,
 	studioPcmContentAdvanced,
+	studioPcmFirstZeroHop,
 } from './StudioPcmContent';
 
 function frame(samplesPerChannel: number, value = 0.25): Float32Array {
@@ -263,5 +264,29 @@ describe('publish gate (nothing publishes before PCM proof)', () => {
 		expect(evaluateStudioPublishGate({...ok, proofCurrent: true}).allowed).toBe(true);
 		expect(evaluateStudioPublishGate({...ok, desired: false}).reason).toBe('not-desired');
 		expect(evaluateStudioPublishGate({...ok, suppressed: true}).reason).toBe('suppressed');
+	});
+});
+
+describe('studioPcmFirstZeroHop (copy names the first zero)', () => {
+	const moved = {
+		subscriberFrames: 10,
+		acceptedFrames: 10,
+		consumedFrames: 10,
+		drawnFrames: 10,
+		renderedNonSilentFrames: 10,
+		nonSilentAccepted: true,
+	};
+	it('names subscriber when nothing ever arrived (not null)', () => {
+		expect(studioPcmFirstZeroHop({...moved, subscriberFrames: 0, acceptedFrames: 0, consumedFrames: 0, drawnFrames: 0, renderedNonSilentFrames: 0})).toBe('subscriber');
+	});
+	it('names each later hop in order, null only when all moved', () => {
+		expect(studioPcmFirstZeroHop({...moved, acceptedFrames: 0})).toBe('accepted');
+		expect(studioPcmFirstZeroHop({...moved, consumedFrames: 0})).toBe('consumed');
+		expect(studioPcmFirstZeroHop({...moved, drawnFrames: 0})).toBe('worklet-drawn');
+		expect(studioPcmFirstZeroHop({...moved, renderedNonSilentFrames: 0})).toBe('worklet-rendered-non-silent');
+		expect(studioPcmFirstZeroHop(moved)).toBeNull();
+		// Unknown worklet / intentional silence are not zeros.
+		expect(studioPcmFirstZeroHop({...moved, drawnFrames: null, renderedNonSilentFrames: null})).toBeNull();
+		expect(studioPcmFirstZeroHop({...moved, renderedNonSilentFrames: 0, nonSilentAccepted: false})).toBeNull();
 	});
 });
