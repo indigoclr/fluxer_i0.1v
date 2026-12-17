@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import {STUDIO_PCM_AUDIBLE_PEAK} from './StudioPcmContent';
 
 /**
  * Shared AudioWorklet source for every studio PCM ring player
@@ -123,10 +124,12 @@ export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 14400; // 300 ms: keepaliv
 export const STUDIO_WORKLET_PUBLISH_REPRIME_UNDERRUN_FRAMES = 480; // 10 ms
 /** Max standing-backlog trim per render block (gradual). */
 export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
-/** Output peak at/above this (-80 dBFS) counts as a rendered
- * audible frame. Drawn non-silence alone counts any non-zero
- * ring sample, including fade residue no peer can hear. */
-export const STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK = 0.0001;
+/** Output peak at/above this counts as a rendered audible
+ * frame. ONE threshold with PCM content proof
+ * (STUDIO_PCM_AUDIBLE_PEAK, -80 dBFS): drawn non-silence
+ * alone counts any non-zero ring sample, including fade
+ * residue no peer can hear, and must never prove audible. */
+export const STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK = STUDIO_PCM_AUDIBLE_PEAK;
 /** Clock-servo authority. Real crystal offsets are tens of
  * ppm; 500 ppm covers them with margin while staying far
  * below audible pitch shift and refusing to chase stalls. */
@@ -275,6 +278,9 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.processFramesTotal = 0;
 		this.drawnFramesTotal = 0;
 		this.drawnNonSilentFramesTotal = 0;
+		this.drawnAudibleFramesTotal = 0;
+		this.drawnPeakTotal = 0;
+		this.drawnPeakSinceReport = 0;
 		// Rendered-output proof: cumulative frames written to
 		// the output (drawn, underrun fade and unprimed silence
 		// alike), of which non-silent / audible at the output,
@@ -523,6 +529,9 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			processFrames: this.processFramesTotal,
 			drawnFrames: this.drawnFramesTotal,
 			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
+			drawnAudibleFrames: this.drawnAudibleFramesTotal,
+			drawnPeak: this.drawnPeakTotal,
+			drawnPeakSinceReport: this.drawnPeakSinceReport,
 			renderedFrames: this.renderedFramesTotal,
 			renderedNonSilentFrames: this.renderedNonSilentFramesTotal,
 			renderedAudibleFrames: this.renderedAudibleFramesTotal,
@@ -537,6 +546,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			gateEpoch: this.gateEpoch,
 		});
 		this.renderedPeakSinceReport = 0;
+		this.drawnPeakSinceReport = 0;
 		this.maxStandingFrames = this.available / this.channels;
 		this.underrunFramesSinceReport = 0;
 		this.reprimesSinceReport = 0;
@@ -603,12 +613,16 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				}
 				this.continuousUnderrunFrames = 0;
 				this.drawnFramesTotal++;
+				let drawnPeak = 0;
 				for (let ch = 0; ch < this.channels; ch++) {
-					if (this.ring[(this.read + ch) % this.capacity] !== 0) {
-						this.drawnNonSilentFramesTotal++;
-						break;
-					}
+					const drawnSample = this.ring[(this.read + ch) % this.capacity];
+					const drawnMagnitude = drawnSample < 0 ? -drawnSample : drawnSample;
+					if (drawnMagnitude > drawnPeak) drawnPeak = drawnMagnitude;
 				}
+				if (drawnPeak > 0) this.drawnNonSilentFramesTotal++;
+				if (drawnPeak >= ${STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK}) this.drawnAudibleFramesTotal++;
+				if (drawnPeak > this.drawnPeakTotal) this.drawnPeakTotal = drawnPeak;
+				if (drawnPeak > this.drawnPeakSinceReport) this.drawnPeakSinceReport = drawnPeak;
 				const crossfading = this.fadeInStep < ${STUDIO_WORKLET_FADE_IN_FRAMES};
 				const alpha = crossfading ? (this.fadeInStep + 1) / ${STUDIO_WORKLET_FADE_IN_FRAMES} : 1;
 				let renderedPeak = 0;
