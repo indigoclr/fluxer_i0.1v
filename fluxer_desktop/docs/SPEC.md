@@ -261,7 +261,7 @@ Busインサート入り）での表示／無音／二重化確認も必須。�
 
 ### 現在の状態（2026-12-16）
 
-- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows 2026.1216.71（run 49912987917 x64 337,944,771・arm64 335,792,147 bytes）／Linux 2026.1216.70（run 49900177591 333,190,099 bytes、Linuxは実地試験・修正・バグ検出・最適化専用でビルドしない）。2026-12-17 07:45 JST実機NG＋追加指示への通し修正をHEAD `c662e865` に対する未コミット分として実装（送信トラックなし: dedupe積み重ね解消・publish再駆動/強制再起動/到達カウンタ、音声共有は黒画面0fpsビデオ＋音声の実画面共有、設定がたつき源=1Hz揮発診断の全体再描画をmaterial gate化、Discord受信自動有効化・事前購読・リシンク・プリバッファ・到達段表示、Discordユーザー別音量0–200%実PCMゲイン、VC通知バッジ非保持、VC非接続インチャット、スレッド一覧/返信）。次は対応表付き06深部監査→合格後最小ビルド。実機全門未了。
+- 状態ログの単一記録は `~/workspace/fluxer-portable/STATE-LOG.md`（2026-12-16 13:20 JST裁定で移管）。現行要約: 最新成功はWindows 2026.1216.72（run 49927431135 x64 337,948,613・arm64 335,801,695 bytes）／Linux 2026.1216.70（run 49900177591 333,190,099 bytes、Linuxは実地試験・修正・バグ検出・最適化専用でビルドしない）。Linux実地試験第11回（2026-12-17、HEAD 68e6dede、修正なし）: レンダラpublication合成LiveKitモック・設定がたつきrender counter・黒画面共有を単体78件（6ファイル）合格で証明。publicationは自己回復reconcile・stale再publish・250ms再駆動・muted先行publish・5tick未publishでbridge強制再起動・到達カウンタ（masterPublishAttempts→masterPublishes→masterPublicationPresent）、設定はmaterial gateで揮発診断のみ60回pollの適用がcadence上限以下・material変化は即時・バンク0.5dB解像度、黒画面はcaptureStream(0)黒canvas・低頻度requestFrame・ScreenShare/screen_shareマーカー名publish・到達証明{videoPublished,audioPublished,subscribed,tileRendered}。次は対応表付き06監査。実機全門未了。
 - §0.5の確定構成・門・実機受入順序は本書に残る。状態の詳細と履歴はSTATE-LOGと工程表を参照する。
 
 ## 1. 目的と優先順位
