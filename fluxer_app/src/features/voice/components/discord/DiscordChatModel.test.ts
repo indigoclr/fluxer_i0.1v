@@ -960,5 +960,9 @@ describe('formatDiscordNotificationLedgerDiagnostics', () => {
 			loadFailures: 1, saveFailures: 2, catchupSkippedCapChannels: 5,
 			sinkExceptions: 3, catchupFailures: Number.NaN,
 		})).toBe('通知台帳: 読込失敗1・保存失敗2・上限で未判定チャンネル5・配信例外3');
+		// Ledger LRU evictions are named, never silent.
+		expect(formatDiscordNotificationLedgerDiagnostics({
+			watermarkEvictions: 4, dmChannelEvictions: 2,
+		})).toBe('通知台帳: 上限で破棄した判定位置4・上限で破棄したDM位置2');
 	});
 });
