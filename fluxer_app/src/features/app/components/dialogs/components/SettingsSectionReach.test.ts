@@ -900,7 +900,7 @@ describe('settings section reach (audit round: paint variants / scoped abandonme
 describe('settings section reach surface wiring (scoped abandonment / settled mirror)', () => {
 	it('surfaces scope abandonment to their generation and mirror settled outcomes', async () => {
 		const {readFileSync} = await import('node:fs');
-		const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), 'utf8');
+		const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		const desktop = read('DesktopSettingsView.tsx');
 		const mobile = read('MobileSettingsView.tsx');
 		const search = read('AllSettingsRenderer.tsx');
