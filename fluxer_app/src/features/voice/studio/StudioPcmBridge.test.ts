@@ -390,6 +390,24 @@ describe('LiveKit Master sender proof', () => {
 			advanced: false,
 			reason: 'pcm-jitter-invalid',
 		});
+		// Master reachability: drawn+bytes+content prove
+		// arrival despite jitter (quality evidence only).
+		expect(
+			evaluateStudioSenderProof(proof(), advanced({content: {...content(2), jitterValid: false}}), {
+				allowJitterInvalid: true,
+			}),
+		).toEqual({advanced: true, reason: 'sender-proven'});
+		expect(
+			evaluateStudioSenderProof(proof(), advanced({content: {...content(2), jitterValid: null}}), {
+				allowJitterInvalid: true,
+			}),
+		).toEqual({advanced: true, reason: 'sender-proven'});
+		// Rate invalid still fails even with jitter allowed.
+		expect(
+			evaluateStudioSenderProof(proof(), advanced({content: {...content(2), rateValid: false}}), {
+				allowJitterInvalid: true,
+			}),
+		).toEqual({advanced: false, reason: 'pcm-rate-invalid'});
 	});
 
 	it('parses worklet proof stats; malformed is unknown, not zero proof', () => {
