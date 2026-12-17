@@ -135,13 +135,6 @@ export const studioIndex: Array<SearchableSettingDescriptor> = [
 		() => !NativePermission.isLinuxWaylandDesktop,
 	),
 	studioItem(
-		'studio-bridge-diagnostics',
-		'studio-bridge-diagnostics',
-		'音声ブリッジ診断',
-		['診断', 'diagnostics', 'ブリッジ', 'bridge', 'reconcile', 'probe', 'publish', 'gate', '証明', '分離証明', '滞留', '期限満了', '世代破棄'],
-		'reconcile滞留・probe・publish・gate開放証明・分離証明の実カウンタ（1秒更新）。',
-	),
-	studioItem(
 		'studio-quality-lock-heavy',
 		'studio-low-spec',
 		'ティア固定・重い演出オフ',
