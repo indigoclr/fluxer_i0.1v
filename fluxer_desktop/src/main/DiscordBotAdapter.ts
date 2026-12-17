@@ -529,6 +529,27 @@ export interface DiscordBotState {
 	/** Distinct RTP SSRCs seen by reorder wrapper; growth
 	 * with speakingStarts=0 names SSRC->user mapping absence. */
 	readonly receiveUdpSsrcs: number;
+	/** Phase-zero hop counters: released packets the library
+	 * then dropped because the SSRC has no user mapping, the
+	 * user had no subscription at release, or decrypt/DAVE
+	 * yielded no stream data (DAVE failure null-drops in
+	 * @discordjs/voice 0.19, it does not destroy the stream).
+	 * Released alone never proved any of these hops. Also:
+	 * mixed frames consumed then dropped at a missing/failing
+	 * sink, DAVE transitions (reorder state is kept across
+	 * them), stream/speaker cap evictions, and reorder /
+	 * speaking-handler install failures. All episode-scoped:
+	 * reset on join and on every receiving enable, so the
+	 * arrival stage never inherits a previous episode. */
+	readonly receiveUnknownSsrcPackets: number;
+	readonly receiveUnsubscribedPackets: number;
+	readonly receiveDecryptDroppedPackets: number;
+	readonly receiveSinkDroppedFrames: number;
+	readonly receiveDaveTransitions: number;
+	readonly receiveStreamEvictions: number;
+	readonly receiveSpeakerEvictions: number;
+	readonly receiveReorderInstallFailures: number;
+	readonly receiveSpeakingHandlerMissing: number;
 	/** First broken arrival hop, or 'proven' once the renderer
 	 * sink accepted frames. See evaluateDiscordReceiveArrival. */
 	readonly receiveArrivalStage: DiscordReceiveArrivalStage;
@@ -913,7 +934,17 @@ interface VoiceReceiverLike {
 	subscribe(
 		userId: string,
 		options?: unknown,
-	): {on(event: string, handler: (chunk: Buffer) => void): void; destroy?: () => void};
+	): {
+		on(event: string, handler: (chunk: Buffer) => void): void;
+		destroy?: () => void;
+		/** Node Readable lifecycle flags: the library returns
+		 * the existing subscription until its 'close' fires, so
+		 * a resubscribe racing a destroy can be handed the
+		 * dying stream itself. */
+		destroyed?: boolean;
+		closed?: boolean;
+		readableEnded?: boolean;
+	};
 	/** Internal @discordjs/voice UDP entry point. Wrapped (when
 	 * present) by the RTP reorder buffer below; the library
 	 * registers `receiver.onUdpMessage` on its UDP socket when
@@ -1531,6 +1562,15 @@ export function noteDiscordReceivePlaybackReport(report: unknown): void {
 	if (typeof record.contextState === 'string' && record.contextState.length <= 32) {
 		receiveRendererContextState = record.contextState;
 	}
+	// A running renderer reporting no error clears a previous
+	// sink failure even when no non-silent frame has advanced
+	// the counter yet (player recovered during silence): the
+	// old frame-growth-only clear left 'sink-failed' stuck
+	// after a transient start/no-target failure. A still-live
+	// main-side failure re-notes itself on the next real tick.
+	if (record.error == null && receiveRendererContextState === 'running') {
+		receivePlaybackError = null;
+	}
 	if (typeof record.error === 'string' && record.error !== '') {
 		noteReceiveSinkFailure(record.error.slice(0, 300));
 	}
@@ -1569,7 +1609,61 @@ let receiveLossConcealmentSkippedFrames = 0;
 let receiveStallForgivenFrames = 0;
 let receiveCatchupExtraFrames = 0;
 let receiveReorderStallFlushDeferred = 0;
+let receiveUnknownSsrcPackets = 0;
+let receiveUnsubscribedPackets = 0;
+let receiveDecryptDroppedPackets = 0;
+let receiveSinkDroppedFrames = 0;
+let receiveDaveTransitions = 0;
+let receiveStreamEvictions = 0;
+let receiveSpeakerEvictions = 0;
+let receiveReorderInstallFailures = 0;
+let receiveSpeakingHandlerMissing = 0;
 const receiveUdpSsrcSet = new Set<number>();
+/** Episode scope for every receive hop counter: join and
+ * each receiving enable start a fresh arrival proof. The
+ * old join-only reset let a re-enabled episode inherit
+ * 'proven'/'no-sink' from packets of a previous episode
+ * before any new packet arrived. */
+export function resetReceiveHopCounters(): void {
+	receivedPackets = 0;
+	decodedPackets = 0;
+	decodeErrors = 0;
+	receivedLostPackets = 0;
+	receivedReorderedPackets = 0;
+	receivedLatePackets = 0;
+	receivedPlcFrames = 0;
+	receiveStreamErrors = 0;
+	receiveStreamEnds = 0;
+	receiveStreamResubscribes = 0;
+	receiveQueueDroppedSamples = 0;
+	receiveSilenceKeepaliveFrames = 0;
+	receiveUdpPackets = 0;
+	receiveUdpReleasedPackets = 0;
+	receiveSpeakingStarts = 0;
+	receiveSubscriptions = 0;
+	receiveReorderResyncs = 0;
+	receiveReorderDroppedPackets = 0;
+	receiveDeliverErrors = 0;
+	receiveSubscribeFailures = 0;
+	receiveSubscribeRetriesScheduled = 0;
+	receiveReorderReconnectClears = 0;
+	receiveLossConcealmentFrames = 0;
+	receiveLossConcealmentSkippedFrames = 0;
+	receiveStallForgivenFrames = 0;
+	receiveCatchupExtraFrames = 0;
+	receiveReorderStallFlushDeferred = 0;
+	receiveUnknownSsrcPackets = 0;
+	receiveUnsubscribedPackets = 0;
+	receiveDecryptDroppedPackets = 0;
+	receiveSinkDroppedFrames = 0;
+	receiveDaveTransitions = 0;
+	receiveStreamEvictions = 0;
+	receiveSpeakerEvictions = 0;
+	receiveReorderInstallFailures = 0;
+	receiveSpeakingHandlerMissing = 0;
+	receiveUdpSsrcSet.clear();
+	receivePeakDb = -120;
+}
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
  * after a proof reset is baseline only, like sink frames. */
@@ -1586,7 +1680,7 @@ let receivingBeforeDeafen = false;
 let botServerMute = false;
 let botServerDeaf = false;
 let lastSpeakerId: string | null = null;
-const receiveStreams = new Map<string, {destroy?: () => void}>();
+const receiveStreams = new Map<string, {destroy?: () => void; destroyed?: boolean; closed?: boolean; readableEnded?: boolean}>();
 /** Rebuilds the send stream+resource (player idle recovery). */
 let restartSendResource: (() => number) | null = null;
 /** Current send-stream backlog bytes (prime deficit check). */
@@ -2140,6 +2234,9 @@ function receiveTick(): void {
 		// Pure keepalive silence names nothing: it retries every
 		// tick and the first real frame names a missing sink.
 		if (realFrames > 0) {
+			// Mixed frames were already consumed from speaker
+			// queues: count the discard, never replay stale.
+			receiveSinkDroppedFrames += realFrames;
 			noteReceiveSinkFailure(
 				'Discord受信の再生sinkが接続されていません。アプリ画面を開いて出力デバイスを確認してください。',
 			);
@@ -2150,6 +2247,7 @@ function receiveTick(): void {
 		const delivered = receivePcmSink(chunk);
 		if (delivered === false) {
 			if (realFrames > 0) {
+				receiveSinkDroppedFrames += realFrames;
 				noteReceiveSinkFailure(
 					'Discord受信音声を再生画面へ届けられませんでした。アプリ画面を開いて出力デバイスを確認してください。',
 				);
@@ -2163,12 +2261,16 @@ function receiveTick(): void {
 		// s16-equivalent bytes, matching the pre-proof scale.
 		receivedPcmBytes += realFrames * RECEIVE_FRAME_FRAMES * 2 * 2;
 		if (realFrames > 0) lastReceiveSinkAtMs = Date.now();
-		if (receiveRendererSinkFrames > 0) receivePlaybackError = null;
+		// Successful real delivery clears a transient sink
+		// failure; playback proof itself still requires the
+		// renderer worklet report, so this cannot fake proof.
+		if (realFrames > 0) receivePlaybackError = null;
 	} catch (error) {
 		// Playback sink failure must not break the voice
 		// connection, but it must be named in state. Keepalive
 		// silence alone does not name it (see above).
 		if (realFrames > 0) {
+			receiveSinkDroppedFrames += realFrames;
 			noteReceiveSinkFailure(
 				`Discord受信の再生sinkでエラーが発生しました: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -2208,11 +2310,20 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 	if (speaker == null) {
 		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
 			const oldest = receiveSpeakers.keys().next().value as string;
+			receiveQueueDroppedSamples += receiveSpeakers.get(oldest)?.buffer.length ?? 0;
+			receiveSpeakerEvictions += 1;
 			receiveSpeakers.delete(oldest);
 		}
 		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0};
 		receiveSpeakers.set(userId, speaker);
 	} else {
+		// Real decoded audio ends the gap the tick PLC bridged:
+		// its credit must not offset a later, unrelated
+		// declared loss (that compressed the later gap by the
+		// credited frames). Declared-loss concealment runs
+		// before the behind-gap packets decode, so credit for
+		// the current gap is still intact when it is applied.
+		speaker.concealedCreditFrames = 0;
 		// LRU touch: actively speaking users are evicted last.
 		receiveSpeakers.delete(userId);
 		receiveSpeakers.set(userId, speaker);
@@ -2269,6 +2380,8 @@ export function queueReceiveLossConcealment(userId: string, lostFrames: number):
 	if (speaker == null) {
 		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
 			const oldest = receiveSpeakers.keys().next().value as string;
+			receiveQueueDroppedSamples += receiveSpeakers.get(oldest)?.buffer.length ?? 0;
+			receiveSpeakerEvictions += 1;
 			receiveSpeakers.delete(oldest);
 		}
 		// The timeline is already established (packets were
@@ -2544,6 +2657,58 @@ function pruneBoundedMap<K, V>(map: Map<K, V>, cap: number): void {
 }
 
 /**
+ * Which hop dropped a released packet, from evidence taken
+ * around the synchronous library call: the library emits
+ * stream 'data' synchronously from onUdpMessage when decrypt
+ * yields a packet, so no data advance for a subscribed user
+ * while receiving means transport/DAVE decrypt dropped it
+ * (DAVE failure returns null in @discordjs/voice 0.19; only
+ * transport AEAD failure throws and destroys the stream).
+ * `hadStream` is captured before the call because speaking
+ * -start subscribes synchronously during it, and that first
+ * packet was still dropped for lack of a subscription.
+ */
+export type ReceiveReleaseHop = 'data' | 'unknown-ssrc' | 'unsubscribed' | 'decrypt-dropped' | 'not-receiving';
+export function classifyReceiveReleaseHop(input: {
+	readonly userId: string | null | undefined;
+	readonly hadStream: boolean;
+	readonly receiving: boolean;
+	readonly dataAdvanced: boolean;
+}): ReceiveReleaseHop {
+	if (input.dataAdvanced) return 'data';
+	if (input.userId == null) return 'unknown-ssrc';
+	if (!input.hadStream) return 'unsubscribed';
+	return input.receiving ? 'decrypt-dropped' : 'not-receiving';
+}
+
+/** A subscription stream that can never deliver again. The
+ * library's subscribe() returns the existing stream until
+ * its 'close' event clears the map, so wiring handlers onto
+ * a destroyed/ended return value silences that speaker for
+ * the session (the has(userId) guard blocks every retry). */
+export function isReceiveStreamDead(stream: {
+	readonly destroyed?: boolean;
+	readonly closed?: boolean;
+	readonly readableEnded?: boolean;
+} | null | undefined): boolean {
+	return stream == null || stream.destroyed === true || stream.closed === true || stream.readableEnded === true;
+}
+
+/** Voice reconnect epoch boundary: 'disconnected' is not
+ * the only one. A non-4014 networking close goes ready ->
+ * signalling -> connecting -> ready with a new transport
+ * secret; buffered old-epoch packets flushed into it fail
+ * AEAD decrypt and destroy subscriptions. Initial join
+ * (voiceStatus not yet ready) is not a boundary. */
+export function isReceiveReconnectBoundary(
+	voiceStatus: string,
+	nextStatus: string | undefined,
+): boolean {
+	return voiceStatus === 'ready' &&
+		(nextStatus === 'signalling' || nextStatus === 'connecting' || nextStatus === 'disconnected');
+}
+
+/**
  * RTP reorder/loss layer (2026-12-15, "only same-host send/receive
  * is stable"): @discordjs/voice's receiver pushes Opus packets in
  * raw UDP arrival order — no sequence/timestamp is exposed, no
@@ -2787,15 +2952,15 @@ function clearReceiveReorder(): void {
  * receive must never break because of this layer.
  */
 const RECEIVE_REORDER_WRAPPED = Symbol('fluxerReceiveReorderWrapped');
-export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
-	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return;
+export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): boolean {
+	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return false;
 	// B2: idempotent. joinVoiceChannel returns the existing
 	// connection (same receiver) for a guild already joined,
 	// and a reconnect rebinds the same receiver.onUdpMessage;
 	// wrapping the wrapper would run every packet through two
 	// reorder layers and double-count every hop.
 	const marked = receiver as VoiceReceiverLike & {[RECEIVE_REORDER_WRAPPED]?: boolean};
-	if (marked[RECEIVE_REORDER_WRAPPED] === true) return;
+	if (marked[RECEIVE_REORDER_WRAPPED] === true) return true;
 	marked[RECEIVE_REORDER_WRAPPED] = true;
 	const original = receiver.onUdpMessage.bind(receiver);
 	const deliver = (ssrc: number, release: RtpRelease): void => {
@@ -2820,7 +2985,10 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				receiveLossConcealmentSkippedFrames += release.lost;
 			}
 		}
+		const releaseUserId = receiver.ssrcMap?.get(ssrc)?.userId;
 		for (const packet of release.packets) {
+			const hadStream = releaseUserId != null && receiveStreams.has(releaseUserId);
+			const dataBefore = receivedPackets;
 			try {
 				original(packet);
 				// Released counts packets actually handed to the
@@ -2828,6 +2996,15 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				// hand over (B3: the old pre-count claimed
 				// discarded packets as released).
 				receiveUdpReleasedPackets += 1;
+				const hop = classifyReceiveReleaseHop({
+					userId: releaseUserId,
+					hadStream,
+					receiving,
+					dataAdvanced: receivedPackets > dataBefore,
+				});
+				if (hop === 'unknown-ssrc') receiveUnknownSsrcPackets += 1;
+				else if (hop === 'unsubscribed') receiveUnsubscribedPackets += 1;
+				else if (hop === 'decrypt-dropped') receiveDecryptDroppedPackets += 1;
 			} catch {
 				// B3/D2: a library-handler exception must never
 				// re-push the current packet (double delivery /
@@ -2918,6 +3095,10 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				entry = {buffer: new RtpReorderBuffer(), timer: null};
 				reorderBySsrc.set(ssrc, entry);
 			}
+			// LRU touch: eviction must pick a churned SSRC, not
+			// the longest-active speaker (creation order did).
+			reorderBySsrc.delete(ssrc);
+			reorderBySsrc.set(ssrc, entry);
 			const current = entry;
 			const release = current.buffer.push(seq, msg, Date.now());
 			// Deliver outside the fallback catch: if delivery
@@ -2940,9 +3121,30 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			}
 		}
 	};
+	return true;
 }
 
 const RECEIVE_SPEAKING_WRAPPED = Symbol('fluxerReceiveSpeakingWrapped');
+/** Whether the speaking-start handler is already registered. */
+export function hasReceiveSpeakingHandler(
+	receiver: VoiceReceiverLike | undefined,
+): boolean {
+	if (receiver?.speaking == null || typeof receiver.speaking.on !== 'function') return false;
+	return (receiver.speaking as VoiceReceiverLike['speaking'] & {
+		[RECEIVE_SPEAKING_WRAPPED]?: boolean;
+	})[RECEIVE_SPEAKING_WRAPPED] === true;
+}
+
+/** Speaking-start edge: count, name the speaker, subscribe.
+ * Shared by join registration and the receiving-enable retry
+ * so a receiver whose speaking shape appeared late still
+ * gets exactly one handler (marker-guarded). */
+function handleReceiveSpeakingStart(userId: string): void {
+	receiveSpeakingStarts += 1;
+	lastSpeakerId = userId;
+	subscribeReceiveUser?.(userId);
+}
+
 /** B2: register the speaking-start handler once per receiver.
  * joinVoiceChannel returns the existing connection/receiver
  * for a guild already joined, so an unguarded registration
@@ -3852,6 +4054,15 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveCatchupExtraFrames,
 		receiveReorderStallFlushDeferred,
 		receiveUdpSsrcs: receiveUdpSsrcSet.size,
+		receiveUnknownSsrcPackets,
+		receiveUnsubscribedPackets,
+		receiveDecryptDroppedPackets,
+		receiveSinkDroppedFrames,
+		receiveDaveTransitions,
+		receiveStreamEvictions,
+		receiveSpeakerEvictions,
+		receiveReorderInstallFailures,
+		receiveSpeakingHandlerMissing,
 		receiveArrivalStage: evaluateDiscordReceiveArrival({
 			receiving,
 			deafened: discordBotDeafened(),
@@ -5164,35 +5375,7 @@ export async function joinDiscordVoice(
 		// evidence go backwards across a rejoin (a proof-loss
 		// backlog drain before the leave read as never having
 		// happened after it).
-		receivedPackets = 0;
-		decodedPackets = 0;
-		decodeErrors = 0;
-		receivedLostPackets = 0;
-		receivedReorderedPackets = 0;
-		receivedLatePackets = 0;
-		receivedPlcFrames = 0;
-		receiveStreamErrors = 0;
-		receiveStreamEnds = 0;
-		receiveStreamResubscribes = 0;
-		receiveQueueDroppedSamples = 0;
-		receiveSilenceKeepaliveFrames = 0;
-		receiveUdpPackets = 0;
-		receiveUdpReleasedPackets = 0;
-		receiveSpeakingStarts = 0;
-		receiveSubscriptions = 0;
-		receiveReorderResyncs = 0;
-		receiveReorderDroppedPackets = 0;
-		receiveDeliverErrors = 0;
-		receiveSubscribeFailures = 0;
-		receiveSubscribeRetriesScheduled = 0;
-		receiveReorderReconnectClears = 0;
-		receiveLossConcealmentFrames = 0;
-		receiveLossConcealmentSkippedFrames = 0;
-		receiveStallForgivenFrames = 0;
-		receiveCatchupExtraFrames = 0;
-		receiveReorderStallFlushDeferred = 0;
-		receiveUdpSsrcSet.clear();
-		receivePeakDb = -120;
+		resetReceiveHopCounters();
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
 		// to byte-count only with a named error, never a crash.
@@ -5226,9 +5409,12 @@ export async function joinDiscordVoice(
 		// Synchronous, before networking attaches UDP: reorder/
 		// loss layer in front of decrypt/DAVE/decode (remote-peer
 		// choppiness; same-host traffic passes through untouched).
-		installReceiveReorder(connection.receiver);
+		if (!installReceiveReorder(connection.receiver)) {
+			receiveReorderInstallFailures += 1;
+		}
 		const current = connection;
 		current.on?.('error', ((error: Error) => {
+			if (connection !== current) return;
 			voiceError = plainDiscordError(error);
 			if (voiceStatus !== 'ready') voiceStatus = 'error';
 			logger.warn('Discord voice connection error', {message: voiceError});
@@ -5237,10 +5423,15 @@ export async function joinDiscordVoice(
 			if (connection !== current) return;
 			daveTransitionId = typeof transitionId === 'number' ? transitionId : daveTransitionId;
 			daveTransitionedAtMs = Date.now();
-			// Old-epoch packets held by reorder must not be
-			// delivered under the new DAVE epoch: one transport
-			// decrypt failure destroys the subscription stream.
-			clearReceiveReorder();
+			// Keep reorder state across a DAVE transition:
+			// transport decrypt still succeeds and DAVE failure
+			// null-drops the packet in @discordjs/voice 0.19
+			// (only transport AEAD failure destroys a stream).
+			// Clearing reset every SSRC's expected sequence, so
+			// in-flight earlier packets were dropped as late
+			// after every participant join/leave, and wiped
+			// resubscribe backoff bookkeeping with it.
+			receiveDaveTransitions += 1;
 			// Packets/PCM from before this transition do not
 			// prove egress under the new DAVE epoch: re-baseline
 			// an awaiting proof.
@@ -5305,6 +5496,17 @@ export async function joinDiscordVoice(
 						}
 					}
 				})();
+			} else if (
+				(next.status === 'signalling' || next.status === 'connecting') &&
+				isReceiveReconnectBoundary(voiceStatus, next.status)
+			) {
+				// Reconnect cycle (non-4014 close / server move):
+				// epoch boundary here, not only on 'disconnected'.
+				// The ready edge resubscribes occupants/speakers.
+				voiceStatus = 'connecting';
+				voiceReconnectPending = true;
+				clearReceiveReorderForReconnect();
+				notifyVoiceStateChanged();
 			} else if (next.status === 'destroyed') {
 				if (connection === current) {
 					voiceReconnectPending = false;
@@ -5346,6 +5548,7 @@ export async function joinDiscordVoice(
 			// them against occupant churn: evict the oldest.
 			while (receiveStreams.size >= RECEIVE_MAX_SPEAKERS) {
 				const oldest = receiveStreams.keys().next().value as string;
+				receiveStreamEvictions += 1;
 				try { receiveStreams.get(oldest)?.destroy?.(); } catch { /* already gone */ }
 				receiveStreams.delete(oldest);
 				const staleDecoder = receiveDecoders.get(oldest);
@@ -5395,6 +5598,13 @@ export async function joinDiscordVoice(
 				// (leave / receiving off / deafen / destroyed).
 				const userStream = connection.receiver.subscribe(userId, {end: {behavior: 0}});
 				partialStream = userStream;
+				if (isReceiveStreamDead(userStream)) {
+					// Library handed back the dying previous
+					// subscription (its map clears on 'close'):
+					// counted subscribe failure + backoff retry,
+					// never handlers on a dead stream.
+					throw new Error('Discord receive subscription stream already closed');
+				}
 				receiveStreams.set(userId, userStream);
 				let decoder: OpusDecoderLike | null = null;
 				if (opusDecoderCtor != null) {
@@ -5417,6 +5627,12 @@ export async function joinDiscordVoice(
 				}
 				userStream.on('data', (chunk: Buffer) => {
 					if (receiveStreams.get(userId) !== userStream) return;
+					// LRU touch: cap eviction picks the least
+					// recently active stream, not a speaking one
+					// subscribed long ago (speaking-start would
+					// not refire for it after eviction).
+					receiveStreams.delete(userId);
+					receiveStreams.set(userId, userStream);
 					// A packet racing receiving-off/destroy must not
 					// queue audio or re-arm the silence keepalive
 					// into a session that already tore down.
@@ -5497,6 +5713,17 @@ export async function joinDiscordVoice(
 					const delay = noteReceiveStreamFailure(userId, false, stillSpeaking);
 					if (delay != null) scheduleResubscribe(delay);
 				});
+				userStream.on('close', () => {
+					// Destroy without error/end (library teardown)
+					// previously left a dead entry in the map and
+					// no resubscribe: the has(userId) guard then
+					// silenced the speaker for the session. After
+					// error/end/teardown the identity guard makes
+					// this a no-op, so recovery fires exactly once.
+					if (!releaseStream()) return;
+					const delay = noteReceiveStreamFailure(userId, true);
+					if (delay != null) scheduleResubscribe(delay);
+				});
 				// Counted only once the stream + handlers are
 				// fully registered: a throw above is a subscribe
 				// failure (B1), not a subscription.
@@ -5523,11 +5750,12 @@ export async function joinDiscordVoice(
 				if (delay != null) scheduleResubscribe(delay);
 			}
 		};
-		registerReceiveSpeakingHandler(current.receiver, (userId) => {
-			receiveSpeakingStarts += 1;
-			lastSpeakerId = userId;
-			subscribeReceiveUser?.(userId);
-		});
+		if (
+			!registerReceiveSpeakingHandler(current.receiver, handleReceiveSpeakingStart) &&
+			!hasReceiveSpeakingHandler(current.receiver)
+		) {
+			receiveSpeakingHandlerMissing += 1;
+		}
 		restartSendResource();
 		// No pause() here: right after play() the player is
 		// Buffering and pause() is a no-op in @discordjs/voice.
@@ -5611,6 +5839,7 @@ export function leaveDiscordVoice(): DiscordBotState {
 	daveTransitionedAtMs = null;
 	voiceStatus = 'idle';
 	receiving = false;
+	receivingBeforeDeafen = false;
 	resetReceivePlaybackProof();
 	receivedPcmBytes = 0;
 	botSelfMute = false;
@@ -6722,10 +6951,33 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 			return {ok: false, error: receiveBlock};
 		}
 	}
+	const wasReceiving = receiving;
 	receiving = enabled === true;
-	if (receiving) {
+	if (!receiving) {
+		// Manual off cancels deafen auto-resume: the deafen
+		// path sets the flag directly, never through here.
+		receivingBeforeDeafen = false;
+	}
+	if (receiving && !wasReceiving) {
+		// New episode only: a redundant enable while already
+		// receiving must not restart the arrival proof.
 		resetReceivePlaybackProof();
+		resetReceiveHopCounters();
 		receivedPcmBytes = 0;
+		// Retry one-time wiring that may have failed at join
+		// (receiver/speaking shape absent then). Marker guards
+		// keep both exactly-once; failures stay counted.
+		if (connection?.receiver != null) {
+			if (!installReceiveReorder(connection.receiver)) {
+				receiveReorderInstallFailures += 1;
+			}
+			if (
+				!registerReceiveSpeakingHandler(connection.receiver, handleReceiveSpeakingStart) &&
+				!hasReceiveSpeakingHandler(connection.receiver)
+			) {
+				receiveSpeakingHandlerMissing += 1;
+			}
+		}
 	}
 	if (!receiving) {
 		for (const stream of receiveStreams.values()) {
