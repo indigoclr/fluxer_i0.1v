@@ -97,6 +97,7 @@ import {
 import type {VoiceEngineV2AppSourceLifecycleBridge} from '@app/features/voice/engine/v2/VoiceEngineV2AppSourceLifecycleBridge';
 import {ensureNativeMediaPermission} from '@app/features/voice/engine/voice_screen_share_manager/NativePermissionGate';
 import {
+	ensureStudioRoomConnected,
 	getStudioVoiceSendState,
 	isStandardVoiceSendActive,
 	isStudioVoiceSendActive,
@@ -139,7 +140,7 @@ import type {
 	TrackPublishOptions,
 	VideoCaptureOptions,
 } from 'livekit-client';
-import {Track, TrackEvent} from 'livekit-client';
+import {ConnectionState, Track, TrackEvent} from 'livekit-client';
 
 const logger = new Logger('VoiceEngineV2AppMediaExecutionAdapter');
 const CAMERA_PUBLISH_CODEC_CORRECTION_MAX = 1;
@@ -454,6 +455,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			// Master is the send from Gate 1 (or unavailable: no
 			// send). Permission/device/UI state above flows into
 			// Master; the standard mic does not publish here.
+			// Starting Master is part of this branch, not an
+			// assumption about another caller: this room is the
+			// one the Connected handler held.
+			this.ensureStudioBridgeForRoom(room, channelId);
 			this.setMicrophonePublicationsMuted(
 				room,
 				this.shouldMuteMicrophonePublication(),
@@ -521,6 +526,11 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			return;
 		}
 		this.observeMicrophoneFailureLatchScope(params.channelId);
+		// A live connected room must own a studio bridge even
+		// while muted/deafened (muted Master publication, gate
+		// closed); voice-state updates are a real recovery
+		// entry if every join-time start was missed.
+		if (!isStandardVoiceSendActive()) this.ensureStudioBridgeForRoom(room, params.channelId);
 		const permissionMuted = this.isSpeakPermissionDenied(params.channelId);
 		const audioState = this.getEffectiveAudioState({
 			serverMute: params.serverMute || permissionMuted,
@@ -622,6 +632,32 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	 * state shown explicitly. Exactly one audible send, never
 	 * a silent raw-microphone fallback.
 	 */
+	/**
+	 * Start the studio bridge from the connected room this
+	 * adapter was handed, exactly where upstream published
+	 * the standard microphone (the RoomEvent.Connected
+	 * handler passes the room to ensureMicrophone). The
+	 * connection state machine does not hold the room yet at
+	 * that moment — Connected fires inside room.connect(),
+	 * roomReady lands from its promise — so a bridge start
+	 * gated on connection state never fired on a normal
+	 * join, and this adapter returning "Master is the send"
+	 * without starting Master left the call with no send
+	 * track at all. Idempotent per participant; a room that
+	 * is not actually connected (stale/disconnected) never
+	 * steals the bridge.
+	 */
+	private ensureStudioBridgeForRoom(room: Room, channelId: string | null): void {
+		if (!room.localParticipant || room.state !== ConnectionState.Connected) return;
+		try {
+			if (ensureStudioRoomConnected(room.localParticipant, this.resolveMicrophoneChannelBitrate(channelId))) {
+				logger.debug('Studio bridge lifecycle started from microphone ensure/enable', {channelId});
+			}
+		} catch (error) {
+			logger.warn('Studio bridge lifecycle start failed', {channelId, error});
+		}
+	}
+
 	private ensureStudioVoiceHandler(): void {
 		if (this.studioVoiceHandlerRegistered) return;
 		this.studioVoiceHandlerRegistered = true;
@@ -950,6 +986,7 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 			// permission/device state, which flows into Master;
 			// the standard mic is never captured or published.
 			logger.debug('Microphone enable is permission/device state only: Master is the send');
+			this.ensureStudioBridgeForRoom(room, channelId);
 			await this.acquireMicrophoneDevice({room, channelId, options}, createInitialMicrophoneEnableState());
 			this.reportStudioVoiceSendMuted(this.shouldMuteMicrophonePublication());
 			this.setMicrophonePublicationsMuted(
