@@ -20,13 +20,17 @@ export interface SwrCacheOptions<T> {
 }
 
 /**
- * Freshness proof for one SWR answer. `fetchedAt` is when the
- * data actually landed from the loader (null when unknown,
- * e.g. after expire()); `fromCache`/`stale` say whether the
- * answer is a cache copy and whether it was already past its
- * freshness window. Callers that report "fetched" to the user
- * must use this instead of the answer time: a stale SWR answer
- * claimed as a new fetch is a false proof.
+ * Freshness proof for one SWR answer. `fetchedAt` is the
+ * WALL-CLOCK time the data actually landed from the loader
+ * (null when unknown, e.g. after expire()) — a display/
+ * ordering stamp only. The fresh/stale DECISION is aged on
+ * a monotonic clock, so a wall-clock step backwards cannot
+ * extend freshness and a step forwards cannot stale a copy
+ * that is actually young. `fromCache`/`stale` say whether
+ * the answer is a cache copy and whether it was already
+ * past its freshness window. Callers that report "fetched"
+ * to the user must use this instead of the answer time: a
+ * stale SWR answer claimed as a new fetch is a false proof.
  */
 export interface SwrFreshness<T> {
 	data: T;
@@ -48,7 +52,7 @@ export function normalizeCacheLimit(value: unknown, fallback: number, min: numbe
 }
 
 export class SwrCache<T> {
-	private entries = new Map<string, {at: number; ttlMs: number; data: T}>();
+	private entries = new Map<string, {at: number; monoAt: number; ttlMs: number; data: T}>();
 	private inflight = new Map<string, Promise<SwrFreshness<T>>>();
 	private generations = new Map<string, number>();
 	// Loads still running per key, including ones invalidate()
@@ -66,6 +70,8 @@ export class SwrCache<T> {
 	 * count here. */
 	private backgroundRefreshFailures = 0;
 
+	private readonly monoNow: () => number;
+
 	constructor(
 		private now: () => number = Date.now,
 		private maxEntries: number = SWR_CACHE_DEFAULT_MAX_ENTRIES,
@@ -73,8 +79,14 @@ export class SwrCache<T> {
 		 * unread locations). The cache may exceed the cap by the pin
 		 * set only; pins are bounded by those locations. */
 		private isPinned: (key: string) => boolean = () => false,
+		/** Monotonic clock for freshness AGE (never for the
+		 * fetchedAt stamp). Defaults to performance.now beside
+		 * the default wall clock; an injected `now` (tests)
+		 * doubles as the age clock unless one is given. */
+		monoNow?: () => number,
 	) {
 		this.maxEntries = normalizeCacheLimit(maxEntries, SWR_CACHE_DEFAULT_MAX_ENTRIES, 1, 100_000);
+		this.monoNow = monoNow ?? (now === Date.now ? () => performance.now() : now);
 	}
 
 	/** Entry count (diagnostics/tests). */
@@ -136,7 +148,11 @@ export class SwrCache<T> {
 		ttlMs = normalizeCacheLimit(ttlMs, 0, 0, 86_400_000);
 		const hit = this.entries.get(key);
 		if (hit) this.touch(key);
-		if (hit && this.now() - hit.at < Math.min(ttlMs, hit.ttlMs)) {
+		// Age on the monotonic clock; a negative age (clock
+		// fault / injected regression) proves nothing, so the
+		// copy is stale rather than fresh-forever.
+		const ageMs = hit == null ? Number.POSITIVE_INFINITY : this.monoNow() - hit.monoAt;
+		if (hit && ageMs >= 0 && ageMs < Math.min(ttlMs, hit.ttlMs)) {
 			return {data: hit.data, fetchedAt: hit.at, fromCache: true, stale: false};
 		}
 		if (hit) {
@@ -178,6 +194,7 @@ export class SwrCache<T> {
 					this.entries.delete(key);
 					this.entries.set(key, {
 						at: landedAt,
+						monoAt: this.monoNow(),
 						ttlMs: failed ? Math.min(ttlMs, failureTtl) : ttlMs,
 						data,
 					});
@@ -246,7 +263,10 @@ export class SwrCache<T> {
 		for (const key of keys) {
 			if (!key.startsWith(prefix)) continue;
 			const entry = this.entries.get(key);
-			if (entry != null) entry.at = Number.NEGATIVE_INFINITY;
+			if (entry != null) {
+				entry.at = Number.NEGATIVE_INFINITY;
+				entry.monoAt = Number.NEGATIVE_INFINITY;
+			}
 			if (this.inflight.delete(key)) {
 				this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
 			} else if (entry == null && !this.pendingLoads.has(key)) {
