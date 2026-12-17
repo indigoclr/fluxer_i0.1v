@@ -1448,6 +1448,58 @@ pub fn clamp_output(block: &mut [f32]) {
     }
 }
 
+/// Master final ceiling, -1 dBFS sample peak. This is NOT a
+/// true-peak limiter (TP was removed by spec and must not be
+/// reintroduced under another name): it bounds the sample
+/// peak of the summed Master OUT after the mute/PTT gate, so
+/// a +6 dB centre-mono sum or stacked strips can never hand
+/// the Opus encoder an over-ceiling sample. Below the knee
+/// the signal is bit-transparent; above it a tanh soft knee
+/// approaches the ceiling asymptotically, so the output peak
+/// is always <= ceiling with no hard-clip corner. Gain
+/// staging remains the user's faders/preamps; this is a
+/// safety ceiling, not a master insert/fader (Master stays
+/// meter-only).
+pub const MASTER_FINAL_CEILING_DB: f32 = -1.0;
+/// Soft-knee start (linear below): -2.5 dBFS.
+pub const MASTER_FINAL_CEILING_KNEE: f32 = 0.75;
+
+pub fn master_final_ceiling() -> f32 {
+    db_to_gain(MASTER_FINAL_CEILING_DB)
+}
+
+/// Apply the Master final ceiling in place. Returns the
+/// pre-ceiling peak (for clip indication: ceiling engaged
+/// when it exceeds the ceiling) — meters read the
+/// post-ceiling signal that is actually sent.
+pub fn apply_master_final_ceiling(block: &mut [f32]) -> f32 {
+    let ceiling = master_final_ceiling();
+    let knee = MASTER_FINAL_CEILING_KNEE.min(ceiling);
+    let span = ceiling - knee;
+    let mut pre_peak = 0.0f32;
+    for sample in block.iter_mut() {
+        // Not sanitize(): its +-1.5 chain-boundary clamp would
+        // hide the true summed peak from clip reporting and
+        // pre-shape the knee. Non-finite still becomes silence.
+        let value = if sample.is_finite() && sample.abs() >= 1e-20 {
+            *sample
+        } else {
+            0.0
+        };
+        pre_peak = pre_peak.max(value.abs());
+        let magnitude = value.abs();
+        *sample = if magnitude <= knee {
+            value
+        } else {
+            // tanh asymptote: output < ceiling for any finite
+            // input, derivative 1 at the knee (no corner).
+            let shaped = knee + span * ((magnitude - knee) / span).tanh();
+            if value < 0.0 { -shaped } else { shaped }
+        };
+    }
+    pre_peak
+}
+
 /// Dynamic loop-gain guard for a feedback (self-capture) path
 /// whose insert chain contains an external VST3 plug-in. The
 /// static -12 dB cap (config::effective_route_gains) covers every
@@ -3191,5 +3243,31 @@ mod tests {
         }
         assert!((block_comp.gain_reduction_db - frame_comp.gain_reduction_db).abs() < 1e-4);
         assert_eq!(block_comp.clip_hold_frames, frame_comp.clip_hold_frames);
+    }
+
+    #[test]
+    fn master_final_ceiling_bounds_plus_6db_sum_peak() {
+        // Centre-mono identical 0 dBFS on both channels sums to
+        // 2.0 (+6.02 dB); stacked strips can exceed that. The
+        // post-gate ceiling must bound every sample to -1 dBFS.
+        let ceiling = master_final_ceiling();
+        assert!((ceiling - 0.891_250_9).abs() < 1e-6, "{ceiling}");
+        for input in [2.0f32, -2.0, 1.5, 1.0, 0.95] {
+            let mut block = vec![input; 480];
+            let pre = apply_master_final_ceiling(&mut block);
+            assert_eq!(pre, input.abs());
+            let peak = block.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+            assert!(peak <= ceiling, "input {input} peak {peak} ceiling {ceiling}");
+            assert!(peak > MASTER_FINAL_CEILING_KNEE);
+        }
+        // Below the knee: bit-transparent (no master processing).
+        let mut quiet = vec![0.5f32, -0.25, 0.75, -0.75];
+        let pre = apply_master_final_ceiling(&mut quiet);
+        assert_eq!(pre, 0.75);
+        assert_eq!(quiet, vec![0.5, -0.25, 0.75, -0.75]);
+        // Non-finite never reaches the encoder.
+        let mut hostile = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.1];
+        apply_master_final_ceiling(&mut hostile);
+        assert!(hostile.iter().all(|s| s.is_finite() && s.abs() <= ceiling));
     }
 }
