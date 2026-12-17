@@ -1519,6 +1519,13 @@ function pcmEvidenceText(
 		readonly destinationTrackMuted?: boolean | null;
 		readonly contextCurrentTimeSec?: number | null;
 		readonly contextSampleRate?: number | null;
+		readonly senderMeasuredBitrateBps?: number | null;
+		readonly senderRedNegotiated?: boolean | null;
+		readonly publishChannelCapBps?: number | null;
+		readonly publishMaxBitrateBps?: number | null;
+		readonly publishRed?: boolean | null;
+		readonly publishForceStereo?: boolean | null;
+		readonly publishDegraded?: ReadonlyArray<string> | null;
 	},
 	senderLocalEgressBytesSent: number | null | undefined,
 	senderLocalEgressPacketsSent: number | null | undefined,
@@ -1529,7 +1536,10 @@ function pcmEvidenceText(
 		`・jitter ${validText(state.pcmJitterValid)}・不正gap${counterText(state.pcmInvalidJitterGaps)}・50ms超gap${counterText(state.pcmGapsOver50Ms)}・最大gap${msText(state.pcmMaxGapMs)}・直近gap${msText(state.pcmLastGapMs)}` +
 		`・worklet process${counterText(state.workletProcessFrames ?? undefined)}・drawn${counterText(state.workletDrawnFrames ?? undefined)}・drawn有音${counterText(state.workletDrawnNonSilentFrames ?? undefined)}・rendered${counterText(state.workletRenderedFrames ?? undefined)}・rendered有音${counterText(state.workletRenderedAudibleFrames ?? undefined)}・renderedPeak${state.workletRenderedPeak == null ? '不明' : state.workletRenderedPeak.toFixed(3)}・underrun${counterText(state.workletUnderrunFrames ?? undefined)}` +
 		`・destination ${state.destinationTrackMuted == null ? '不明' : state.destinationTrackMuted ? 'muted' : 'live'}・contextClock ${state.contextCurrentTimeSec == null ? '不明' : `${state.contextCurrentTimeSec.toFixed(2)}s`}` +
-		`・sender local-egress bytes${counterText(senderLocalEgressBytesSent ?? undefined)}・packets${counterText(senderLocalEgressPacketsSent ?? undefined)}（SFU受信確認ではない）`
+		`・sender local-egress bytes${counterText(senderLocalEgressBytesSent ?? undefined)}・packets${counterText(senderLocalEgressPacketsSent ?? undefined)}（SFU受信確認ではない）` +
+		(state.publishMaxBitrateBps === undefined
+			? ''
+			: `・送信plan 上限${state.publishChannelCapBps == null ? '不明' : `${Math.round(state.publishChannelCapBps / 1000)}kbps`}・maxBitrate${state.publishMaxBitrateBps == null ? '不明' : `${Math.round(state.publishMaxBitrateBps / 1000)}kbps`}・RED要求${state.publishRed == null ? '不明' : state.publishRed ? 'ON' : 'OFF'}・RED実態${state.senderRedNegotiated == null ? '不明' : state.senderRedNegotiated ? 'ON' : 'OFF'}・stereo${state.publishForceStereo == null ? '不明' : state.publishForceStereo ? 'ON' : 'OFF'}・劣化${state.publishDegraded == null || state.publishDegraded.length === 0 ? 'なし' : state.publishDegraded.join('>')}・実測${state.senderMeasuredBitrateBps == null ? '不明' : `${Math.round(state.senderMeasuredBitrateBps / 1000)}kbps`}`)
 	);
 }
 
