@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type {StudioVoiceGateClosedReason} from '@app/features/voice/engine/StudioVoiceGate';
+
 /**
  * Named mic-test unavailable reasons. Each hop that can stop
  * the Master OUT return names itself; unresolved input, a
@@ -43,6 +45,27 @@ const WORDING: Record<MicTestUnavailableReason, string> = {
 	'mic-test-start-failed':
 		'Master OUT不可（開始失敗）。標準マイクで代替しません（無送信）',
 };
+
+const GATE_CLOSED_LABEL: Record<StudioVoiceGateClosedReason, string> = {
+	muted: 'ミュート中',
+	'push-to-talk': 'PTT未押下',
+	'master-send-blocked': '送信ブロック中',
+	'gate-ack-failed': 'ゲート未確認',
+};
+
+/**
+ * The mic-test return is not gated (the engine gate applies
+ * only to a live send), so an audible return must not read
+ * as "the call sends". Null when no known-closed reason:
+ * unknown gate fields never warn.
+ */
+export function micTestGateClosedWording(
+	reasons: ReadonlyArray<StudioVoiceGateClosedReason>,
+): string | null {
+	if (reasons.length === 0) return null;
+	const labels = reasons.map((reason) => GATE_CLOSED_LABEL[reason]).join('・');
+	return `返しが聞こえても通話には送信されません（${labels}）`;
+}
 
 /** Distinct user wording per named reason (never one bucket). */
 export function micTestUnavailableWording(
