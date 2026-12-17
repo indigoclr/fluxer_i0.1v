@@ -16,30 +16,27 @@ describe('studio settings section order', () => {
 			'video',
 			'studio-screen-share',
 			'studio-low-spec',
-			'studio-bridge-diagnostics',
 			'in-call-behavior',
 		]);
 	});
 
-	// Bridge diagnostics must be discoverable in normal use:
-	// registered section (sidebar/deep link), search entry and
-	// rendered content all carry the same id. Rendering alone
-	// left it with no sidebar item, no search hit and no deep
-	// link, so the counters were unreachable in practice.
-	it('bridge diagnostics are registered, searchable and rendered', () => {
+	// Internal debug is consolidated in the 音声デバッグ popup
+	// (2026-12-17 user instruction; latency alone stays in
+	// settings): no diagnostics section, search entry or
+	// rendered counter panel may return to settings.
+	it('internal diagnostics are not a settings section', () => {
 		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8');
 		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8');
 		const tab = readFileSync(
 			new URL('../../modals/tabs/StudioTab.tsx', import.meta.url),
 			'utf8',
 		);
-		expect(sections).toContain("'studio-bridge-diagnostics'");
-		expect(sections).toContain('音声ブリッジ診断');
-		expect(index).toContain("'studio-bridge-diagnostics'");
-		expect(tab).toContain('id="studio-bridge-diagnostics"');
-		// Expanded by default: a collapsed accordion does not
-		// mount its children, so the counter read never ran.
-		expect(tab).toContain('title="音声ブリッジ診断" defaultOpen');
+		for (const source of [sections, index, tab]) {
+			expect(source).not.toContain('studio-bridge-diagnostics');
+			expect(source).not.toContain('音声ブリッジ診断');
+		}
+		// Latency stays user-visible in settings.
+		expect(tab).toContain('formatStudioLatencyDiagnostics');
 	});
 
 	// Deleted functions leave no dead path or search terms:
