@@ -38,7 +38,10 @@ describe('FavoritesCopier reconfigure during an in-flight copy', () => {
 		vi.unstubAllGlobals();
 	});
 
-	it('requeues an item whose copy was discarded by a same-folder reconfigure', async () => {
+	// Inner waits 1 s + 5 s: the 5 s wait alone equals the
+	// default 5 s test timeout, so the outer budget is
+	// explicit and larger than every inner budget.
+	it('requeues an item whose copy was discarded by a same-folder reconfigure', {timeout: 15_000}, async () => {
 		const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'favorites-copier-'));
 		try {
 			let releaseFirstFetch: (() => void) | null = null;
