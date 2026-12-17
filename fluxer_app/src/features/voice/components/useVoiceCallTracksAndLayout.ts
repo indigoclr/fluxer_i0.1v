@@ -10,6 +10,8 @@ import {
 	getAudioShareArrivalCounters,
 	noteAudioShareAudioPublished,
 	noteAudioShareEnded,
+	noteAudioShareOwnAudioPublished,
+	noteAudioShareOwnVideoPublished,
 	noteAudioShareVideoPublished,
 } from '@app/features/voice/components/AudioShareArrivalProof';
 import {
@@ -295,7 +297,7 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			}
 		}
 		return {connectionIds, participantIdentities};
-	}, [screenShareTracks]);
+	}, [screenShareTracks, localConnectionId]);
 	const activeScreenShareConnectionIds = activeScreenShareState.connectionIds;
 	const activeScreenShareParticipantIdentities = activeScreenShareState.participantIdentities;
 	const participantsByIdentity = useMemo(() => {
@@ -364,12 +366,17 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			current.add(trackRef.participant.identity);
 			// Pre-PCM presentation: video counts now, audio
 			// counts only once it is actually live (unmuted).
+			const isOwn =
+				localConnectionId != null &&
+				parseVoiceParticipantIdentity(trackRef.participant.identity).connectionId === localConnectionId;
 			const audioCounted =
 				presentation.audioLive &&
-				noteAudioShareAudioPublished(trackRef.participant.identity, presentation.audio?.trackSid);
+				(isOwn ? noteAudioShareOwnAudioPublished : noteAudioShareAudioPublished)(
+					trackRef.participant.identity, presentation.audio?.trackSid);
 			const videoCounted =
 				presentation.video != null &&
-				noteAudioShareVideoPublished(trackRef.participant.identity, presentation.video.trackSid);
+				(isOwn ? noteAudioShareOwnVideoPublished : noteAudioShareVideoPublished)(
+					trackRef.participant.identity, presentation.video.trackSid);
 			if (audioCounted || videoCounted) {
 				logger.info('Audio-share publications observed', {
 					participantIdentity: trackRef.participant.identity,
