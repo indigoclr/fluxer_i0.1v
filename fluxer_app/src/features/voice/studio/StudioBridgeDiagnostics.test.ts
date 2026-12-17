@@ -2,6 +2,10 @@
 import {describe, expect, it} from 'vitest';
 import {formatAudioDebugValue} from './AudioDebugFormat';
 import {
+	applyStudioVoiceGateAckSnapshot,
+	getStudioVoiceGateAckState,
+} from '@app/features/voice/engine/StudioVoiceGate';
+import {
 	createStudioAudioShareNotEvaluatedTracker,
 	formatStudioAudioShareProof,
 	studioBridgeDiagnosticsReadExpired,
@@ -422,7 +426,7 @@ describe('diagnostics freshness and read-hop failures', () => {
 		expect(text).not.toContain('NaN');
 		expect(text).toContain('滞留 実行中不明/保留不明');
 		expect(text).toContain('直近不明・最大不明・孤児不明');
-		expect(text).toContain('Master probe 試行2・証明不明');
+		expect(text).toContain('Master probe 試行2=証明不明');
 		expect(text).toContain('共有 probe 試行3');
 		expect(text).toContain('reject不明');
 		expect(text).toContain('publish Master1/共有不明');
@@ -1493,12 +1497,12 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 			},
 		);
 		for (const needle of [
-			'MasterPCM フレーム103・無音104・有音105・非有限106', 'rate 48001Hz（正常）・context 48002Hz',
+			'MasterPCM フレーム103・無音104・非無音105・有音不明', 'rate 48001Hz（正常）・context 48002Hz',
 			'jitter 異常・不正gap107・50ms超gap108・最大gap109ms・直近gap110ms',
-			'worklet process111・drawn112・drawn有音113・rendered115・rendered有音116・renderedPeak0.125・underrun114', 'destination live・contextClock 12.34s', 'sender local-egress bytes101・packets102（SFU受信確認ではない）',
-			'共有PCM フレーム203・無音204・有音205・非有限206', 'rate 47901Hz（異常）・context 47902Hz',
+			'worklet process111・drawn112・drawn非無音113・drawn有音不明・drawnPeak不明・rendered115・rendered有音116・renderedPeak0.125・underrun114', 'destination live・contextClock 12.34s', 'sender local-egress bytes101・packets102（SFU受信確認ではない）',
+			'共有PCM フレーム203・無音204・非無音205・有音不明', 'rate 47901Hz（異常）・context 47902Hz',
 			'jitter 正常・不正gap207・50ms超gap208・最大gap209ms・直近gap210ms',
-			'worklet process211・drawn212・drawn有音213・rendered215・rendered有音216・renderedPeak0.250・underrun214', 'destination muted・contextClock 56.78s', 'sender local-egress bytes201・packets202（SFU受信確認ではない）',
+			'worklet process211・drawn212・drawn非無音213・drawn有音不明・drawnPeak不明・rendered215・rendered有音216・renderedPeak0.250・underrun214', 'destination muted・contextClock 56.78s', 'sender local-egress bytes201・packets202（SFU受信確認ではない）',
 			'listener合流302・activation合流303・stop失敗304',
 			`合流総数${301 + 302 + 303 + 306 + 307}`, `stop失敗総数${304 + 305}`,
 			'フリップ合流306・active合流307',
@@ -1693,5 +1697,66 @@ describe('audit residual 5: wanted single-owner consumption', () => {
 		);
 		expect(ended.ageMs).toBeNull();
 		expect(tracker.observe(null, 60_000, null).expiries).toBe(0);
+	});
+});
+
+describe('hop peaks + gate acked evidence (Master level disappearance hops)', () => {
+	it('fixed/additional/Bus1/Master hop peak and audible frames are readable in debug copy', () => {
+		const hop = (peakDb: number, audibleFrames: number) => ({
+			peakDb,
+			recentPeakDb: peakDb - 3,
+			audibleFrames,
+			recentAudibleFrames: 7,
+			frames: 1000,
+			peakBuckets: [10, 20, 30, 40, 50],
+		});
+		const text = formatStudioAudioShareProof({
+			audioShareProofCode: 'proven',
+			audioShareProofShareable: true,
+			hopPeaks: {
+				fixedCapture: hop(-12.3, 900),
+				additionalCapture: hop(-115, 0),
+				bus1: hop(-20, 800),
+				masterBus: hop(-115, 0),
+				engineBus1: hop(-21, 700),
+			},
+		});
+		expect(text).toContain('ホップpeak');
+		expect(text).toContain('固定捕捉 -12.3dB');
+		expect(text).toContain('追加捕捉 -115.0dB');
+		expect(text).toContain('Bus1 -20.0dB');
+		expect(text).toContain('Masterバス -115.0dB');
+		expect(text).toContain('有音900');
+		expect(text).toContain('bucket[10,20,30,40,50]');
+		// Missing hop data is unknown, never a measured zero.
+		expect(formatStudioAudioShareProof({audioShareProofCode: 'proven'})).toContain('ホップpeak不明');
+	});
+
+	it('acked gate comes from lastEngineAck, never from desired alone', () => {
+		const open = {voiceSendMuted: false, pushToTalkGated: false, masterSendBlocked: false, playbackRoute: 'default'};
+		const closed = {...open, voiceSendMuted: true};
+		// Desired opened, engine still acked closed: acked
+		// must stay closed (measurement starts at acked-open).
+		expect(
+			applyStudioVoiceGateAckSnapshot({
+				failed: false,
+				desired: open,
+				lastEngineAckAtMs: 1000,
+				lastEngineAck: closed,
+				lastError: null,
+			}),
+		).toBe(true);
+		expect(getStudioVoiceGateAckState().acked?.voiceSendMuted).toBe(true);
+		expect(
+			applyStudioVoiceGateAckSnapshot({
+				failed: false,
+				desired: open,
+				lastEngineAckAtMs: 2000,
+				lastEngineAck: open,
+				lastError: null,
+			}),
+		).toBe(true);
+		expect(getStudioVoiceGateAckState().acked?.voiceSendMuted).toBe(false);
+		expect(getStudioVoiceGateAckState().ackedMonoMs).not.toBeNull();
 	});
 });
