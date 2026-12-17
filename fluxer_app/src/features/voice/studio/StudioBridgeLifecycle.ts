@@ -5,6 +5,7 @@ import {
 	studioAudioShareEffectiveEnabled,
 	studioAudioShareIntentEnabled,
 	studioSenderProofAudible,
+	studioWorkletReportAgeMs,
 	startStudioPcmBridge,
 	studioShareDesignationKey,
 	type StudioBridgeHandle,
@@ -50,6 +51,22 @@ import type {LocalParticipant} from 'livekit-client';
  * master stage in the engine; neither mutes the direct-share
  * publication.
  */
+
+/**
+ * Decision clock for this lifecycle (06 audit 2026-12-18):
+ * every freshness / deadline / retry / stall / age judgment
+ * reads the MONOTONIC clock, so a wall-clock step (NTP,
+ * manual change, VM resume) can neither expire a live send
+ * nor freeze a dead one as fresh. The only wall-clock reads left
+ * in this file stamps display ages (publishedAtMs,
+ * proofAtMs, lastProofAtMs) or feeds the worklet-age wall
+ * fallback for legacy reports without a mono stamp;
+ * diagnostics compare those against a wall now and they
+ * decide nothing when a mono stamp exists.
+ */
+function monoNowMs(): number {
+	return performance.now();
+}
 
 interface StudioBridgeState {
 	readonly activity: {readonly inCall: boolean; readonly liveSharing: boolean};
@@ -153,8 +170,21 @@ export interface StudioVoiceHopCounters {
 	 * are named the moment they are seen and re-election is
 	 * requested, never counted as a successful claim. */
 	readonly activityClaimGranted: number;
+	/** Replies whose FINAL verdict was provisional. A
+	 * provisional flag on a later record does not count when
+	 * a preceding record already judged refused/standby/
+	 * mismatch (precedence in evaluateStudioActivityClaimReply),
+	 * and a refusal after a provisional record overrides it:
+	 * this counts verdicts, not provisional flags seen. */
+	readonly activityClaimProvisionalVerdicts: number;
 	readonly activityClaimUnverified: number;
 	readonly activityClaimRefusals: number;
+	/** Consumer-disqualified automatic refusals: the named
+	 * reply that stops the re-assert loop for the episode. */
+	readonly activityConsumerDisqualifiedRefusals: number;
+	/** Self-recovery ticks suppressed by that latch (no
+	 * activity re-assert, no refetch, no forced restart). */
+	readonly selfRecoverySuppressedConsumerDisqualifiedTicks: number;
 	readonly activityClaimStandby: number;
 	readonly activityClaimMismatches: number;
 	readonly activityReelectionRequests: number;
@@ -184,8 +214,11 @@ const hopCounters = {
 	publishedNotReadySelfRecoveryTicks: 0,
 	forceBridgeRestartsPublishedNotReady: 0,
 	activityClaimGranted: 0,
+	activityClaimProvisionalVerdicts: 0,
 	activityClaimUnverified: 0,
 	activityClaimRefusals: 0,
+	activityConsumerDisqualifiedRefusals: 0,
+	selfRecoverySuppressedConsumerDisqualifiedTicks: 0,
 	activityClaimStandby: 0,
 	activityClaimMismatches: 0,
 	activityReelectionRequests: 0,
@@ -196,6 +229,26 @@ const hopCounters = {
 };
 /** Last claim verdict for this window's voice report. */
 let lastClaimVerdict: string | null = null;
+/** Consumer-disqualified refusal latch for this voice
+ * episode: main named claimed:false /
+ * pcm-target-consumer-disqualified, so automatic
+ * re-assert, immediate re-election, desync re-election,
+ * self-recovery refetch and forced bridge restart all
+ * stop until an explicit entry (user join, share start,
+ * badge one-click recovery) or fresh Master PCM proof
+ * clears it. Automatic recovery is prohibited even as
+ * sole consumer (04 ruling); ticking against the refusal
+ * was the 378-refusal silent loop. */
+let consumerDisqualifiedClaimRefused = false;
+
+/** Explicit one-click claim recovery (badge) started a new
+ * provisional episode in main: automatic self-recovery may
+ * resume; proof still decides validity. Voice kind only. */
+export function notifyStudioPcmClaimExplicitRecovery(kind: string): void {
+	if (kind !== 'voice') return;
+	consumerDisqualifiedClaimRefused = false;
+	if (lastClaimVerdict === 'refused') lastClaimVerdict = null;
+}
 /** Participant present but main activity not wanting the
  * bridge since (desync deadline), and whether the local-
  * truth bridge already started for this episode. */
@@ -220,11 +273,26 @@ function effectiveBridgeWanted(state: StudioBridgeState | null): boolean {
  * returns a power plan only; newer main may echo the PCM
  * claim under several shapes). Only booleans/labels are
  * read; window ids are never stored. Pure, for tests.
+ *
+ * Record precedence is part of the verdict, stated
+ * explicitly: records are scanned in shape order (top,
+ * claim, pcmClaim, ... activity) and the FIRST record
+ * judging refused/standby/mismatch returns at once — a
+ * provisional flag on a LATER record never resurrects it,
+ * and a refusal after a provisional record overrides the
+ * provisional. Provisional is therefore a whole-reply
+ * verdict (claimed + provisional on one record and no
+ * disqualifying record anywhere), not a flag sighting.
  */
 export function evaluateStudioActivityClaimReply(
 	reply: unknown,
 	desiredInCall: boolean,
-): {verdict: 'granted' | 'refused' | 'standby' | 'mismatch' | 'unverified'; reason: string | null} {
+): {
+	verdict: 'granted' | 'provisional' | 'refused' | 'standby' | 'mismatch' | 'unverified';
+	reason: string | null;
+	consumerDisqualified: boolean;
+	recoverable: boolean;
+} {
 	const records: Array<Record<string, unknown>> = [];
 	const push = (value: unknown): void => {
 		if (value != null && typeof value === 'object' && !Array.isArray(value)) {
@@ -244,23 +312,38 @@ export function evaluateStudioActivityClaimReply(
 		push(top.activity);
 	}
 	let sawClaim = false;
+	let sawProvisional = false;
 	let reason: string | null = null;
 	for (const r of records) {
 		if (typeof r.reason === 'string' && /^[a-z0-9][a-z0-9:_./-]{0,63}$/i.test(r.reason)) reason = r.reason;
 		if (typeof r.error === 'string' && /^[a-z0-9][a-z0-9:_./-]{0,63}$/i.test(r.error)) reason = r.error;
 		const status = [r.status, r.state, r.verdict, r.outcome].find((v) => typeof v === 'string') as string | undefined;
+		const consumerDisqualified =
+			r.consumerDisqualified === true || reason === 'pcm-target-consumer-disqualified';
+		if (consumerDisqualified && r.provisional !== true) {
+			// Named automatic refusal (or a disqualified
+			// claimant serving by promotion): never granted,
+			// never re-asserted automatically. Explicit
+			// recovery only, even as sole consumer.
+			return {
+				verdict: 'refused',
+				reason: 'pcm-target-consumer-disqualified',
+				consumerDisqualified: true,
+				recoverable: r.recoverable === true,
+			};
+		}
 		if (r.isStandby === true || r.standby === true || status === 'standby') {
-			return {verdict: 'standby', reason: reason ?? 'claim-standby'};
+			return {verdict: 'standby', reason: reason ?? 'claim-standby', consumerDisqualified: false, recoverable: false};
 		}
 		if (
 			r.refused === true || r.denied === true ||
 			status === 'refused' || status === 'denied' || status === 'conflict' ||
 			(desiredInCall && (r.isOwner === false || r.granted === false || r.accepted === false || r.claimed === false))
 		) {
-			return {verdict: 'refused', reason: reason ?? 'claim-refused'};
+			return {verdict: 'refused', reason: reason ?? 'claim-refused', consumerDisqualified: false, recoverable: false};
 		}
 		if (typeof r.inCall === 'boolean' && r.inCall !== desiredInCall) {
-			return {verdict: 'mismatch', reason: 'activity-in-call-mismatch'};
+			return {verdict: 'mismatch', reason: 'activity-in-call-mismatch', consumerDisqualified: false, recoverable: false};
 		}
 		if (
 			r.isOwner === true || r.granted === true || r.accepted === true || r.claimed === true ||
@@ -268,9 +351,23 @@ export function evaluateStudioActivityClaimReply(
 			(typeof r.inCall === 'boolean' && r.inCall === desiredInCall && ('isOwner' in r || 'granted' in r || 'claim' in r))
 		) {
 			sawClaim = true;
+			// Re-elected provisionally: destination wired,
+			// validity awaits silent-probe proof (real audio
+			// zero). Not granted, not refused.
+			if (r.provisional === true) sawProvisional = true;
 		}
 	}
-	return sawClaim ? {verdict: 'granted', reason} : {verdict: 'unverified', reason};
+	if (sawProvisional) {
+		return {
+			verdict: 'provisional',
+			reason: 'explicit-episode-awaiting-consumer-proof',
+			consumerDisqualified: true,
+			recoverable: false,
+		};
+	}
+	return sawClaim
+		? {verdict: 'granted', reason, consumerDisqualified: false, recoverable: false}
+		: {verdict: 'unverified', reason, consumerDisqualified: false, recoverable: false};
 }
 /** Last activation-block reason counted (transition-only). */
 let lastGateRefusalReason: string | null = null;
@@ -467,6 +564,13 @@ export function shouldStudioForceBridgeRestart(input: {
 
 /** Report call activity to main; contained so it can never break a call. */
 function reportCallActivity(inCall: boolean, retry = false, reelection = false, explicitJoin = false): void {
+	// Consumer-disqualified latch: automatic retry/re-election
+	// re-asserts stop for this episode. A fresh join report
+	// (explicit user join or automatic reconnect, retry=false)
+	// still goes once and re-latches on the named refusal;
+	// leave (inCall:false) always goes.
+	if (inCall && (retry || reelection) && !explicitJoin && consumerDisqualifiedClaimRefused) return;
+	if (explicitJoin && inCall) consumerDisqualifiedClaimRefused = false;
 	try {
 		const api = (window as unknown as {fluxerStudio?: StudioActivityGlobal}).fluxerStudio;
 		if (api?.updateActivity == null) return;
@@ -499,16 +603,37 @@ function reportCallActivity(inCall: boolean, retry = false, reelection = false, 
 				// non-owner report used to count exactly like a
 				// granted claim, so this window believed it owned
 				// PCM it would never receive.
-				const {verdict, reason} = evaluateStudioActivityClaimReply(reply, inCall);
+				const {verdict, reason, consumerDisqualified} =
+					evaluateStudioActivityClaimReply(reply, inCall);
 				lastClaimVerdict = verdict;
 				hopCounters.lastActivityClaimVerdict = verdict;
 				hopCounters.lastActivityClaimReason = reason;
-				if (verdict === 'granted') hopCounters.activityClaimGranted += 1;
-				else if (verdict === 'unverified') hopCounters.activityClaimUnverified += 1;
+				if (verdict === 'granted') {
+					hopCounters.activityClaimGranted += 1;
+					consumerDisqualifiedClaimRefused = false;
+				} else if (verdict === 'provisional') {
+					hopCounters.activityClaimProvisionalVerdicts += 1;
+					consumerDisqualifiedClaimRefused = false;
+				} else if (verdict === 'unverified') hopCounters.activityClaimUnverified += 1;
 				else if (verdict === 'standby') hopCounters.activityClaimStandby += 1;
-				else if (verdict === 'refused') hopCounters.activityClaimRefusals += 1;
-				else hopCounters.activityClaimMismatches += 1;
-				if (inCall && verdict !== 'granted' && verdict !== 'unverified' && !reelection) {
+				else if (verdict === 'refused') {
+					hopCounters.activityClaimRefusals += 1;
+					if (consumerDisqualified) {
+						hopCounters.activityConsumerDisqualifiedRefusals += 1;
+						consumerDisqualifiedClaimRefused = true;
+						console.warn(
+							'[studio] voice PCM claim refused: consumer-disqualified; automatic re-assert stopped, explicit recovery only',
+						);
+					}
+				} else hopCounters.activityClaimMismatches += 1;
+				if (
+					inCall &&
+					verdict !== 'granted' &&
+					verdict !== 'provisional' &&
+					verdict !== 'unverified' &&
+					!consumerDisqualified &&
+					!reelection
+				) {
 					// Named immediately + one re-election request
 					// now (the 1 s self-recovery owns later ones,
 					// so a persistent refusal cannot spin IPC).
@@ -724,6 +849,23 @@ async function sendScreenIntentOnce(
 					? ack.error
 					: 'screen-suppression-ack-failed',
 			);
+		}
+		// Share entry matrix: explicit share-start may open a
+		// provisional voice episode (clears the refusal latch);
+		// a named consumer-disqualified refusal on any screen
+		// report latches automatic voice re-assert. The 1 s
+		// lease renewal itself must continue (suppression),
+		// main dedupes its refusal count/log per episode.
+		const screenClaim = (reply as {pcmClaim?: Record<string, unknown>} | null)?.pcmClaim;
+		if (screenClaim != null) {
+			if (
+				screenClaim.reason === 'pcm-target-consumer-disqualified' ||
+				(screenClaim.consumerDisqualified === true && screenClaim.provisional !== true)
+			) {
+				if (participant != null) consumerDisqualifiedClaimRefused = true;
+			} else if (explicitShareStart && screenClaim.claimed === true) {
+				consumerDisqualifiedClaimRefused = false;
+			}
 		}
 		screenCounters.successes += 1;
 		screenLastAckSeq = ack.seq;
@@ -995,7 +1137,7 @@ let reconcilePendingSinceMs = 0;
 const orphanedHandles = new Set<StudioBridgeHandle>();
 
 export function getStudioBridgeReconcileCounters(): StudioBridgeReconcileCounters {
-	const nowMs = Date.now();
+	const nowMs = monoNowMs();
 	return {
 		...reconcileCounters,
 		runningAgeMs: reconcileRunningSinceMs > 0 ? nowMs - reconcileRunningSinceMs : 0,
@@ -1159,7 +1301,7 @@ const gateOpenProofCounters = {
 };
 
 export function getStudioMasterGateOpenProofCounters(): StudioGateOpenProofCounters {
-	const nowMs = Date.now();
+	const nowMs = monoNowMs();
 	return {
 		...gateOpenProofCounters,
 		accumulatedOpenMismatchMs:
@@ -1345,6 +1487,41 @@ export function isStandardVoiceSendActive(): boolean {
 
 export function getStudioVoiceSendState(): StudioVoiceSendState {
 	return voiceSendState;
+}
+
+/**
+ * Fresh Master post-send evidence for the local speaking
+ * indicator, read straight from the current bridge handle
+ * — never the interval-refreshed voice-send snapshot,
+ * whose 250 ms counter tick would blur the green's
+ * bounded extinction. The worklet counters are the
+ * publish hop itself (rendered toward the destination
+ * track, after mixer mute/fader and the post-master
+ * call-mute/PTT gate; 100 ms reports). Null worklet =
+ * no report yet / no bridge (unknown, never assumed
+ * silent-or-sounding proof). Test fakes may lack the
+ * optional accessors; those fields stay null.
+ */
+export interface StudioMasterPostSendEvidence {
+	readonly worklet: StudioWorkletProofCounters | null;
+	readonly masterPublished: boolean | null;
+	readonly destinationTrackMuted: boolean | null;
+	readonly contextState: string | null;
+}
+
+export function getStudioMasterPostSendEvidence(): StudioMasterPostSendEvidence {
+	const current = handle;
+	return {
+		worklet:
+			typeof current?.masterWorkletCounters === 'function' ? current.masterWorkletCounters() : null,
+		masterPublished:
+			typeof current?.masterPublished === 'function' ? current.masterPublished() : null,
+		destinationTrackMuted:
+			typeof current?.masterDestinationTrackMuted === 'function'
+				? current.masterDestinationTrackMuted()
+				: null,
+		contextState: typeof current?.contextState === 'function' ? current.contextState() : null,
+	};
 }
 
 /** Media adapter registers here to enable/remove the standard mic. */
@@ -1637,7 +1814,7 @@ export function studioSenderAbnormalReason(
 	// seconds of no-send + re-proof. Share keeps the named
 	// jitter failure (its claim has no gate-open re-proof).
 	if (p === 'share' && proof.content?.jitterValid === false) return `${p}-pcm-jitter-invalid`;
-	if (options.expectActive && (proof.worklet == null || proof.atMs - proof.worklet.lastReportAtMs > 750)) {
+	if (options.expectActive && (proof.worklet == null || studioWorkletReportAgeMs(proof.worklet, proof.atMs, proof.monoAtMs) > 750)) {
 		return `${p}-worklet-not-drawing`;
 	}
 	if (proof.error != null) return `${p}-sender-abnormal`;
@@ -1649,6 +1826,7 @@ let shareWantedSinceMs = 0;
 let shareBaselineProof: StudioMasterSenderProof | null = null;
 let shareLastProof: StudioMasterSenderProof | null = null;
 let shareLastAdvancedAtMs = 0;
+let shareLastAdvancedMonoMs = 0;
 let shareProbeInFlight = false;
 /** Generation of the in-flight share probe/activation: a
  * result settling after its deadline (or after a newer
@@ -1685,6 +1863,7 @@ function deactivateShareDirect(reason: string): void {
 	shareActive = false;
 	shareBaselineProof = null;
 	shareLastAdvancedAtMs = 0;
+	shareLastAdvancedMonoMs = 0;
 	shareProvenCounted = false;
 	shareAudibleProven = false;
 	shareContentProofReason = null;
@@ -1719,6 +1898,7 @@ function publishShareDirectProof(nowMs: number): void {
 		shareBaselineProof = null;
 		shareLastProof = null;
 		shareLastAdvancedAtMs = 0;
+		shareLastAdvancedMonoMs = 0;
 		shareAudibleProven = false;
 		shareContentProofReason = null;
 		shareProvenCounted = false;
@@ -1732,6 +1912,7 @@ function publishShareDirectProof(nowMs: number): void {
 		shareBaselineProof = null;
 		shareLastProof = null;
 		shareLastAdvancedAtMs = 0;
+		shareLastAdvancedMonoMs = 0;
 		shareActive = false;
 		shareAudibleProven = false;
 		shareContentProofReason = null;
@@ -1742,8 +1923,8 @@ function publishShareDirectProof(nowMs: number): void {
 	}
 	if (wanted && shareWantedSinceMs === 0) shareWantedSinceMs = nowMs;
 	if (!wanted) shareWantedSinceMs = 0;
-	const lastPcmAtMs = handle?.lastShareDirectPcmAtMs?.() ?? 0;
-	const pcmAgeMs = lastPcmAtMs > 0 ? nowMs - lastPcmAtMs : null;
+	const lastPcmMonoMs = handle?.lastShareDirectPcmMonoMs?.() ?? 0;
+	const pcmAgeMs = lastPcmMonoMs > 0 ? nowMs - lastPcmMonoMs : null;
 	const content = typeof handle?.shareDirectContentCounters === 'function' ? handle.shareDirectContentCounters() : null;
 	const contextSampleRate = typeof handle?.contextSampleRate === 'function' ? handle.contextSampleRate() : null;
 	const shareWorklet =
@@ -1768,7 +1949,7 @@ function publishShareDirectProof(nowMs: number): void {
 		screenShareDirect: suppressed,
 		published,
 		pcmAgeMs,
-		senderAdvancedAgeMs: shareLastAdvancedAtMs > 0 ? nowMs - shareLastAdvancedAtMs : null,
+		senderAdvancedAgeMs: shareLastAdvancedMonoMs > 0 ? nowMs - shareLastAdvancedMonoMs : null,
 		provingAgeMs: shareWantedSinceMs > 0 ? nowMs - shareWantedSinceMs : 0,
 		senderAbnormalReason: abnormal,
 		pcmRateValid: content?.rateValid ?? null,
@@ -1779,7 +1960,7 @@ function publishShareDirectProof(nowMs: number): void {
 	if (decision.mode === 'proven' && !shareProvenCounted) {
 		shareProvenCounted = true;
 		shareActivationCounters.proofs += 1;
-		shareActivationCounters.lastProofAtMs = nowMs;
+		shareActivationCounters.lastProofAtMs = Date.now();
 		shareFailureCount = 0;
 	}
 	setShareDirectState({
@@ -1905,16 +2086,17 @@ function publishShareDirectProof(nowMs: number): void {
 				shareActive = true;
 				shareBaselineProof = null;
 				shareLastAdvancedAtMs = 0;
+				shareLastAdvancedMonoMs = 0;
 				shareProvenCounted = false;
 				shareAudibleProven = false;
 				shareContentProofReason = null;
-				publishShareDirectProof(Date.now());
+				publishShareDirectProof(monoNowMs());
 			})
 			.catch((error: unknown) => {
 				if (handle !== activating || activateGeneration !== shareActivateGeneration) return;
 				shareActivationCounters.failures += 1;
 				shareFailureCount += 1;
-				shareRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(shareFailureCount);
+				shareRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(shareFailureCount);
 				console.warn('[studio] direct share activation failed; explicit no-send', error);
 			})
 			.finally(() => {
@@ -1963,16 +2145,20 @@ function publishShareDirectProof(nowMs: number): void {
 					// closed on sender-advance age after it.
 					shareActivationCounters.proofRebaselines += 1;
 					shareBaselineProof = proof;
-					if (shareLastAdvancedAtMs > 0) shareLastAdvancedAtMs = Date.now();
+					if (shareLastAdvancedAtMs > 0) {
+						shareLastAdvancedAtMs = Date.now();
+						shareLastAdvancedMonoMs = monoNowMs();
+					}
 				} else if (evaluation.advanced) {
 					if (studioSenderProofAudible(shareBaselineProof, proof)) {
 						shareAudibleProven = true;
 					}
 					shareBaselineProof = proof;
 					shareLastAdvancedAtMs = Date.now();
+					shareLastAdvancedMonoMs = monoNowMs();
 				}
 			}
-			publishShareDirectProof(Date.now());
+			publishShareDirectProof(monoNowMs());
 		})
 		.finally(() => {
 			if (probeGeneration === shareProbeGeneration) {
@@ -2287,7 +2473,7 @@ async function publishSendMode(
 let lastSenderProof: StudioMasterSenderProof | null = null;
 let lastSenderProofHandle: StudioBridgeHandle | null = null;
 /** When sender counters last actually increased. */
-let lastSenderAdvancedAtMs = 0;
+let lastSenderAdvancedMonoMs = 0;
 let senderProbeInFlight = false;
 let senderProbeGeneration = 0;
 /** Gate ack failure state: read from the StudioVoiceGate
@@ -2375,7 +2561,11 @@ export function evaluateStudioGateOpenAudibleProof(
 		readonly pcmNonSilentFrames: number | null;
 		readonly pcmFrames?: number | null;
 		readonly worklet: StudioWorkletProofCounters | null;
+		/** Wall read stamp (fallback base only). */
 		readonly nowMs: number;
+		/** Monotonic read stamp: worklet freshness decides on
+		 * this when the report carries its mono stamp. */
+		readonly monoNowMs?: number;
 		readonly destinationTrackMuted?: boolean | null;
 		readonly contextState?: string | null;
 		readonly contextCurrentTimeSec?: number | null;
@@ -2401,7 +2591,7 @@ export function evaluateStudioGateOpenAudibleProof(
 		baseline.workletDrawnFrames != null &&
 		baseline.workletDrawnNonSilentFrames != null &&
 		current.worklet != null &&
-		current.nowMs - current.worklet.lastReportAtMs <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS &&
+		studioWorkletReportAgeMs(current.worklet, current.nowMs, current.monoNowMs) <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS &&
 		current.worklet.drawnFrames - baseline.workletDrawnFrames >= STUDIO_GATE_OPEN_MIN_DRAWN_ADVANCE_FRAMES;
 	if (!workletDrawing) {
 		return {proven: false, quietAlive: false, reason: 'master-worklet-not-drawing'};
@@ -2600,8 +2790,8 @@ function masterActivationBlockReasonInner(
 		// is wrong pitch, not degraded Master).
 	}
 	if (options.requirePcmFresh) {
-		const lastPcmAtMs = started.lastMasterPcmAtMs();
-		if (lastPcmAtMs <= 0 || Date.now() - lastPcmAtMs > STUDIO_MASTER_PCM_FRESH_MS) {
+		const lastPcmMonoMs = started.lastMasterPcmMonoMs();
+		if (lastPcmMonoMs <= 0 || monoNowMs() - lastPcmMonoMs > STUDIO_MASTER_PCM_FRESH_MS) {
 			// PCM is arriving but every stamp is invalid is a
 			// different hop from PCM absent: name it.
 			const stampFailure =
@@ -2837,7 +3027,7 @@ async function applySendActiveOnce(
 		if (active) {
 			sendActiveFailureHandle = started;
 			sendActiveFailureCount += 1;
-			sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+			sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 			sendActiveFailureReason = 'master-unmute-failed';
 			masterReady = false;
 			unavailableReason = 'master-unmute-failed';
@@ -2888,9 +3078,9 @@ async function proveMasterSender(
 	epoch: number,
 	episode: number | null = null,
 ): Promise<MasterProofResult> {
-	const deadlineMs = Date.now() + STUDIO_SENDER_PROOF_TIMEOUT_MS;
+	const deadlineMs = monoNowMs() + STUDIO_SENDER_PROOF_TIMEOUT_MS;
 	const probeFailuresAtStart = activationCounters.probeFailures;
-	const pcmAtProofStartMs = started.lastMasterPcmAtMs();
+	const pcmAtProofStartMonoMs = started.lastMasterPcmMonoMs();
 	let baseline: StudioMasterSenderProof | null = null;
 	let senderAdvanced = false;
 	let localEgressAdvancedOnly = false;
@@ -2910,7 +3100,7 @@ async function proveMasterSender(
 		// skip the fail-closed block re-check above.
 		const proof = await probeSenderBounded(
 			() => started.probeMasterSender(),
-			Math.min(STUDIO_SENDER_PROBE_TIMEOUT_MS, deadlineMs - Date.now()),
+			Math.min(STUDIO_SENDER_PROBE_TIMEOUT_MS, deadlineMs - monoNowMs()),
 			activationCounters,
 		);
 		if (proof != null) {
@@ -2973,8 +3163,8 @@ async function proveMasterSender(
 				lastProofReason = evaluation.advanced ? null : evaluation.reason;
 				if (evaluation.advanced) {
 					senderAdvanced = true;
-					lastSenderAdvancedAtMs = Date.now();
-					if (started.lastMasterPcmAtMs() > pcmAtProofStartMs) {
+					lastSenderAdvancedMonoMs = monoNowMs();
+					if (started.lastMasterPcmMonoMs() > pcmAtProofStartMonoMs) {
 						// Audible only when drawn non-silent
 						// content actually advanced; a quiet
 						// gate-open path claims as live with
@@ -2994,7 +3184,7 @@ async function proveMasterSender(
 				// names it studio-pcm-stopped.
 			}
 		}
-		if (Date.now() >= deadlineMs) {
+		if (monoNowMs() >= deadlineMs) {
 			// Name the hop that never proved: all-silence,
 			// undrawn worklet and unmeasured rate/jitter are
 			// distinct failures, not generic content-unproven.
@@ -3010,7 +3200,7 @@ async function proveMasterSender(
 			return {
 				status: 'unproven',
 				reason:
-					started.lastMasterPcmAtMs() <= pcmAtProofStartMs
+					started.lastMasterPcmMonoMs() <= pcmAtProofStartMonoMs
 						? 'studio-pcm-stopped'
 						: (specific ??
 							(lastProofReason == null && activationCounters.probeFailures > probeFailuresAtStart
@@ -3143,7 +3333,7 @@ async function activateStudioVoiceOnce(
 		isStudioSendActiveRetryBlocked({
 			failureCount: sendActiveFailureCount,
 			retryAtMs: sendActiveRetryAtMs,
-			nowMs: Date.now(),
+			nowMs: monoNowMs(),
 		})
 	) {
 		// Unmute/proof failed recently: stay in explicit
@@ -3181,7 +3371,7 @@ async function activateStudioVoiceOnce(
 		activationCounters.failures += 1;
 		sendActiveFailureHandle = started;
 		sendActiveFailureCount += 1;
-		sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+		sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 		sendActiveFailureReason = 'voice-send-listener-timeout';
 		masterReady = false;
 		unavailableReason = 'voice-send-listener-timeout';
@@ -3258,7 +3448,7 @@ async function activateStudioVoiceOnce(
 			// reactivates as soon as PCM frames resume.
 			sendActiveFailureHandle = started;
 			sendActiveFailureCount += 1;
-			sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+			sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 			sendActiveFailureReason = result.reason;
 		}
 		await applySendActive(started, false, gen, epoch, episode);
@@ -3298,7 +3488,7 @@ async function activateStudioVoiceOnce(
 		activationCounters.failures += 1;
 		sendActiveFailureHandle = started;
 		sendActiveFailureCount += 1;
-		sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+		sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 		sendActiveFailureReason = 'voice-send-listener-timeout';
 		masterReady = false;
 		masterAudibleProven = false;
@@ -3322,7 +3512,9 @@ async function activateStudioVoiceOnce(
  */
 function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 	if (!masterReady || masterAudibleProven) return false;
-	const nowMs = Date.now();
+	// Gate-open durations/deadline decide on the monotonic
+	// clock; only the worklet-age wall fallback reads Date.
+	const nowMs = monoNowMs();
 	if (masterGateClosed()) {
 		foldMasterGateMismatch(nowMs);
 		if (masterGateOpenSinceMs != null) {
@@ -3351,7 +3543,7 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 	if (
 		baseline.workletDrawnFrames == null &&
 		worklet != null &&
-		nowMs - worklet.lastReportAtMs <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS
+		studioWorkletReportAgeMs(worklet, Date.now(), nowMs) <= STUDIO_GATE_OPEN_WORKLET_FRESH_MS
 	) {
 		masterGateOpenBaseline = {
 			...baseline,
@@ -3365,7 +3557,8 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 		pcmNonSilentFrames: content?.nonSilentFrames ?? null,
 		pcmFrames: content?.frames ?? null,
 		worklet,
-		nowMs,
+		nowMs: Date.now(),
+		monoNowMs: nowMs,
 		destinationTrackMuted:
 			typeof started.masterDestinationTrackMuted === 'function'
 				? started.masterDestinationTrackMuted()
@@ -3444,7 +3637,7 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
  */
 function noteMasterGateTransition(): void {
 	const gateClosedNow = masterGateClosed();
-	const nowMs = Date.now();
+	const nowMs = monoNowMs();
 	if (masterGateWasClosed == null) {
 		masterGateWasClosed = gateClosedNow;
 		if (!gateClosedNow && masterGateOpenSinceMs == null) masterGateOpenSinceMs = nowMs;
@@ -3554,7 +3747,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 		// getStats cannot disable it: counters that stop
 		// advancing fail closed at STUDIO_SENDER_STALL_MS
 		// whether probes hang, fail, or return frozen values.
-		if (masterReady && lastSenderAdvancedAtMs > 0 && Date.now() - lastSenderAdvancedAtMs > STUDIO_SENDER_STALL_MS) {
+		if (masterReady && lastSenderAdvancedMonoMs > 0 && monoNowMs() - lastSenderAdvancedMonoMs > STUDIO_SENDER_STALL_MS) {
 			console.warn('[studio] Master sender stalled; explicit no-send, will retry', {
 				proof: lastSenderProof,
 				activationCounters: getStudioMasterActivationCounters(),
@@ -3562,7 +3755,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 			activationCounters.failures += 1;
 			sendActiveFailureHandle = started;
 			sendActiveFailureCount += 1;
-			sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+			sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 			sendActiveFailureReason = 'master-sender-stalled';
 			cancelMasterActivation('master-sender-stalled');
 			return;
@@ -3608,7 +3801,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 						activationCounters.failures += 1;
 						sendActiveFailureHandle = started;
 						sendActiveFailureCount += 1;
-						sendActiveRetryAtMs = Date.now() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
+						sendActiveRetryAtMs = monoNowMs() + studioSendActiveRetryDelayMs(sendActiveFailureCount);
 						sendActiveFailureReason = failReason;
 						cancelMasterActivation(failReason);
 						return;
@@ -3617,7 +3810,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 					// valid, drawn/rendered/rate/counters must move.
 					const evaluation = evaluateStudioSenderProof(previous, proof, {allowJitterInvalid: true});
 					if (evaluation.advanced) {
-						lastSenderAdvancedAtMs = Date.now();
+						lastSenderAdvancedMonoMs = monoNowMs();
 						if (!masterGateClosed() && studioSenderProofAudible(previous, proof)) {
 							masterAudibleProven = true;
 						}
@@ -3629,7 +3822,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 						// A dead replacement still fails closed at
 						// the stall deadline, never claimed forever.
 						activationCounters.proofRebaselines += 1;
-						lastSenderAdvancedAtMs = Date.now();
+						lastSenderAdvancedMonoMs = monoNowMs();
 					}
 					// Frozen counters need no action here: the
 					// watchdog tick owns the stall deadline.
@@ -3821,7 +4014,7 @@ function releaseSilentOrphans(rejoin: boolean): number {
 	let released = 0;
 	for (const orphan of [...orphanedHandles]) {
 		const state = orphanStopState.get(orphan);
-		const ageMs = state == null ? 0 : Date.now() - state.registeredAtMs;
+		const ageMs = state == null ? 0 : monoNowMs() - state.registeredAtMs;
 		const evidence = orphanStopEvidence(orphan);
 		if (!shouldStudioReleaseOrphan({ageMs, rejoin, evidence})) {
 			continue;
@@ -3863,7 +4056,7 @@ function scheduleOrphanStopTimer(): void {
 	if (orphanStopTimer != null) clearTimeout(orphanStopTimer);
 	orphanStopTimer = null;
 	if (orphanedHandles.size === 0) return;
-	const nowMs = Date.now();
+	const nowMs = monoNowMs();
 	let earliest = Number.POSITIVE_INFINITY;
 	for (const orphan of orphanedHandles) {
 		const state = orphanStopState.get(orphan);
@@ -3889,7 +4082,7 @@ function registerOrphanedHandle(orphan: StudioBridgeHandle): void {
 	if (orphan === handle) return; // owned by the current-handle path
 	if (!orphanedHandles.has(orphan)) {
 		orphanedHandles.add(orphan);
-		orphanStopState.set(orphan, {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: Date.now()});
+		orphanStopState.set(orphan, {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: monoNowMs()});
 		reconcileCounters.orphanRegistrations += 1;
 		if (participant != null) refreshVoiceSendCounters();
 	}
@@ -3898,7 +4091,7 @@ function registerOrphanedHandle(orphan: StudioBridgeHandle): void {
 
 function stopOrphanedHandles(): void {
 	releaseSilentOrphans(false);
-	const nowMs = Date.now();
+	const nowMs = monoNowMs();
 	for (const orphan of [...orphanedHandles]) {
 		if (orphan === handle) {
 			// Became the current handle: its stop is owned
@@ -3908,7 +4101,7 @@ function stopOrphanedHandles(): void {
 			continue;
 		}
 		if (stopInFlight.has(orphan)) continue;
-		const state = orphanStopState.get(orphan) ?? {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: Date.now()};
+		const state = orphanStopState.get(orphan) ?? {attempts: 0, nextAttemptAtMs: 0, registeredAtMs: monoNowMs()};
 		orphanStopState.set(orphan, state);
 		if (nowMs < state.nextAttemptAtMs) continue;
 		state.attempts += 1;
@@ -3929,7 +4122,7 @@ function stopOrphanedHandles(): void {
 			} else {
 				reconcileCounters.orphanStopFailures += 1;
 				if (participant != null) refreshVoiceSendCounters();
-				state.nextAttemptAtMs = Date.now() + studioBridgeRetryDelayMs(state.attempts - 1);
+				state.nextAttemptAtMs = monoNowMs() + studioBridgeRetryDelayMs(state.attempts - 1);
 				scheduleOrphanStopTimer();
 			}
 		});
@@ -4023,9 +4216,9 @@ async function reconcileNow(episode: number): Promise<void> {
 		// no PCM consumer / no muted Master for the whole
 		// call. An explicit refusal/standby is different:
 		// another window owns the send, so never override it.
-		if (activityDesyncSinceMs === 0) activityDesyncSinceMs = Date.now();
+		if (activityDesyncSinceMs === 0) activityDesyncSinceMs = monoNowMs();
 		if (
-			Date.now() - activityDesyncSinceMs >= STUDIO_ACTIVITY_DESYNC_BRIDGE_MS &&
+			monoNowMs() - activityDesyncSinceMs >= STUDIO_ACTIVITY_DESYNC_BRIDGE_MS &&
 			lastClaimVerdict !== 'refused' &&
 			lastClaimVerdict !== 'standby'
 		) {
@@ -4131,7 +4324,7 @@ async function reconcileNow(episode: number): Promise<void> {
 			if (gen !== generation || participant == null || handle !== current || discardZombie(episode)) return;
 		}
 		if (discardZombie(episode)) return;
-		publishShareDirectProof(Date.now());
+		publishShareDirectProof(monoNowMs());
 		if (VOICE_SEND_GATE <= 0) {
 			await applySendActive(current, false, gen, activationEpoch, episode);
 			await publishSendMode(true, unavailableReason, episode);
@@ -4170,7 +4363,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		}
 		if (
 			masterReady &&
-			(current.lastMasterPcmAtMs() <= 0 || Date.now() - current.lastMasterPcmAtMs() > STUDIO_MASTER_PCM_FRESH_MS)
+			(current.lastMasterPcmMonoMs() <= 0 || monoNowMs() - current.lastMasterPcmMonoMs() > STUDIO_MASTER_PCM_FRESH_MS)
 		) {
 			// Claimed but PCM stopped: do not re-unmute a dead
 			// feed on a state push; fail closed now instead of
@@ -4179,14 +4372,14 @@ async function reconcileNow(episode: number): Promise<void> {
 		} else if (masterReady) {
 			await applySendActive(current, true, gen, activationEpoch, episode);
 		} else if (
-			Date.now() - current.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS &&
-			current.lastMasterPcmAtMs() > 0
+			monoNowMs() - current.lastMasterPcmMonoMs() <= STUDIO_MASTER_PCM_FRESH_MS &&
+			current.lastMasterPcmMonoMs() > 0
 		) {
 			await activateStudioVoice(current, gen, episode);
 		} else {
 			// Explicit named no-send, never a stale reason:
 			// PCM arrived before and stopped, or none yet.
-			unavailableReason = current.lastMasterPcmAtMs() > 0 ? 'studio-pcm-stopped' : 'master-activation-proving';
+			unavailableReason = current.lastMasterPcmMonoMs() > 0 ? 'studio-pcm-stopped' : 'master-activation-proving';
 			await applySendActive(current, false, gen, activationEpoch, episode);
 			await publishSendMode(true, unavailableReason, episode);
 		}
@@ -4309,7 +4502,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		if (discardZombie(episode)) return;
 		if (handle !== started) return;
 		if (VOICE_SEND_GATE >= 1) watchVoicePcm(started);
-		publishShareDirectProof(Date.now());
+		publishShareDirectProof(monoNowMs());
 		if (discardZombie(episode)) return;
 		if (VOICE_SEND_GATE <= 0) {
 			// Share-only bridge: Master is not published and the
@@ -4350,7 +4543,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		} else {
 			// Watchdog supervises the proving window too.
 			watchVoicePcm(started);
-			if (Date.now() - started.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS && started.lastMasterPcmAtMs() > 0) {
+			if (monoNowMs() - started.lastMasterPcmMonoMs() <= STUDIO_MASTER_PCM_FRESH_MS && started.lastMasterPcmMonoMs() > 0) {
 				// PCM already flowing into the new bridge:
 				// activate now (unmute + sender/PCM proof
 				// inside), first start or restart alike.
@@ -4425,7 +4618,7 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 		// latest state, never behind an unbounded queue
 		// of stale full reconciles.
 		if (reconcilePending) reconcileCounters.coalesced += 1;
-		if (!reconcilePending) reconcilePendingSinceMs = Date.now();
+		if (!reconcilePending) reconcilePendingSinceMs = monoNowMs();
 		reconcilePending = true;
 		// One shared waiter promise for the pending
 		// episode: churn cannot accumulate callbacks.
@@ -4452,7 +4645,7 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 				reconcilePendingSinceMs = 0;
 				reconcileCounters.started += 1;
 				const episode = ++reconcileEpisode;
-				const startedAtMs = Date.now();
+				const startedAtMs = monoNowMs();
 				reconcileRunningSinceMs = startedAtMs;
 				let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
 				let deadlineFired = false;
@@ -4482,7 +4675,7 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 							}, STUDIO_RECONCILE_DEADLINE_MS);
 						}),
 					]);
-					const durationMs = Date.now() - startedAtMs;
+					const durationMs = monoNowMs() - startedAtMs;
 					reconcileCounters.lastDurationMs = durationMs;
 					if (durationMs > reconcileCounters.maxDurationMs) {
 						reconcileCounters.maxDurationMs = durationMs;
@@ -4620,6 +4813,7 @@ export function notifyStudioRoomConnected(
 	activityDesyncSinceMs = 0;
 	activityDesyncBridgeActive = false;
 	lastClaimVerdict = null;
+	consumerDisqualifiedClaimRefused = false;
 	ensureSelfRecoveryTimer();
 	consecutiveUnpublishedTicks = 0;
 	consecutivePublishedNotReadyTicks = 0;
@@ -4649,12 +4843,13 @@ export function notifyStudioRoomConnected(
 	resetSendActiveFailure();
 	lastSenderProof = null;
 	lastSenderProofHandle = null;
-	lastSenderAdvancedAtMs = 0;
+	lastSenderAdvancedMonoMs = 0;
 	shareProofHandle = null;
 	shareWantedSinceMs = 0;
 	shareBaselineProof = null;
 	shareLastProof = null;
 	shareLastAdvancedAtMs = 0;
+	shareLastAdvancedMonoMs = 0;
 	shareActive = false;
 	shareProvenCounted = false;
 	setShareDirectState({
@@ -4770,6 +4965,7 @@ export function ensureStudioRoomConnected(
 }
 
 export function notifyStudioRoomDisconnected(): void {
+	consumerDisqualifiedClaimRefused = false;
 	if (selfRecoveryTimer != null) clearInterval(selfRecoveryTimer);
 	selfRecoveryTimer = null;
 	// A refetch abandoned by disconnect must not block the
@@ -4789,6 +4985,7 @@ export function notifyStudioRoomDisconnected(): void {
 	shareBaselineProof = null;
 	shareLastProof = null;
 	shareLastAdvancedAtMs = 0;
+	shareLastAdvancedMonoMs = 0;
 	shareActive = false;
 	shareProvenCounted = false;
 	setShareDirectState({
@@ -4808,7 +5005,7 @@ export function notifyStudioRoomDisconnected(): void {
 	resetSendActiveFailure();
 	lastSenderProof = null;
 	lastSenderProofHandle = null;
-	lastSenderAdvancedAtMs = 0;
+	lastSenderAdvancedMonoMs = 0;
 	masterReady = false;
 	unavailableReason = 'disconnected';
 	void publishSendMode(false, unavailableReason);
@@ -4906,7 +5103,7 @@ ensureGateAckRetryTimer();
 let shareProofTimer: ReturnType<typeof setInterval> | null = null;
 function ensureShareProofTimer(): void {
 	if (shareProofTimer != null) return;
-	shareProofTimer = setInterval(() => publishShareDirectProof(Date.now()), 250);
+	shareProofTimer = setInterval(() => publishShareDirectProof(monoNowMs()), 250);
 	(shareProofTimer as {unref?: () => void}).unref?.();
 }
 ensureShareProofTimer();
@@ -4949,8 +5146,26 @@ function ensureSelfRecoveryTimer(): void {
 		const masterPcmFresh =
 			handle == null
 				? null
-				: handle.lastMasterPcmAtMs() > 0 &&
-					Date.now() - handle.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS;
+				: handle.lastMasterPcmMonoMs() > 0 &&
+					monoNowMs() - handle.lastMasterPcmMonoMs() <= STUDIO_MASTER_PCM_FRESH_MS;
+		if (consumerDisqualifiedClaimRefused) {
+			// Fresh Master PCM is consumption proof an explicit
+			// episode (badge click / share start) succeeded:
+			// clear the latch and resume normal self-recovery.
+			// Without it, the whole automatic loop stops for
+			// this episode: no activity re-assert, no getState
+			// refetch, no forced bridge restart against a
+			// refusal only explicit recovery can lift.
+			if (masterPcmFresh === true) {
+				consumerDisqualifiedClaimRefused = false;
+				lastClaimVerdict = null;
+			} else {
+				hopCounters.selfRecoverySuppressedConsumerDisqualifiedTicks += 1;
+				consecutiveUnpublishedTicks = 0;
+				consecutivePublishedNotReadyTicks = 0;
+				return;
+			}
+		}
 		const wanted = effectiveBridgeWanted(latestState);
 		const gateClosed = masterGateClosed();
 		const activationBlockReason =
@@ -5002,7 +5217,7 @@ function ensureSelfRecoveryTimer(): void {
 					masterPublished,
 					consecutiveUnpublishedTicks,
 					msSinceLastForceRestart:
-						lastForceBridgeRestartAtMs > 0 ? Date.now() - lastForceBridgeRestartAtMs : null,
+						lastForceBridgeRestartAtMs > 0 ? monoNowMs() - lastForceBridgeRestartAtMs : null,
 					masterReady,
 					publishMaster: handle?.publishMaster === true,
 					masterPcmFresh,
@@ -5015,7 +5230,7 @@ function ensureSelfRecoveryTimer(): void {
 			) {
 				return;
 			}
-			lastForceBridgeRestartAtMs = Date.now();
+			lastForceBridgeRestartAtMs = monoNowMs();
 			forceBridgeRestartPending = true;
 			hopCounters.forceBridgeRestarts += 1;
 			if (masterPublished === true) {
