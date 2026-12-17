@@ -23,6 +23,7 @@ import {
 	STUDIO_ACTIVATION_RESTART_AFTER_FAILURES,
 	STUDIO_PUBLISH_GATE_BYPASS_MS,
 	studioShareDesignationKey,
+	studioWorkletReportAgeMs,
 	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
 } from './StudioPcmBridge';
@@ -644,6 +645,7 @@ describe('LiveKit Master sender proof', () => {
 					underrunFrames: 100,
 				},
 				1234,
+				567,
 			),
 		).toEqual({
 			processFrames: 4800,
@@ -656,6 +658,7 @@ describe('LiveKit Master sender proof', () => {
 			renderedPeakSinceReport: 0.25,
 			underrunFrames: 100,
 			lastReportAtMs: 1234,
+			lastReportMonoMs: 567,
 			gateEpoch: null,
 		});
 		// Missing rendered counters = unknown, never zero proof.
@@ -1504,4 +1507,18 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 			}
 		}
 	}, 15_000);
+});
+
+describe('worklet freshness decision clock (wall steps)', () => {
+	it('step backwards cannot extend a dead worklet; step forwards cannot stale a live one', () => {
+		const worklet = {lastReportAtMs: 1_000_000, lastReportMonoMs: 10_000};
+		// Wall stepped back 1 h, mono says the report is 5 s old.
+		expect(studioWorkletReportAgeMs(worklet, 1_000_000 - 3_600_000, 15_000)).toBe(5_000);
+		// Wall stepped forwards 1 h, mono says 100 ms old.
+		expect(studioWorkletReportAgeMs(worklet, 1_000_000 + 3_600_000, 10_100)).toBe(100);
+		// Negative mono age is unmeasurable: fail closed.
+		expect(studioWorkletReportAgeMs(worklet, 1_000_000, 9_000)).toBe(Number.POSITIVE_INFINITY);
+		// No mono stamp: stated wall fallback.
+		expect(studioWorkletReportAgeMs({lastReportAtMs: 1_000}, 1_400)).toBe(400);
+	});
 });
