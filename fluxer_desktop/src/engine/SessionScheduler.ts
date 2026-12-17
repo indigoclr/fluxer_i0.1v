@@ -149,6 +149,7 @@ export class SessionScheduler {
 		}
 		this.held.clear();
 		this.inFlightByOrigin.clear();
+		this.nextStartByOrigin.clear();
 		this.queue.length = 0;
 		if (this.pumpTimer !== null) {
 			this.clock.clearTimeout(this.pumpTimer);
@@ -182,12 +183,25 @@ export class SessionScheduler {
 		}
 	}
 
+	/** Origins still inside their stagger window (diagnostics:
+	 * expired entries are pruned on every pump, so this stays
+	 * bounded by recent grants, not by every origin ever seen). */
+	get trackedOriginCount(): number {
+		return this.nextStartByOrigin.size;
+	}
+
 	private pumpOnce(): void {
+		const now = this.clock.now();
+		// Expired stagger entries are indistinguishable from
+		// absent ones; retaining them grew the map by one per
+		// origin ever granted, for the life of the process.
+		for (const [origin, nextStart] of this.nextStartByOrigin) {
+			if (nextStart <= now) this.nextStartByOrigin.delete(origin);
+		}
 		if (!this.online || this.queue.length === 0) {
 			return;
 		}
 		this.queue.sort((left, right) => right.client.priority - left.client.priority || left.order - right.order);
-		const now = this.clock.now();
 		let earliestWait = Number.POSITIVE_INFINITY;
 		for (let index = 0; index < this.queue.length && this.held.size < SCHEDULER_LIMITS.totalHandshakes; ) {
 			const {client} = this.queue[index];
