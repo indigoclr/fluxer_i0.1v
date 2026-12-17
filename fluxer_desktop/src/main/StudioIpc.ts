@@ -396,7 +396,7 @@ let lastActivity: ActivityState = IDLE_ACTIVITY;
  */
 let lastAppliedActivityProfile: StudioProfile | null = null;
 
-function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfile): ActivityState {
+function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfile, windowId: number | null = null): ActivityState {
 	// Gate < 4: Discord voice send is hidden/unwired. Stale bot
 	// state and direct IPC reports cannot
 	// turn it on in the aggregated activity.
@@ -406,7 +406,7 @@ function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfil
 	if (typeof report.encodeOverload === 'boolean') lastEncodeOverload = report.encodeOverload;
 	if (report.source === 'screen' && report.liveSharing === false) lastEncodeOverload = false;
 	const previous = lastActivity;
-	lastActivity = activityAggregator.update(report);
+	lastActivity = activityAggregator.update(report, windowId);
 	const changed = JSON.stringify(previous) !== JSON.stringify(lastActivity);
 	if (changed) {
 		logger.info('Studio activity changed', {
@@ -706,7 +706,7 @@ const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
  */
 /**
  * PCM target claim owner (PcmTargetClaim), entry matrix
- * voice > discord > mic-test: voice (in-call) has priority;
+ * per-bus hub: bus1 voice>mic-test, bus2 voice, bus252 discord>voice;
  * discord (join/receiving owner) claims next so Discord-only
  * receive (bus 252, no Fluxer call) has a destination instead
  * of dropping every frame, and a mic test or a Fluxer voice
@@ -752,6 +752,30 @@ let bus252ForwardedMicTestTargetFrames = 0;
 let bus252DroppedNoTargetFrames = 0;
 let bus252DroppedTargetDestroyedFrames = 0;
 let bus1ForwardedDiscordTargetFrames = 0;
+let bus2ForwardedFrames = 0;
+let bus2DroppedNoTargetFrames = 0;
+/** Fluxer-priority order proof: Discord send-tap frames
+ * deferred one microtask behind same-chunk bus1/2 frames. */
+let discordPcmDeferredFrames = 0;
+let discordPcmDeferredFlushes = 0;
+let discordPcmDeferredDroppedFrames = 0;
+const discordPcmDeferredQueue: Array<() => void> = [];
+let discordPcmDeferredScheduled = false;
+function deferDiscordPcm(frame: () => void): void {
+	if (discordPcmDeferredQueue.length >= 1000) {
+		discordPcmDeferredDroppedFrames += 1;
+		return;
+	}
+	discordPcmDeferredQueue.push(frame);
+	discordPcmDeferredFrames += 1;
+	if (discordPcmDeferredScheduled) return;
+	discordPcmDeferredScheduled = true;
+	queueMicrotask(() => {
+		discordPcmDeferredScheduled = false;
+		discordPcmDeferredFlushes += 1;
+		for (const run of discordPcmDeferredQueue.splice(0)) run();
+	});
+}
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
@@ -822,6 +846,14 @@ function pruneRegisteredWindows(): void {
 			registeredWindowIds.delete(id);
 			metersVisibleByWindow.delete(id);
 			pcmTargetClaim.windowDestroyed(id);
+			if (activityAggregator.windowDestroyed(id)) {
+				// Owner window gone: its inCall/mic-test flags
+				// clear in the aggregate; re-drive the engine
+				// so a dead window cannot hold the circuit.
+				lastActivity = activityAggregator.state;
+				studioEngine.setActivity(lastActivity, cachedProfile ?? defaultStudioProfile(), true);
+				broadcastBridgeState();
+			}
 		}
 	}
 }
@@ -833,6 +865,8 @@ function notePcmDroppedNoTarget(bus: 1 | 2 | 252, targetDestroyed: boolean): voi
 		if (lastActivity.micTestMonitor === true) {
 			bus1DroppedNoTargetWhileMicTestFrames += 1;
 		}
+	} else if (bus === 2) {
+		bus2DroppedNoTargetFrames += 1;
 	} else if (bus === 252) {
 		bus252DroppedNoTargetFrames += 1;
 		if (targetDestroyed) bus252DroppedTargetDestroyedFrames += 1;
@@ -845,7 +879,8 @@ function queuePcmForRenderer(
 	samples: Float32Array,
 	options?: {readonly localMonitor?: boolean},
 ): boolean {
-	const targetId = pcmTargetClaim.targetWebContentsId;
+	const destination = pcmTargetClaim.destinationFor(bus);
+	const targetId = destination.webContentsId;
 	let target = targetId != null ? windowByWebContentsId(targetId) : null;
 	if (target == null && targetId != null) {
 		// Claimed window is gone: clear its claims (restoring
@@ -868,20 +903,25 @@ function queuePcmForRenderer(
 	pcmForwardedFrames += 1;
 	if (bus === 1) {
 		bus1ForwardedFrames += 1;
-		if (pcmTargetClaim.targetKind === 'mic-test') {
+		if (destination.kind === 'mic-test') {
 			bus1ForwardedMicTestTargetFrames += 1;
-		} else if (pcmTargetClaim.targetKind === 'voice') {
+		} else if (destination.kind === 'voice') {
 			bus1ForwardedVoiceTargetFrames += 1;
-		} else if (pcmTargetClaim.targetKind === 'discord') {
+		} else if (destination.kind === 'discord') {
+			// Hub invariant: never happens (discord claim does
+			// not decide bus 1); counted so a regression names
+			// itself instead of silently absorbing Fluxer PCM.
 			bus1ForwardedDiscordTargetFrames += 1;
 		}
+	} else if (bus === 2) {
+		bus2ForwardedFrames += 1;
 	} else if (bus === 252) {
 		bus252ForwardedFrames += 1;
-		if (pcmTargetClaim.targetKind === 'voice') {
+		if (destination.kind === 'voice') {
 			bus252ForwardedVoiceTargetFrames += 1;
-		} else if (pcmTargetClaim.targetKind === 'discord') {
+		} else if (destination.kind === 'discord') {
 			bus252ForwardedDiscordTargetFrames += 1;
-		} else if (pcmTargetClaim.targetKind === 'mic-test') {
+		} else if (destination.kind === 'mic-test') {
 			bus252ForwardedMicTestTargetFrames += 1;
 		}
 	}
@@ -1039,6 +1079,12 @@ function bridgeState(): unknown {
 			bus252ForwardedMicTestTargetFrames,
 			bus252DroppedNoTargetFrames,
 			bus252DroppedTargetDestroyedFrames,
+			bus2ForwardedFrames,
+			bus2DroppedNoTargetFrames,
+			discordPcmDeferredFrames,
+			discordPcmDeferredFlushes,
+			discordPcmDeferredDroppedFrames,
+			activityOwners: activityAggregator.activityOwners(),
 			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
 		},
 		// Retiring capture evidence at top level (renderer
@@ -1268,6 +1314,38 @@ function flushQueuedDiscordShareBacklog(): void {
 	flushDiscordShareBacklog();
 	lastDiscordPcmContainedShare = false;
 }
+function handleDiscordPcm(samples: Float32Array, containsShare: boolean): void {
+		// Engine Discord tap: bus 253 Master-only, bus 252
+		// Master + designated-output direct share (proof-gated
+		// in StudioEngine by episode stamp). Screen-share
+		// direct audio is never added. Only the displayed
+		// Discord send gain applies on top.
+		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) {
+			// Sending already ended (gate closed / activity
+			// off) but a share frame still arrived: the queued
+			// share-containing backlog must not survive into
+			// the next send episode, and the flag must not stay
+			// set to charge its Master backlog to the share
+			// counter.
+			flushQueuedDiscordShareBacklog();
+			return;
+		}
+		if (!containsShare && lastDiscordPcmContainedShare) {
+			// Share left the Discord mix (proof flip): discard
+			// the queued share-containing backlog instead of
+			// letting it play out, then queue Master-only.
+			flushDiscordShareBacklog();
+		}
+		const accepted = pushDiscordPcm(
+			scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0),
+			containsShare,
+		);
+		// Only a queued frame moves the flag: a frame the
+		// adapter rejected (not sending / not ready) queued
+		// nothing, and flagging it would charge the next
+		// episode's Master backlog to the share counter.
+		if (accepted) lastDiscordPcmContainedShare = containsShare;
+}
 const studioEngine = new StudioEngine({
 	// Latch transitions reach the renderer mirror immediately,
 	// even when recovery was proven owner-side after a respawn
@@ -1320,36 +1398,11 @@ const studioEngine = new StudioEngine({
 		}
 	},
 	onDiscordPcm: (samples, containsShare) => {
-		// Engine Discord tap: bus 253 Master-only, bus 252
-		// Master + designated-output direct share (proof-gated
-		// in StudioEngine by episode stamp). Screen-share
-		// direct audio is never added. Only the displayed
-		// Discord send gain applies on top.
-		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) {
-			// Sending already ended (gate closed / activity
-			// off) but a share frame still arrived: the queued
-			// share-containing backlog must not survive into
-			// the next send episode, and the flag must not stay
-			// set to charge its Master backlog to the share
-			// counter.
-			flushQueuedDiscordShareBacklog();
-			return;
-		}
-		if (!containsShare && lastDiscordPcmContainedShare) {
-			// Share left the Discord mix (proof flip): discard
-			// the queued share-containing backlog instead of
-			// letting it play out, then queue Master-only.
-			flushDiscordShareBacklog();
-		}
-		const accepted = pushDiscordPcm(
-			scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0),
-			containsShare,
-		);
-		// Only a queued frame moves the flag: a frame the
-		// adapter rejected (not sending / not ready) queued
-		// nothing, and flagging it would charge the next
-		// episode's Master backlog to the share counter.
-		if (accepted) lastDiscordPcmContainedShare = containsShare;
+		// Fluxer priority: bus1/2 already forwarded
+		// synchronously in this chunk; Discord tap queues
+		// one microtask later, order preserved, Master not
+		// duplicated (same engine master stage, gain only).
+		deferDiscordPcm(() => handleDiscordPcm(samples, containsShare));
 	},
 	onBlacklistSlots: (slotIds, reason) => persistBlacklistedSlots(slotIds, reason),
 	onEvent: (event) => {
@@ -2824,7 +2877,7 @@ export function registerStudioIpcHandlers(): void {
 				};
 			}
 			studioEngine.noteScreenReportSeq(seq);
-			applyActivityReport(report);
+			applyActivityReport(report, undefined, event.sender.id);
 			const desired = {
 				liveSharing: lastActivity.liveSharing === true,
 				screenShareAudioDirect:
@@ -2856,7 +2909,7 @@ export function registerStudioIpcHandlers(): void {
 				},
 			};
 		}
-		applyActivityReport(report);
+		applyActivityReport(report, undefined, event.sender.id);
 		const plan = powerManager.update(lastActivity, Date.now());
 		// Gate reports (mute/PTT/masterSendBlocked, source
 		// 'voice') are acked only after main applied them and
