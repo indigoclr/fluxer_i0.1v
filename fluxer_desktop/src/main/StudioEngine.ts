@@ -6,6 +6,7 @@ import {dirname, join} from 'node:path';
 import {createChildLogger} from '@electron/common/Logger';
 import {IDLE_ACTIVITY, type ActivityState, type ScreenShareAudioOutputIdentity} from '@electron/studio/Activity';
 import {isDiscordVoiceSendGateOpen, isPluginGateOpen} from '@electron/studio/Gate';
+import {MasterGateEpochTracker, type MasterPcmStamp} from '@electron/studio/MasterPcmStamp';
 import {projectRuntimeProfile} from '@electron/studio/RuntimeProfile';
 import {allInsertSlots, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
@@ -640,7 +641,11 @@ export interface StudioEngineCallbacks {
 	 * track and listened to locally by Monitor playback and
 	 * the mic test. There is no Voice/Mix split bus and no
 	 * Monitor cue / mic-test bus. */
-	readonly onMasterPcm?: (samples: Float32Array) => void;
+	/** Stamp: engine seq + generation + main gate epoch/open
+	 * (MasterPcmStamp), so the publish bridge can drop
+	 * duplicates, previous-engine tails and gate-closed
+	 * samples instead of trusting arrival order. */
+	readonly onMasterPcm?: (samples: Float32Array, stamp: MasterPcmStamp) => void;
 	/**
 	 * Direct share-audio PCM (bus 2): share-origin capture with
 	 * strip preamp/fader/pan only, bypassing mixer routing and
@@ -3045,6 +3050,8 @@ export class StudioEngine {
 	 * acks and share-proof verdicts are valid only for the
 	 * generation that produced them. */
 	private engineGeneration = 0;
+	/** Main-owned Master gate epoch for PCM stamps. */
+	private readonly masterGateEpochTracker = new MasterGateEpochTracker();
 	/** Anchored gate-proof epoch deadline: the FIRST unproven
 	 * report sets it; churn (identical or alternating gate
 	 * reports) joins the epoch and can never extend it, so a
@@ -3791,6 +3798,19 @@ export class StudioEngine {
 		}
 	}
 
+	/** Effective Master gate right now (same OR as
+	 * sendActivity), noted into the PCM gate epoch. */
+	private noteMasterGateEpoch(): {gateEpoch: number; gateOpen: boolean} {
+		return this.masterGateEpochTracker.note({
+			voiceSendMuted: this.activity.voiceSendMuted === true,
+			pushToTalkGated: this.activity.pushToTalkGated === true,
+			masterSendBlocked:
+				this.activity.masterSendBlocked === true ||
+				this.fixedInputError != null ||
+				this.gateAckFailed,
+		});
+	}
+
 	private sendActivity(): void {
 		// Fixed-input capture failure is a Master no-send
 		// condition owned here in main: OR it into the
@@ -3809,6 +3829,9 @@ export class StudioEngine {
 				this.fixedInputError != null ||
 				this.gateAckFailed,
 		};
+		// Gate epoch moves with the effective tuple even if
+		// no PCM frame is in flight to observe it.
+		this.noteMasterGateEpoch();
 		const baseJson = JSON.stringify({
 			type: 'activity',
 			screenSeq: this.screenReportSeq,
@@ -6542,7 +6565,13 @@ export class StudioEngine {
 				proofEpisode === (this.lastShareProofEpisodeRaw >>> 0) &&
 				audioShareProofProvenState(this.getSuppressionState());
 			try {
-				if (bus === PCM_BUS_MASTER) this.callbacks.onMasterPcm?.(samples);
+				if (bus === PCM_BUS_MASTER) {
+					this.callbacks.onMasterPcm?.(samples, {
+						seq,
+						engineGeneration: this.engineGeneration,
+						...this.noteMasterGateEpoch(),
+					});
+				}
 				else if (bus === PCM_BUS_SHARE_DIRECT) {
 					if (!shareFrameProven) {
 						this.shareDirectPcmDroppedEvents += 1;
