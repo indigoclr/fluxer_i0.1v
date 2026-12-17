@@ -369,6 +369,73 @@ export function getStudioVoiceGateAckState(): StudioVoiceGateAckState {
 	};
 }
 
+/**
+ * Why a live send would currently be silent, for honest
+ * surfaces whose own audio is NOT gated (the settings mic
+ * test return is audible while the gate is closed: the
+ * engine applies this gate only to send_live). A reason is
+ * named only when its field is KNOWN in this page lifetime:
+ * the reload initials are fail-closed true/true/true but
+ * unknown, and naming them would false-alarm before any
+ * owner/report has spoken. Gate-ack failure is named on its
+ * own latch (initially clear, so no false alarm either).
+ */
+export type StudioVoiceGateClosedReason =
+	| 'muted'
+	| 'push-to-talk'
+	| 'master-send-blocked'
+	| 'gate-ack-failed';
+
+export interface StudioVoiceGateKnownFlags {
+	readonly voiceSendMuted: boolean;
+	readonly pushToTalkGated: boolean;
+	readonly masterSendBlocked: boolean;
+}
+
+export interface StudioVoiceGateKnownState {
+	readonly desired: StudioVoiceGateSnapshot;
+	readonly known: StudioVoiceGateKnownFlags;
+	readonly ackFailed: boolean;
+	readonly closedReasons: ReadonlyArray<StudioVoiceGateClosedReason>;
+}
+
+/** Pure closed-reason derivation (exported for tests). */
+export function studioVoiceGateClosedReasons(input: {
+	readonly desired: Pick<
+		StudioVoiceGateSnapshot,
+		'voiceSendMuted' | 'pushToTalkGated' | 'masterSendBlocked'
+	>;
+	readonly known: StudioVoiceGateKnownFlags;
+	readonly ackFailed: boolean;
+}): Array<StudioVoiceGateClosedReason> {
+	const reasons: Array<StudioVoiceGateClosedReason> = [];
+	if (input.known.voiceSendMuted && input.desired.voiceSendMuted) reasons.push('muted');
+	if (input.known.pushToTalkGated && input.desired.pushToTalkGated) {
+		reasons.push('push-to-talk');
+	}
+	if (input.known.masterSendBlocked && input.desired.masterSendBlocked) {
+		reasons.push('master-send-blocked');
+	}
+	if (input.ackFailed) reasons.push('gate-ack-failed');
+	return reasons;
+}
+
+/** Current desired gate with per-field known-ness. */
+export function getStudioVoiceGateKnownState(): StudioVoiceGateKnownState {
+	const known: StudioVoiceGateKnownFlags = {
+		voiceSendMuted: voiceSendMutedKnown,
+		pushToTalkGated: pushToTalkGatedKnown,
+		masterSendBlocked: masterSendBlockedKnown,
+	};
+	const ackFailed = gateAckFailed();
+	return {
+		desired: desiredGate,
+		known,
+		ackFailed,
+		closedReasons: studioVoiceGateClosedReasons({desired: desiredGate, known, ackFailed}),
+	};
+}
+
 /** Fail-closed hook: lifecycle deactivates Master on failure. */
 export function onStudioVoiceGateAckChange(listener: (failed: boolean) => void): () => void {
 	gateAckListeners.add(listener);
