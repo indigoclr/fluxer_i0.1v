@@ -326,10 +326,13 @@ export interface StudioBridgeHandle {
 	 * LiveKit sender proof for the Master publication: the
 	 * RTCRtpSender exists, its track is the Master track and
 	 * live, the publication is unmuted, and outbound-rtp
-	 * bytes/packets actually sent so far. A published-but-
-	 * 0-byte track is NOT sending; the lifecycle only claims
-	 * Master after these counters increase past a baseline.
-	 * Never rejects: absence/failure is reported in the proof.
+	 * local-egress bytes/packets so far. Local egress is
+	 * what this sender handed to the transport; it is NOT
+	 * an SFU acknowledgement and never proves a peer heard
+	 * anything. A published-but-0-byte track is NOT sending;
+	 * the lifecycle only claims Master after these counters
+	 * increase past a baseline together with every content
+	 * hop. Never rejects: absence/failure is in the proof.
 	 */
 	probeMasterSender(): Promise<StudioMasterSenderProof>;
 	/** Direct audio-share (bus 2) publication planned/present.
@@ -384,16 +387,24 @@ export interface StudioBridgeHandle {
 	/** Per-bus PCM content/rate/jitter counters (proof). */
 	masterContentCounters(): StudioPcmContentCounters;
 	shareDirectContentCounters(): StudioPcmContentCounters;
-	/** Per-bus worklet drawn-frame counters, or null before
-	 * the processor first reports (unknown, never proof).
-	 * External evidence for gate-open drawn-content proof
-	 * and diagnostics; sender probes carry the same data. */
+	/** Per-bus worklet drawn + rendered-output counters, or
+	 * null before the processor first reports (unknown,
+	 * never proof). External evidence for gate-open audible
+	 * proof and diagnostics; sender probes carry the same. */
 	masterWorkletCounters(): StudioWorkletProofCounters | null;
 	shareDirectWorkletCounters(): StudioWorkletProofCounters | null;
 	/** Actual AudioContext sampleRate/state (proof, not the
 	 * requested 48 kHz). */
 	contextSampleRate(): number;
 	contextState(): string;
+	/** Actual AudioContext render clock (seconds): a running
+	 * state string with a frozen clock renders nothing. */
+	contextCurrentTimeSec(): number;
+	/** Master destination track muted flag (true = the
+	 * MediaStreamDestination source is not delivering, so
+	 * rendered frames never reach the sender track), or
+	 * null before the track exists. */
+	masterDestinationTrackMuted(): boolean | null;
 	/** Publish/unpublish evidence counters. */
 	publishCounters(): StudioBridgePublishCounters;
 }
@@ -702,6 +713,20 @@ export interface StudioWorkletProofCounters {
 	readonly processFrames: number;
 	readonly drawnFrames: number;
 	readonly drawnNonSilentFrames: number;
+	/** Frames actually written to the worklet output
+	 * (drawn + underrun fade + unprimed silence): the last
+	 * renderer hop before the destination track. */
+	readonly renderedFrames: number;
+	/** Rendered frames whose output peak was non-zero
+	 * (after fade shaping, so fade residue counts here). */
+	readonly renderedNonSilentFrames: number;
+	/** Rendered frames whose output peak reached audible
+	 * level (>= STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK). */
+	readonly renderedAudibleFrames: number;
+	/** Cumulative rendered output peak (linear, 1 = 0 dBFS). */
+	readonly renderedPeak: number;
+	/** Rendered output peak since the previous report. */
+	readonly renderedPeakSinceReport: number;
 	readonly underrunFrames: number;
 	readonly lastReportAtMs: number;
 }
@@ -716,7 +741,17 @@ export function parseStudioWorkletProofStats(
 	if (data == null || typeof data !== 'object') return null;
 	const record = data as Record<string, unknown>;
 	if (record.type !== 'studio-latency-stats') return null;
-	const fields = ['processFrames', 'drawnFrames', 'drawnNonSilentFrames', 'underrunFrames'] as const;
+	const fields = [
+		'processFrames',
+		'drawnFrames',
+		'drawnNonSilentFrames',
+		'renderedFrames',
+		'renderedNonSilentFrames',
+		'renderedAudibleFrames',
+		'renderedPeak',
+		'renderedPeakSinceReport',
+		'underrunFrames',
+	] as const;
 	for (const field of fields) {
 		const value = record[field];
 		if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
@@ -725,6 +760,11 @@ export function parseStudioWorkletProofStats(
 		processFrames: record.processFrames as number,
 		drawnFrames: record.drawnFrames as number,
 		drawnNonSilentFrames: record.drawnNonSilentFrames as number,
+		renderedFrames: record.renderedFrames as number,
+		renderedNonSilentFrames: record.renderedNonSilentFrames as number,
+		renderedAudibleFrames: record.renderedAudibleFrames as number,
+		renderedPeak: record.renderedPeak as number,
+		renderedPeakSinceReport: record.renderedPeakSinceReport as number,
 		underrunFrames: record.underrunFrames as number,
 		lastReportAtMs: nowMs,
 	};
@@ -739,26 +779,44 @@ export interface StudioMasterSenderProof {
 	readonly publicationMuted: boolean | null;
 	/** Sender track readyState ('live' expected), or null. */
 	readonly senderTrackState: string | null;
-	/** outbound-rtp bytesSent for audio, or null when stats
-	 * are unavailable / carry no audio outbound report. */
-	readonly bytesSent: number | null;
-	readonly packetsSent: number | null;
+	/** outbound-rtp bytesSent for audio, renamed for what
+	 * it is: LOCAL egress from this sender into the
+	 * transport. It is not an SFU ack, not peer receipt,
+	 * and advancing local egress over silent content is
+	 * exactly the DTX-off silence-packet failure. Null
+	 * when stats are unavailable / carry no audio report. */
+	readonly localEgressBytesSent: number | null;
+	readonly localEgressPacketsSent: number | null;
+	/** outbound-rtp report timestamp (performance timeline,
+	 * ms) and its age at probe read: a replayed/cached
+	 * stats report is stale evidence even when its byte
+	 * counters look larger than the baseline. */
+	readonly localEgressStatsTimestampMs: number | null;
+	readonly localEgressStatsAgeMs: number | null;
 	readonly atMs: number;
-	/** Actual bridge AudioContext state/sampleRate at probe
-	 * time: counters from a suspended or wrong-rate context
-	 * are silence/wrong-pitch packets, never proof. */
+	/** Actual bridge AudioContext state/sampleRate/render
+	 * clock at probe time: counters from a suspended,
+	 * wrong-rate or clock-frozen context are silence /
+	 * wrong-pitch packets, never proof. */
 	readonly contextState: string | null;
 	readonly contextSampleRate: number | null;
+	readonly contextCurrentTimeSec: number | null;
+	/** Destination (MediaStreamDestination) track state:
+	 * rendered frames only reach the sender while this
+	 * track is live and unmuted. Null = no track yet. */
+	readonly destinationTrackState: string | null;
+	readonly destinationTrackMuted: boolean | null;
 	/** Sender track enabled flag (a disabled track sends
 	 * silence frames whose counters still advance). */
 	readonly trackEnabled: boolean | null;
 	/** PCM content counters for this bus at probe time: the
 	 * claim requires content to advance with the counters. */
 	readonly content: StudioPcmContentCounters | null;
-	/** Worklet drawn-frame counters for this bus at probe
-	 * time: PCM reaching the bridge is not proof the ring
-	 * was drawn into the track. Null = no worklet report
-	 * yet (unknown, never proof). */
+	/** Worklet drawn + rendered-output counters for this
+	 * bus at probe time: PCM reaching the bridge is not
+	 * proof the ring was drawn, and drawn non-silence is
+	 * not proof audible samples were rendered to the
+	 * destination. Null = no worklet report yet. */
 	readonly worklet: StudioWorkletProofCounters | null;
 	/** media-source stats when the browser reports them
 	 * (diagnostic content evidence; absence is not proof
@@ -773,15 +831,19 @@ interface SenderStatsEntry {
 	readonly type?: string;
 	readonly kind?: string;
 	readonly mediaType?: string;
+	/** RTCStats field names (kept verbatim at this seam). */
 	readonly bytesSent?: number;
 	readonly packetsSent?: number;
+	readonly timestamp?: number;
 	readonly totalAudioEnergy?: number;
 	readonly totalSamplesDuration?: number;
 }
 
 export interface StudioSenderStats {
-	readonly bytesSent: number | null;
-	readonly packetsSent: number | null;
+	/** Local egress only (see StudioMasterSenderProof). */
+	readonly localEgressBytesSent: number | null;
+	readonly localEgressPacketsSent: number | null;
+	readonly localEgressStatsTimestampMs: number | null;
 	readonly audioEnergy: number | null;
 	readonly samplesDurationSec: number | null;
 }
@@ -800,8 +862,9 @@ export function parseMasterSenderStats(
 		| null
 		| undefined,
 ): StudioSenderStats {
-	let bytesSent: number | null = null;
-	let packetsSent: number | null = null;
+	let localEgressBytesSent: number | null = null;
+	let localEgressPacketsSent: number | null = null;
+	let localEgressStatsTimestampMs: number | null = null;
 	let audioEnergy: number | null = null;
 	let samplesDurationSec: number | null = null;
 	try {
@@ -810,10 +873,16 @@ export function parseMasterSenderStats(
 			if (kind != null && kind !== 'audio') return;
 			if (entry?.type === 'outbound-rtp') {
 				if (typeof entry.bytesSent === 'number' && Number.isFinite(entry.bytesSent)) {
-					bytesSent = (bytesSent ?? 0) + entry.bytesSent;
+					localEgressBytesSent = (localEgressBytesSent ?? 0) + entry.bytesSent;
 				}
 				if (typeof entry.packetsSent === 'number' && Number.isFinite(entry.packetsSent)) {
-					packetsSent = (packetsSent ?? 0) + entry.packetsSent;
+					localEgressPacketsSent = (localEgressPacketsSent ?? 0) + entry.packetsSent;
+				}
+				if (typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)) {
+					localEgressStatsTimestampMs =
+						localEgressStatsTimestampMs == null
+							? entry.timestamp
+							: Math.max(localEgressStatsTimestampMs, entry.timestamp);
 				}
 			} else if (entry?.type === 'media-source') {
 				if (typeof entry.totalAudioEnergy === 'number' && Number.isFinite(entry.totalAudioEnergy)) {
@@ -825,9 +894,15 @@ export function parseMasterSenderStats(
 			}
 		});
 	} catch {
-		return {bytesSent: null, packetsSent: null, audioEnergy: null, samplesDurationSec: null};
+		return {
+			localEgressBytesSent: null,
+			localEgressPacketsSent: null,
+			localEgressStatsTimestampMs: null,
+			audioEnergy: null,
+			samplesDurationSec: null,
+		};
 	}
-	return {bytesSent, packetsSent, audioEnergy, samplesDurationSec};
+	return {localEgressBytesSent, localEgressPacketsSent, localEgressStatsTimestampMs, audioEnergy, samplesDurationSec};
 }
 
 export type StudioSenderProofReason =
@@ -850,7 +925,15 @@ export type StudioSenderProofReason =
 	| 'content-silent'
 	| 'worklet-not-drawing'
 	| 'worklet-content-silent'
+	| 'worklet-not-rendering'
+	| 'worklet-rendered-silent'
+	| 'destination-track-muted'
+	| 'destination-track-ended'
+	| 'context-clock-stalled'
 	| 'sender-counters-stalled'
+	| 'sender-counters-reset'
+	| 'worklet-counters-reset'
+	| 'sender-stats-stale'
 	| 'sender-baseline-missing';
 
 /** Worklet report older than this is not a live render path
@@ -859,19 +942,43 @@ export const STUDIO_WORKLET_PROOF_FRESH_MS = 750;
 /** Drawn frames that must advance with the sender counters
  * (10 ms at 48 kHz, mirroring the PCM content minimum). */
 export const STUDIO_WORKLET_MIN_DRAWN_ADVANCE_FRAMES = 480;
+/** Rendered output frames that must advance likewise: drawn
+ * frames that never render to the destination are not a
+ * send, however fresh the ring counters look. */
+export const STUDIO_WORKLET_MIN_RENDERED_ADVANCE_FRAMES = 480;
+/** outbound-rtp report older than this at probe read is a
+ * cached/replayed stats snapshot, not current local egress.
+ * getStats gathers fresh counters; 2 s is far past gather
+ * latency and inside the sender-stall deadline. */
+export const STUDIO_SENDER_STATS_FRESH_MS = 2_000;
 
 /**
  * Evaluate sender content proof with its named failure.
- * True (`sender-proven`) only when bytes/packets actually
- * left after `baseline` AND every hop carried real signal:
- * sender present/unmuted/live/enabled, context running at a
- * real 48 kHz, PCM content advanced at a measured-valid
+ * True (`sender-proven`) only when local-egress bytes/
+ * packets actually left this sender after `baseline` AND
+ * every renderer hop carried real signal: sender present/
+ * unmuted/live/enabled, context running at a real 48 kHz
+ * with an advancing render clock, destination track live
+ * and unmuted, PCM content advanced at a measured-valid
  * rate and jitter with non-silent frames (unless silence is
- * proven intentional by the caller), and the worklet
- * actually drew those frames into the track. All-silence,
- * an undrawn ring and an unmeasured rate each fail with
- * their own name instead of passing on DTX-off silence
- * packets whose counters advance regardless. Pure.
+ * proven intentional by the caller), the worklet drew those
+ * frames, and audible samples were actually rendered to
+ * the output when the PCM carried audible content.
+ * All-silence, an undrawn/unrendered ring and an unmeasured
+ * rate each fail with their own name instead of passing on
+ * DTX-off silence packets whose local-egress counters
+ * advance regardless. Local egress is never an SFU ack:
+ * this proof ends at this sender's transport.
+ *
+ * Counter resets (sender/ICE replacement, bus restart with
+ * a fresh worklet) fail as `*-counters-reset` with
+ * `rebaseline: true`: the old baseline can never be crossed
+ * again, so callers must re-baseline to `current` and
+ * re-prove from there instead of waiting out a stall
+ * deadline against a dead baseline. A stats report whose
+ * timestamp did not advance, or that is already stale at
+ * read time, fails as `sender-stats-stale` likewise.
+ * Pure.
  */
 export function evaluateStudioSenderProof(
 	baseline: StudioMasterSenderProof | null,
@@ -881,8 +988,9 @@ export function evaluateStudioSenderProof(
 		readonly requireAudible?: boolean;
 		readonly allowJitterInvalid?: boolean;
 	},
-): {advanced: boolean; reason: StudioSenderProofReason} {
+): {advanced: boolean; reason: StudioSenderProofReason; rebaseline?: true} {
 	const fail = (reason: StudioSenderProofReason) => ({advanced: false, reason});
+	const rebaseline = (reason: StudioSenderProofReason) => ({advanced: false, reason, rebaseline: true as const});
 	// Any proof error (stats unreadable, sender track mismatch,
 	// bridge AudioContext not running) voids the counters.
 	if (current.error != null) return fail('sender-proof-error');
@@ -890,6 +998,11 @@ export function evaluateStudioSenderProof(
 	if (current.publicationMuted !== false) return fail('sender-muted');
 	if (current.senderTrackState !== 'live') return fail('sender-track-ended');
 	if (current.trackEnabled !== true) return fail('sender-track-disabled');
+	// Destination hop: rendered frames reach the sender only
+	// while the MediaStreamDestination track is live and its
+	// source is delivering (unmuted). Unknown is not proof.
+	if (current.destinationTrackState !== 'live') return fail('destination-track-ended');
+	if (current.destinationTrackMuted !== false) return fail('destination-track-muted');
 	const context = evaluateStudioAudioContextProof({
 		state: current.contextState,
 		sampleRate: current.contextSampleRate,
@@ -898,11 +1011,35 @@ export function evaluateStudioSenderProof(
 		return fail(context.reason === 'context-ok' ? 'context-unknown' : context.reason);
 	}
 	if (baseline == null) return fail('sender-baseline-missing');
+	// Render clock: 'running' with a frozen currentTime
+	// renders nothing into the destination. A clock that
+	// went backwards is a new context: re-baseline.
+	if (baseline.contextCurrentTimeSec != null && current.contextCurrentTimeSec != null) {
+		if (current.contextCurrentTimeSec < baseline.contextCurrentTimeSec) {
+			return rebaseline('context-clock-stalled');
+		}
+		if (current.contextCurrentTimeSec <= baseline.contextCurrentTimeSec) {
+			return fail('context-clock-stalled');
+		}
+	} else if (current.contextCurrentTimeSec == null) {
+		return fail('context-clock-stalled');
+	}
 	const contentReason = studioPcmContentAdvanceReason(baseline.content, current.content, {
 		requireAudible: options?.requireAudible,
 		allowJitterInvalid: options?.allowJitterInvalid,
 	});
 	if (contentReason != null) return fail(contentReason);
+	if (
+		baseline.worklet != null &&
+		current.worklet != null &&
+		(current.worklet.drawnFrames < baseline.worklet.drawnFrames ||
+			current.worklet.renderedFrames < baseline.worklet.renderedFrames ||
+			current.worklet.processFrames < baseline.worklet.processFrames)
+	) {
+		// Fresh worklet (bus restart): cumulative counters
+		// restarted below the baseline and can never cross it.
+		return rebaseline('worklet-counters-reset');
+	}
 	if (
 		baseline.worklet == null ||
 		current.worklet == null ||
@@ -911,12 +1048,19 @@ export function evaluateStudioSenderProof(
 	) {
 		return fail('worklet-not-drawing');
 	}
-	// Drawn silence is a failure only when the PCM itself
-	// carried non-silent content that never reached the
-	// track (starved/wrong ring). PCM silence drawn as
-	// silence is a quiet-but-live path (empty-but-valid):
-	// failing it dropped a healthy send 2 s after gate open
-	// and demanded speech before any recovery.
+	if (
+		current.worklet.renderedFrames - baseline.worklet.renderedFrames <
+		STUDIO_WORKLET_MIN_RENDERED_ADVANCE_FRAMES
+	) {
+		return fail('worklet-not-rendering');
+	}
+	// Drawn/rendered silence is a failure only when the PCM
+	// itself carried non-silent content that never reached
+	// the track (starved/wrong ring, fade-only residue).
+	// PCM silence rendered as silence is a quiet-but-live
+	// path (empty-but-valid): failing it dropped a healthy
+	// send 2 s after gate open and demanded speech before
+	// any recovery.
 	const pcmNonSilentAdvanced =
 		baseline.content != null &&
 		current.content != null &&
@@ -927,18 +1071,59 @@ export function evaluateStudioSenderProof(
 	) {
 		return fail('worklet-content-silent');
 	}
+	if (
+		(pcmNonSilentAdvanced || options?.requireAudible === true) &&
+		current.worklet.renderedAudibleFrames <= baseline.worklet.renderedAudibleFrames
+	) {
+		// Drawn non-silence that renders below audible level
+		// (fade residue, near-zero samples) is not audible
+		// proof, however the drawn counters look.
+		return fail('worklet-rendered-silent');
+	}
+	// Local-egress counters: a decrease is a sender/stats
+	// epoch reset, not a stall; a non-advancing or aged
+	// stats timestamp is a stale report, not current egress.
+	if (
+		(baseline.localEgressBytesSent != null &&
+			current.localEgressBytesSent != null &&
+			current.localEgressBytesSent < baseline.localEgressBytesSent) ||
+		(baseline.localEgressPacketsSent != null &&
+			current.localEgressPacketsSent != null &&
+			current.localEgressPacketsSent < baseline.localEgressPacketsSent) ||
+		(baseline.localEgressStatsTimestampMs != null &&
+			current.localEgressStatsTimestampMs != null &&
+			current.localEgressStatsTimestampMs < baseline.localEgressStatsTimestampMs)
+	) {
+		return rebaseline('sender-counters-reset');
+	}
+	if (
+		current.localEgressStatsAgeMs == null ||
+		current.localEgressStatsAgeMs > STUDIO_SENDER_STATS_FRESH_MS ||
+		(baseline.localEgressStatsTimestampMs != null &&
+			current.localEgressStatsTimestampMs != null &&
+			current.localEgressStatsTimestampMs <= baseline.localEgressStatsTimestampMs)
+	) {
+		return rebaseline('sender-stats-stale');
+	}
 	const bytesAdvanced =
-		baseline.bytesSent != null && current.bytesSent != null && current.bytesSent > baseline.bytesSent;
+		baseline.localEgressBytesSent != null &&
+		current.localEgressBytesSent != null &&
+		current.localEgressBytesSent > baseline.localEgressBytesSent;
 	const packetsAdvanced =
-		baseline.packetsSent != null && current.packetsSent != null && current.packetsSent > baseline.packetsSent;
+		baseline.localEgressPacketsSent != null &&
+		current.localEgressPacketsSent != null &&
+		current.localEgressPacketsSent > baseline.localEgressPacketsSent;
 	if (!bytesAdvanced && !packetsAdvanced) return fail('sender-counters-stalled');
 	return {advanced: true, reason: 'sender-proven'};
 }
 
-/** Audible drawn content advanced past the baseline: PCM
- * non-silent frames AND worklet drawn non-silent frames.
- * Separate from liveness — a quiet path is live without
- * this, and this is what gate-open re-proof tracks. */
+/** Audible rendered content advanced past the baseline:
+ * PCM non-silent frames AND worklet drawn non-silent frames
+ * AND rendered audible frames (output peak at audible
+ * level after fade shaping). Separate from liveness — a
+ * quiet path is live without this, and this is what
+ * gate-open re-proof tracks. Drawn-only advance (fade
+ * residue, near-zero output) is not audible. */
 export function studioSenderProofAudible(
 	baseline: StudioMasterSenderProof | null,
 	current: StudioMasterSenderProof,
@@ -949,7 +1134,8 @@ export function studioSenderProofAudible(
 		current.content.nonSilentFrames > baseline.content.nonSilentFrames &&
 		baseline.worklet != null &&
 		current.worklet != null &&
-		current.worklet.drawnNonSilentFrames > baseline.worklet.drawnNonSilentFrames
+		current.worklet.drawnNonSilentFrames > baseline.worklet.drawnNonSilentFrames &&
+		current.worklet.renderedAudibleFrames > baseline.worklet.renderedAudibleFrames
 	);
 }
 
@@ -1090,7 +1276,7 @@ async function createBusTrack(
 	bus: number,
 	channels: number,
 	onWorkletStats: (stats: StudioWorkletProofCounters) => void,
-): Promise<{track: MediaStreamTrack; node: AudioWorkletNode}> {
+): Promise<{track: MediaStreamTrack; node: AudioWorkletNode; destination: MediaStreamAudioDestinationNode}> {
 	await ensureWorklet(context);
 	const node = new AudioWorkletNode(context, 'fluxer-studio-pcm', {
 		numberOfInputs: 0,
@@ -1109,7 +1295,10 @@ async function createBusTrack(
 	node.connect(destination);
 	const track = destination.stream.getAudioTracks()[0];
 	if (track == null) throw new Error('studio PCM destination produced no track');
-	return {track, node};
+	// Destination retained: sender proof reads its track
+	// state/muted flag (rendered frames reach the sender
+	// only while this hop is live and delivering).
+	return {track, node, destination};
 }
 
 /**
@@ -1272,7 +1461,11 @@ export async function startStudioPcmBridge(
 		name: string;
 		/** Share designation identity (bus 2); '' for Master. */
 		identity: string;
-		created: {track: MediaStreamTrack; node: AudioWorkletNode} | null;
+		created: {
+			track: MediaStreamTrack;
+			node: AudioWorkletNode;
+			destination: MediaStreamAudioDestinationNode;
+		} | null;
 		publication: LocalTrackPublication | null;
 		/** Name/identity the live publication was published
 		 * under; a mismatch with current intent means a flip
@@ -2570,11 +2763,16 @@ export async function startStudioPcmBridge(
 			senderPresent: false,
 			publicationMuted: null,
 			senderTrackState: null,
-			bytesSent: null,
-			packetsSent: null,
+			localEgressBytesSent: null,
+			localEgressPacketsSent: null,
+			localEgressStatsTimestampMs: null,
+			localEgressStatsAgeMs: null,
 			atMs,
 			contextState: context.state,
 			contextSampleRate: context.sampleRate,
+			contextCurrentTimeSec: context.currentTime,
+			destinationTrackState: state.created?.destination.stream.getAudioTracks()[0]?.readyState ?? null,
+			destinationTrackMuted: state.created?.destination.stream.getAudioTracks()[0]?.muted ?? null,
 			trackEnabled: state.created?.track.enabled ?? null,
 			content,
 			worklet: state.worklet,
@@ -2594,16 +2792,24 @@ export async function startStudioPcmBridge(
 			return absent(`${state.label} publication stale (absent from participant)`);
 		}
 		const sender = publication.track?.sender ?? null;
+		const destinationTrack = state.created.destination.stream.getAudioTracks()[0] ?? null;
 		const base: StudioMasterSenderProof = {
 			publicationPresent: true,
 			senderPresent: sender != null && sender.track === track,
 			publicationMuted: publication.isMuted ?? null,
 			senderTrackState: sender?.track?.readyState ?? null,
-			bytesSent: null,
-			packetsSent: null,
+			localEgressBytesSent: null,
+			localEgressPacketsSent: null,
+			localEgressStatsTimestampMs: null,
+			localEgressStatsAgeMs: null,
 			atMs,
 			contextState: context.state,
 			contextSampleRate: context.sampleRate,
+			contextCurrentTimeSec: context.currentTime,
+			// Destination identity: the destination stream must
+			// still carry exactly the published track.
+			destinationTrackState: destinationTrack === track ? destinationTrack.readyState : null,
+			destinationTrackMuted: destinationTrack === track ? destinationTrack.muted : null,
 			trackEnabled: track.enabled,
 			content,
 			worklet: state.worklet,
@@ -2639,13 +2845,32 @@ export async function startStudioPcmBridge(
 		try {
 			const report = await sender.getStats();
 			const stats = parseMasterSenderStats(report);
+			// Stats age on the performance timeline (the
+			// RTCStats timestamp origin), read after gather:
+			// a cached report is stale local-egress evidence.
+			// Context/destination are re-read after the await
+			// so a suspension during gather voids this proof
+			// instead of riding the pre-gather snapshot.
+			const statsAgeMs =
+				stats.localEgressStatsTimestampMs == null
+					? null
+					: Math.max(0, performance.now() - stats.localEgressStatsTimestampMs);
+			const liveDestinationTrack = state.created.destination.stream.getAudioTracks()[0] ?? null;
 			return {
 				...base,
 				...stats,
+				localEgressStatsAgeMs: statsAgeMs,
+				contextState: context.state,
+				contextSampleRate: context.sampleRate,
+				contextCurrentTimeSec: context.currentTime,
+				destinationTrackState: liveDestinationTrack === track ? liveDestinationTrack.readyState : null,
+				destinationTrackMuted: liveDestinationTrack === track ? liveDestinationTrack.muted : null,
 				error:
-					stats.bytesSent == null && stats.packetsSent == null
-						? `${state.label} sender stats carry no audio outbound-rtp counters`
-						: null,
+					stats.localEgressBytesSent == null && stats.localEgressPacketsSent == null
+						? `${state.label} sender stats carry no audio outbound-rtp local-egress counters`
+						: context.state !== 'running'
+							? `${state.label} AudioContext not running (${context.state})`
+							: null,
 			};
 		} catch (error) {
 			return {
@@ -2747,6 +2972,9 @@ export async function startStudioPcmBridge(
 		shareDirectWorkletCounters: () => (shareState.worklet == null ? null : {...shareState.worklet}),
 		contextSampleRate: () => context.sampleRate,
 		contextState: () => context.state,
+		contextCurrentTimeSec: () => context.currentTime,
+		masterDestinationTrackMuted: () =>
+			masterState.created?.destination.stream.getAudioTracks()[0]?.muted ?? null,
 		publishCounters: () => ({
 			...publishCounters,
 			gateRefusalsByReason: {...publishCounters.gateRefusalsByReason},
