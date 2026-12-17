@@ -26,12 +26,11 @@ import {
 	selectMinimalMixer,
 	STEREO_BUS_DISPLAY_NAME,
 } from '@app/features/voice/components/mixer/MinimalMixer';
-import {setStudioMixerOpen} from '@app/features/voice/components/mixer/StudioMixerPanel';
+import {setStudioMixerOpen, VoiceInputLevelReasonSlot} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {getSectionDefinition} from '@app/features/user/components/settings_utils/SettingsSectionRegistry';
 import {useLingui} from '@lingui/react/macro';
 import {createDynamicDisplayRef} from '@app/features/voice/studio/DynamicDisplayVisibility';
-import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMeterProof';
 import {
 	engineMaterialKey,
 	noteSettingsPoll,
@@ -41,6 +40,7 @@ import {
 } from '@app/features/voice/components/mixer/MixerRenderStability';
 import {
 	formatStudioLatencyDiagnostics,
+	formatStudioLatencyValueLines,
 	getStudioLatencySnapshot,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
@@ -278,6 +278,14 @@ interface EngineStatus {
 		captureRingMicMs: number;
 		captureRingInputMs: number;
 		engineProcessMsMax: number;
+	} | null;
+	/** Discord receive latency values (ruling 2): settings
+	 * latency lines only, stripped from the 音声デバッグ copy. */
+	discordReceiveLatency?: {
+		adaptiveWindowMs: number;
+		jitterP95Ms: number;
+		receiving: boolean;
+		voiceStatus: string;
 	} | null;
 	droppedPcmFrames?: number;
 	silenceWarning?: {source?: string; silent: boolean; message?: string; kind?: string} | null;
@@ -1221,7 +1229,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				: engine.running
 					? `音声エンジン: ${engine.ready ? '動作中' : '起動中…'}${engine.activity?.inCall ? '（通話接続中）' : engine.monitorMode ? '（モニター）' : ''}${engine.version ? ` v${engine.version}` : ''}${
 							engine.platform ? ` (${engine.platform})` : ''
-						}${engine.restartCount ? ` / 再起動 ${engine.restartCount} 回` : ''}${
+						}${
 							engine.levels
 								? ` / Master L ${(engine.levels.masterLeftDb ?? engine.levels.liveLeftDb).toFixed(1)}dB R ${(engine.levels.masterRightDb ?? engine.levels.liveRightDb).toFixed(1)}dB`
 								: ''
@@ -1237,18 +1245,25 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 	// ring, engine tick/process, PCM transfer, worklet standing)
 	// are labelled 実測, plug-in latency 申告, and the total stays
 	// a design estimate. See LatencyDiagnostics for the rules.
+	// Ruling-2 latency values (Discord receive adaptive
+	// window / jitter p95, tick-late total) keep this display
+	// destination even when the engine latency object is
+	// absent; they never enter 音声デバッグ.
 	const latencyLines: ReadonlyArray<string> = engine?.latency
 		? formatStudioLatencyDiagnostics({
 				latency: engine.latency,
 				measured: engine.latencyDiagnostics ?? engine.levels ?? null,
+				discordReceive: engine.discordReceiveLatency ?? null,
 				snapshot: getStudioLatencySnapshot(),
 				slotNameFor: (slotId) =>
 					[...(profile?.voiceFx.vst3Slots ?? []), ...(profile?.strips.flatMap((strip) => strip.inserts ?? []) ?? []), ...(profile?.buses.flatMap((bus) => bus.inserts ?? []) ?? [])].find(
 						(slot) => slot.id === slotId,
 					)?.name,
-				droppedPcmFrames: engine.droppedPcmFrames,
-			})
-		: [];
+				})
+		: formatStudioLatencyValueLines({
+				measured: engine?.latencyDiagnostics ?? engine?.levels ?? null,
+				discordReceive: engine?.discordReceiveLatency ?? null,
+			});
 
 	// ---- actions ----
 	const resetSettings = async (): Promise<void> => {
@@ -1544,7 +1559,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 						<section className={styles.embeddedMixer} aria-label="ミキサー" data-flx="user.studio-tab.embedded-mixer">
 							<div className={styles.embeddedMixerHeader} data-flx="user.studio-tab.embedded-mixer-header">
 								<strong data-flx="user.studio-tab.embedded-mixer-title">ミキサー</strong>
-								<MixerMeterProofLine surface="settings" />
 								<MixerViewControls profile={profile} onEdit={update} />
 							</div>
 							<MixerStripBank
@@ -1557,6 +1571,7 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 								latency={bankLatency}
 								onEdit={update}
 							/>
+							<VoiceInputLevelReasonSlot />
 						</section>
 					) : undefined}
 					/>
