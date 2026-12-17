@@ -50,8 +50,10 @@ describe('StudioPcmContentMeter (content / rate / jitter evidence)', () => {
 
 	it('names a 44.1 kHz feed labelled 48 kHz as rate-invalid', () => {
 		const meter = new StudioPcmContentMeter();
-		// 220.5 samples/ch per 5 ms ≈ 44.1 kHz.
-		for (let i = 0; i <= 120; i += 1) {
+		// 220.5 samples/ch per 5 ms ≈ 44.1 kHz. Two
+		// consecutive invalid windows name rate-invalid;
+		// one window alone stays unmeasured (burst guard).
+		for (let i = 0; i <= 240; i += 1) {
 			meter.note(frame(i % 2 === 0 ? 220 : 221), 2, i * 5);
 		}
 		const snap = meter.snapshot();
@@ -60,6 +62,70 @@ describe('StudioPcmContentMeter (content / rate / jitter evidence)', () => {
 		expect(isStudioPcmRateValid(44100)).toBe(false);
 		expect(isStudioPcmRateValid(48000)).toBe(true);
 		expect(isStudioPcmRateValid(null)).toBeNull();
+	});
+
+	it('residue below -80 dBFS is non-silent but never audible, and names itself', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, i * 5);
+		const baseline = meter.snapshot();
+		// -115 dBFS residue: non-zero, far below audible.
+		for (let i = 121; i <= 124; i += 1) meter.note(frame(240, 0.0000018), 2, i * 5);
+		const snap = meter.snapshot();
+		expect(snap.nonSilentFrames).toBeGreaterThan(baseline.nonSilentFrames);
+		expect(snap.audibleFrames).toBe(baseline.audibleFrames);
+		expect(snap.peakBuckets[1]).toBe(4);
+		expect(studioPcmContentAdvanceReason(baseline, snap, {requireAudible: true})).toBe(
+			'content-residue-silent',
+		);
+		// Liveness without audible requirement stays quiet-alive.
+		expect(studioPcmContentAdvanceReason(baseline, snap)).toBeNull();
+	});
+
+	it('seq basis: catch-up burst does not read as high rate; dup/gap/reset counted apart', () => {
+		const meter = new StudioPcmContentMeter();
+		// 5 ms frames seq 0..60 arriving on time (0..300 ms),
+		// then a 200 ms stall whose 40 queued frames burst in
+		// at 500 ms, then on-time frames to 700 ms.
+		for (let seq = 0; seq <= 60; seq += 1) meter.note(frame(240), 2, seq * 5, seq);
+		for (let seq = 61; seq <= 100; seq += 1) meter.note(frame(240), 2, 500, seq);
+		for (let seq = 101; seq <= 140; seq += 1) {
+			meter.note(frame(240), 2, 500 + (seq - 100) * 5, seq);
+		}
+		const snap = meter.snapshot();
+		expect(snap.rateValid).toBe(true);
+		expect(snap.invalidRateWindows).toBe(0);
+		expect(snap.seqGaps).toBe(0);
+		// Duplicate adds no production; missing seqs are a
+		// counted gap; backwards seq is a counted reset into
+		// a fresh unmeasured episode.
+		meter.note(frame(240), 2, 705, 140);
+		meter.note(frame(240), 2, 710, 143);
+		expect(meter.snapshot().seqDuplicates).toBe(1);
+		expect(meter.snapshot().seqGaps).toBe(2);
+		meter.note(frame(240), 2, 715, 0);
+		expect(meter.snapshot().seqResets).toBe(1);
+		expect(meter.snapshot().rateValid).toBeNull();
+	});
+
+	it('one invalid rate window is evidence only; consecutive windows name it', () => {
+		const meter = new StudioPcmContentMeter();
+		// Valid 48 kHz first (one 500 ms window, i=0..100).
+		for (let i = 0; i <= 101; i += 1) meter.note(frame(240), 2, i * 5);
+		expect(meter.snapshot().rateValid).toBe(true);
+		// One 44.1 kHz window: prior verdict stands, counted.
+		for (let i = 102; i <= 201; i += 1) {
+			meter.note(frame(i % 2 === 0 ? 220 : 221), 2, i * 5);
+		}
+		const oneBad = meter.snapshot();
+		expect(oneBad.invalidRateWindows).toBe(1);
+		expect(oneBad.consecutiveInvalidRateWindows).toBe(1);
+		expect(oneBad.rateValid).toBe(true);
+		// Second consecutive invalid window names rate-invalid.
+		for (let i = 202; i <= 301; i += 1) {
+			meter.note(frame(i % 2 === 0 ? 220 : 221), 2, i * 5);
+		}
+		expect(meter.snapshot().rateValid).toBe(false);
+		expect(meter.snapshot().consecutiveInvalidRateWindows).toBeGreaterThanOrEqual(2);
 	});
 
 	it('a stall resets the rate verdict instead of proving the resumed feed', () => {
