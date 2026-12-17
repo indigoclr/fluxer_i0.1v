@@ -1291,7 +1291,7 @@ describe('vst3 host', () => {
 		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_RETRY_RESTART_AFTER_MS, mode: 'force'})).toBe(true);
 		expect(shouldRestartPendingVst3Scan({startedAtMs, nowMs: startedAtMs + VST3_SCAN_HARD_TIMEOUT_MS, mode: 'catalog'})).toBe(false);
 		// The IPC wiring actually applies both bounds.
-		const ipc = fs.readFileSync(new URL('../main/StudioIpc.ts', import.meta.url), 'utf8');
+		const ipc = fs.readFileSync(new URL('../main/StudioIpc.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(ipc).toContain('timeout: VST3_SCAN_HARD_TIMEOUT_MS');
 		expect(ipc).toContain('shouldRestartPendingVst3Scan({startedAtMs: pendingEntry.startedAtMs');
 		expect(ipc).toContain('entry.kill()');
