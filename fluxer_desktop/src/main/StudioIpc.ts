@@ -79,6 +79,10 @@ import {
 	validateDiscordToken,
 	sendDiscordMessage,
 	setDiscordSending,
+	pauseDiscordSendingForGate,
+	pauseDiscordSendingForGateAckFailure,
+	resumeDiscordSendingIfIntent,
+	setDiscordSendRetryGuard,
 } from '@electron/main/DiscordBotAdapter';
 import {audioShareEffectiveEnabled, audioShareProofProvenState, locateStudioEngineBinary, mergePluginStateIntoProfile, StudioEngine, suppressionMaterialKeyOf} from '@electron/main/StudioEngine';
 import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
@@ -1581,6 +1585,14 @@ function pcmConsumerDebugSnapshot(
 				discardedEvents: suppression?.audioShareProofDiscardedEvents ?? null,
 				wantedState: suppression?.audioShareWantedState ?? null,
 				directLive: suppression?.audioShareDirectLive ?? null,
+				// Engine send gate (single needed && proven &&
+				// established judgment) + main named rejection
+				// evidence: a contradictory tuple reads here as
+				// gateLive/directLive false with the reason named.
+				sendGate: suppression?.audioShareSendGate ?? null,
+				sendGateLive: suppression?.audioShareSendGateLive ?? null,
+				sendGateRejectedEvents: suppression?.audioShareSendGateRejectedEvents ?? null,
+				sendGateLastRejection: suppression?.audioShareSendGateLastRejection ?? null,
 			},
 			capture: {
 				live: suppression?.audioShareCaptureLive ?? null,
@@ -1732,6 +1744,33 @@ function suppressionBridgeSnapshot(): unknown {
 		staleReportsDiscarded: suppression.suppressionStaleReportsDiscarded ?? null,
 		incompleteReportsDiscarded: suppression.suppressionIncompleteReportsDiscarded ?? null,
 		captureLive: suppression.audioShareCaptureLive ?? null,
+		audioShareSeparationProven: suppression.audioShareSeparationProven ?? null,
+		audioShareCaptureEstablished: suppression.audioShareCaptureEstablished ?? null,
+		// Engine send-gate verdict: direct-live/suppressed
+		// above derive from this one judgment; a rejected or
+		// absent gate beside proven/established legs is a
+		// stopped share, and contradictory reports are named
+		// + counted here instead of reading live.
+		audioShareSendGate: suppression.audioShareSendGate ?? null,
+		audioShareSendGateLive: suppression.audioShareSendGateLive ?? null,
+		audioShareSendGateRejection: suppression.audioShareSendGateRejection ?? null,
+		audioShareSendGateRejectedEvents: suppression.audioShareSendGateRejectedEvents ?? null,
+		audioShareSendGateLastRejection: suppression.audioShareSendGateLastRejection ?? null,
+		audioShareCaptureActivity: suppression.audioShareCaptureActivity ?? null,
+		identityRefusals: suppression.identityRefusals ?? null,
+		identityRefusalNotSelected: suppression.identityRefusalNotSelected ?? null,
+		identityRefusalExited: suppression.identityRefusalExited ?? null,
+		identityRefusalPidReused: suppression.identityRefusalPidReused ?? null,
+		identityRefusalOwnTree: suppression.identityRefusalOwnTree ?? null,
+		identityRefusalUnverified: suppression.identityRefusalUnverified ?? null,
+		identityRefusalNameMismatch: suppression.identityRefusalNameMismatch ?? null,
+		identityRefusalNameMissing: suppression.identityRefusalNameMissing ?? null,
+		identityRefusalOther: suppression.identityRefusalOther ?? null,
+		identityRefusalLastKind: suppression.identityRefusalLastKind ?? null,
+		identityRefusalLastErrorCode: suppression.identityRefusalLastErrorCode ?? null,
+		hopPeaks: diag?.hopPeaks ?? null,
+		pcmWriterDroppedBlocks: diag?.pcmWriterDroppedBlocks ?? null,
+		pcmWriterDroppedBytes: diag?.pcmWriterDroppedBytes ?? null,
 		captureStopping: suppression.audioShareCaptureStopping ?? null,
 		proofStopEvents: suppression.audioShareProofStopEvents ?? null,
 		proofEpisode: suppression.audioShareProofEpisode ?? null,
@@ -1768,13 +1807,8 @@ function suppressionMaterialKey(): string {
 	const diag = studioEngine.getLatencyDiagnostics();
 	const retiringKey = [
 		diag?.retiringCaptureCount ?? '',
-		diag?.retiringCaptureReapedEvents ?? '',
 		diag?.retiringCaptureSource ?? '',
 		(diag?.retiringNoSendSources ?? []).join(','),
-		diag?.retiringEpisodeEvents ?? '',
-		diag?.retiringExpiryEvents ?? '',
-		diag?.retiringRecoveryEvents ?? '',
-		diag?.retiringDiscardedEvents ?? '',
 		(diag?.retiringCapturePendingMs ?? 0) > 5000 ? 'retiring-stop-overdue' : '',
 	].join('|');
 	return `${suppressionMaterialKeyOf(studioEngine.getSuppressionState())}|${retiringKey}`;
@@ -1836,6 +1870,7 @@ function bridgeState(): unknown {
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		pcmRouting: pcmRoutingSnapshot(),
+		bridgeStateVolatileBroadcastsSuppressed,
 		// Retiring capture evidence at top level (renderer
 		// reach): source, count, reaped, pending age, named
 		// no-send sources, episode/expiry/recovery/discarded
@@ -1892,8 +1927,9 @@ function bridgeState(): unknown {
 				// placeholder card + self_stream with the audio.
 				// intentEnabled = saved intent (card/self_stream
 				// follow it, fail-open black). enabled =
-				// effective audio enable = intent AND proven
-				// (audioShareEffectiveEnabled): unevaluated /
+				// effective audio enable = intent AND the engine
+				// send gate live (needed && proven && established,
+				// audioShareEffectiveEnabled): unevaluated /
 				// no-verdict intent never reads enabled=true, so
 				// the direct audio track cannot publish before
 				// separation proof. Blocked/stale proof likewise
@@ -1965,6 +2001,12 @@ function bridgeState(): unknown {
 						studioEngine.getSuppressionState()?.audioShareCaptureStopping ?? null,
 					incompleteReportsDiscarded:
 						studioEngine.getSuppressionState()?.suppressionIncompleteReportsDiscarded ?? null,
+					sendGate: studioEngine.getSuppressionState()?.audioShareSendGate ?? null,
+					sendGateLive: studioEngine.getSuppressionState()?.audioShareSendGateLive ?? null,
+					sendGateRejectedEvents:
+						studioEngine.getSuppressionState()?.audioShareSendGateRejectedEvents ?? null,
+					sendGateLastRejection:
+						studioEngine.getSuppressionState()?.audioShareSendGateLastRejection ?? null,
 					shareDirectPcmDroppedEvents:
 						studioEngine.getSuppressionState()?.shareDirectPcmDroppedEvents ?? null,
 					discordSharePcmDroppedEvents:
@@ -2013,13 +2055,27 @@ function syncAudioShareActivity(profile: StudioProfile): void {
 
 let lastBridgeStateJson = '';
 let lastSuppressionMaterialKey = '';
+let bridgeStateVolatileBroadcastsSuppressed = 0;
+/** Material key: counters/ages/peaks/routing tallies
+ * excluded; verdicts, ids, routes, retiring source/count
+ * and screen-report ownership stay material. Volatile-only
+ * changes are diagnostics (1 Hz status read), never a
+ * broadcast: they drove renderer reconcile into the
+ * thousands and main load amplified itself. */
+const BRIDGE_VOLATILE_KEY =
+	/(?:Counters|counters|AgeMs|AtMs|Events|Evaluations|Episodes|Expiries|PeakDb|Seq)$|^(?:pcmRouting|sessionInit|proofCounters|hopPeaks|pendingMs|audioShareWantedGeneration|identityRefusals|bridgeStateVolatileBroadcastsSuppressed)$|^identityRefusal(?!Last)|^pcmWriterDropped|^audioShareWasapiOpen(?:Failures|TargetIdentity|DeviceResolve|ClientActivate|MixFormat|StreamInitialize|CaptureService|StreamStart)$/;
+export function bridgeStateMaterialKey(state: unknown): string {
+	return JSON.stringify(state, (key, value) =>
+		BRIDGE_VOLATILE_KEY.test(key) ? undefined : value,
+	);
+}
 function broadcastBridgeState(): void {
-	// Activity reports and profile saves broadcast repeatedly with the
-	// same payload (a save broadcasts twice via audio-share sync);
-	// identical state is not re-sent, so renderers do not re-render.
 	const state = bridgeState();
-	const json = JSON.stringify(state);
-	if (json === lastBridgeStateJson) return;
+	const json = bridgeStateMaterialKey(state);
+	if (json === lastBridgeStateJson) {
+		bridgeStateVolatileBroadcastsSuppressed += 1;
+		return;
+	}
 	lastBridgeStateJson = json;
 	pruneRegisteredWindows();
 	const targets =
@@ -3429,8 +3485,9 @@ export function registerStudioIpcHandlers(): void {
 				flushDiscordShareBacklog();
 				lastDiscordPcmContainedShare = false;
 			}
-			setDiscordSending(false);
+			pauseDiscordSendingForGate();
 		}
+		if (isDiscordVoiceSendGateOpen()) resumeDiscordSendingIfIntent();
 		const sendingNow = isDiscordVoiceSendGateOpen() && getDiscordBotState().sending;
 		if (!sendingNow && lastActivity.discordSending && lastDiscordPcmContainedShare) {
 			// Sending ended by any path (leave, disconnect,
@@ -3454,6 +3511,19 @@ export function registerStudioIpcHandlers(): void {
 	// Async disconnect / player error / destroyed also sync engine
 	// activity, not only join/leave/set-sending IPC replies.
 	setDiscordVoiceStateSink(syncDiscordActivity);
+	// Auto-retry guard: gate open, gate ack proven, and
+	// consumer claim not disqualified. Retry never releases
+	// disqualification; explicit recovery only. The ack
+	// condition is what makes intent retention on ack
+	// failure safe: the capped-backoff retry can only
+	// restart once the mute/PTT/block gate is proven again,
+	// never into the unproven gate that stopped the send.
+	setDiscordSendRetryGuard(() => {
+		if (!isDiscordVoiceSendGateOpen()) return false;
+		if (studioEngine.getGateAckSnapshot().failed) return false;
+		const owner = pcmTargetClaim.status('discord', -1).ownerWebContentsId;
+		return owner == null || !pcmConsumerLease.isDisqualified('discord', owner);
+	});
 	// Discord receive playback: decoded peer audio on reserved
 	// bus 252, rendered on the selected output device by the
 	// same player module as local Monitor playback (separate
@@ -3589,8 +3659,14 @@ export function registerStudioIpcHandlers(): void {
 		}
 		if (enabled === true && studioEngine.getStatus().gateAck.failed) {
 			// Unacknowledged mute/PTT/block gate: fail closed
-			// instead of starting a send whose gate is unproven.
-			setDiscordSending(false);
+			// instead of starting a send whose gate is
+			// unproven — but keep the explicit start intent
+			// and capped-backoff retry it once the ack is
+			// proven again (guard-enforced). Erasing the
+			// intent here (the old setDiscordSending(false))
+			// silently dropped the user's send on a transient
+			// proof failure.
+			pauseDiscordSendingForGateAckFailure();
 			syncDiscordActivity();
 			return {
 				ok: false,
@@ -3598,7 +3674,10 @@ export function registerStudioIpcHandlers(): void {
 			};
 		}
 		if (enabled === true && !isDiscordVoiceSendGateOpen()) {
-			setDiscordSending(false);
+			// Hidden feature gate: refuse the start without
+			// erasing any pre-existing intent either; intent
+			// ends only on explicit stop/leave/destroyed.
+			pauseDiscordSendingForGate();
 			syncDiscordActivity();
 			return {ok: false, error: 'DiscordへのMix送信は現在の門では表示されていません。'};
 		}
@@ -3894,8 +3973,11 @@ export function registerStudioIpcHandlers(): void {
 		// already latched the Master portion fail-closed in
 		// the engine, and a live Discord send is stopped here
 		// too (its PCM tap is main-gated) instead of trusting
-		// a hung engine to honor the block. Direct audio
-		// share is a separate path and is not stopped.
+		// a hung engine to honor the block — stopped, not
+		// intent-erased: the send intent survives and the
+		// capped-backoff retry restarts it once the ack is
+		// proven again. Direct audio share is a separate
+		// path and is not stopped.
 		// Playback-route-only reports (module-load autorun
 		// after reload, gate fields still unknown there) are
 		// acked too: the reply snapshot is how the reloaded
@@ -3924,10 +4006,13 @@ export function registerStudioIpcHandlers(): void {
 		);
 		// Only the latest (non-superseded) failed proof stops a
 		// live Discord send; a superseded attempt's outcome is
-		// owned by the newer report that replaced it.
+		// owned by the newer report that replaced it. The stop
+		// keeps the send intent + capped-backoff retry (the
+		// retry guard requires a proven ack), so a transient
+		// ack failure no longer erases the user's send.
 		if (!ack.ok && !ack.superseded && getDiscordBotState().sending) {
 			flushQueuedDiscordShareBacklog();
-			setDiscordSending(false);
+			pauseDiscordSendingForGateAckFailure();
 			syncDiscordActivity();
 		}
 		return {
@@ -4050,6 +4135,7 @@ export function registerStudioIpcHandlers(): void {
 			// reach the UI without a second poll or a window
 			// registration side effect.
 			pcmRouting: pcmRoutingSnapshot(),
+		bridgeStateVolatileBroadcastsSuppressed,
 			// H-1/H-2/H-3/H-6/H-7/D-2: whole-chain consumer proof in
 			// the same body the debug popup already dumps.
 			pcmConsumerDebug: pcmConsumerDebugSnapshot(discord),
