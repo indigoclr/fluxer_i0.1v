@@ -107,22 +107,22 @@ describe('same-window subscriber identity binding', () => {
 
 	it('preload + renderer wiring: identity declared at every subscribe site', () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const preload = readFileSync(join(here, '../preload/index.ts'), 'utf8');
+		const preload = readFileSync(join(here, '../preload/index.ts'), 'utf8').replace(/\r\n/g, '\n');
 		expect(preload).toContain('new PcmSubscriberRegistry()');
 		expect(preload).toContain('studioPcmSubscribers.dispatch(frame)');
 		expect(preload).toContain('batch.wrongRoleAccepted += result.wrongRoleAccepted');
 		const app = join(here, '../../../fluxer_app/src');
 		expect(
-			readFileSync(join(app, 'features/voice/studio/StudioPcmBridge.ts'), 'utf8'),
+			readFileSync(join(app, 'features/voice/studio/StudioPcmBridge.ts'), 'utf8').replace(/\r\n/g, '\n'),
 		).toContain("{role: 'voice-bridge'}");
 		expect(
-			readFileSync(join(app, 'features/voice/studio/StudioLocalMonitor.ts'), 'utf8'),
+			readFileSync(join(app, 'features/voice/studio/StudioLocalMonitor.ts'), 'utf8').replace(/\r\n/g, '\n'),
 		).toContain("{role: 'local-monitor'}");
 		expect(
 			readFileSync(
 				join(app, 'features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor.ts'),
 				'utf8',
-			),
+			).replace(/\r\n/g, '\n'),
 		).toContain("{role: 'mic-test'}");
 	});
 });
