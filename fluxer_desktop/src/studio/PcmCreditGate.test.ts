@@ -68,4 +68,29 @@ describe('PcmCreditGate (A-9 renderer backpressure)', () => {
 		expect(gate.snapshot().queuedNow).toBe(0);
 		expect(gate.snapshot().droppedOldestFrames).toBeGreaterThan(before);
 	});
+
+	it('acks that release nothing are not lease progress', () => {
+		const gate = new PcmCreditGate<number>();
+		for (let seq = 0; seq < 20; seq++) gate.offer(1, 1, seq, seq * 5);
+		// Fractional acks (IPC count 0.5 passed the >0 check)
+		// used to stamp progress, holding the 250 ms lease open
+		// forever for a wedged renderer.
+		for (let at = 100; at <= 400; at += 50) expect(gate.ack(1, 1, 0.5, at)).toEqual([]);
+		expect(gate.snapshot().ackedFrames).toBe(0);
+		const send = gate.offer(1, 1, 20, 405);
+		expect(send).toEqual([16, 17, 18, 19, 20]);
+		expect(gate.snapshot()).toMatchObject({creditResets: 1, expiredInFlightFrames: 8});
+	});
+
+	it('acks for unknown/forgotten lanes are over-ack evidence, not silent', () => {
+		const gate = new PcmCreditGate<number>();
+		expect(gate.ack(9, 1, 3, 0)).toEqual([]); // never sent
+		gate.offer(7, 1, 0, 0);
+		gate.forget(7);
+		expect(gate.ack(7, 1, 2, 10)).toEqual([]); // reload race
+		expect(gate.snapshot()).toMatchObject({overAckFrames: 5, ackedFrames: 0});
+		// Invalid counts stay no-ops (nothing claimed to release).
+		expect(gate.ack(9, 1, Number.NaN, 20)).toEqual([]);
+		expect(gate.snapshot().overAckFrames).toBe(5);
+	});
 });
