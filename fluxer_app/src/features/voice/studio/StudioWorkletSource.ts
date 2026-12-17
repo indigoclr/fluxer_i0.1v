@@ -43,12 +43,17 @@
  *
  * Every 100 ms of processed audio the processor reports its
  * measured standing fill, the interval maximum, underrun
- * frame counts and drawn-frame proof counters (frames
- * actually taken from the ring, and how many carried a
- * non-zero sample) on its port. Sender content proof reads
- * the drawn counters: PCM arriving at the bridge while this
- * processor never draws (starved/unprimed ring, dead render
- * quantum) sends silence packets and must not prove a send.
+ * frame counts, drawn-frame proof counters (frames actually
+ * taken from the ring, and how many carried a non-zero
+ * sample) and rendered-output proof counters (frames
+ * actually written to the output, how many were non-silent /
+ * audible at the output after fade shaping, and the output
+ * peak) on its port. Sender content proof reads both: PCM
+ * arriving at the bridge while this processor never draws
+ * (starved/unprimed ring, dead render quantum) sends silence
+ * packets and must not prove a send, and drawn non-silence
+ * that never reaches the output at audible level (fade
+ * residue, wrong output channel) is not audible proof.
  */
 
 export const STUDIO_WORKLET_FADE_OUT_FRAMES = 128;
@@ -58,6 +63,10 @@ export const STUDIO_WORKLET_STATS_INTERVAL_FRAMES = 4800; // 100 ms
 export const STUDIO_WORKLET_REPRIME_UNDERRUN_FRAMES = 14400; // 300 ms: keepalive covers short gaps; reprime must not expand a 61 ms hiccup into ~180 ms silence
 /** Max standing-backlog trim per render block (gradual). */
 export const STUDIO_WORKLET_TRIM_FRAMES_PER_BLOCK = 12;
+/** Output peak at/above this (-80 dBFS) counts as a rendered
+ * audible frame. Drawn non-silence alone counts any non-zero
+ * ring sample, including fade residue no peer can hear. */
+export const STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK = 0.0001;
 
 export interface StudioRingWorkletOptions {
 	readonly processorName: string;
@@ -125,11 +134,24 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.trimmedFramesTotal = 0;
 		this.trimmedFramesSinceReport = 0;
 		this.nonFiniteSamplesTotal = 0;
+		this.nonFiniteSamplesSinceReport = 0;
 		// Drawn-frame proof: cumulative, so proof baselines are
 		// simple deltas like the PCM content counters.
 		this.processFramesTotal = 0;
 		this.drawnFramesTotal = 0;
 		this.drawnNonSilentFramesTotal = 0;
+		// Rendered-output proof: cumulative frames written to
+		// the output (drawn, underrun fade and unprimed silence
+		// alike), of which non-silent / audible at the output,
+		// plus cumulative and per-report output peak. This is
+		// the last renderer hop before the destination track:
+		// drawn counters alone cannot see fade shaping or a
+		// silent output channel.
+		this.renderedFramesTotal = 0;
+		this.renderedNonSilentFramesTotal = 0;
+		this.renderedAudibleFramesTotal = 0;
+		this.renderedPeakTotal = 0;
+		this.renderedPeakSinceReport = 0;
 		this.port.onmessage = (event) => {
 			const samples = event.data;
 			// Whole frames only: a partial frame would swap L/R forever.
@@ -152,6 +174,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					// the underrun fade; silence it, counted.
 					this.ring[this.write] = 0;
 					this.nonFiniteSamplesTotal++;
+					this.nonFiniteSamplesSinceReport++;
 				}
 				this.write = (this.write + 1) % this.capacity;
 				this.available++;
@@ -163,6 +186,13 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			const standingFrames = this.available / this.channels;
 			if (standingFrames > this.maxStandingFrames) this.maxStandingFrames = standingFrames;
 		};
+	}
+	noteRenderedFrame(peak) {
+		this.renderedFramesTotal++;
+		if (peak > 0) this.renderedNonSilentFramesTotal++;
+		if (peak >= ${STUDIO_WORKLET_RENDERED_AUDIBLE_PEAK}) this.renderedAudibleFramesTotal++;
+		if (peak > this.renderedPeakTotal) this.renderedPeakTotal = peak;
+		if (peak > this.renderedPeakSinceReport) this.renderedPeakSinceReport = peak;
 	}
 	reportStatsIfDue() {
 		if (this.framesSinceReport < ${STUDIO_WORKLET_STATS_INTERVAL_FRAMES}) return;
@@ -180,15 +210,23 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			trimmedFrames: this.trimmedFramesTotal,
 			trimmedFramesDelta: this.trimmedFramesSinceReport,
 			nonFiniteSamples: this.nonFiniteSamplesTotal,
+			nonFiniteSamplesDelta: this.nonFiniteSamplesSinceReport,
 			processFrames: this.processFramesTotal,
 			drawnFrames: this.drawnFramesTotal,
 			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
+			renderedFrames: this.renderedFramesTotal,
+			renderedNonSilentFrames: this.renderedNonSilentFramesTotal,
+			renderedAudibleFrames: this.renderedAudibleFramesTotal,
+			renderedPeak: this.renderedPeakTotal,
+			renderedPeakSinceReport: this.renderedPeakSinceReport,
 		});
+		this.renderedPeakSinceReport = 0;
 		this.maxStandingFrames = this.available / this.channels;
 		this.underrunFramesSinceReport = 0;
 		this.reprimesSinceReport = 0;
 		this.overflowFramesSinceReport = 0;
 		this.trimmedFramesSinceReport = 0;
+		this.nonFiniteSamplesSinceReport = 0;
 	}
 	process(_inputs, outputs) {
 		const output = outputs[0];
@@ -210,6 +248,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			// Prebuffering is not an underrun: plain silence, no
 			// fade state, no underrun diagnostics.
 			for (let ch = 0; ch < output.length; ch++) output[ch].fill(0);
+			this.renderedFramesTotal += frames;
 			this.lastOut[0] = 0;
 			this.lastOut[1] = 0;
 			this.framesSinceReport += frames;
@@ -235,6 +274,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				}
 				const crossfading = this.fadeInStep < ${STUDIO_WORKLET_FADE_IN_FRAMES};
 				const alpha = crossfading ? (this.fadeInStep + 1) / ${STUDIO_WORKLET_FADE_IN_FRAMES} : 1;
+				let renderedPeak = 0;
 				for (let ch = 0; ch < output.length; ch++) {
 					const ringChannel = ch < this.channels ? ch : this.duplicateLastChannel ? this.channels - 1 : -1;
 					const sample = ringChannel >= 0 ? this.ring[(this.read + ringChannel) % this.capacity] : 0;
@@ -242,7 +282,10 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 					const value = crossfading ? last + (sample - last) * alpha : sample;
 					output[ch][frame] = value;
 					if (ch < 2) this.lastOut[ch] = value;
+					const magnitude = value < 0 ? -value : value;
+					if (magnitude > renderedPeak) renderedPeak = magnitude;
 				}
+				this.noteRenderedFrame(renderedPeak);
 				if (crossfading) this.fadeInStep++;
 				this.read = (this.read + this.channels) % this.capacity;
 				this.available -= this.channels;
@@ -268,11 +311,15 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				this.underrunFramesSinceReport++;
 				if (this.fadeOutStep < ${STUDIO_WORKLET_FADE_OUT_FRAMES}) this.fadeOutStep++;
 				const gain = 1 - this.fadeOutStep / ${STUDIO_WORKLET_FADE_OUT_FRAMES};
+				let renderedPeak = 0;
 				for (let ch = 0; ch < output.length; ch++) {
 					const value = (ch < 2 ? this.fadeBase[ch] : 0) * gain;
 					output[ch][frame] = value;
 					if (ch < 2) this.lastOut[ch] = value;
+					const magnitude = value < 0 ? -value : value;
+					if (magnitude > renderedPeak) renderedPeak = magnitude;
 				}
+				this.noteRenderedFrame(renderedPeak);
 			}
 		}
 		this.framesSinceReport += frames;
