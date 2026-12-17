@@ -25,12 +25,12 @@ describe('studio settings section order', () => {
 	// settings): no diagnostics section, search entry or
 	// rendered counter panel may return to settings.
 	it('internal diagnostics are not a settings section', () => {
-		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8');
-		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8');
+		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		const tab = readFileSync(
 			new URL('../../modals/tabs/StudioTab.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		for (const source of [sections, index, tab]) {
 			expect(source).not.toContain('studio-bridge-diagnostics');
 			expect(source).not.toContain('音声ブリッジ診断');
@@ -45,12 +45,12 @@ describe('studio settings section order', () => {
 	// and the mixer guidance must point at the embedded
 	// settings mixer (same state as the call mixer).
 	it('deleted functions have no section, search entry or keywords', () => {
-		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8');
-		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8');
+		const sections = readFileSync(new URL('./StudioSections.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+		const index = readFileSync(new URL('../search_index/StudioIndex.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		const tab = readFileSync(
 			new URL('../../modals/tabs/StudioTab.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		for (const source of [sections, index, tab]) {
 			expect(source).not.toContain('studio-test');
 			expect(source).not.toContain('通話テスト');
@@ -87,7 +87,7 @@ describe('studio settings section order', () => {
 		const keybind = readFileSync(
 			new URL('../../../../input/state/InputKeybind.ts', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(keybind).toContain('ミキサー内: メーター消去');
 		expect(keybind).not.toContain('ワイド切替');
 		expect(keybind).not.toContain('Alt+クリック / Ctrl+クリック');
@@ -101,7 +101,7 @@ describe('studio settings section order', () => {
 		const tab = readFileSync(
 			new URL('../../modals/tabs/StudioTab.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(tab).toContain(
 			'編集・開閉は音声チェック上の実ミキサーのスロットから（通話ミキサーと同一状態）',
 		);
@@ -117,16 +117,16 @@ describe('studio settings section order', () => {
 		const desktop = readFileSync(
 			new URL('../../../../app/components/dialogs/components/DesktopSettingsView.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		const mobile = readFileSync(
 			new URL('../../../../app/components/dialogs/components/MobileSettingsView.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		const search = readFileSync(
 			new URL('../../../../app/components/dialogs/components/AllSettingsRenderer.tsx', import.meta.url),
 			'utf8',
-		);
-		const scrollSpy = readFileSync(new URL('../../../hooks/useScrollSpy.ts', import.meta.url), 'utf8');
+		).replace(/\r\n/g, '\n');
+		const scrollSpy = readFileSync(new URL('../../../hooks/useScrollSpy.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(scrollSpy).toContain('fluxer:settings-open-section');
 		// Mobile/search dispatch through the shared reach owner,
 		// which carries the open event, deadline and named
