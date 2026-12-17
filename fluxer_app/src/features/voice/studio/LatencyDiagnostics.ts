@@ -75,6 +75,8 @@ export interface StudioWorkletLatencyStats {
 	readonly overflowFrames?: number;
 	readonly trimmedFrames?: number;
 	readonly nonFiniteSamples?: number;
+	/** Partial-frame tail samples discarded on write. */
+	readonly partialFrameSamples?: number;
 }
 
 export interface StudioPathLatencySnapshot {
@@ -91,6 +93,7 @@ export interface StudioPathLatencySnapshot {
 	readonly overflowFrames: number | null;
 	readonly trimmedFrames: number | null;
 	readonly nonFiniteSamples: number | null;
+	readonly partialFrameSamples: number | null;
 	/** Browser-reported AudioContext latencies (not device-measured). */
 	readonly outputLatencyMs: number | null;
 	readonly baseLatencyMs: number | null;
@@ -112,6 +115,7 @@ interface MutablePathState {
 	overflowFrames: number | null;
 	trimmedFrames: number | null;
 	nonFiniteSamples: number | null;
+	partialFrameSamples: number | null;
 	outputLatencyMs: number | null;
 	baseLatencyMs: number | null;
 	updatedAtMs: number;
@@ -147,6 +151,7 @@ function stateFor(path: StudioLatencyPathId): MutablePathState {
 			overflowFrames: null,
 			trimmedFrames: null,
 			nonFiniteSamples: null,
+			partialFrameSamples: null,
 			outputLatencyMs: null,
 			baseLatencyMs: null,
 			updatedAtMs: 0,
@@ -206,6 +211,7 @@ export function recordStudioWorkletStats(
 	if (isUsableMs(record.overflowFrames)) state.overflowFrames = record.overflowFrames;
 	if (isUsableMs(record.trimmedFrames)) state.trimmedFrames = record.trimmedFrames;
 	if (isUsableMs(record.nonFiniteSamples)) state.nonFiniteSamples = record.nonFiniteSamples;
+	if (isUsableMs(record.partialFrameSamples)) state.partialFrameSamples = record.partialFrameSamples;
 	state.workletUpdatedAtMs = nowMs;
 	state.updatedAtMs = nowMs;
 	if (nowMs - state.lastLogAtMs >= LOG_INTERVAL_MS) {
@@ -260,6 +266,7 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			overflowFrames: state.overflowFrames,
 			trimmedFrames: state.trimmedFrames,
 			nonFiniteSamples: state.nonFiniteSamples,
+			partialFrameSamples: state.partialFrameSamples,
 			outputLatencyMs: state.outputLatencyMs,
 			baseLatencyMs: state.baseLatencyMs,
 			updatedAtMs: state.updatedAtMs,
@@ -302,6 +309,13 @@ export interface StudioEngineLatencyDisplay {
 
 export interface StudioEngineMeasuredDisplay {
 	readonly tickLateMs?: number;
+	/** Cumulative since engine start (tickLateMs is the window
+	 * maximum). editorLoadAttempts is the current latch size. */
+	readonly tickLateCount?: number;
+	readonly tickLateTotalMs?: number;
+	readonly tickLateLostTicks?: number;
+	readonly editorLoadAttempts?: number;
+	readonly editorLoadAttemptEvictions?: number;
 	readonly captureRingMs?: number;
 	readonly captureRingMicMs?: number;
 	readonly captureRingInputMs?: number;
@@ -344,7 +358,8 @@ function workletSegment(
 			? ''
 			: `・破棄累計 overflow ${entry.overflowFrames ?? '未計測'} / trim ${entry.trimmedFrames ?? '未計測'}フレーム` +
 				`・非有限サンプル ${entry.nonFiniteSamples ?? '未計測'}` +
-				`${entry.reprimes == null ? '' : `・再プライム ${entry.reprimes}回`}`;
+				`${entry.reprimes == null ? '' : `・再プライム ${entry.reprimes}回`}` +
+				`${entry.partialFrameSamples ? `・部分フレーム破棄 ${entry.partialFrameSamples}サンプル` : ''}`;
 	return (
 		`ワークレット滞留実測 ${ms1(entry.workletStandingMs)}` +
 		`（区間最大 ${ms1(entry.workletMaxStandingMs ?? entry.workletStandingMs)}` +
@@ -483,6 +498,28 @@ export function formatStudioLatencyDiagnostics(args: {
 		lines.push(
 			`追加トラック(${entry.path})経路: ${pcmSegment(entry, nowMs)} → ${workletSegment(entry, workletDesignMs, nowMs)} → ${outputSegment(entry, true)}`,
 		);
+	}
+	// Cumulative engine counters, one line only when something
+	// was actually lost / evicted: healthy or unreported stays
+	// silent (settings concise; these volatile numbers are not
+	// in the material key, so they refresh on the cadence only).
+	// Since engine start, never the per-second window above.
+	const cumulativeParts: Array<string> = [];
+	if ((measured?.tickLateCount ?? 0) > 0) {
+		cumulativeParts.push(
+			`遅れティック ${measured?.tickLateCount}回` +
+				(measured?.tickLateTotalMs == null ? '' : `・喪失 ${ms1(measured.tickLateTotalMs)}`) +
+				(measured?.tickLateLostTicks == null ? '' : `（約${measured.tickLateLostTicks}ティック）`),
+		);
+	}
+	if ((measured?.editorLoadAttemptEvictions ?? 0) > 0) {
+		cumulativeParts.push(
+			`エディタ試行ラッチ追い出し ${measured?.editorLoadAttemptEvictions}件` +
+				(measured?.editorLoadAttempts == null ? '' : `（現在 ${measured.editorLoadAttempts}件）`),
+		);
+	}
+	if (cumulativeParts.length > 0) {
+		lines.push(`エンジン起動後累計: ${cumulativeParts.join('・')}`);
 	}
 	lines.push(formatStudioPluginLatencyBreakdown(latency.slots, args.slotNameFor));
 	return lines;
