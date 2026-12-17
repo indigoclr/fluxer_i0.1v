@@ -66,7 +66,8 @@ use config::{
 };
 use dsp::{
     apply_master_final_ceiling, apply_preamp, block_peak, block_rms, clamp_output, clipped, encode_pcm_frame, master_final_ceiling, peak_db, peak_db_channel, BuiltinKind, BuiltinProcessor, DelayLine,
-    LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
+    mix_bypass_frame, BypassMix, LoopGainGuard, SilenceDetector, BLOCK_FRAMES,
+    MAX_COMPENSATION_FRAMES,
 };
 use graph::MixerGraph;
 use std::collections::HashMap;
@@ -218,6 +219,7 @@ impl Shared {
 
 fn capture_key(
     profile: &serde_json::Value,
+    config: &EngineConfig,
     voice_needed: bool,
     mixer_input_ids: &[String],
     audio_share_needed: bool,
@@ -226,7 +228,12 @@ fn capture_key(
     // additional input's selection (and its track-off state)
     // can rebuild captures. Hidden legacy inputs/strips
     // changing in the saved profile rebuild and sound nothing.
-    let config = EngineConfig::from_profile(profile);
+    // The caller passes the config it already parsed from this
+    // profile: re-parsing here (and again in chain_key) made
+    // every configure parse the whole profile -- saved plug-in
+    // states included -- three times under the shared lock the
+    // audio loop takes every 5 ms tick, and every activity
+    // twice more plus a full profile clone.
     let additional = config.mixer_inputs.first();
     let additional_inactive = config
         .additional_input_id
@@ -265,8 +272,12 @@ fn capture_key(
 /// belong here: identity/order, module, enabled, built-in
 /// kind. Name, state, builtinParams and bypass apply live
 /// without touching instances (see sync_chain_live).
+#[cfg(test)]
 fn chain_key(profile: &serde_json::Value, voice_needed: bool, nodes_needed: bool) -> String {
-    let config = EngineConfig::from_profile(profile);
+    chain_key_of(&EngineConfig::from_profile(profile), voice_needed, nodes_needed)
+}
+
+fn chain_key_of(config: &EngineConfig, voice_needed: bool, nodes_needed: bool) -> String {
     let slot_key = |slot: &config::SlotConfig| {
         serde_json::json!([
             slot.id,
@@ -344,10 +355,223 @@ struct ChainSlot {
     process_failures: u32,
     process_cooldown_blocks: u32,
     needs_rebuild: bool,
+    /// Manual-bypass crossfade of a live external instance
+    /// (None settled). Created only by sync_chain_live seeing
+    /// the user's toggle on a loaded, healthy slot -- never on
+    /// load/attach, fault, loading or structural rebuild, so
+    /// dry never blends past a visible insert whose track was
+    /// silent a frame earlier, and manual bypass stays an
+    /// instant escape from a failed plug-in (a settled-bypass
+    /// instance is never processed at all). The instance runs
+    /// on current input for the 10 ms fade in both directions;
+    /// its internal state has no host reset (named limit, as
+    /// for an away track), so a frozen reverb tail still
+    /// resumes on unbypass -- softened by the fade, never
+    /// worsened, and not worth processing a bypassed vendor
+    /// plug-in forever (CPU, and a crash the user bypassed to
+    /// escape). Dry is not delayed to the plug-in's declared
+    /// latency: that would add latency to bypass itself, so a
+    /// latent plug-in combs for the 10 ms transition instead
+    /// of clicking. Chain-latency compensation retargets on
+    /// the toggle tick, and the additional input's delay line
+    /// crossfades between taps over the same 10 ms (see
+    /// dsp::DelayLine), so neither side clicks.
+    plugin_fade: Option<BypassMix>,
 }
 
 fn slot_signature(slot: &config::SlotConfig) -> String {
     format!("{}|{}", slot.path, slot.class_id.as_deref().unwrap_or(""))
+}
+
+/// Signatures of every currently configured slot. At most three
+/// displayed tracks x TRACK_INSERT_CAPACITY (48), so always far
+/// below EDITOR_LOAD_ATTEMPT_CAPACITY.
+fn configured_signatures(config: &EngineConfig) -> std::collections::HashSet<String> {
+    configured_slots(config).map(slot_signature).collect()
+}
+
+/// Bound for the editor load-attempt latch below. More than five
+/// times the maximum configured signature count (48), so a cap
+/// eviction can only ever drop signatures that are no longer
+/// configured in production.
+const EDITOR_LOAD_ATTEMPT_CAPACITY: usize = 256;
+
+/// Bounded "already load-attempted for an editor" latch.
+///
+/// Semantics are exactly the former unbounded `HashSet`: a failed
+/// or editor-initiated load latches its signature so a pending
+/// editor reports once instead of retrying the load (and its
+/// vendor popups) every tick, and an explicit editor request
+/// removes the latch so the user can always retry by hand. The
+/// crash blacklist is separate config state (`slot_blacklisted`,
+/// checked before any load) and editor deadlines live in the
+/// editor thread / Electron, so neither is touched here; there
+/// is no time-based backoff to preserve, the latch itself is the
+/// retry suppression.
+///
+/// The only change is the bound: signatures accumulated for the
+/// whole engine lifetime as plug-ins were swapped in and out.
+/// Past the capacity the oldest signature that is NOT currently
+/// configured is evicted (counted in `evictions`, exposed as
+/// `editorLoadAttemptEvictions`); a configured signature is
+/// therefore never un-latched behind the user's back while any
+/// stale entry exists, and since at most 48 signatures can be
+/// configured against a capacity of 256, a stale entry always
+/// exists in production. The all-protected fallback (evict the
+/// oldest overall) only keeps the structure bounded for
+/// capacities at or below the protected count; it is unreachable
+/// with the production numbers. An evicted stale signature that
+/// is configured again later simply gets one fresh load attempt,
+/// the same as after an engine restart.
+struct EditorLoadAttempts {
+    capacity: usize,
+    /// Insertion order, oldest first; re-inserting a latched
+    /// signature refreshes it to newest.
+    order: std::collections::VecDeque<String>,
+    latched: std::collections::HashSet<String>,
+    evictions: u64,
+}
+
+impl EditorLoadAttempts {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: std::collections::VecDeque::new(),
+            latched: std::collections::HashSet::new(),
+            evictions: 0,
+        }
+    }
+
+    fn contains(&self, signature: &str) -> bool {
+        self.latched.contains(signature)
+    }
+
+    fn len(&self) -> usize {
+        self.latched.len()
+    }
+
+    /// Explicit editor request: clear the latch, as before.
+    fn remove(&mut self, signature: &str) {
+        if self.latched.remove(signature) {
+            self.order.retain(|entry| entry != signature);
+        }
+    }
+
+    /// Latch `signature`, evicting past the capacity. `protected`
+    /// is the currently configured signature set; entries in it
+    /// are skipped while any unprotected entry exists. The
+    /// signature being inserted is newest, so it is never the
+    /// eviction victim of its own insert unless capacity is 0
+    /// (clamped to 1) or every other entry is protected and it
+    /// is the sole unprotected one -- in that case the oldest
+    /// unprotected scan must still not pick it, so it is excluded
+    /// explicitly and the oldest other entry goes instead.
+    fn insert(&mut self, signature: String, protected: &std::collections::HashSet<String>) {
+        if self.latched.contains(&signature) {
+            self.order.retain(|entry| entry != &signature);
+            self.order.push_back(signature);
+            return;
+        }
+        self.latched.insert(signature.clone());
+        self.order.push_back(signature.clone());
+        while self.latched.len() > self.capacity {
+            let victim = self
+                .order
+                .iter()
+                .find(|entry| *entry != &signature && !protected.contains(*entry))
+                .or_else(|| self.order.iter().find(|entry| *entry != &signature))
+                .cloned();
+            match victim {
+                Some(victim) => {
+                    self.latched.remove(&victim);
+                    self.order.retain(|entry| entry != &victim);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Audio tick period: one 5 ms block per tick.
+const TICK_PERIOD_MS: u64 = 5;
+
+/// Cumulative late-tick loss since engine start.
+///
+/// A late tick resyncs the schedule to `now` instead of bursting
+/// catch-up blocks (which would replay stale audio), so the
+/// lateness of that tick is audio time the output schedule
+/// permanently loses: one block is still emitted, but every
+/// later block is shifted by the lateness. The sum of latenesses
+/// is therefore the total lost schedule time, including sub-tick
+/// latenesses that only add up to whole ticks in aggregate
+/// (many 2 ms lates are real loss, not zero). Cumulative, never
+/// window-reset, so a soak reads loss as a plain delta between
+/// two 1 Hz diagnostics snapshots; the existing per-window
+/// `tickLateMs` maximum is unchanged. Idle resyncs are not
+/// counted: no audio schedule exists while idle.
+#[derive(Default)]
+struct TickLateStats {
+    count: u64,
+    total_ms: f64,
+}
+
+impl TickLateStats {
+    /// Record one resynced tick. Non-positive or non-finite
+    /// lateness is not a loss and is ignored.
+    fn record(&mut self, late_ms: f64) {
+        if late_ms.is_finite() && late_ms > 0.0 {
+            self.count = self.count.saturating_add(1);
+            self.total_ms += late_ms;
+        }
+    }
+
+    /// Whole 5 ms ticks contained in the total lost time.
+    fn lost_ticks(&self) -> u64 {
+        (self.total_ms / TICK_PERIOD_MS as f64).floor() as u64
+    }
+}
+
+/// Drop compensation delay lines whose source is not being
+/// processed this tick. A delay line only advances while its
+/// capture entry is processed, so one kept across idle, a
+/// track-OFF stretch or a capture removal freezes with up to
+/// MAX_COMPENSATION_FRAMES (2 s) of old audio and replays it
+/// into Master the moment the source returns -- the same stale
+/// replay the delay-0 keep-running rule fixed for compensation
+/// switching off, through the other door. Graph inputs were
+/// already retained this way; delay lines were the outlier.
+/// A returning source starts from a fresh, silent line.
+fn retain_live_input_delays(
+    delays: &mut HashMap<String, DelayLine>,
+    live_source_ids: &[&str],
+) {
+    delays.retain(|id, _| live_source_ids.iter().any(|live| *live == id));
+}
+
+/// Drop built-in signal state on a chain that is not being
+/// processed. The additional chain stays loaded while any audio
+/// runs (nodes_needed), but its block only exists while its
+/// capture does: track OFF, unassigned, or capture released
+/// mid-call froze EQ filter tails and gate/compressor envelopes
+/// exactly like the compensation delay lines above, to replay
+/// minutes-old audio when the track returned. Idempotent and
+/// allocation-free, so calling it every tick the track is away
+/// costs nothing measurable. External VST3 instances have no
+/// host reset here and keep their own state (named limit);
+/// their bypass fade still snaps, so a returning track never
+/// blends dry past an insert that is visibly on (or wet past
+/// one that is visibly bypassed).
+fn reset_chain_builtin_state(chain: &mut [ChainSlot]) {
+    for slot in chain.iter_mut() {
+        if let Some(processor) = slot.builtin_processor.as_mut() {
+            processor.reset_signal_state();
+        }
+        slot.held_builtin_gr_db = 0.0;
+        slot.held_builtin_clip = false;
+        slot.held_builtin_gate_open = None;
+        slot.plugin_fade = None;
+    }
 }
 
 /// Position of an editor-addressable slot in a chain. Config slots
@@ -408,6 +632,7 @@ fn ensure_editor_chain_slot(
         process_failures: 0,
         process_cooldown_blocks: 0,
         needs_rebuild: false,
+        plugin_fade: None,
     });
     true
 }
@@ -584,7 +809,13 @@ fn parse_preload_key(key: &str) -> (String, String) {
 }
 
 fn chain_latency_samples(chain: &[ChainSlot]) -> u32 {
-    chain.iter().map(|slot| slot.latency_samples()).sum()
+    // Declared plug-in latency is an untrusted u32 per slot:
+    // a plain sum wraps (release) or panics (debug) on absurd
+    // declarations instead of saturating.
+    chain
+        .iter()
+        .map(|slot| slot.latency_samples())
+        .fold(0u32, u32::saturating_add)
 }
 
 /// Declared latency of the additional input's chain (first
@@ -758,6 +989,72 @@ fn scan_main(path: Option<&str>) -> i32 {
 
 #[derive(Clone)]
 struct EditorRequest { slot_id: String, action: String, always_on_top: bool, position: Option<(i32, i32)> }
+
+/// Queued editor requests between audio-loop drains. The loop
+/// drains every tick it reaches, but a tick can stall behind a
+/// chain rebuild / capture work, so stdin can queue a burst.
+const EDITOR_REQUEST_QUEUE_CAP: usize = 32;
+
+/// Queue one editor request; returns the request evicted to make
+/// room, if any, so the caller can count and name it instead of
+/// dropping silently.
+///
+/// The old `if len < 32 { push }` kept the FIRST 32 and silently
+/// discarded everything newer: 32 duplicate opens for one slot
+/// filled the queue and the user's close-editor after them
+/// vanished (editor popped up / stayed open against the latest
+/// intent), and a 33rd distinct open was dropped with no event,
+/// leaving main's pending-editor claim to die on its deadline
+/// as a misleading timeout.
+///
+/// Latest intent wins instead, without reordering distinct
+/// intents: a duplicate (same slot, same action) is replaced by
+/// the newer request at the end (open,close,open still drains
+/// as close,open), `editor-always-on-top` is global (it applies
+/// to every loaded plug-in, the slot id is ignored at drain) so
+/// only its latest value is kept, and a still-full queue evicts
+/// the OLDEST request -- never the one just issued.
+fn enqueue_editor_request(
+    queue: &mut Vec<EditorRequest>,
+    request: EditorRequest,
+) -> Option<EditorRequest> {
+    if request.action == "editor-always-on-top" {
+        queue.retain(|queued| queued.action != "editor-always-on-top");
+    } else {
+        queue.retain(|queued| {
+            !(queued.slot_id == request.slot_id && queued.action == request.action)
+        });
+    }
+    let evicted = if queue.len() >= EDITOR_REQUEST_QUEUE_CAP {
+        Some(queue.remove(0))
+    } else {
+        None
+    };
+    queue.push(request);
+    evicted
+}
+
+/// Editor window position from stdin numbers. `x as i32` wrapped
+/// an out-of-range i64 (2^32+100 became 100), placing the editor
+/// at a coordinate nobody asked for; an unrepresentable position
+/// is no position (default placement), never a wrapped one.
+fn editor_position(x: Option<i64>, y: Option<i64>) -> Option<(i32, i32)> {
+    Some((i32::try_from(x?).ok()?, i32::try_from(y?).ok()?))
+}
+
+/// Drop remembered open-editor options for slots the current
+/// profile no longer configures. Options were inserted for every
+/// open-editor BEFORE slot validation and never removed, so
+/// unknown/removed slot ids accumulated for the engine's whole
+/// lifetime (one row per distinct id ever seen). A removed slot
+/// has no editor to retry; re-adding it comes with a fresh
+/// explicit open carrying its own options.
+fn prune_editor_options(
+    options: &mut std::collections::HashMap<String, EditorRequest>,
+    configured_ids: &std::collections::HashSet<&str>,
+) {
+    options.retain(|slot_id, _| configured_ids.contains(slot_id.as_str()));
+}
 fn serve() {
     #[cfg(windows)]
     crate::vst3_windows::init_dpi_awareness();
@@ -828,6 +1125,9 @@ fn serve() {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut raw_line: Vec<u8> = Vec::new();
+    // Cumulative editor-queue evictions (see enqueue_editor_request):
+    // each eviction is named in an event carrying this count.
+    let mut editor_queue_evictions: u64 = 0;
     // 64 MiB: a configure profile carrying several saved plugin
     // states stays well under this; past it the line is drained
     // and rejected, never buffered without bound.
@@ -841,17 +1141,25 @@ fn serve() {
         if line.is_empty() {
             continue;
         }
-        let Ok(command) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(mut command) = serde_json::from_str::<serde_json::Value>(line) else {
             events(serde_json::json!({"type": "error", "message": "invalid JSON command"}));
             continue;
         };
         match command.get("type").and_then(|v| v.as_str()) {
             Some("configure") => {
-                if let Some(profile) = command.get("profile") {
-                    *last_profile.lock().unwrap() = profile.clone();
-                    let mut guard = shared.lock().unwrap();
-                    let proof_identity_before = guard.share_proof_identity();
-                    let mut config = EngineConfig::from_profile(profile);
+                if let Some(profile) =
+                    command.as_object_mut().and_then(|object| object.remove("profile"))
+                {
+                    // Parse BEFORE the shared lock: from_profile
+                    // walks the whole profile (saved plug-in
+                    // states included), and the audio loop takes
+                    // that lock every 5 ms tick -- parsing under
+                    // it stalled the tick by the full parse on
+                    // every configure (fader drags included).
+                    // Stdin is the only config/activity writer,
+                    // so the proof identity captured under the
+                    // lock below is still the pre-mutation one.
+                    let mut config = EngineConfig::from_profile(&profile);
                     // Monotonic configure sequence (separate from
                     // the persisted revision) so deferred drag
                     // edits rebuild the graph plan immediately.
@@ -860,7 +1168,10 @@ fn serve() {
                     {
                         config.configure_sequence = sequence;
                     }
+                    let mut guard = shared.lock().unwrap();
+                    let proof_identity_before = guard.share_proof_identity();
                     guard.config = Arc::new(config);
+                    let config = guard.config.clone();
                     guard.invalidate_share_proof_if_identity_changed(&proof_identity_before);
                     let voice_needed = guard.config.voice_capture_needed(&guard.activity);
                     let mixer_input_ids: Vec<String> = guard
@@ -871,21 +1182,35 @@ fn serve() {
                         .collect();
                     let audio_share_needed =
                         guard.config.audio_share_capture_needed(&guard.activity);
-                    let cap =
-                        capture_key(profile, voice_needed, &mixer_input_ids, audio_share_needed);
+                    let cap = capture_key(
+                        &profile,
+                        &config,
+                        voice_needed,
+                        &mixer_input_ids,
+                        audio_share_needed,
+                    );
                     if cap != guard.capture_key {
                         guard.capture_key = cap;
                         guard.capture_version += 1;
                     }
-                    let chain = chain_key(profile, voice_needed, guard.activity.any_audio());
+                    let chain = chain_key_of(&config, voice_needed, guard.activity.any_audio());
                     if chain != guard.chain_key {
                         guard.chain_key = chain;
                         guard.chain_version += 1;
                     }
+                    drop(guard);
+                    // Moved, not cloned: the profile carries the
+                    // saved plug-in states.
+                    *last_profile.lock().unwrap() = profile;
                 }
             }
             Some("activity") => {
-                let profile = last_profile.lock().unwrap().clone();
+                // Borrowed, not cloned (saved plug-in states);
+                // stdin is the only last_profile user, so
+                // holding it across the shared lock cannot
+                // deadlock or stall the audio loop.
+                let profile_guard = last_profile.lock().unwrap();
+                let profile = &*profile_guard;
                 let gate_seq = command.get("gateSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                 let screen_seq = command.get("screenSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                 let applied = {
@@ -941,13 +1266,14 @@ fn serve() {
                     .collect();
                 let audio_share_needed =
                     guard.config.audio_share_capture_needed(&guard.activity);
+                let config = guard.config.clone();
                 let cap =
-                    capture_key(&profile, voice_needed, &mixer_input_ids, audio_share_needed);
+                    capture_key(profile, &config, voice_needed, &mixer_input_ids, audio_share_needed);
                 if cap != guard.capture_key {
                     guard.capture_key = cap;
                     guard.capture_version += 1;
                 }
-                let chain = chain_key(&profile, voice_needed, guard.activity.any_audio());
+                let chain = chain_key_of(&config, voice_needed, guard.activity.any_audio());
                 if chain != guard.chain_key {
                     guard.chain_key = chain;
                     guard.chain_version += 1;
@@ -955,12 +1281,32 @@ fn serve() {
             }
             Some(kind @ ("open-editor" | "close-editor" | "editor-always-on-top")) => {
                 let slot_id = command.get("slotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let position = match (command.get("x").and_then(|v| v.as_i64()), command.get("y").and_then(|v| v.as_i64())) {
-                    (Some(x), Some(y)) => Some((x as i32, y as i32)), _ => None,
+                let position = editor_position(
+                    command.get("x").and_then(|v| v.as_i64()),
+                    command.get("y").and_then(|v| v.as_i64()),
+                );
+                let evicted = {
+                    let mut queue = editor_requests.lock().unwrap();
+                    enqueue_editor_request(&mut queue, EditorRequest { slot_id, action: kind.to_string(),
+                        always_on_top: command.get("alwaysOnTop").and_then(|v| v.as_bool()).unwrap_or(false), position })
                 };
-                let mut queue = editor_requests.lock().unwrap();
-                if queue.len() < 32 { queue.push(EditorRequest { slot_id, action: kind.to_string(),
-                    always_on_top: command.get("alwaysOnTop").and_then(|v| v.as_bool()).unwrap_or(false), position }); }
+                if let Some(evicted) = evicted {
+                    // Never silent: an evicted open ends main's
+                    // pending-editor claim by name now, instead
+                    // of dying on its deadline as a fake timeout.
+                    editor_queue_evictions += 1;
+                    if evicted.action == "open-editor" {
+                        events(serde_json::json!({
+                            "type": "editor-failed", "slotId": evicted.slot_id, "stage": "editor-queue-overflow",
+                            "message": format!("editor failed (stage=editor-queue-overflow): editor request queue full, oldest open evicted (evictions={editor_queue_evictions}); reopen explicitly"),
+                        }));
+                    } else {
+                        events(serde_json::json!({
+                            "type": "error", "slotId": evicted.slot_id,
+                            "message": format!("editor request queue full: oldest {} evicted (evictions={editor_queue_evictions})", evicted.action),
+                        }));
+                    }
+                }
             }
             Some("ping") => events(serde_json::json!({"type": "pong"})),
             Some("shutdown") => break,
@@ -1297,9 +1643,9 @@ fn emit_latency(
     let additional_latency = additional_latency_samples(config, node_chains);
     let bus_latency = bus_latency_samples(config, node_chains);
     let total_latency = voice_latency
-        .max(voice_latency + bus_latency)
+        .max(voice_latency.saturating_add(bus_latency))
         .max(additional_latency)
-        .max(additional_latency + bus_latency);
+        .max(additional_latency.saturating_add(bus_latency));
     let plugin_ms = total_latency as f64 * 1000.0 / 48_000.0;
     // Compensation delays the additional input by
     // max(0, fixed - additional) + user offset, so its own
@@ -1497,6 +1843,10 @@ fn attach_preloaded(
     slot.process_failures = 0;
     slot.process_cooldown_blocks = 0;
     slot.needs_rebuild = false;
+    // Attach is not a manual toggle: the track was silent
+    // while loading, so the instance sounds fully wet (or
+    // settled bypass) from the first frame, never a dry blend.
+    slot.plugin_fade = None;
     if let Some(cfg) = configured_slots(config).find(|cfg| cfg.id == slot.slot_id) {
         slot.bypassed = cfg.bypassed;
         slot.configured_bypassed = cfg.bypassed;
@@ -1845,7 +2195,7 @@ fn audio_loop(
     let mut pending_editors: Vec<String> = Vec::new();
     // Signatures already load-attempted for an editor: a failed load
     // must not retry (and re-popup) every loop iteration.
-    let mut editor_load_attempts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut editor_load_attempts = EditorLoadAttempts::new(EDITOR_LOAD_ATTEMPT_CAPACITY);
     let mut editor_options: std::collections::HashMap<String, EditorRequest> = std::collections::HashMap::new();
     let master_seq = AtomicU64::new(0);
     let share_direct_seq = AtomicU64::new(0);
@@ -1865,6 +2215,10 @@ fn audio_loop(
     // levels report, and a reused PCM frame buffer (no per-block
     // allocation on the audio path).
     let mut tick_late_ms_max = 0.0f64;
+    // Cumulative late-tick loss (see TickLateStats): the window
+    // maximum above cannot show how much audio time repeated
+    // resyncs dropped over a soak.
+    let mut tick_late_stats = TickLateStats::default();
     // Measured latency diagnostics (tick lateness, engine process
     // time, capture-ring fill) are emitted as their own 1 Hz
     // `latency-diagnostics` event while audio is live, independent
@@ -2278,7 +2632,7 @@ fn audio_loop(
                         // A pending editor for this slot must fail
                         // once, not retry the load (and its popups)
                         // every tick.
-                        editor_load_attempts.insert(signature);
+                        editor_load_attempts.insert(signature, &configured_signatures(&config));
                     }
                     Ok(PreloadMsg::Done) => {
                         if !job.remaining.is_empty() {
@@ -2304,8 +2658,9 @@ fn audio_loop(
                         if !job.remaining.is_empty() {
                             let keys: Vec<String> =
                                 job.remaining.iter().map(|(key, _)| key.clone()).collect();
+                            let protected = configured_signatures(&config);
                             for (_, signature) in &job.remaining {
-                                editor_load_attempts.insert(signature.clone());
+                                editor_load_attempts.insert(signature.clone(), &protected);
                             }
                             mark_preload_failed(
                                 &mut chain,
@@ -2328,8 +2683,9 @@ fn audio_loop(
                 if !job.remaining.is_empty() {
                     let keys: Vec<String> =
                         job.remaining.iter().map(|(key, _)| key.clone()).collect();
+                    let protected = configured_signatures(&config);
                     for (_, signature) in &job.remaining {
-                        editor_load_attempts.insert(signature.clone());
+                        editor_load_attempts.insert(signature.clone(), &protected);
                     }
                     mark_preload_failed(
                         &mut chain,
@@ -2551,6 +2907,17 @@ fn audio_loop(
         // be judged against the newest profile, never that stale
         // snapshot (the unknown-slot race).
         let editor_config = shared.lock().unwrap().config.clone();
+        // Options just inserted above include unknown slot ids
+        // (insert precedes validation); keep only configured
+        // slots so the map is bounded by the profile, not by
+        // every id ever seen. Only a tick carrying requests can
+        // have grown it, so idle ticks allocate nothing here.
+        if !requests.is_empty() {
+            prune_editor_options(
+                &mut editor_options,
+                &configured_slots(&editor_config).map(|slot| slot.id.as_str()).collect(),
+            );
+        }
         for (request, explicit) in requests {
             let slot_id = request.slot_id.clone();
             // A slot lives in the fixed chain or one node chain
@@ -2669,7 +3036,8 @@ fn audio_loop(
                             slot.failed = false;
                             slot.fault = false;
                             if preload_rx.is_none() {
-                                editor_load_attempts.insert(signature);
+                                editor_load_attempts
+                                    .insert(signature, &configured_signatures(&editor_config));
                                 // Each displayed slot loads exactly
                                 // one instance in its own chain.
                                 let chain_key = editor_chain_key
@@ -2780,7 +3148,11 @@ fn audio_loop(
 
         if !activity.any_audio() {
             // Idle: no capture threads (stopped above), plugins unloaded
-            // by rebuild_chain, no PCM. Sleep cheaply.
+            // by rebuild_chain, no PCM. Compensation delay lines
+            // drop too: kept, they would replay up to 2 s of
+            // pre-idle audio at the next call start (see
+            // retain_live_input_delays). Sleep cheaply.
+            input_delays.clear();
             std::thread::sleep(std::time::Duration::from_millis(50));
             next_tick = std::time::Instant::now();
             continue;
@@ -2791,13 +3163,18 @@ fn audio_loop(
         // the period; a late tick records its lateness for the
         // latency diagnostics and resyncs instead of bursting
         // catch-up blocks (which would replay stale audio).
-        next_tick += std::time::Duration::from_millis(5);
+        next_tick += std::time::Duration::from_millis(TICK_PERIOD_MS);
         let now = std::time::Instant::now();
         if next_tick > now {
             std::thread::sleep(next_tick - now);
         } else {
-            tick_late_ms_max = tick_late_ms_max
-                .max(now.duration_since(next_tick).as_secs_f64() * 1000.0);
+            // Resync semantics unchanged (no catch-up burst);
+            // the lateness is additionally accumulated as lost
+            // schedule time so the loss is measurable, not just
+            // its per-second maximum.
+            let late_ms = now.duration_since(next_tick).as_secs_f64() * 1000.0;
+            tick_late_ms_max = tick_late_ms_max.max(late_ms);
+            tick_late_stats.record(late_ms);
             next_tick = now;
         }
         let now_ms = started.elapsed().as_millis() as u64;
@@ -2832,6 +3209,40 @@ fn audio_loop(
                         .iter()
                         .any(|(source_id, _, _, _)| source_id == id))
         });
+        // Same freshness rule for compensation delay lines: a
+        // source not processed this tick (track OFF, capture
+        // removed) must not keep a frozen buffer to replay
+        // when it returns.
+        if !input_delays.is_empty() {
+            let live: Vec<&str> = if mixer_inputs_needed {
+                captures
+                    .mixer_inputs
+                    .iter()
+                    .map(|(source_id, _, _, _)| source_id.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            retain_live_input_delays(&mut input_delays, &live);
+        }
+        // Same freshness rule for the additional chain's built-in
+        // DSP: not captured this tick (OFF / unassigned / capture
+        // released) means not processed, and frozen state must
+        // not replay on return. A stalled capture still processes
+        // zeroed blocks below, so its tails decay naturally and
+        // it is deliberately not reset here.
+        if let Some(additional_id) = config.additional_input_id.as_deref() {
+            let captured = mixer_inputs_needed
+                && captures
+                    .mixer_inputs
+                    .iter()
+                    .any(|(source_id, _, _, _)| source_id == additional_id);
+            if !captured {
+                if let Some(node_chain) = node_chains.get_mut(additional_id) {
+                    reset_chain_builtin_state(node_chain);
+                }
+            }
+        }
 
         if config.render_loopback_self_capture() != self_capture_warned {
             self_capture_warned = config.render_loopback_self_capture();
@@ -3154,14 +3565,27 @@ fn audio_loop(
                 // Input-side latency compensation: the
                 // additional input is delayed by
                 // max(0, fixed - additional) + user offset.
-                // Silence detection above stays raw.
-                if applied_compensation_frames > 0 {
-                    let delay = input_delays
-                        .entry(source_id.clone())
-                        .or_insert_with(|| DelayLine::new(96_000));
-                    delay.set_delay_frames(applied_compensation_frames);
-                    delay.process(&mut input_part);
-                }
+                // Silence detection above stays raw. The line
+                // runs from the first block, at delay 0 (exact
+                // passthrough) if need be, and never freezes
+                // while the source is live: a frozen buffer
+                // replayed audio from whenever compensation
+                // last switched off -- possibly minutes old --
+                // the moment it switched back on, and a line
+                // first created when compensation switched on
+                // had no current audio to delay, so it emitted
+                // a delay's worth of silence and then stepped
+                // to the creation moment. Always running is
+                // also what gives the retarget crossfade real
+                // taps on both sides (see dsp::DelayLine). The
+                // line is still dropped the tick its source
+                // stops being processed, so a returning source
+                // starts fresh and silent.
+                let delay = input_delays
+                    .entry(source_id.clone())
+                    .or_insert_with(|| DelayLine::new(MAX_COMPENSATION_FRAMES));
+                delay.set_delay_frames(applied_compensation_frames);
+                delay.process(&mut input_part);
                 if let Some(input) = graph_inputs.get_mut(source_id.as_str()) {
                     input.copy_from_slice(&input_part);
                 } else {
@@ -3711,13 +4135,13 @@ fn audio_loop(
             // audio is a Fluxer publication and is not added here.
             if share_direct_live {
                 let mut discord_mix = master_tap.clone();
-                for (dst, src) in discord_mix.iter_mut().zip(share_direct_block.iter()) {
-                    *dst = dsp::sanitize(*dst + *src);
-                }
                 // The Discord sum re-adds direct share after the
                 // Master ceiling, so the same final ceiling
                 // bounds the actual Discord send sample peak.
-                apply_master_final_ceiling(&mut discord_mix);
+                // No sanitize() on the sum: its +-1.5 clamp
+                // hard-flattened hot sums before the soft knee
+                // (see dsp::sum_and_apply_master_final_ceiling).
+                dsp::sum_and_apply_master_final_ceiling(&mut discord_mix, &share_direct_block);
                 // Bus 252 (not 253) marks "contains direct share":
                 // main can drop in-flight frames whole when proof
                 // flips blocked before this frame is forwarded.
@@ -3759,6 +4183,18 @@ fn audio_loop(
             events(serde_json::json!({
                 "type": "latency-diagnostics",
                 "tickLateMs": snapshot.0,
+                // Cumulative since engine start (delta over a
+                // soak = lost audio schedule time; see
+                // TickLateStats). tickLateMs above stays the
+                // per-second maximum.
+                "tickLateCount": tick_late_stats.count,
+                "tickLateTotalMs": tick_late_stats.total_ms,
+                "tickLateLostTicks": tick_late_stats.lost_ticks(),
+                // Bounded editor load-attempt latch (see
+                // EditorLoadAttempts): current size and the
+                // named eviction counter, cumulative.
+                "editorLoadAttempts": editor_load_attempts.len(),
+                "editorLoadAttemptEvictions": editor_load_attempts.evictions,
                 "captureRingMs": snapshot.1,
                 "captureRingMicMs": snapshot.2,
                 "captureRingInputMs": snapshot.3,
@@ -4566,6 +5002,7 @@ fn rebuild_chain(
                 process_failures: 0,
                 process_cooldown_blocks: 0,
                 needs_rebuild: false,
+                plugin_fade: None,
             })
             .collect();
     }
@@ -4595,6 +5032,7 @@ fn rebuild_chain(
                 process_failures: 0,
                 process_cooldown_blocks: 0,
                 needs_rebuild: false,
+                plugin_fade: None,
             };
             if !slot.enabled {
                 // Inactive: unloaded, CPU released, state kept in
@@ -4730,8 +5168,30 @@ fn sync_chain_live(chain: &mut [ChainSlot], slots: &[config::SlotConfig], capaci
             processor.set_bypassed(cfg.bypassed);
         }
         let live = slot.plugin.is_some() || slot.builtin_processor.is_some();
+        let was_bypassed = slot.bypassed;
         slot.configured_bypassed = cfg.bypassed;
         slot.bypassed = cfg.bypassed || (!live && slot.bypassed);
+        if slot.bypassed != was_bypassed {
+            // The one place an external bypass fade is born: the
+            // user's toggle (per-slot or whole-chain, already
+            // folded in) on a loaded, healthy instance. A
+            // mid-fade re-toggle keeps the mix and reverses it.
+            // A failed/loading slot snaps: bypass is the escape
+            // hatch from fault silence and must not run the
+            // plug-in that just failed, and unbypassing it must
+            // stay fault silence, not blend dry.
+            if slot.plugin.is_some()
+                && slot.builtin_processor.is_none()
+                && !slot.failed
+                && !slot.fault
+                && !slot.loading
+            {
+                slot.plugin_fade
+                    .get_or_insert_with(|| BypassMix::sounding(was_bypassed));
+            } else {
+                slot.plugin_fade = None;
+            }
+        }
     }
 }
 
@@ -4842,6 +5302,83 @@ fn process_retry_cooldown_blocks(failures: u32) -> u32 {
     (200u32 << shift).min(6000)
 }
 
+/// Run a loaded external instance for one block, crossfading
+/// against the raw dry input while a manual-bypass fade is in
+/// flight, and do the process()-failure bookkeeping either
+/// way. Returns whether process() succeeded; the caller owns
+/// silencing (fault silence, or the fade-fault block below).
+///
+/// The instance runs on current input for the whole 10 ms in
+/// both directions -- a fade-out has to sound the plug-in the
+/// user was hearing, a fade-in the one they are about to --
+/// and never outside it while bypassed. Dry is copied to a
+/// stack buffer one production block at a time, so the audio
+/// loop allocates nothing and the plug-in sees exactly the
+/// block size it sees settled (240 frames; a longer test block
+/// simply runs as consecutive production blocks). A failure
+/// abandons the fade: the buffer may hold dry, partial wet or
+/// vendor garbage, and none of it may sound.
+fn run_plugin_slot(slot: &mut ChainSlot, block: &mut [f32], events: &EventSink) -> bool {
+    let bypassed = slot.bypassed;
+    let processed = {
+        let Some(plugin) = slot.plugin.as_mut() else {
+            return false;
+        };
+        match slot.plugin_fade.as_mut() {
+            None => plugin.process(block),
+            Some(fade) => {
+                let mut processed = true;
+                for chunk in block.chunks_mut(BLOCK_FRAMES * 2) {
+                    let mut dry = [0.0f32; BLOCK_FRAMES * 2];
+                    let len = chunk.len();
+                    dry[..len].copy_from_slice(chunk);
+                    if !plugin.process(chunk) {
+                        processed = false;
+                        break;
+                    }
+                    for (frame, dry) in chunk
+                        .chunks_exact_mut(2)
+                        .zip(dry[..len].chunks_exact(2))
+                    {
+                        let weight = fade.advance(bypassed);
+                        let mixed =
+                            mix_bypass_frame([dry[0], dry[1]], [frame[0], frame[1]], weight);
+                        frame[0] = mixed[0];
+                        frame[1] = mixed[1];
+                    }
+                }
+                processed
+            }
+        }
+    };
+    if processed {
+        slot.process_failures = 0;
+        slot.fault = false;
+        if slot.plugin_fade.is_some_and(|fade| !fade.active(bypassed)) {
+            slot.plugin_fade = None;
+        }
+    } else {
+        slot.plugin_fade = None;
+        slot.failed = true;
+        slot.fault = true;
+        slot.process_failures += 1;
+        slot.process_cooldown_blocks = process_retry_cooldown_blocks(slot.process_failures);
+        if slot.process_failures >= PROCESS_FAILURE_REBUILD_AFTER {
+            slot.needs_rebuild = true;
+        }
+        events(serde_json::json!({
+            "type": "load-failed",
+            "slotId": slot.slot_id,
+            "reason": format!(
+                "process() returned failure (stage=process, attempt {}); track silenced, retrying with backoff{}, not blacklisted",
+                slot.process_failures,
+                if slot.needs_rebuild { ", rebuilding instance" } else { "" }
+            ),
+        }));
+    }
+    processed
+}
+
 /// Run one block through an insert chain (built-in DSP nodes and
 /// VST3 instances mixed). Manual bypass passes dry by choice;
 /// a fault slot (load failure / crash isolation / process
@@ -4854,6 +5391,15 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
     // one scan per processed slot instead of two channel scans
     // in plus two out (meter cost measured 2026-12-15).
     let mut prev_out_db: Option<f32> = None;
+    // A plug-in that fails mid fade-out: its slot is manually
+    // bypassed, so the fault-silence rule below would exempt
+    // it and pass whatever the failing process() left in the
+    // buffer (dry, partial wet, garbage). Fail closed for
+    // this block instead; the fade is already abandoned, so
+    // the next block is the settled manual bypass the user
+    // asked for, and the fault stays on the slot for the UI
+    // and the retry cooldown.
+    let mut fade_fault_silence = false;
     for slot in chain.iter_mut() {
         slot.diag_processed = false;
         slot.diag_in_db = if meters_visible {
@@ -4872,6 +5418,36 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             slot.held_builtin_gate_open = None;
         }
         if slot.bypassed {
+            // A bypassed built-in mid fade-out still sounds its
+            // 10 ms transition on current input; skipping it
+            // here was the measured 0.357 sample step (55x the
+            // signal slope) on a 100 Hz sine for the EQ, and
+            // 0.25-0.50 for the dynamics kinds. A settled one is
+            // called too -- an O(1) exact-dry return that records
+            // the track is running, so a slot loaded bypassed
+            // fades on the first unbypass instead of snapping as
+            // a load-time sync. An external slot is the opposite:
+            // processed only while its fade-out sounds, never
+            // settled (CPU, and the crash escape hatch).
+            if let Some(processor) = slot.builtin_processor.as_mut() {
+                let fading = processor.bypass_fade_active();
+                processor.process(block);
+                if fading {
+                    slot.diag_processed = true;
+                    if meters_visible {
+                        slot.diag_out_db = peak_db(block);
+                    }
+                }
+            } else if slot.plugin_fade.is_some() {
+                if run_plugin_slot(slot, block, events) {
+                    slot.diag_processed = true;
+                    if meters_visible {
+                        slot.diag_out_db = peak_db(block);
+                    }
+                } else {
+                    fade_fault_silence = true;
+                }
+            }
             if slot.builtin.is_some() {
                 // Bypassed built-in: operating point sits on the
                 // unity diagonal (in == out), GR zero.
@@ -4879,7 +5455,9 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
                 slot.held_builtin_clip = false;
                 if meters_visible {
                     slot.held_builtin_in_db = slot.held_builtin_in_db.max(slot.diag_in_db);
-                    slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_in_db);
+                    // diag_out == diag_in when settled dry; during
+                    // a fade-out it is the real faded peak.
+                    slot.held_builtin_out_db = slot.held_builtin_out_db.max(slot.diag_out_db);
                 }
                 slot.held_builtin_gate_open = None;
             }
@@ -4914,42 +5492,21 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
             slot.failed = false; // cooldown elapsed: retry below
             slot.fault = false;
         }
-        if !slot.failed {
-            if let Some(plugin) = slot.plugin.as_mut() {
-                let processed = plugin.process(block);
-                slot.diag_processed = processed;
-                if meters_visible {
-                    slot.diag_out_db = peak_db(block);
-                }
-                if processed {
-                    slot.process_failures = 0;
-                    slot.fault = false;
-                } else {
-                    slot.failed = true;
-                    slot.fault = true;
-                    slot.process_failures += 1;
-                    slot.process_cooldown_blocks =
-                        process_retry_cooldown_blocks(slot.process_failures);
-                    if slot.process_failures >= PROCESS_FAILURE_REBUILD_AFTER {
-                        slot.needs_rebuild = true;
-                    }
-                    events(serde_json::json!({
-                        "type": "load-failed",
-                        "slotId": slot.slot_id,
-                        "reason": format!(
-                            "process() returned failure (stage=process, attempt {}); track silenced, retrying with backoff{}, not blacklisted",
-                            slot.process_failures,
-                            if slot.needs_rebuild { ", rebuilding instance" } else { "" }
-                        ),
-                    }));
-                }
+        if !slot.failed && slot.plugin.is_some() {
+            // Settled wet, a fade-in, or a cooldown retry (whose
+            // fade was abandoned at the failure, so it retries
+            // fully wet: the track was silent, never dry).
+            slot.diag_processed = run_plugin_slot(slot, block, events);
+            if meters_visible {
+                slot.diag_out_db = peak_db(block);
             }
         }
         prev_out_db = Some(slot.diag_out_db);
     }
-    if chain
-        .iter()
-        .any(|slot| (slot.fault || slot.loading) && !slot.configured_bypassed)
+    if fade_fault_silence
+        || chain
+            .iter()
+            .any(|slot| (slot.fault || slot.loading) && !slot.configured_bypassed)
     {
         block.fill(0.0);
         for slot in chain.iter_mut() {
@@ -5003,6 +5560,7 @@ mod editor_slot_tests {
             process_failures: 0,
             process_cooldown_blocks: 0,
             needs_rebuild: false,
+            plugin_fade: None,
         }];
         assert!(ensure_editor_chain_slot(&mut chain, &config.slots, 16, "new"));
         assert_eq!(chain.iter().map(|s| s.slot_id.as_str()).collect::<Vec<_>>(), ["old", "new"]);
@@ -5283,6 +5841,7 @@ mod editor_slot_tests {
             process_failures: 0,
             process_cooldown_blocks: 0,
             needs_rebuild: false,
+            plugin_fade: None,
         }];
         // Bypass on + new threshold: same processor instance, flag set.
         let bypassed_config = EngineConfig::from_profile(&profile(true, -10.0));
@@ -5387,6 +5946,7 @@ mod editor_slot_tests {
             process_failures: 0,
             process_cooldown_blocks: 0,
             needs_rebuild: false,
+            plugin_fade: None,
         };
         let mut block = vec![0.5, 0.5];
         process_chain(&mut [make(false)], &mut block, false, &events);
@@ -5424,6 +5984,7 @@ mod editor_slot_tests {
             process_failures: 0,
             process_cooldown_blocks: 0,
             needs_rebuild: false,
+            plugin_fade: None,
         };
         let mut block = vec![0.5, 0.5];
         process_chain(&mut [make(false)], &mut block, false, &events);
@@ -6043,6 +6604,7 @@ mod editor_slot_tests {
                 process_failures: 0,
                 process_cooldown_blocks: 0,
                 needs_rebuild: false,
+                plugin_fade: None,
             }]
         };
         let mut chain = make_chain(&signature);
@@ -6238,5 +6800,531 @@ mod editor_slot_tests {
         assert!(buf.is_empty());
         assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(false));
         assert_eq!(String::from_utf8_lossy(&buf).trim(), "{\"type\":\"ping\"}");
+    }
+
+    #[test]
+    fn editor_load_attempts_bounded_and_configured_never_evicted() {
+        use std::collections::HashSet;
+        let none: HashSet<String> = HashSet::new();
+        // Production shape: 48 configured signatures latched
+        // first (oldest), then a long session swaps 2,000 stale
+        // plug-ins through. The latch stays at capacity, every
+        // configured signature survives, and evictions are
+        // counted, not silent.
+        let mut attempts = EditorLoadAttempts::new(EDITOR_LOAD_ATTEMPT_CAPACITY);
+        let configured: HashSet<String> =
+            (0..48).map(|i| format!("configured-{i}|C")).collect();
+        for signature in &configured {
+            attempts.insert(signature.clone(), &configured);
+        }
+        for i in 0..2000 {
+            attempts.insert(format!("stale-{i}|C"), &configured);
+        }
+        assert_eq!(attempts.len(), EDITOR_LOAD_ATTEMPT_CAPACITY);
+        assert_eq!(attempts.evictions, 48 + 2000 - EDITOR_LOAD_ATTEMPT_CAPACITY as u64);
+        for signature in &configured {
+            assert!(attempts.contains(signature), "configured {signature} un-latched");
+        }
+        // Oldest stale went first; the newest stale is latched.
+        assert!(!attempts.contains("stale-0|C"));
+        assert!(attempts.contains("stale-1999|C"));
+
+        // Explicit editor request still clears exactly its own
+        // latch (manual retry), and a re-failure re-latches it.
+        attempts.remove("configured-0|C");
+        assert!(!attempts.contains("configured-0|C"));
+        assert_eq!(attempts.len(), EDITOR_LOAD_ATTEMPT_CAPACITY - 1);
+        attempts.insert("configured-0|C".into(), &configured);
+        assert!(attempts.contains("configured-0|C"));
+
+        // Duplicate insert neither grows nor evicts; it refreshes
+        // recency so the refreshed entry outlives older peers.
+        let mut small = EditorLoadAttempts::new(3);
+        for name in ["a", "b", "c", "a"] {
+            small.insert(name.into(), &none);
+        }
+        assert_eq!((small.len(), small.evictions), (3, 0));
+        small.insert("d".into(), &none);
+        assert!(small.contains("a") && !small.contains("b"));
+        assert_eq!(small.evictions, 1);
+
+        // All-protected fallback (unreachable at production
+        // numbers: 48 configured vs capacity 256) still stays
+        // bounded and never evicts the signature just inserted,
+        // even when it is the only unprotected entry.
+        let protected: HashSet<String> = ["p1".to_string(), "p2".to_string()].into();
+        let mut tight = EditorLoadAttempts::new(2);
+        tight.insert("p1".into(), &protected);
+        tight.insert("p2".into(), &protected);
+        tight.insert("new-failure".into(), &protected);
+        assert_eq!(tight.len(), 2);
+        assert!(tight.contains("new-failure"));
+        assert_eq!(tight.evictions, 1);
+    }
+
+    #[test]
+    fn editor_queue_latest_intent_never_silently_dropped() {
+        let request = |slot: &str, action: &str| EditorRequest {
+            slot_id: slot.into(),
+            action: action.into(),
+            always_on_top: false,
+            position: None,
+        };
+        let shape = |queue: &[EditorRequest]| {
+            queue
+                .iter()
+                .map(|r| format!("{}:{}", r.slot_id, r.action))
+                .collect::<Vec<_>>()
+        };
+        // Old `if len < 32` proof shape: 32 duplicate opens for
+        // one slot, then the user's close. The close vanished
+        // and all 32 duplicates drained. Now duplicates coalesce
+        // and the close is the latest intent in the queue.
+        let mut queue = Vec::new();
+        for _ in 0..32 {
+            assert!(enqueue_editor_request(&mut queue, request("s1", "open-editor")).is_none());
+        }
+        assert!(enqueue_editor_request(&mut queue, request("s1", "close-editor")).is_none());
+        assert_eq!(shape(&queue), ["s1:open-editor", "s1:close-editor"]);
+
+        // Distinct intents keep their order: open,close,open
+        // drains as close,open (the first open is the duplicate),
+        // never reordered into open,close.
+        let mut queue = Vec::new();
+        for action in ["open-editor", "close-editor", "open-editor"] {
+            enqueue_editor_request(&mut queue, request("s1", action));
+        }
+        assert_eq!(shape(&queue), ["s1:close-editor", "s1:open-editor"]);
+
+        // Always-on-top is global: only the latest value queues,
+        // whatever slot id rode along.
+        let mut queue = Vec::new();
+        for (slot, on) in [("s1", true), ("s2", false), ("", true)] {
+            let mut r = request(slot, "editor-always-on-top");
+            r.always_on_top = on;
+            enqueue_editor_request(&mut queue, r);
+        }
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].always_on_top);
+
+        // Still-full queue of distinct opens: the OLDEST is
+        // evicted and returned for counting/naming, the newest
+        // is always kept, and the cap holds exactly.
+        let mut queue = Vec::new();
+        let mut evicted = Vec::new();
+        for i in 0..40 {
+            if let Some(old) =
+                enqueue_editor_request(&mut queue, request(&format!("s{i}"), "open-editor"))
+            {
+                evicted.push(old.slot_id);
+            }
+        }
+        assert_eq!(queue.len(), EDITOR_REQUEST_QUEUE_CAP);
+        assert_eq!(evicted, ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]);
+        assert_eq!(queue.first().unwrap().slot_id, "s8");
+        assert_eq!(queue.last().unwrap().slot_id, "s39");
+
+        // Position: in-range exact, out-of-range is no position
+        // instead of the old i64-as-i32 wrap (2^32+100 -> 100).
+        assert_eq!(editor_position(Some(-1920), Some(40)), Some((-1920, 40)));
+        assert_eq!(editor_position(Some(4_294_967_396), Some(0)), None);
+        assert_eq!(editor_position(Some(0), Some(i64::MIN)), None);
+        assert_eq!(editor_position(None, Some(0)), None);
+
+        // Options: 100,000 unknown ids plus the configured ones
+        // prune to exactly the configured set.
+        let mut options: std::collections::HashMap<String, EditorRequest> = (0..100_000)
+            .map(|i| (format!("unknown-{i}"), request(&format!("unknown-{i}"), "open-editor")))
+            .collect();
+        options.insert("s1".into(), request("s1", "open-editor"));
+        options.insert("s2".into(), request("s2", "open-editor"));
+        prune_editor_options(&mut options, &["s1", "s2"].into());
+        assert_eq!(options.len(), 2);
+        assert!(options.contains_key("s1") && options.contains_key("s2"));
+    }
+
+    #[test]
+    fn tick_late_stats_accumulate_lost_schedule_time() {
+        let mut stats = TickLateStats::default();
+        assert_eq!((stats.count, stats.total_ms, stats.lost_ticks()), (0, 0.0, 0));
+        // Sub-tick latenesses are real loss in aggregate: three
+        // 2 ms resyncs lose 6 ms = one whole 5 ms tick, where a
+        // per-event floor would have reported zero ticks.
+        for _ in 0..3 {
+            stats.record(2.0);
+        }
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.total_ms, 6.0);
+        assert_eq!(stats.lost_ticks(), 1);
+        // One long stall: +1,004 ms -> 1,010 ms total, 202 ticks.
+        stats.record(1004.0);
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.total_ms, 1010.0);
+        assert_eq!(stats.lost_ticks(), 202);
+        // On-time / degenerate values are not losses.
+        for late in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            stats.record(late);
+        }
+        assert_eq!((stats.count, stats.total_ms), (4, 1010.0));
+    }
+
+    #[test]
+    fn stale_compensation_delay_never_replays_after_source_returns() {
+        // Compensation 240 frames, loud block in: the line now
+        // holds that block. If it froze across idle / track OFF
+        // (not processed), the first silent block after the
+        // source returns would emit the old audio verbatim.
+        let mut delays: HashMap<String, DelayLine> = HashMap::new();
+        let delay = delays
+            .entry("input-1".to_string())
+            .or_insert_with(|| DelayLine::new(MAX_COMPENSATION_FRAMES));
+        delay.set_delay_frames(240);
+        delay.process(&mut vec![0.5f32; 480]);
+        // Proof the frozen buffer really would replay:
+        let mut probe = vec![0.0f32; 480];
+        delays.get_mut("input-1").unwrap().process(&mut probe);
+        assert!(probe.iter().all(|s| *s == 0.5), "frozen line replays old block");
+        // Refill, then the source stops being processed.
+        delays.get_mut("input-1").unwrap().process(&mut vec![0.5f32; 480]);
+        retain_live_input_delays(&mut delays, &[]);
+        assert!(delays.is_empty());
+        // Returning source: fresh silent line, silence in =
+        // silence out at the same compensation.
+        let delay = delays
+            .entry("input-1".to_string())
+            .or_insert_with(|| DelayLine::new(MAX_COMPENSATION_FRAMES));
+        delay.set_delay_frames(240);
+        let mut silence = vec![0.0f32; 480];
+        delay.process(&mut silence);
+        assert!(silence.iter().all(|s| *s == 0.0));
+        // A live source keeps its line (and its delay) across
+        // ticks; only absent sources drop.
+        retain_live_input_delays(&mut delays, &["input-1"]);
+        assert_eq!(delays.len(), 1);
+    }
+
+    #[test]
+    fn chain_sounds_eq_bypass_fade_and_away_reset_drops_tails() {
+        // process_chain used to skip a bypassed slot outright, so
+        // EQ bypass stepped instantly to dry; and a chain whose
+        // track stopped being captured (additional OFF mid-call)
+        // froze its built-in tails to replay on return.
+        use dsp::{BuiltinParams, EqParams, EQ_TYPE_LOW_PASS};
+        let mut params = EqParams::default();
+        params.sections[1].enabled = false;
+        params.sections[2].enabled = true;
+        params.sections[2].filter_type = EQ_TYPE_LOW_PASS;
+        params.sections[2].freq = 200.0;
+        let mut chain = vec![ChainSlot {
+            slot_id: "eq1".into(),
+            signature: String::new(),
+            bypassed: false,
+            plugin: None,
+            builtin: Some(BuiltinKind::Eq),
+            builtin_processor: Some(BuiltinProcessor::new(BuiltinParams::Eq(params))),
+            failed: false,
+            fault: false,
+            loading: false,
+            configured_bypassed: false,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
+            plugin_fade: None,
+        }];
+        let events: EventSink = Arc::new(|_| {});
+        // Settle the low-pass on DC 0.5, then bypass onto DC 0.25:
+        // the first block must still be fading (not instant dry),
+        // and after the 480-frame fade bypass is exact dry.
+        process_chain(&mut chain, &mut vec![0.5f32; 96_000], false, &events);
+        chain[0].bypassed = true;
+        chain[0].configured_bypassed = true;
+        chain[0].builtin_processor.as_mut().unwrap().set_bypassed(true);
+        let mut first = vec![0.25f32; 480];
+        process_chain(&mut chain, &mut first, false, &events);
+        assert!(first[0] > 0.4, "fade-out skipped: {}", first[0]);
+        let mut rest = vec![0.25f32; 960];
+        process_chain(&mut chain, &mut rest, false, &events);
+        assert!(rest[480..].iter().all(|sample| *sample == 0.25), "settled bypass not dry");
+
+        // Away reset (additional OFF): a settled tail must not
+        // replay onto silence when the track returns.
+        chain[0].bypassed = false;
+        chain[0].configured_bypassed = false;
+        chain[0].builtin_processor.as_mut().unwrap().set_bypassed(false);
+        process_chain(&mut chain, &mut vec![0.5f32; 96_000], false, &events);
+        reset_chain_builtin_state(&mut chain);
+        let mut silence = vec![0.0f32; 480];
+        process_chain(&mut chain, &mut silence, false, &events);
+        assert!(silence.iter().all(|sample| *sample == 0.0), "frozen tail replayed");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_bypass_crossfade_is_continuous_and_fail_closed() {
+        // Measured before the fade (100 Hz sine 0.5 in 240-frame
+        // production blocks, toggles landing on peaks, normal
+        // step 0.0065/sample): a 0.25-gain instance stepped
+        // 0.3750 both ways, a polarity flip 1.0000. After: all
+        // <= 0.0065. The dummy instances run known wet signals
+        // through the real sync + process_chain.
+        fn quarter(block: &mut [f32]) -> bool {
+            for sample in block.iter_mut() {
+                *sample *= 0.25;
+            }
+            true
+        }
+        fn invert(block: &mut [f32]) -> bool {
+            for sample in block.iter_mut() {
+                *sample = -*sample;
+            }
+            true
+        }
+        fn fail_with_garbage(block: &mut [f32]) -> bool {
+            block.fill(0.9);
+            false
+        }
+        let events: EventSink = Arc::new(|_| {});
+        let make = |process: fn(&mut [f32]) -> bool| {
+            vec![ChainSlot {
+                slot_id: "ext1".into(),
+                signature: String::new(),
+                bypassed: false,
+                plugin: Some(LoadedPlugin::dummy_with_process_for_test(process)),
+                builtin: None,
+                builtin_processor: None,
+                failed: false,
+                fault: false,
+                loading: false,
+                configured_bypassed: false,
+                diag_in_db: -120.0,
+                diag_out_db: -120.0,
+                diag_processed: false,
+                held_builtin_gr_db: 0.0,
+                held_builtin_clip: false,
+                held_builtin_in_db: -120.0,
+                held_builtin_out_db: -120.0,
+                held_builtin_gate_open: None,
+                process_failures: 0,
+                process_cooldown_blocks: 0,
+                needs_rebuild: false,
+                plugin_fade: None,
+            }]
+        };
+        // The user's toggle, exactly as a configure delivers it.
+        let toggle = |chain: &mut [ChainSlot], bypassed: bool| {
+            let mut cfg = slot("ext1");
+            cfg.bypassed = bypassed;
+            sync_chain_live(chain, &[cfg], 16);
+        };
+
+        for (name, process) in
+            [("gain0.25", quarter as fn(&mut [f32]) -> bool), ("invert", invert)]
+        {
+            let mut chain = make(process);
+            // Phase 120: every 240-frame block boundary is a peak.
+            let mut at = 120usize;
+            let mut prev = 0.0f32;
+            let run = |chain: &mut [ChainSlot], at: &mut usize, prev: &mut f32, blocks: usize| {
+                let mut worst = 0.0f32;
+                for _ in 0..blocks {
+                    let mut buf: Vec<f32> = (0..240)
+                        .flat_map(|i| {
+                            let sample = (2.0 * std::f32::consts::PI * 100.0 * (*at + i) as f32
+                                / 48_000.0)
+                                .sin()
+                                * 0.5;
+                            [sample, sample]
+                        })
+                        .collect();
+                    *at += 240;
+                    process_chain(chain, &mut buf, false, &events);
+                    for frame in buf.chunks_exact(2) {
+                        worst = worst.max((frame[0] - *prev).abs());
+                        *prev = frame[0];
+                    }
+                }
+                worst
+            };
+            run(&mut chain, &mut at, &mut prev, 20);
+            toggle(&mut chain, true);
+            assert!(chain[0].plugin_fade.is_some(), "{name} toggle made no fade");
+            let step = run(&mut chain, &mut at, &mut prev, 10);
+            assert!(step < 0.01, "{name} bypass step {step}");
+            assert!(chain[0].plugin_fade.is_none(), "{name} fade never settled");
+            toggle(&mut chain, false);
+            let step = run(&mut chain, &mut at, &mut prev, 10);
+            assert!(step < 0.01, "{name} unbypass step {step}");
+            // Re-toggle every block, half a fade each time.
+            for round in 0..20 {
+                toggle(&mut chain, round % 2 == 0);
+                let step = run(&mut chain, &mut at, &mut prev, 1);
+                assert!(step < 0.01, "{name} re-toggle {round} step {step}");
+            }
+        }
+
+        // Settled states are exact, and a settled-bypass instance
+        // is never processed: swapping in a failing plug-in after
+        // the fade changes nothing (CPU, and the crash escape).
+        let mut chain = make(quarter);
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.125), "settled wet not exact");
+        toggle(&mut chain, true);
+        for _ in 0..4 {
+            process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        }
+        chain[0].plugin = Some(LoadedPlugin::dummy_with_process_for_test(fail_with_garbage));
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.5), "settled bypass ran the plug-in");
+        assert!(!chain[0].fault);
+
+        // Failure mid fade-out fails closed: the failing block is
+        // silence, never the dry/partial/garbage in the buffer,
+        // even though the slot is manually bypassed. The fade is
+        // abandoned, so the next block is the settled bypass the
+        // user asked for, with the fault kept for UI/cooldown.
+        let mut chain = make(quarter);
+        process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        toggle(&mut chain, true);
+        process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        assert!(chain[0].plugin_fade.is_some(), "fade ended in one block");
+        chain[0].plugin = Some(LoadedPlugin::dummy_with_process_for_test(fail_with_garbage));
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.0), "fade fault leaked: {:?}", &block[..4]);
+        assert!(chain[0].fault && chain[0].plugin_fade.is_none());
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.5), "manual bypass after fade fault");
+
+        // Failure mid fade-in is ordinary fault silence, cooldown
+        // included: no dry blend past the visible insert.
+        let mut chain = make(quarter);
+        toggle(&mut chain, true);
+        for _ in 0..4 {
+            process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        }
+        toggle(&mut chain, false);
+        process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        chain[0].plugin = Some(LoadedPlugin::dummy_with_process_for_test(fail_with_garbage));
+        for _ in 0..4 {
+            let mut block = vec![0.5f32; 480];
+            process_chain(&mut chain, &mut block, false, &events);
+            assert!(block.iter().all(|s| *s == 0.0), "fade-in fault not silent");
+        }
+
+        // Bypass is the instant escape from a failed plug-in, and
+        // unbypassing one never blends dry: no fade is born on a
+        // failed or loading slot.
+        let mut chain = make(fail_with_garbage);
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.0) && chain[0].failed);
+        toggle(&mut chain, true);
+        assert!(chain[0].plugin_fade.is_none(), "fade born on a failed slot");
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.5), "bypass escape not instant dry");
+        toggle(&mut chain, false);
+        assert!(chain[0].plugin_fade.is_none());
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.0), "failed unbypass blended dry");
+        chain[0].failed = false;
+        chain[0].fault = false;
+        chain[0].loading = true;
+        toggle(&mut chain, true);
+        toggle(&mut chain, false);
+        assert!(chain[0].plugin_fade.is_none(), "fade born on a loading slot");
+
+        // An away track snaps its fade: no dry blend past a
+        // visibly-on insert when the track returns.
+        let mut chain = make(quarter);
+        toggle(&mut chain, true);
+        for _ in 0..4 {
+            process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        }
+        toggle(&mut chain, false);
+        assert!(chain[0].plugin_fade.is_some());
+        reset_chain_builtin_state(&mut chain);
+        let mut block = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut block, false, &events);
+        assert!(block.iter().all(|s| *s == 0.125), "away return blended dry");
+    }
+
+    #[test]
+    fn chain_sounds_dynamics_bypass_fade_and_loaded_bypass_unbypass() {
+        // process_chain used to skip every bypassed slot, so the
+        // dynamics kinds stepped instantly and a built-in loaded
+        // bypassed had never seen a block, making its first
+        // unbypass a load-time snap. Closed gate on DC: wet is
+        // silence, dry is 0.5, both transitions must be heard.
+        use dsp::{BuiltinParams, GateParams, BUILTIN_MINUS_INF_DB};
+        let mut params = GateParams::default();
+        params.threshold_db = -3.0;
+        params.range_db = BUILTIN_MINUS_INF_DB;
+        let mut processor = BuiltinProcessor::new(BuiltinParams::Gate(params));
+        processor.set_bypassed(true); // load-time: snaps
+        let mut chain = vec![ChainSlot {
+            slot_id: "g1".into(),
+            signature: String::new(),
+            bypassed: true,
+            plugin: None,
+            builtin: Some(BuiltinKind::Gate),
+            builtin_processor: Some(processor),
+            failed: false,
+            fault: false,
+            loading: false,
+            configured_bypassed: true,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
+            process_failures: 0,
+            process_cooldown_blocks: 0,
+            needs_rebuild: false,
+            plugin_fade: None,
+        }];
+        let events: EventSink = Arc::new(|_| {});
+        let mut dry = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut dry, false, &events);
+        assert!(dry.iter().all(|s| *s == 0.5) && !chain[0].diag_processed);
+        // First unbypass fades from the dry that was sounding.
+        chain[0].bypassed = false;
+        chain[0].configured_bypassed = false;
+        chain[0].builtin_processor.as_mut().unwrap().set_bypassed(false);
+        let mut first = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut first, false, &events);
+        assert!(first[0] > 0.49, "loaded-bypass unbypass snapped: {}", first[0]);
+        for _ in 0..4 {
+            process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        }
+        // Bypass fade-out sounds through the chain runner, then
+        // exact dry.
+        chain[0].bypassed = true;
+        chain[0].configured_bypassed = true;
+        chain[0].builtin_processor.as_mut().unwrap().set_bypassed(true);
+        let mut first = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut first, false, &events);
+        assert!(chain[0].diag_processed, "fade-out not reported processed");
+        assert!(first[0] < 0.01, "fade-out skipped: {}", first[0]);
+        for _ in 0..4 {
+            process_chain(&mut chain, &mut vec![0.5f32; 480], false, &events);
+        }
+        let mut settled = vec![0.5f32; 480];
+        process_chain(&mut chain, &mut settled, false, &events);
+        assert!(settled.iter().all(|s| *s == 0.5) && !chain[0].diag_processed);
     }
 }
