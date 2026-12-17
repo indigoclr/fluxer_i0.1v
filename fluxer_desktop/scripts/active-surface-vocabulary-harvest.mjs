@@ -157,7 +157,10 @@ export function harvestVocabulary(readSource = (path) => readFileSync(path, 'utf
 	const vocabulary = new Set();
 	const hash = createHash('sha256');
 	for (const source of HARVEST_SOURCES) {
-		const text = readSource(source);
+		// Windows CRLF checkout (.89 build failure): the pin
+		// hash and extraction must not depend on line endings,
+		// or the generated pin never matches on Windows.
+		const text = readSource(source).replace(/\r\n/g, '\n');
 		hash.update(source);
 		hash.update('\0');
 		hash.update(text);
