@@ -99,10 +99,36 @@ async function runScenario(initial: Mode) {
 		try {
 			timer = setInterval(feed, 5);
 			await waitForPublish(handle, () => expect(handle.shareDirectPublished()).toBe(true), {timeout: 5000, interval: 20});
-			const t0 = Date.now();
-			await handle.setShareDirectActive(true);
-			// Hang mode: activation must not wait out the 2.5 s timeout.
-			expect(Date.now() - t0).toBeLessThan(2000);
+			// Hang mode: activation must not wait out the 2.5 s
+			// placeholder-publish timeout. Proof by poll count,
+			// not wall-clock elapsed: poll the settled flag
+			// every 50 ms; a correct activation settles within
+			// a few polls, while waiting out the timeout would
+			// need ~50 polls. Load stretches sleeps and the
+			// timeout timer together, so it can only lower the
+			// poll count at settle, never raise it past the
+			// bound (a sleep cannot return early).
+			let activationSettled = false;
+			const activation = handle.setShareDirectActive(true).then(
+				() => {
+					activationSettled = true;
+				},
+				(error: unknown) => {
+					activationSettled = true;
+					throw error;
+				},
+			);
+			let settledAtPoll: number | null = null;
+			for (let i = 0; i < 100; i++) {
+				if (activationSettled) {
+					settledAtPoll = i;
+					break;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			expect(settledAtPoll).not.toBeNull();
+			expect(settledAtPoll).toBeLessThanOrEqual(12);
+			await activation;
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 			feed(); expect(loudPosts()).toBeGreaterThan(0);
 			await waitForPublish(handle, () => expect(handle.publishCounters().placeholderFailuresAudioKept ?? 0).toBeGreaterThan(0), {timeout: 5000});
