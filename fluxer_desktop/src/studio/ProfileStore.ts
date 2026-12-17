@@ -1648,6 +1648,28 @@ function cacheProfileResult(file: string, contents: string | null, result: Profi
 	}
 }
 
+/**
+ * Session-boundary audio-share initialization. The enabled
+ * flag is a live send intent, not a durable preference:
+ * restoring a persisted ON at app start displayed "sharing"
+ * while nothing was sharing, and auto-shared on the next
+ * call join without a fresh user action. At each app-session
+ * boundary the flag initializes OFF; the designated output
+ * selection (and every other setting) is preserved exactly,
+ * so re-starting the share is one explicit toggle. Pure:
+ * returns the same profile when already OFF.
+ */
+export function initializeAudioShareForSession(profile: StudioProfile): {
+	profile: StudioProfile;
+	reset: boolean;
+} {
+	if (profile.settings.audioShareEnabled !== true) return {profile, reset: false};
+	return {
+		profile: {...profile, settings: {...profile.settings, audioShareEnabled: false}},
+		reset: true,
+	};
+}
+
 export function loadStudioProfile(dataBase: string): ProfileLoadResult {
 	const file = studioProfilePath(dataBase);
 	try {
