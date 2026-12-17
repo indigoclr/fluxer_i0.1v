@@ -155,6 +155,73 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
+	it('parses cumulative tick-late / editor-latch diagnostics, preserving absence and dropping malformed', () => {
+		const base = {
+			type: 'latency-diagnostics',
+			tickLateMs: 4.7,
+			captureRingMs: 14,
+			captureRingMicMs: 8,
+			captureRingInputMs: 14,
+			engineProcessMsMax: 2.5,
+		};
+		// Present: verbatim (total ms may be fractional).
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					...base,
+					tickLateCount: 7,
+					tickLateTotalMs: 15.25,
+					tickLateLostTicks: 3,
+					editorLoadAttempts: 256,
+					editorLoadAttemptEvictions: 2,
+				}),
+			),
+		).toMatchObject({
+			tickLateCount: 7,
+			tickLateTotalMs: 15.25,
+			tickLateLostTicks: 3,
+			editorLoadAttempts: 256,
+			editorLoadAttemptEvictions: 2,
+		});
+		// Absent (old engine): unknown, never fabricated zero.
+		const absent = parseEngineEvent(JSON.stringify(base)) as Record<string, unknown>;
+		for (const key of [
+			'tickLateCount',
+			'tickLateTotalMs',
+			'tickLateLostTicks',
+			'editorLoadAttempts',
+			'editorLoadAttemptEvictions',
+		]) {
+			expect(key in absent).toBe(false);
+		}
+		// Malformed: fractional / negative / string counts and a
+		// negative total are dropped field-wise, not defaulted.
+		const malformed = parseEngineEvent(
+			JSON.stringify({
+				...base,
+				tickLateCount: 1.5,
+				tickLateTotalMs: -5,
+				tickLateLostTicks: -1,
+				editorLoadAttempts: '256',
+				editorLoadAttemptEvictions: null,
+			}),
+		) as Record<string, unknown>;
+		expect(malformed.tickLateMs).toBe(4.7);
+		for (const key of [
+			'tickLateCount',
+			'tickLateTotalMs',
+			'tickLateLostTicks',
+			'editorLoadAttempts',
+			'editorLoadAttemptEvictions',
+		]) {
+			expect(key in malformed).toBe(false);
+		}
+		// Zero is a real measured value and survives.
+		expect(
+			parseEngineEvent(JSON.stringify({...base, tickLateCount: 0, tickLateTotalMs: 0})),
+		).toMatchObject({tickLateCount: 0, tickLateTotalMs: 0});
+	});
+
 	it('parses fixed-capture stall proof, distinct from silence', () => {
 		expect(
 			parseEngineEvent(
