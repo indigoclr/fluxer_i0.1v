@@ -226,21 +226,44 @@ export async function withDiscordLoginTimeout<T>(
  * first; the SWR cache dedupes repeats.
  */
 const PREFETCH_QUEUE_CAP = 64;
+/** Prefetch discards/failures are counted, never silent: the cap
+ * drop at login (>64 guilds: the tail was simply never warmed,
+ * with no trace), an empty guild id, a session clear below, and
+ * a warming load that resolved {ok:false} or rejected all used
+ * to vanish. Duplicate queueing is not a discard (the queued
+ * entry still runs). Counters surface in DiscordBotState. */
+let prefetchDiscardedCount = 0;
+let prefetchFailureCount = 0;
 export function prefetchDiscordGuild(guildId:string):void{
-  if (!guildId || prefetchQueued.has(guildId)) return;
+  if (!guildId) { prefetchDiscardedCount += 1; return; }
+  if (prefetchQueued.has(guildId)) return;
   // Bounded: prefetch is best-effort warming, never a backlog
-  // that grows with every guild ever mentioned.
-  if (prefetchQueued.size >= PREFETCH_QUEUE_CAP) return;
+  // that grows with every guild ever mentioned. Opening the
+  // guild still loads its channels on demand.
+  if (prefetchQueued.size >= PREFETCH_QUEUE_CAP) { prefetchDiscardedCount += 1; return; }
   prefetchQueued.add(guildId);
   const run = (): void => {
     prefetchTimer = null;
     const next = prefetchQueued.values().next().value as string | undefined;
     if (next == null) return;
     prefetchQueued.delete(next);
-    void listDiscordChannels(next).catch(()=>undefined);
+    void listDiscordChannels(next).then(
+      (result) => { if (!result.ok) prefetchFailureCount += 1; },
+      () => { prefetchFailureCount += 1; },
+    );
     if (prefetchQueued.size > 0) prefetchTimer = setTimeout(run, 250);
   };
   if (prefetchTimer == null) prefetchTimer = setTimeout(run, 0);
+}
+/** Drop queued warming on session change (disconnect / new
+ * login): the queue used to survive into the next session and
+ * warm the previous Bot's guilds there (failure-cached under
+ * the new session). Cleared entries count as discards. */
+function clearDiscordPrefetchQueue(): void {
+  prefetchDiscardedCount += prefetchQueued.size;
+  prefetchQueued.clear();
+  if (prefetchTimer != null) clearTimeout(prefetchTimer);
+  prefetchTimer = null;
 }
 
 /**
@@ -403,6 +426,7 @@ export interface DiscordBotState {
 	 * failures that another guild/cache still resolved count
 	 * separately instead of being dropped. Failures also count
 	 * per Discord REST code (key = code, 'none' = no REST code,
+ * 'other' = overflow past the distinct-code cap,
 	 * e.g. recipient mismatch): last-failure alone would lose an
 	 * earlier 50007 once a 50278 lands. Each by-code map sums to
 	 * its total. A resolved channel counts as success only after
@@ -433,6 +457,26 @@ export interface DiscordBotState {
 	 * 429 wait was active (cumulative). Proof the wait reached
 	 * the send paths, not just the history gate. */
 	readonly globalRateLimitBlockedSends: number;
+	/** Channel-list prefetch (login/hover/notification warming):
+	 * currently queued, cumulative discards (queue cap, empty
+	 * id, session clear) and cumulative warming failures
+	 * ({ok:false} or rejection). Best-effort warming must not
+	 * discard silently. */
+	readonly prefetchQueuedCount: number;
+	readonly prefetchDiscardedCount: number;
+	readonly prefetchFailureCount: number;
+	/** History gate retained failure rows (backoff + 429
+	 * not-before) and their cap evictions; an evicted active
+	 * 429 wait collapses into the gate-wide not-before
+	 * (historyRateLimitRowsCollapsed) instead of being dropped
+	 * and issued inside retry_after. Collapses are not Discord
+	 * GLOBAL 429 events (historyGlobalRateLimitEvents). */
+	readonly historyFailureRowsRetained: number;
+	readonly historyFailureRowsEvicted: number;
+	readonly historyRateLimitRowsCollapsed: number;
+	/** SWR stale-hit background refreshes that rejected (both
+	 * caches): stale copy answered, failure counted. */
+	readonly swrBackgroundRefreshFailures: number;
 	readonly lastSpeakerId: string | null;
 	/** Numeric voice diagnostics (2026-12-15): distinguish silent
 	 * master (sent bytes grow, peak -120) from Discord-side block
@@ -666,6 +710,11 @@ export interface DiscordBotState {
 	 * actually applied as PCM gain before the mix. Only
 	 * non-default entries are listed. */
 	readonly receiveUserVolumes: Readonly<Record<string, number>>;
+	/** Notification ledger hop evidence (load/save failures,
+	 * catch-up scan/skip/failure, lost live deliveries): the
+	 * counters existed with no consumer, so a clobbered or
+	 * cap-starved ledger looked like "no unread". */
+	readonly notificationLedger: Readonly<Record<string, number>>;
 	readonly connectionStatus: string;
 	readonly rejoinAttempts: number;
 	/** Bot's own voice state as Discord reports it. Server mute/deaf
@@ -1531,24 +1580,48 @@ function recordHistoryDegradation(degradedByField: Readonly<Record<string, numbe
  * failure (resolve path, no-shared-server, dm-send recipient hops)
  * goes through here so totals, per-code counts and last-failure
  * can never drift apart. */
+/**
+ * Distinct-code cap for the by-code maps. The code comes from a
+ * server/library error object, so its distinct values are not
+ * ours to bound by assumption: unbounded, every new code grew
+ * the map, the per-state snapshot sort, and the diagnostics
+ * line for the whole session. Real DM-path Discord codes are a
+ * handful; 64 distinct codes keep every realistic diagnosis
+ * exact. Past the cap a NEW code folds into the named 'other'
+ * bucket (the overflow counter, shown as other×N) instead of
+ * being dropped: the by-code map still sums to its total, known
+ * codes keep counting exactly, and the exact latest code stays
+ * in dmResolveLastFailureCode.
+ */
+export const DISCORD_DM_RESOLVE_BY_CODE_CAP = 64;
+export const DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY = 'other';
+export function recordDmResolveByCode(map: Map<string, number>, code: number | null): void {
+	const key = code == null ? 'none' : String(code);
+	if (!map.has(key)) {
+		const distinctCodes = map.size - (map.has('none') ? 1 : 0) - (map.has(DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY) ? 1 : 0);
+		if (key !== 'none' && distinctCodes >= DISCORD_DM_RESOLVE_BY_CODE_CAP) {
+			const overflow = DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY;
+			map.set(overflow, (map.get(overflow) ?? 0) + 1);
+			return;
+		}
+	}
+	map.set(key, (map.get(key) ?? 0) + 1);
+}
 function recordDmResolveFailure(stage: string, code: number | null): void {
 	dmResolveFailures += 1;
-	const key = code == null ? 'none' : String(code);
-	dmResolveFailuresByCode.set(key, (dmResolveFailuresByCode.get(key) ?? 0) + 1);
+	recordDmResolveByCode(dmResolveFailuresByCode, code);
 	dmResolveLastFailureStage = stage;
 	dmResolveLastFailureCode = code;
 }
 function recordDmResolveProbeFailure(code: number | null): void {
 	dmResolveProbeFailures += 1;
-	const key = code == null ? 'none' : String(code);
-	dmResolveProbeFailuresByCode.set(key, (dmResolveProbeFailuresByCode.get(key) ?? 0) + 1);
+	recordDmResolveByCode(dmResolveProbeFailuresByCode, code);
 }
-/** Snapshot copy (numeric codes ascending, 'none' last) so state
- * consumers cannot mutate the owner's counters. */
+/** Snapshot copy (numeric codes ascending, 'other' then 'none'
+ * last) so state consumers cannot mutate the owner's counters. */
 function dmResolveByCodeSnapshot(map: Map<string, number>): Record<string, number> {
-	const keys = [...map.keys()].sort((a, b) =>
-		a === 'none' ? 1 : b === 'none' ? -1 : Number(a) - Number(b),
-	);
+	const rank = (key: string): number => (key === 'none' ? 2 : key === DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY ? 1 : 0);
+	const keys = [...map.keys()].sort((a, b) => rank(a) - rank(b) || Number(a) - Number(b));
 	return Object.fromEntries(keys.map((key) => [key, map.get(key)!]));
 }
 /** Decoded PCM queued but no sink advance for this long is a
@@ -2188,11 +2261,16 @@ export function setDiscordReceiveUserVolume(userId: string, percent: unknown): n
 	return normalized;
 }
 
-/** Bulk sync from the renderer's persisted map. Invalid
- * ids/values are dropped, never stored; returns how many
- * entries were applied. */
+/** Bulk sync from the renderer's persisted map: REPLACE, not
+ * merge. The persisted map lists only non-default volumes, so
+ * a user returned to 100% (entry removed), cleared storage or
+ * a fresh renderer profile arrives as an absent entry — merging
+ * kept main applying the old gain while every slider showed
+ * 100%. A non-map reply changes nothing. Invalid ids/values are
+ * dropped, never stored; returns how many entries were applied. */
 export function setDiscordReceiveUserVolumes(volumes: unknown): number {
 	if (volumes == null || typeof volumes !== 'object' || Array.isArray(volumes)) return 0;
+	receiveUserVolumes.clear();
 	let applied = 0;
 	for (const [userId, percent] of Object.entries(volumes as Record<string, unknown>)) {
 		if (!isSnowflake(userId)) continue;
@@ -4338,26 +4416,85 @@ let notificationSeq = 0;
 // writes are atomic (tmp + rename) and best-effort with a named
 // failure counter — a ledger write failure must never break
 // the bot, but it is never silent either.
+//
+// Load-failure invariant (2026-12-17 round17 residual): a
+// ledger file is NEVER overwritten while its previous content
+// is unknown. The previous code latched "loaded" on any read
+// or parse failure and started empty, so the next save
+// clobbered the persisted unread judgment that had only
+// failed to load. Now, by failure kind:
+// - corrupt (bytes read, but not a v1 ledger object): the
+//   original is quarantined to a unique `.corrupt-…` sibling
+//   (ProfileStore precedent) and only then may a fresh ledger
+//   be written. Unread inside corrupt bytes is not salvaged
+//   by guessing at partial JSON; the bytes stay recoverable
+//   by hand. If the quarantine rename itself fails, saves
+//   stay blocked.
+// - IO error (non-ENOENT read failure: permission, lock,
+//   device): saves are blocked and counted until a retry
+//   (attempted before every save and at catch-up, not per
+//   gateway message) loads the file; in-memory notices
+//   gathered meanwhile are merged with the disk ledger, so a
+//   transient lock loses neither the old unread nor the new.
+// - explicit discard (token clear / notifications OFF) is
+//   the one intent that may overwrite an unloaded file, and
+//   a later successful load must not resurrect what was
+//   discarded.
 const DISCORD_NOTIFICATION_LEDGER_FILE = 'discord-notifications.json';
 const DISCORD_NOTIFICATION_LEDGER_CAP = 50;
 const DISCORD_CATCHUP_CHANNEL_CAP = 200;
 const DISCORD_CATCHUP_FETCH_LIMIT = 20;
 let notificationLedgerLoaded = false;
+/** Why the on-disk ledger is still unknown, or null. While
+ * set, saves are blocked (see invariant above), live
+ * watermarks do not advance past an unjudged span, and the
+ * catch-up scan is skipped instead of seeding baselines over
+ * the unread it could not read. */
+let notificationLedgerLoadFailure: 'io' | 'quarantine-failed' | null = null;
+/** Clear/OFF requested while the disk ledger was unloaded:
+ * the disk content (notices/watermarks/known guilds, and DM
+ * channels too for a token clear) must be discarded, never
+ * merged back, when it finally loads. */
+let notificationLedgerPendingDiscard: {dmChannels: boolean} | null = null;
 let notificationLedgerDirty = false;
 let notificationWatermarks = new Map<string, string>();
 let notificationKnownGuildIds: Set<string> | null = null;
 let notificationDmChannels = new Map<string, string>();
 const notificationLedgerDiagnostics = {
 	loads: 0, loadFailures: 0, saves: 0, saveFailures: 0,
+	loadIoFailures: 0, loadCorruptQuarantined: 0,
+	loadQuarantineFailures: 0, loadRecoveredAfterFailure: 0,
+	savesBlockedUnloaded: 0,
 	markedRead: 0, catchupScans: 0, catchupChannelsScanned: 0,
 	catchupNotices: 0, catchupFailures: 0, catchupSeededChannels: 0,
+	catchupSkippedCapChannels: 0, catchupTruncatedChannels: 0,
+	catchupPossiblyTruncatedChannels: 0, catchupSkippedLedgerUnloaded: 0,
+	sinkExceptions: 0,
 };
 export function discordNotificationLedgerDiagnostics(): Readonly<typeof notificationLedgerDiagnostics> {
 	return {...notificationLedgerDiagnostics};
 }
+let notificationLedgerPathOverride: string | null = null;
 function notificationLedgerPath(): string | null {
+	if (notificationLedgerPathOverride != null) return notificationLedgerPathOverride;
 	const configured = getConfiguredUserDataPaths();
 	return configured == null ? null : path.join(configured.base, DISCORD_NOTIFICATION_LEDGER_FILE);
+}
+/** Test seam only: point the ledger at a temp file (or back to
+ * the configured path with null) and reset the in-memory
+ * ledger state, so load-failure handling can be proven
+ * against a real file. Production never calls this; the
+ * diagnostics counters stay cumulative (tests read deltas). */
+export function resetDiscordNotificationLedgerForTests(file: string | null): void {
+	notificationLedgerPathOverride = file;
+	notificationLedgerLoaded = false;
+	notificationLedgerLoadFailure = null;
+	notificationLedgerPendingDiscard = null;
+	notificationLedgerDirty = false;
+	recentNotifications.length = 0;
+	notificationWatermarks = new Map();
+	notificationKnownGuildIds = null;
+	notificationDmChannels = new Map();
 }
 function isSnowflakeId(value: unknown): value is string {
 	return typeof value === 'string' && /^\d{5,25}$/.test(value);
@@ -4371,50 +4508,204 @@ export function discordSnowflakeAfter(candidate: unknown, watermark: string | nu
 	if (!isSnowflakeId(watermark)) return true;
 	try { return BigInt(candidate) > BigInt(watermark); } catch { return false; }
 }
-function loadNotificationLedger(): void {
+/** Total snowflake order (-1/0/1) for explicit sorting. The
+ * old catch-up comparator never returned 0, so equal ids had
+ * no defined order. Non-snowflake input falls back to string
+ * order; callers filter to snowflakes first. */
+export function compareDiscordSnowflakes(a: string, b: string): number {
+	if (isSnowflakeId(a) && isSnowflakeId(b)) {
+		const left = BigInt(a);
+		const right = BigInt(b);
+		return left < right ? -1 : left > right ? 1 : 0;
+	}
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+function noteNotificationLedgerPendingDiscard(dmChannels: boolean): void {
 	if (notificationLedgerLoaded) return;
-	const file = notificationLedgerPath();
-	// Not configured yet: retry on the next call instead of
-	// latching an empty ledger for the whole session.
-	if (file == null) return;
+	// A token clear (DM channels too) is never downgraded by a
+	// later notifications-OFF while the disk ledger is unknown.
+	notificationLedgerPendingDiscard = {
+		dmChannels: dmChannels || notificationLedgerPendingDiscard?.dmChannels === true,
+	};
+}
+function markNotificationLedgerLoaded(recoveredDiskLedger = false): void {
+	// Only a disk ledger that actually parsed after a failure
+	// counts as recovered; an absent, quarantined or discarded
+	// file resolved the failure without recovering unread.
+	if (recoveredDiskLedger && notificationLedgerLoadFailure != null) {
+		notificationLedgerDiagnostics.loadRecoveredAfterFailure += 1;
+	}
 	notificationLedgerLoaded = true;
-	let raw: string;
-	try { raw = fs.readFileSync(file, 'utf8'); } catch { return; }
-	try {
-		const parsed = JSON.parse(raw) as Record<string, unknown>;
+	notificationLedgerLoadFailure = null;
+	notificationLedgerPendingDiscard = null;
+}
+/** Merge a parsed disk ledger into memory. Memory is normally
+ * empty here (first load); after an IO failure it may hold
+ * notices gathered while the disk was unreadable, so disk
+ * notices append behind them (newest-first list, deduped by
+ * id and message id), watermarks keep the newer side, known
+ * guilds union, and a live DM mapping wins over the disk one.
+ * Limits, named: a channel marked read or a guild deleted
+ * during the unreadable window can reappear unread from the
+ * disk copy, and the 50-notice cap still drops the oldest.
+ * Entry-level damage (one malformed notice/watermark) skips
+ * only that entry and keeps the recoverable rest. */
+function mergeNotificationLedger(parsed: Record<string, unknown>): void {
+	const discard = notificationLedgerPendingDiscard;
+	if (discard == null) {
 		const notices = Array.isArray(parsed.notices) ? parsed.notices : [];
 		for (const entry of notices.slice(0, DISCORD_NOTIFICATION_LEDGER_CAP)) {
 			if (entry == null || typeof entry !== 'object') continue;
 			const notice = entry as DiscordNotification;
 			if (notice.kind === 'voice') continue;
 			if (typeof notice.id !== 'string' || typeof notice.title !== 'string') continue;
+			if (recentNotifications.some((kept) => kept.id === notice.id ||
+				(notice.messageId != null && kept.messageId === notice.messageId))) continue;
 			recentNotifications.push({...notice, read: notice.read === true});
+		}
+		if (recentNotifications.length > DISCORD_NOTIFICATION_LEDGER_CAP) {
+			recentNotifications.length = DISCORD_NOTIFICATION_LEDGER_CAP;
 		}
 		if (parsed.watermarks != null && typeof parsed.watermarks === 'object') {
 			for (const [channelId, messageId] of Object.entries(parsed.watermarks as Record<string, unknown>)) {
-				if (isSnowflakeId(channelId) && isSnowflakeId(messageId)) notificationWatermarks.set(channelId, messageId);
+				if (isSnowflakeId(channelId) && isSnowflakeId(messageId) &&
+					discordSnowflakeAfter(messageId, notificationWatermarks.get(channelId))) {
+					notificationWatermarks.set(channelId, messageId);
+				}
 			}
 		}
 		if (Array.isArray(parsed.knownGuildIds)) {
-			notificationKnownGuildIds = new Set(parsed.knownGuildIds.filter(isSnowflakeId));
-		}
-		if (parsed.dmChannels != null && typeof parsed.dmChannels === 'object') {
-			for (const [authorId, channelId] of Object.entries(parsed.dmChannels as Record<string, unknown>)) {
-				if (isSnowflakeId(authorId) && isSnowflakeId(channelId)) notificationDmChannels.set(authorId, channelId);
+			notificationKnownGuildIds ??= new Set();
+			for (const guildId of parsed.knownGuildIds.filter(isSnowflakeId)) {
+				notificationKnownGuildIds.add(guildId);
 			}
 		}
-		notificationLedgerDiagnostics.loads += 1;
-	} catch (error) {
-		notificationLedgerDiagnostics.loadFailures += 1;
-		logger.warn('Discord notification ledger unreadable; starting empty', {
-			message: error instanceof Error ? error.message : String(error),
-		});
 	}
+	if (discard?.dmChannels !== true &&
+		parsed.dmChannels != null && typeof parsed.dmChannels === 'object') {
+		for (const [authorId, channelId] of Object.entries(parsed.dmChannels as Record<string, unknown>)) {
+			if (isSnowflakeId(authorId) && isSnowflakeId(channelId) &&
+				!notificationDmChannels.has(authorId)) {
+				notificationDmChannels.set(authorId, channelId);
+			}
+		}
+	}
+}
+/** Rename corrupt ledger bytes to a unique sibling. Returns
+ * the quarantine name, or null when the rename failed (the
+ * caller then keeps saves blocked rather than overwriting). */
+function quarantineCorruptNotificationLedger(file: string): string | null {
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		const candidate = `${file}.corrupt-${Date.now()}-${process.pid}${attempt === 0 ? '' : `-${attempt}`}`;
+		try {
+			// Never rename over an earlier quarantine.
+			if (fs.existsSync(candidate)) continue;
+			fs.renameSync(file, candidate);
+			return path.basename(candidate);
+		} catch {
+			return null;
+		}
+	}
+	return null;
+}
+function loadNotificationLedger(retryAfterFailure = false): void {
+	if (notificationLedgerLoaded) return;
+	// A failed load is retried only where it gates a write or
+	// a catch-up scan, never per gateway message: a locked or
+	// dead disk must not cost a sync read and a log line for
+	// every message the Bot can see.
+	if (notificationLedgerLoadFailure != null && !retryAfterFailure) return;
+	const file = notificationLedgerPath();
+	// Not configured yet: retry on the next call instead of
+	// latching an empty ledger for the whole session.
+	if (file == null) return;
+	let raw: string;
+	try { raw = fs.readFileSync(file, 'utf8'); } catch (error) {
+		if ((error as {code?: string} | null)?.code === 'ENOENT') {
+			// Absent file = first run (or deleted while a retry
+			// was pending): nothing persisted to protect.
+			markNotificationLedgerLoaded();
+			return;
+		}
+		// IO error: the persisted judgment may be perfectly
+		// intact behind a lock/permission/device failure, so
+		// the file stays untouched and saves stay blocked
+		// until a retry loads it. Counted per attempt, logged
+		// on the transition into failure only.
+		notificationLedgerDiagnostics.loadFailures += 1;
+		notificationLedgerDiagnostics.loadIoFailures += 1;
+		if (notificationLedgerLoadFailure !== 'io') {
+			logger.warn('Discord notification ledger unreadable (IO); saves blocked until it loads', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+		notificationLedgerLoadFailure = 'io';
+		return;
+	}
+	let parsed: Record<string, unknown> | null = null;
+	let corruptReason: string | null = null;
+	try {
+		const candidate: unknown = JSON.parse(raw);
+		if (candidate == null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+			corruptReason = 'not a ledger object';
+		} else if ((candidate as Record<string, unknown>).version != null &&
+			(candidate as Record<string, unknown>).version !== 1) {
+			// A newer ledger must not be read as v1 and then
+			// clobbered by a v1 save on downgrade.
+			corruptReason = 'unsupported ledger version';
+		} else {
+			parsed = candidate as Record<string, unknown>;
+		}
+	} catch (error) {
+		corruptReason = error instanceof Error ? error.message : String(error);
+	}
+	if (parsed == null) {
+		notificationLedgerDiagnostics.loadFailures += 1;
+		if (notificationLedgerPendingDiscard != null) {
+			// Explicitly discarded while unloaded: do not keep
+			// a quarantine copy of what the user erased.
+			markNotificationLedgerLoaded();
+			return;
+		}
+		const quarantined = quarantineCorruptNotificationLedger(file);
+		if (quarantined == null) {
+			notificationLedgerDiagnostics.loadQuarantineFailures += 1;
+			if (notificationLedgerLoadFailure !== 'quarantine-failed') {
+				logger.warn('Discord notification ledger corrupt and quarantine failed; saves blocked', {
+					message: corruptReason ?? 'corrupt',
+				});
+			}
+			notificationLedgerLoadFailure = 'quarantine-failed';
+			return;
+		}
+		notificationLedgerDiagnostics.loadCorruptQuarantined += 1;
+		logger.warn('Discord notification ledger corrupt; original quarantined, starting fresh', {
+			message: corruptReason ?? 'corrupt',
+			quarantined,
+		});
+		markNotificationLedgerLoaded();
+		return;
+	}
+	mergeNotificationLedger(parsed);
+	notificationLedgerDiagnostics.loads += 1;
+	markNotificationLedgerLoaded(true);
 }
 function saveNotificationLedger(): void {
 	notificationLedgerDirty = true;
 	const file = notificationLedgerPath();
 	if (file == null) return;
+	// The write gate for the load-failure invariant: retry the
+	// load here (a transient lock may have cleared, and the
+	// merge then keeps the old unread), and refuse to write
+	// over a file whose previous content is still unknown —
+	// unless the user explicitly discarded it. Dirty stays
+	// set, so the next save attempt retries instead of the
+	// in-memory ledger being silently dropped.
+	if (!notificationLedgerLoaded) loadNotificationLedger(true);
+	if (!notificationLedgerLoaded && notificationLedgerPendingDiscard == null) {
+		notificationLedgerDiagnostics.savesBlockedUnloaded += 1;
+		return;
+	}
 	try {
 		const payload = JSON.stringify({
 			version: 1,
@@ -4429,6 +4720,10 @@ function saveNotificationLedger(): void {
 		fs.renameSync(tmp, file);
 		notificationLedgerDirty = false;
 		notificationLedgerDiagnostics.saves += 1;
+		// A discard write over an unloaded file makes the disk
+		// content known again: it is exactly what was just
+		// written, so later saves need no load.
+		if (!notificationLedgerLoaded) markNotificationLedgerLoaded();
 	} catch (error) {
 		notificationLedgerDiagnostics.saveFailures += 1;
 		logger.warn('Discord notification ledger save failed', {
@@ -4444,6 +4739,10 @@ export function clearDiscordNotificationLedger(): void {
 	notificationWatermarks = new Map();
 	notificationKnownGuildIds = null;
 	notificationDmChannels = new Map();
+	// Erasing does not need the old content, so a clear may
+	// overwrite even an unloaded file — and a later load must
+	// never resurrect the old Bot's ledger.
+	noteNotificationLedgerPendingDiscard(true);
 	saveNotificationLedger();
 }
 export interface DiscordNotificationReadSelector {
@@ -4486,6 +4785,13 @@ export function markDiscordNotificationsRead(selector: DiscordNotificationReadSe
 function noteNotificationWatermark(channelId: string | null | undefined, messageId: string | null | undefined): void {
 	if (!isSnowflakeId(channelId) || !isSnowflakeId(messageId)) return;
 	loadNotificationLedger();
+	// While the disk ledger is unreadable, do not advance a
+	// watermark in memory: merged later it would jump over
+	// the logged-out span the disk watermark still marks as
+	// unjudged, and those mentions would never be judged.
+	// Leaving it lets the next catch-up judge the whole span
+	// (live notices dedupe by message id).
+	if (notificationLedgerLoadFailure != null) return;
 	if (discordSnowflakeAfter(messageId, notificationWatermarks.get(channelId))) {
 		notificationWatermarks.set(channelId, messageId);
 		notificationLedgerDirty = true;
@@ -4510,6 +4816,10 @@ export function setDiscordNotificationsEnabled(enabled: boolean): void {
 		recentNotifications.length = 0;
 		notificationWatermarks = new Map();
 		notificationKnownGuildIds = null;
+		// Same discard rule as a token clear, except the DM
+		// channel map is kept (in memory, and from disk when
+		// the unloaded ledger finally loads).
+		noteNotificationLedgerPendingDiscard(false);
 		saveNotificationLedger();
 	}
 }
@@ -4594,7 +4904,10 @@ export function emitDiscordNotification(notification: Omit<DiscordNotification, 
 	try {
 		notificationSink?.(full);
 	} catch {
-		// A broken notification consumer must not affect the bot.
+		// A broken notification consumer must not affect the
+		// bot, but the lost live delivery (a voice notice has
+		// no retained copy) is counted, never silent.
+		notificationLedgerDiagnostics.sinkExceptions += 1;
 	}
 }
 
@@ -4958,6 +5271,23 @@ export function mapDiscordHistoryMessages(
 	return {messages, degradedByField, degradedMessages, warning};
 }
 
+/**
+ * History display order: oldest first, by snowflake. The fetch
+ * used to be reversed on the assumption that discord.js returns
+ * newest first, but that order is promised nowhere in the
+ * installed contract (see selectDiscordCatchupNotices: the REST
+ * array is copied into a Collection in array order, unsorted),
+ * so an oldest-first or shuffled page would have displayed
+ * backwards or scrambled. Sorting explicitly makes every page
+ * order land the same; the sort is stable, so equal ids keep
+ * their fetched relative order.
+ */
+export function sortDiscordHistoryMessagesForDisplay<T extends {id: string}>(
+	messages: Array<T>,
+): Array<T> {
+	return messages.sort((a, b) => compareDiscordSnowflakes(a.id, b.id));
+}
+
 /** Why Discord voice cannot speak/listen despite a Ready connection. */
 export function discordVoiceBlockReason(state: {
 	botSelfMute: boolean;
@@ -5279,6 +5609,15 @@ export function getDiscordBotState(): DiscordBotState {
 		historyGlobalRateLimitEvents: discordHistoryGate.globalRateLimitCount,
 		globalRateLimitRemainingMs: discordHistoryGate.globalRateLimitRemainingMs(),
 		globalRateLimitBlockedSends,
+		prefetchQueuedCount: prefetchQueued.size,
+		prefetchDiscardedCount,
+		prefetchFailureCount,
+		historyFailureRowsRetained: discordHistoryGate.failureRowCount,
+		historyFailureRowsEvicted: discordHistoryGate.failureRowEvictions,
+		historyRateLimitRowsCollapsed: discordHistoryGate.rateLimitRowCollapses,
+		swrBackgroundRefreshFailures:
+			discordCache.backgroundRefreshFailureCount +
+			memberRosterCache.backgroundRefreshFailureCount,
 		lastSpeakerId,
 		sentFrames,
 		sendPeakDb: Math.round(sendPeakDb * 10) / 10,
@@ -5391,6 +5730,7 @@ export function getDiscordBotState(): DiscordBotState {
 			rendererSinkFrames: receiveRendererSinkFrames,
 		}),
 		receiveUserVolumes: Object.fromEntries(receiveUserVolumes),
+		notificationLedger: discordNotificationLedgerDiagnostics(),
 		connectionStatus: connection?.state?.status ?? 'none',
 		rejoinAttempts: (connection as {rejoinAttempts?: number} | null)?.rejoinAttempts ?? 0,
 		botSelfMute,
@@ -5411,8 +5751,16 @@ export function getDiscordBotState(): DiscordBotState {
 export function discordApiErrorCode(error: unknown): number | null {
 	if (error == null || typeof error !== 'object') return null;
 	const code = (error as {code?: unknown}).code;
-	if (typeof code === 'number' && Number.isFinite(code)) return code;
-	if (typeof code === 'string' && /^\d+$/.test(code)) return Number(code);
+	// A Discord REST code is a non-negative safe integer. Anything
+	// else (fraction, negative, 1e21, or a digit string so long
+	// Number() becomes Infinity) is not a code: accepting it put
+	// keys like 'Infinity'/'1e+21' in the by-code maps and showed
+	// a fabricated code in the UI instead of 'no REST code'.
+	if (typeof code === 'number' && Number.isSafeInteger(code) && code >= 0) return code;
+	if (typeof code === 'string' && /^\d+$/.test(code)) {
+		const parsed = Number(code);
+		if (Number.isSafeInteger(parsed)) return parsed;
+	}
 	return null;
 }
 
@@ -5686,6 +6034,7 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 			discordHistoryGate.abandonAll();
 			discordCache.invalidate();
 			memberRosterCache.invalidate();
+			clearDiscordPrefetchQueue();
 			client = next;
 			applyInvisiblePresence(next);
 			// Gateway ready already populated the guild/channel caches;
@@ -5748,6 +6097,20 @@ export interface DiscordCatchupMessageLike {
  * guild: mentions the Bot) become unread notices, oldest
  * first. Returns the advanced watermark (newest message seen,
  * notified or not) so the same span is never judged twice.
+ *
+ * Order independence is by construction, not by trusting the
+ * fetch: the installed discord.js 14.28.1
+ * (src/managers/MessageManager.js, _fetchMany) copies the
+ * REST array into a Collection in array order with no sorting,
+ * and neither its typings nor the installed discord-api-types
+ * query type promise a return order, or which end of the span
+ * a limited `after` page is anchored to. So the page is
+ * deduped by id and sorted here by snowflake before anything
+ * is selected, and the watermark is the maximum fetched id —
+ * a shuffled, reversed or duplicate-carrying page judges
+ * exactly the same, and no mention is lost to ordering.
+ * What a 20-message cap can still lose is named separately by
+ * discordCatchupPageCompleteness, never folded into "done".
  */
 export function selectDiscordCatchupNotices(
 	messages: ReadonlyArray<DiscordCatchupMessageLike>,
@@ -5755,9 +6118,14 @@ export function selectDiscordCatchupNotices(
 	botId: string | null,
 	isDm: boolean,
 ): {notices: Array<DiscordCatchupMessageLike>; watermark: string | null} {
-	const fresh = messages
-		.filter((message) => discordSnowflakeAfter(message.id, watermark))
-		.sort((a, b) => (discordSnowflakeAfter(a.id, b.id) ? 1 : -1));
+	const byId = new Map<string, DiscordCatchupMessageLike>();
+	for (const message of messages) {
+		if (discordSnowflakeAfter(message.id, watermark) && !byId.has(message.id)) {
+			byId.set(message.id, message);
+		}
+	}
+	const fresh = [...byId.values()]
+		.sort((a, b) => compareDiscordSnowflakes(a.id, b.id));
 	let next = watermark;
 	for (const message of fresh) {
 		if (discordSnowflakeAfter(message.id, next)) next = message.id;
@@ -5767,6 +6135,39 @@ export function selectDiscordCatchupNotices(
 		(botId == null || message.authorId !== botId) &&
 		(isDm || message.mentionsBot));
 	return {notices, watermark: next};
+}
+
+/**
+ * Honest cap judgment for one catch-up page, given that the
+ * installed discord.js contract guarantees neither order nor
+ * page anchor (see selectDiscordCatchupNotices):
+ * - 'complete': a short page, so everything after the
+ *   watermark was in it.
+ * - 'truncated': a full page whose maximum is still behind
+ *   the channel's lastMessageId. More newer messages provably
+ *   remain; the watermark advances only to the maximum
+ *   fetched, so the next login resumes after it instead of
+ *   skipping the rest. Delayed, not lost, and counted.
+ * - 'possibly-truncated': a full page that reaches (or cannot
+ *   be compared with) lastMessageId. Exactly one page of
+ *   arrivals and a newest-anchored page hiding a gap below
+ *   its minimum are indistinguishable under the installed
+ *   contract. The watermark still advances to the maximum
+ *   fetched (holding it would rescan the same page at every
+ *   login and never progress), so a hidden gap, if one
+ *   existed, is not re-judged — counted in the ledger
+ *   diagnostics as that limit, never reported as complete.
+ */
+export type DiscordCatchupPageCompleteness = 'complete' | 'truncated' | 'possibly-truncated';
+export function discordCatchupPageCompleteness(
+	fetchedCount: number,
+	limit: number,
+	maxFetched: string | null,
+	lastMessageId: string | null,
+): DiscordCatchupPageCompleteness {
+	if (fetchedCount < limit) return 'complete';
+	if (maxFetched != null && discordSnowflakeAfter(lastMessageId, maxFetched)) return 'truncated';
+	return 'possibly-truncated';
 }
 
 /**
@@ -5782,7 +6183,20 @@ export function selectDiscordCatchupNotices(
  */
 export async function runDiscordNotificationCatchup(active: ClientLike): Promise<void> {
 	if (!discordNotificationsEnabled) return;
-	loadNotificationLedger();
+	// Login is a retry point for a failed ledger load. If the
+	// disk ledger is still unreadable, skip the scan entirely:
+	// with no watermarks in memory every channel would only
+	// seed a baseline at its last message, jumping over the
+	// very logged-out span the unread disk watermark marks as
+	// unjudged. Counted, and the next login retries.
+	loadNotificationLedger(true);
+	if (notificationLedgerLoadFailure != null) {
+		notificationLedgerDiagnostics.catchupSkippedLedgerUnloaded += 1;
+		logger.warn('Discord notification catch-up skipped; ledger unloaded', {
+			reason: notificationLedgerLoadFailure,
+		});
+		return;
+	}
 	notificationLedgerDiagnostics.catchupScans += 1;
 	const botId = active.user?.id ?? null;
 	let scanned = 0;
@@ -5802,7 +6216,13 @@ export async function runDiscordNotificationCatchup(active: ClientLike): Promise
 		}
 		if (lastMessageId != null && !discordSnowflakeAfter(lastMessageId, watermark)) return;
 		if (typeof channel.messages?.fetch !== 'function') return;
-		if (scanned >= DISCORD_CATCHUP_CHANNEL_CAP) return;
+		if (scanned >= DISCORD_CATCHUP_CHANNEL_CAP) {
+			// Watermark stays, so a later login retries this
+			// channel; counted so a guild set that never fits
+			// the cap is evidence, not silently unjudged unread.
+			notificationLedgerDiagnostics.catchupSkippedCapChannels += 1;
+			return;
+		}
 		scanned += 1;
 		notificationLedgerDiagnostics.catchupChannelsScanned += 1;
 		try {
@@ -5820,6 +6240,18 @@ export async function runDiscordNotificationCatchup(active: ClientLike): Promise
 				createdAt: message.createdAt instanceof Date ? message.createdAt.toISOString() : null,
 			}));
 			const {notices, watermark: next} = selectDiscordCatchupNotices(mapped, watermark, botId, isDm);
+			// Cap honesty: a full 20-message page is never
+			// silently "caught up" (see
+			// discordCatchupPageCompleteness). `next` is the
+			// maximum fetched id, or the old watermark when the
+			// page held nothing fresh.
+			const completeness = discordCatchupPageCompleteness(
+				list.length, DISCORD_CATCHUP_FETCH_LIMIT, next, lastMessageId);
+			if (completeness === 'truncated') {
+				notificationLedgerDiagnostics.catchupTruncatedChannels += 1;
+			} else if (completeness === 'possibly-truncated') {
+				notificationLedgerDiagnostics.catchupPossiblyTruncatedChannels += 1;
+			}
 			for (const notice of notices) {
 				notificationLedgerDiagnostics.catchupNotices += 1;
 				emitDiscordNotification({
@@ -6017,6 +6449,10 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		// Notices for a guild the Bot left can no longer be opened;
 		// drop them so history replay cannot resurrect dead badges.
 		if (guild?.id != null) {
+			// Load first: saving an unloaded ledger from here
+			// used to clobber the disk copy, and merging it
+			// after the splice would resurrect these notices.
+			loadNotificationLedger();
 			for (let i = recentNotifications.length - 1; i >= 0; i--) {
 				if (recentNotifications[i]?.guildId === guild.id) recentNotifications.splice(i, 1);
 			}
@@ -7643,8 +8079,7 @@ async function listDiscordMessagesUncached(
 			(active.user as {id?: string} | null)?.id,
 		);
 		recordHistoryDegradation(mapped.degradedByField, mapped.degradedMessages);
-		const messages = mapped.messages;
-		messages.reverse();
+		const messages = sortDiscordHistoryMessagesForDisplay(mapped.messages);
 		return {
 			ok: true,
 			data: messages,
@@ -9196,6 +9631,7 @@ export function disconnectDiscordBot(): void {
 	discordHistoryGate.abandonAll();
 	discordCache.invalidate();
 	memberRosterCache.invalidate();
+	clearDiscordPrefetchQueue();
 	leaveDiscordVoice();
 	const active = client;
 	client = null;
