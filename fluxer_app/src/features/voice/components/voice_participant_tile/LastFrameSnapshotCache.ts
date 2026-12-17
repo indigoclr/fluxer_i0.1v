@@ -5,6 +5,13 @@ import {videoElementHasRenderedFrame} from '@app/features/voice/components/Video
 import {Store} from '@app/features/voice/engine/Store';
 
 const LAST_FRAME_SNAPSHOTS_MAX = 8;
+/** In-flight capture ids: bounded like the snapshots. A
+ * convertToBlob that never settles (or participant churn
+ * across many tiles) otherwise retained one entry per key
+ * for the session; evicting the oldest id makes its late
+ * settle a counted-by-absence mismatch drop, same as a
+ * superseded capture. */
+const LAST_FRAME_CAPTURE_IDS_MAX = 32;
 const LAST_FRAME_SNAPSHOT_WIDTH_MAX = 640;
 const LAST_FRAME_SNAPSHOT_JPEG_QUALITY = 0.7;
 
@@ -78,7 +85,10 @@ class LastFrameSnapshotCache extends Store {
 			const previous = this.snapshots.get(key);
 			if (previous !== undefined) {
 				this.snapshots.delete(key);
-				revoked.push(previous);
+				// Re-retaining the live url must not revoke it:
+				// the snapshot map would keep pointing at a
+				// dead blob.
+				if (previous !== url) revoked.push(previous);
 			}
 			this.snapshots.set(key, url);
 			while (this.snapshots.size > LAST_FRAME_SNAPSHOTS_MAX) {
@@ -86,7 +96,10 @@ class LastFrameSnapshotCache extends Store {
 				if (oldestKey === undefined) break;
 				const oldestUrl = this.snapshots.get(oldestKey);
 				this.snapshots.delete(oldestKey);
-				if (oldestUrl !== undefined) {
+				if (
+					oldestUrl !== undefined &&
+					![...this.snapshots.values()].includes(oldestUrl)
+				) {
 					revoked.push(oldestUrl);
 				}
 			}
@@ -103,7 +116,13 @@ class LastFrameSnapshotCache extends Store {
 		const renderedVideo = video as HTMLVideoElement;
 		const captureId = this.nextCaptureId;
 		this.nextCaptureId += 1;
+		this.captureIds.delete(key);
 		this.captureIds.set(key, captureId);
+		while (this.captureIds.size > LAST_FRAME_CAPTURE_IDS_MAX) {
+			const oldestKey = this.captureIds.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.captureIds.delete(oldestKey);
+		}
 		const canvas = drawSourceToOffscreenCanvas(renderedVideo, renderedVideo.videoWidth, renderedVideo.videoHeight);
 		if (canvas) {
 			void canvas
