@@ -72,7 +72,16 @@ describe('DesktopTrustedCertificates worker bounds', () => {
 			platformAnchors: ['pem-b'],
 		});
 		await expect(retry).resolves.toEqual(['pem-a']);
-		await expect(mod.resolveDesktopGatewayTrustedCertificates()).resolves.toEqual(['pem-a', 'pem-b']);
+		// The worker only sends platform anchors on Linux; on win32 the
+		// anchors come from the Windows intermediate store instead (the
+		// mocked reader returns none), so the worker's pem-b is replaced,
+		// not unioned, there.
+		if (process.platform === 'win32') {
+			await expect(mod.resolveDesktopGatewayTrustedCertificates()).resolves.toEqual(['pem-a']);
+			await expect(mod.resolveDesktopPlatformTrustAnchors()).resolves.toEqual([]);
+		} else {
+			await expect(mod.resolveDesktopGatewayTrustedCertificates()).resolves.toEqual(['pem-a', 'pem-b']);
+		}
 	});
 
 	it('forgetting during an in-flight read settles waiters and leaves no orphan worker', async () => {
