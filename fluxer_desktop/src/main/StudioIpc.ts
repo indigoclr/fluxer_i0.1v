@@ -436,16 +436,23 @@ function applyActivityReport(reportInput: ActivityReport, profile?: StudioProfil
 	// one hop that was actually dead (engine spawn/activity).
 	const engineNeedsRedrive =
 		(lastActivity.inCall || lastActivity.liveSharing) && !studioEngine.isRunning();
-	if (!changed && effectiveProfile === lastAppliedActivityProfile && !engineNeedsRedrive) {
+	// Explicit self-recovery re-drive: PCM absent/stale in a
+	// live call while main/engine dedupe says inCall already
+	// applied. Replaying the deduped intent cannot heal a
+	// desynced engine activity; force re-apply + re-send.
+	const forceRedrive =
+		report.forceActivityRedrive === true && report.source === 'voice' && lastActivity.inCall;
+	if (!changed && effectiveProfile === lastAppliedActivityProfile && !engineNeedsRedrive && !forceRedrive) {
 		return lastActivity;
 	}
-	if (engineNeedsRedrive) {
-		logger.warn('Studio activity re-report re-driving stopped engine during live call/share', {
+	if (engineNeedsRedrive || forceRedrive) {
+		logger.warn('Studio activity re-report re-driving engine during live call/share', {
 			activity: lastActivity,
+			forceRedrive,
 		});
 	}
 	lastAppliedActivityProfile = effectiveProfile;
-	studioEngine.setActivity(lastActivity, effectiveProfile);
+	studioEngine.setActivity(lastActivity, effectiveProfile, forceRedrive);
 	ensureAutoTierSampler();
 	broadcastBridgeState();
 	return lastActivity;
@@ -653,6 +660,15 @@ let pcmTargetWebContentsId: number | null = null;
 let pcmForwardedFrames = 0;
 let pcmDroppedNoTargetFrames = 0;
 let pcmTargetStealsPrevented = 0;
+/** Bus-1 (Master) hop counters, split from share/receive:
+ * engine emitted -> forwarded / dropped-no-target /
+ * dropped-activity-gate. bus1Forwarded>0 with renderer
+ * bus1Frames=0 names the IPC/window hop; activity-gate
+ * drops name main's inCall aggregate, not the engine. */
+let bus1ForwardedFrames = 0;
+let bus1DroppedNoTargetFrames = 0;
+let bus1DroppedActivityGateFrames = 0;
+let pcmTargetClaims = 0;
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
@@ -669,6 +685,7 @@ function registerStudioWindow(webContentsId: number, claimPcmTarget = false): vo
 	// voice-activity owner claims; until then frames drop
 	// counted (droppedNoTarget) instead of misrouting.
 	if (claimPcmTarget) {
+		if (pcmTargetWebContentsId !== webContentsId) pcmTargetClaims += 1;
 		pcmTargetWebContentsId = webContentsId;
 	} else if (pcmTargetWebContentsId !== webContentsId) {
 		pcmTargetStealsPrevented += 1;
@@ -727,6 +744,7 @@ function queuePcmForRenderer(
 		// retargeting audio to an arbitrary window.
 		pcmTargetWebContentsId = null;
 		pcmDroppedNoTargetFrames += 1;
+		if (bus === 1) bus1DroppedNoTargetFrames += 1;
 		return false;
 	}
 	// A8/B5: no title-guess fallback. An unclaimed target drops
@@ -735,9 +753,11 @@ function queuePcmForRenderer(
 	// bridge, which is indistinguishable from silence.
 	if (target == null) {
 		pcmDroppedNoTargetFrames += 1;
+		if (bus === 1) bus1DroppedNoTargetFrames += 1;
 		return false;
 	}
 	pcmForwardedFrames += 1;
+	if (bus === 1) bus1ForwardedFrames += 1;
 	target.webContents.send(PCM_FORWARD_CHANNEL, {
 		bus,
 		channels,
@@ -877,6 +897,11 @@ function bridgeState(): unknown {
 			forwardedFrames: pcmForwardedFrames,
 			droppedNoTargetFrames: pcmDroppedNoTargetFrames,
 			targetStealsPrevented: pcmTargetStealsPrevented,
+			targetClaims: pcmTargetClaims,
+			bus1ForwardedFrames,
+			bus1DroppedNoTargetFrames,
+			bus1DroppedActivityGateFrames,
+			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
 		},
 		// Retiring capture evidence at top level (renderer
 		// reach): source, count, reaped, pending age, named
@@ -1127,6 +1152,12 @@ const studioEngine = new StudioEngine({
 			localMonitor
 		) {
 			queuePcmForRenderer(1, 2, samples, {localMonitor});
+		} else {
+			// Engine emitted Master PCM but main's activity
+			// aggregate has no live listener: counted, never
+			// silent — this drop was indistinguishable from
+			// engine PCM absence in every counter.
+			bus1DroppedActivityGateFrames += 1;
 		}
 	},
 	onShareDirectPcm: (samples) => {
@@ -2484,7 +2515,13 @@ export function registerStudioIpcHandlers(): void {
 		// connection owns inCall, mixer/settings own their UI
 		// visibility, unknown sources are ignored.
 		const report = (raw ?? {}) as ActivityReport;
-		registerStudioWindow(event.sender.id, report.source === 'voice');
+		// Only the in-call voice owner claims the PCM target.
+		// Gate-only voice reports (mute/PTT/block, no inCall)
+		// and leave reports (inCall false) must not steal it:
+		// any window running the gate module (settings/DM/
+		// popout) otherwise reroutes Master PCM away from
+		// the bridge window on a mute toggle.
+		registerStudioWindow(event.sender.id, report.source === 'voice' && report.inCall === true);
 		if (typeof report.metersVisible === 'boolean') {
 			const bySource = metersVisibleByWindow.get(event.sender.id) ?? new Map<string, boolean>();
 			bySource.set(report.source ?? 'legacy', report.metersVisible);
