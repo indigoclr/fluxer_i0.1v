@@ -401,6 +401,37 @@ describe('studioRingWorkletSource clock servo (Master ASRC)', () => {
 		60_000,
 	);
 
+	it('stall recovery does not wind the integral past the learned clock', () => {
+		const {processor} = createProcessor(
+			{processorName: 'test-asrc-stall', defaultChannels: 2},
+			2,
+			40,
+			true,
+		);
+		const servo = processor as unknown as {asrcIntegralPpm: number; asrcPpm: number};
+		const chunk = new Float32Array(240 * 2).fill(0.25);
+		for (let i = 0; i < 8; i++) processor.port.onmessage?.({data: chunk});
+		// Learned +100 ppm crystal, then a stall drains the ring.
+		servo.asrcIntegralPpm = 100;
+		render(processor, 2, 128);
+		for (let i = 0; i < 14; i++) render(processor, 2, 128);
+		expect(processor.available).toBeLessThan(240 * 2);
+		// Input resumes at realtime rate for 30 s: standing is
+		// far below target the whole rebuild, so the integral
+		// must hold (proportional term alone walks it back).
+		// Before the freeze band this wound to -500 ppm.
+		let inputAcc = 0;
+		for (let block = 0; block < 30 * 375; block++) {
+			inputAcc += 128;
+			while (inputAcc >= 240) {
+				processor.port.onmessage?.({data: chunk});
+				inputAcc -= 240;
+			}
+			render(processor, 2, 128);
+		}
+		expect(Math.abs(servo.asrcIntegralPpm - 100)).toBeLessThan(10);
+	});
+
 	it('gate-epoch flush drops the tail and stale-epoch frames, counted', () => {
 		const {processor, posted} = createProcessor(
 			{processorName: 'test-flush', defaultChannels: 2},
@@ -426,5 +457,18 @@ describe('studioRingWorkletSource clock servo (Master ASRC)', () => {
 		render(processor, 2, 4800);
 		expect(posted.at(-1)).toMatchObject({flushes: 1, staleEpochFrames: 240, gateEpoch: 2});
 		expect(posted.at(-1)!.flushedFrames as number).toBeGreaterThan(0);
+	});
+
+	it('partial-frame tail samples are discarded counted, channels never swap', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-partial', defaultChannels: 2}, 2, 0, false,
+		);
+		// 3 whole stereo frames + 1 orphan sample per chunk.
+		const chunk = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.9]);
+		processor.port.onmessage?.({data: chunk});
+		processor.port.onmessage?.({data: chunk});
+		expect(processor.available).toBe(12);
+		render(processor, 2, 4800);
+		expect(posted.at(-1)).toMatchObject({partialFrameSamples: 2});
 	});
 });
