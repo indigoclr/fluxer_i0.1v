@@ -2,6 +2,23 @@
 import {describe, expect, it, vi} from 'vitest';
 import {startStudioPcmBridge} from './StudioPcmBridge';
 
+/** waitFor whose timeout failure names the internal publish
+ * state (06 condition): a bare assertion timeout cannot tell
+ * rate-invalid refusal from a dead bridge, so the failure
+ * message carries the full publishCounters snapshot. */
+async function waitForPublish(
+	handle: {publishCounters(): unknown},
+	assertion: () => void,
+	options?: Parameters<typeof vi.waitFor>[1],
+): Promise<void> {
+	try {
+		await vi.waitFor(assertion, options);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
+	}
+}
+
 /** 04 ruling injection: every placeholder failure kind keeps
  * proven bus-2 audio flowing; the card retries alone. */
 class FakeTrack extends EventTarget {
@@ -58,7 +75,22 @@ async function runScenario(initial: Mode) {
 		},
 		unpublishTrack: async (t: unknown) => { for (const [k, p] of pubs) if (p.track === t) pubs.delete(k); }};
 	const loud = new Float32Array(480).fill(0.5);
-	const feed = () => cb?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+	// Catch-up feeder: Windows timer resolution (~15.6 ms)
+	// makes a 5 ms interval deliver ~1/3 rate, which the
+	// publish gate rightly refuses as rate-invalid. Send
+	// every frame due by wall clock so aggregate rate is
+	// realtime on any timer granularity.
+	let feedStartMs = 0;
+	let fedFrames = 0;
+	const feed = () => {
+		if (feedStartMs === 0) feedStartMs = Date.now();
+		// At least one per call; extras self-correct via due.
+		const due = Math.max(Math.floor((Date.now() - feedStartMs) / 5) + 1, fedFrames + 1);
+		while (fedFrames < due) {
+			fedFrames += 1;
+			cb?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+		}
+	};
 	const loudPosts = () => posts.filter((p) => p instanceof Float32Array && p.some((v) => v !== 0)).length;
 	let timer: ReturnType<typeof setInterval> | null = null;
 	try {
@@ -66,20 +98,20 @@ async function runScenario(initial: Mode) {
 			audioShare: {enabled: true, intentEnabled: true, destination: 'both' as const, trackName: 'Share', outputName: 'Speakers', outputId: '{a}'}});
 		try {
 			timer = setInterval(feed, 5);
-			await vi.waitFor(() => expect(handle.shareDirectPublished()).toBe(true), {timeout: 5000, interval: 20});
+			await waitForPublish(handle, () => expect(handle.shareDirectPublished()).toBe(true), {timeout: 5000, interval: 20});
 			const t0 = Date.now();
 			await handle.setShareDirectActive(true);
 			// Hang mode: activation must not wait out the 2.5 s timeout.
 			expect(Date.now() - t0).toBeLessThan(2000);
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 			feed(); expect(loudPosts()).toBeGreaterThan(0);
-			await vi.waitFor(() => expect(handle.publishCounters().placeholderFailuresAudioKept ?? 0).toBeGreaterThan(0), {timeout: 5000});
+			await waitForPublish(handle, () => expect(handle.publishCounters().placeholderFailuresAudioKept ?? 0).toBeGreaterThan(0), {timeout: 5000});
 			expect(handle.publishCounters().lastPlaceholderFailureReason).toBeTruthy();
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 			const before = loudPosts(); feed(); expect(loudPosts()).toBeGreaterThan(before);
 			// Card retries alone once the fault clears.
 			mode = 'ok';
-			await vi.waitFor(() => expect(handle.shareDirectVideoPublished()).toBe(true), {timeout: 6000, interval: 50});
+			await waitForPublish(handle, () => expect(handle.shareDirectVideoPublished()).toBe(true), {timeout: 6000, interval: 50});
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 		} finally { if (timer) clearInterval(timer); await handle.stop().catch(() => undefined); }
 	} finally {
