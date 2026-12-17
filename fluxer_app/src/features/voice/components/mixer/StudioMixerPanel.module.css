@@ -68,13 +68,20 @@
 
 .header {
 	display: flex;
-	flex: none;
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.5rem;
 	/* Wrapped header rows scroll within the panel at tiny heights
 	   instead of pushing the bank (or the call bar) out of reach. */
-	max-height: 100%;
+	/* The silent-reason footer row is reserved by flex, not
+	   by a max-height guess: calc(100% - 2rem) was content-box
+	   (padding+border rode on top), so at the 80px floor the
+	   header plus the footer still overflowed and the footer
+	   bottom was clipped. The header shrinks (its controls
+	   scroll horizontally) and the body collapses before the
+	   fixed footer can ever be pushed out. */
+	flex: 0 1 auto;
+	min-height: 0;
 	overflow-y: auto;
 	overscroll-behavior: contain;
 	padding-bottom: 0;
@@ -297,3 +304,60 @@
 /* Designated audio-share output: fixed width so selecting a
    longer output name never shifts the mixer header. */
 .audioShareOutputSelect { width: 11rem; max-width: 11rem; text-overflow: ellipsis; }
+
+/* Input-level reason: fixed slot on the mixer's right side
+   (2026-12-18) as an in-flow footer row under the strip
+   bank. Always the same occupied range; visibility toggles
+   only, so nothing else moves. Never absolute: the right
+   side carries the right-pinned Master strip, and the old
+   bottom-right frame overlapped it and its neighbour. */
+.inputReasonSlot {
+	flex: none;
+	/* 1.75rem: at the 80px floor (1px border + 1rem resize
+	   padding) the header keeps its controls and this row
+	   still fits whole; 2rem clipped. */
+	height: 1.75rem;
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	padding-inline-end: 0.75rem;
+	pointer-events: none;
+}
+.inputReasonChip {
+	/* Fixed occupancy sized for the longest label, never
+	   ellipsis: 入力デバイスがミュートされています is 17
+	   full-width glyphs = 12.75rem at 0.75rem font; 14.75rem
+	   border-box leaves 13.625rem of text room after padding
+	   and border, so every label reads whole and the chip is
+	   the same box whichever reason shows (visibility only
+	   toggles). The old 11rem max-width truncated the longest
+	   labels. max-width keeps it inside a narrower column. */
+	box-sizing: border-box;
+	width: 14.75rem;
+	max-width: 100%;
+	padding: 0.1875rem 0.5rem;
+	/* Fallbacks for the settings-embedded mixer, where the
+	   .panel-scoped --mixer-* variables do not exist (the chip
+	   rendered borderless/inherited there). */
+	border: 0.0625rem solid var(--mixer-border, var(--background-modifier-accent, rgba(255, 255, 255, 0.12)));
+	border-radius: 0.125rem;
+	background: var(--mixer-surface-raised, var(--background-secondary, rgba(255, 255, 255, 0.04)));
+	color: var(--mixer-warn, var(--status-idle, #ffb340));
+	font-size: 0.75rem;
+	line-height: 1.25;
+	text-align: center;
+	white-space: nowrap;
+	overflow: hidden;
+	pointer-events: auto;
+}
+
+/* Loading / unavailable middle row: shrinkable like the strip
+   bank body, so at the 80px floor it collapses instead of
+   pushing the fixed footer out of the panel (it was a plain
+   note paragraph: header + note + footer overflowed). */
+.panelStateNote {
+	flex: 1 1 0;
+	min-height: 0;
+	margin-top: 0;
+	overflow: hidden;
+}
