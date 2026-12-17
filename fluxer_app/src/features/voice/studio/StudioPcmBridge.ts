@@ -467,6 +467,36 @@ export interface StudioBridgePublishCounters {
 	/** Master publication verified present in the participant
 	 * at counter-read time (null = presence unknown). */
 	readonly masterPublicationPresent?: boolean | null;
+	/** Bridge-start publish kicks (Connected-first: Master
+	 * publish generation starts at bridge start, not only
+	 * on a later PCM frame / settings flip). */
+	readonly bridgeStartPublishKicks?: number;
+	/** Worklet registration failures at bridge start; the
+	 * bridge still starts (PCM subscription + retry timer)
+	 * instead of latching no-publication. */
+	readonly workletReadyFailures?: number;
+	/** Activation (unmute) attempts/failures across buses. */
+	readonly activationAttempts?: number;
+	readonly activationFailures?: number;
+	/** Timer-driven activation retries from the
+	 * activeDesired recheck (drift: desired active but
+	 * publication missing/muted/track disabled). */
+	readonly activationRetries?: number;
+	/** Internal bus restarts after constant activation
+	 * failure: fresh track + muted republish. M1 muted
+	 * existence must not stop self-recovery — lifecycle
+	 * bridge-restart escalation keys on no-publication,
+	 * which a muted M1 publication defeats. */
+	readonly activationRestarts?: number;
+	readonly lastActivationFailureReason?: string | null;
+	/** activeDesired-vs-actual rechecks that found drift
+	 * and corrected it (activate or deactivate). */
+	readonly activeDesiredRechecks?: number;
+	readonly activeDesiredDriftCorrections?: number;
+	readonly masterActiveDesired?: boolean;
+	readonly shareActiveDesired?: boolean;
+	readonly masterActivationFailuresConsecutive?: number;
+	readonly shareActivationFailuresConsecutive?: number;
 }
 
 /**
@@ -577,13 +607,87 @@ export function shouldBypassStudioPublishGate(input: {
 	if (input.refusedForMs < STUDIO_PUBLISH_GATE_BYPASS_MS) return false;
 	if (
 		input.bus === 1 &&
-		(input.reason === 'pcm-not-proven' || input.reason === 'pcm-stale')
+		(input.reason === 'pcm-not-proven' ||
+			input.reason === 'pcm-stale' ||
+			// Gate order: evaluateStudioPublishGate reports
+			// 'pcm-proof-stale' BEFORE pcm-not-proven/pcm-stale,
+			// and proof is stale for the whole pre-PCM episode
+			// (resetProofEpisode). Without this arm the M1
+			// muted pre-publish was unreachable exactly when
+			// PCM was absent — the case it exists for — because
+			// the generic arm below demands fresh PCM.
+			(input.reason === 'pcm-proof-stale' &&
+				(input.pcmAgeMs == null || input.pcmAgeMs > STUDIO_PCM_FRESH_MS)))
 	) {
 		return true;
 	}
 	if (!STUDIO_PUBLISH_BYPASSABLE_REASONS.has(input.reason)) return false;
 	if (input.pcmAgeMs == null || input.pcmAgeMs > STUDIO_PCM_FRESH_MS) return false;
 	return true;
+}
+
+/** Consecutive activation (unmute/placeholder) failures
+ * before the bus restarts internally (fresh track, muted
+ * republish). Constant activation failure with a wedged
+ * publication/track otherwise retries the same unmute
+ * forever: M1 muted existence makes masterPublished true,
+ * so lifecycle no-publication restart escalation never
+ * fires and self-recovery stops. */
+export const STUDIO_ACTIVATION_RESTART_AFTER_FAILURES = 3;
+/** Base spacing for timer-driven activation retries. */
+export const STUDIO_ACTIVATION_RETRY_MS = 1_000;
+/** Minimum spacing between internal bus restarts. */
+export const STUDIO_ACTIVATION_RESTART_MIN_INTERVAL_MS = 5_000;
+
+/**
+ * Activation must not unmute an M1 muted-existence track
+ * while its PCM is absent/stale: existence is not a send,
+ * and unmuting silence packets is not activation proof.
+ * Fresh-PCM refusals (rate/jitter/context) do not block
+ * here — sender+content proof gates the claim. Pure.
+ */
+export function studioActivationBlockedByAbsentPcm(
+	reason: StudioPublishGateReason,
+	pcmAgeMs: number | null,
+): boolean {
+	if (pcmAgeMs != null && pcmAgeMs <= STUDIO_PCM_FRESH_MS) return false;
+	return reason === 'pcm-not-proven' || reason === 'pcm-stale' || reason === 'pcm-proof-stale';
+}
+
+export type StudioActiveDesiredRecheckAction = 'none' | 'activate' | 'deactivate' | 'restart-bus';
+
+/**
+ * Recheck desired-vs-actual activation state. activeDesired
+ * alone was never re-verified: a failed/drifted activation
+ * (publication externally muted or stale-absent, track
+ * disabled, placeholder missing) stayed desired-but-dead
+ * until an unrelated flip, and a drifted unmute stayed
+ * live behind a deactivation. Pure, exported for tests.
+ */
+export function studioActiveDesiredRecheck(input: {
+	readonly activeDesired: boolean;
+	readonly desired: boolean;
+	readonly suppressed: boolean;
+	readonly publicationPresent: boolean;
+	readonly publicationMuted: boolean | null;
+	readonly trackEnabled: boolean | null;
+	readonly placeholderMissing?: boolean;
+	readonly consecutiveActivationFailures: number;
+}): StudioActiveDesiredRecheckAction {
+	const driftedLive =
+		input.publicationPresent && (input.publicationMuted === false || input.trackEnabled === true);
+	if (!input.activeDesired || !input.desired || input.suppressed) {
+		return driftedLive ? 'deactivate' : 'none';
+	}
+	const needsActivation =
+		!input.publicationPresent ||
+		input.publicationMuted === true ||
+		input.trackEnabled === false ||
+		input.placeholderMissing === true;
+	if (!needsActivation) return 'none';
+	return input.consecutiveActivationFailures >= STUDIO_ACTIVATION_RESTART_AFTER_FAILURES
+		? 'restart-bus'
+		: 'activate';
 }
 
 export interface StudioWorkletProofCounters {
@@ -936,6 +1040,17 @@ function ensureWorklet(context: AudioContext): Promise<void> {
 		const url = URL.createObjectURL(blob);
 		ready = context.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
 		workletReadyByContext.set(context, ready);
+		// A rejected registration must not poison this
+		// context forever: every later createBusTrack joined
+		// the same cached rejection, so publish could never
+		// recover. Evict on failure; the next attempt
+		// re-registers. A pending (slow) registration stays
+		// cached and is joined, never double-registered.
+		void ready.catch(() => {
+			if (workletReadyByContext.get(context) === ready) {
+				workletReadyByContext.delete(context);
+			}
+		});
 	}
 	return ready;
 }
@@ -1095,6 +1210,15 @@ export async function startStudioPcmBridge(
 		participantAbsentPublishes: 0,
 		contextResumeAttempts: 0,
 		lastMasterPublishAttemptAtMs: 0,
+		bridgeStartPublishKicks: 0,
+		workletReadyFailures: 0,
+		activationAttempts: 0,
+		activationFailures: 0,
+		activationRetries: 0,
+		activationRestarts: 0,
+		lastActivationFailureReason: null as string | null,
+		activeDesiredRechecks: 0,
+		activeDesiredDriftCorrections: 0,
 	};
 
 	/**
@@ -1154,6 +1278,23 @@ export async function startStudioPcmBridge(
 		 * past STUDIO_PUBLISH_GATE_BYPASS_MS with fresh PCM
 		 * publishes muted instead of latching no-publication. */
 		gateRefusedSinceMs: number;
+		/** Consecutive counted activation failures (unmute/
+		 * placeholder, not PCM-absent gate refusals). NOT
+		 * reset by deactivation — the lifecycle force-
+		 * disables after each failure, which must not erase
+		 * the constant-failure evidence. Reset on success,
+		 * intent flip, or internal bus restart. */
+		activationFailuresConsecutive: number;
+		nextActivationRetryAtMs: number;
+		activationPending: boolean;
+		activationPendingSeq: number;
+		/** Bumped only by explicit setActive intent (and
+		 * flip/stop): an internal restart restores
+		 * activeDesired only if no newer intent superseded
+		 * the activation that kept failing. */
+		activeIntentVersion: number;
+		restartInFlight: Promise<void> | null;
+		lastActivationRestartAtMs: number;
 	}
 	const masterState: BusState = {
 		bus: 1,
@@ -1180,6 +1321,13 @@ export async function startStudioPcmBridge(
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
 		gateRefusedSinceMs: 0,
+		activationFailuresConsecutive: 0,
+		nextActivationRetryAtMs: 0,
+		activationPending: false,
+		activationPendingSeq: 0,
+		activeIntentVersion: 0,
+		restartInFlight: null,
+		lastActivationRestartAtMs: 0,
 	};
 	const shareState: BusState = {
 		bus: 2,
@@ -1206,11 +1354,26 @@ export async function startStudioPcmBridge(
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
 		gateRefusedSinceMs: 0,
+		activationFailuresConsecutive: 0,
+		nextActivationRetryAtMs: 0,
+		activationPending: false,
+		activationPendingSeq: 0,
+		activeIntentVersion: 0,
+		restartInFlight: null,
+		lastActivationRestartAtMs: 0,
 	};
 	// Share desired means designated+enabled; suppression is a
 	// separate flip so lifting it republishes without restart.
 	shareState.desired =
 		currentSettings.audioShare?.enabled === true && (currentSettings.audioShare.outputName?.trim() ?? '') !== '';
+	// The gate-refusal episode starts at bridge start, not
+	// at the first ensurePublished call: a Connected-first
+	// bridge with PCM absent must reach the M1 muted
+	// pre-publish on schedule even if no frame/flip ever
+	// drives ensurePublished before the retry timer.
+	for (const state of [masterState, shareState]) {
+		if (state.desired && !state.suppressed) state.gateRefusedSinceMs = state.proofStartMs;
+	}
 
 	/**
 	 * Black placeholder ScreenShare video beside the share
@@ -1467,7 +1630,13 @@ export async function startStudioPcmBridge(
 		state.meter.resetEpisode();
 		state.lastPcmAtMs = 0;
 		state.worklet = null;
-		state.gateRefusedSinceMs = 0;
+		// Episode start is the refusal start for a desired,
+		// unsuppressed bus: sustained PCM absence reaches
+		// the M1 bypass STUDIO_PUBLISH_GATE_BYPASS_MS after
+		// the flip/start even if ensurePublished is first
+		// driven later. Gate-allowed publishes clear it.
+		state.gateRefusedSinceMs =
+			state.desired && !state.suppressed ? state.proofStartMs : 0;
 	};
 
 	const publishGate = (state: BusState) => {
@@ -1551,8 +1720,22 @@ export async function startStudioPcmBridge(
 		return state.unpublishInFlight;
 	}
 
-	function ensurePublished(state: BusState): Promise<LocalTrackPublication | null> {
+	function ensurePublished(
+		state: BusState,
+		fromRestart = false,
+	): Promise<LocalTrackPublication | null> {
 		if (stopped) return Promise.resolve(state.publication);
+		// Never publish beside a retiring track: chain after
+		// an in-flight unpublish / internal bus restart and
+		// re-evaluate intent+gate on the fresh episode.
+		if (!fromRestart && state.restartInFlight != null) {
+			return state.restartInFlight.then(() => ensurePublished(state));
+		}
+		if (state.unpublishInFlight != null) {
+			return state.unpublishInFlight
+				.catch(() => undefined)
+				.then(() => ensurePublished(state, fromRestart));
+		}
 		if (state.publication != null) {
 			// Verify, never trust: a publication the participant
 			// no longer holds (external unpublish, reconnect,
@@ -1592,6 +1775,7 @@ export async function startStudioPcmBridge(
 			}
 		}
 		if (state.publishInFlight != null) return state.publishInFlight;
+		if (Date.now() < state.nextPublishRetryAtMs) return Promise.resolve(null);
 		const gate = publishGate(state);
 		let gateBypass = false;
 		if (!gate.allowed) {
@@ -1625,7 +1809,6 @@ export async function startStudioPcmBridge(
 		} else {
 			state.gateRefusedSinceMs = 0;
 		}
-		if (Date.now() < state.nextPublishRetryAtMs) return Promise.resolve(null);
 		const generation = state.generation;
 		const publishName = state.name;
 		const publishIdentity = state.identity;
@@ -1801,6 +1984,76 @@ export async function startStudioPcmBridge(
 		return state.publishInFlight;
 	}
 
+	/**
+	 * Internal bus restart after constant activation
+	 * failure: unpublish the wedged track/publication,
+	 * republish muted on a fresh track, and let the
+	 * activeDesired recheck (or the lifecycle's own retry)
+	 * reactivate. This is the self-recovery M1 muted
+	 * existence otherwise stops: masterPublished stays
+	 * true, so no-publication restart escalation upstream
+	 * never fires while the same unmute fails forever.
+	 * Bounded by restart spacing; never rejects.
+	 */
+	function restartBusForActivation(state: BusState): Promise<void> {
+		if (stopped || state.restartInFlight != null) {
+			return state.restartInFlight ?? Promise.resolve();
+		}
+		const nowMs = Date.now();
+		if (
+			state.lastActivationRestartAtMs > 0 &&
+			nowMs - state.lastActivationRestartAtMs < STUDIO_ACTIVATION_RESTART_MIN_INTERVAL_MS
+		) {
+			state.nextActivationRetryAtMs =
+				state.lastActivationRestartAtMs + STUDIO_ACTIVATION_RESTART_MIN_INTERVAL_MS;
+			return Promise.resolve();
+		}
+		state.lastActivationRestartAtMs = nowMs;
+		publishCounters.activationRestarts += 1;
+		const intentVersion = state.activeIntentVersion;
+		const wantedActive = state.activeDesired;
+		const gateRefusedSinceMs = state.gateRefusedSinceMs;
+		console.warn(
+			`[studio] ${state.label} activation failed ${state.activationFailuresConsecutive} times consecutively; restarting bus (fresh track, muted republish)`,
+		);
+		const run = (async (): Promise<void> => {
+			try {
+				await unpublishState(state);
+			} catch (error) {
+				// Old publication may still be live and stays
+				// registered; the recheck/lifecycle retry
+				// re-attempts activation and, on further
+				// counted failures, another spaced restart.
+				console.warn(`[studio] ${state.label} bus-restart unpublish failed`, error);
+				state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+				return;
+			}
+			// Fresh episode, but the PCM-absence clock
+			// survives: restarting must not push the M1
+			// muted pre-publish another full bypass interval.
+			if (gateRefusedSinceMs > 0) state.gateRefusedSinceMs = gateRefusedSinceMs;
+			state.activationFailuresConsecutive = 0;
+			state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+			if (state.desired && !state.suppressed && !stopped) {
+				await ensurePublished(state, true).catch((error: unknown) => {
+					console.warn(`[studio] ${state.label} bus-restart republish failed; explicit no-send`, error);
+				});
+			}
+			// Restore activation intent only if no newer
+			// explicit intent (lifecycle force-disable,
+			// flip, stop) superseded the failing activation;
+			// the timer recheck then reactivates on the
+			// fresh publication.
+			if (wantedActive && state.activeIntentVersion === intentVersion && !stopped) {
+				state.activeDesired = true;
+			}
+		})();
+		state.restartInFlight = run.finally(() => {
+			if (state.restartInFlight != null) state.restartInFlight = null;
+		});
+		return state.restartInFlight;
+	}
+
 	function setActive(state: BusState, active: boolean): Promise<void> {
 		if (stopped) {
 			return active
@@ -1815,7 +2068,11 @@ export async function startStudioPcmBridge(
 			);
 		}
 		const seq = ++state.activeSeq;
+		state.activeIntentVersion += 1;
 		state.activeDesired = active;
+		state.activationPending = true;
+		state.activationPendingSeq = seq;
+		if (active) publishCounters.activationAttempts += 1;
 		// Immediate flag: deactivation silences now, even while
 		// an earlier unmute/publish is still in flight.
 		if (state.created != null) state.created.track.enabled = active;
@@ -1827,6 +2084,22 @@ export async function startStudioPcmBridge(
 				const publication = await ensurePublished(state);
 				if (publication == null || state.created == null) {
 					throw new Error(`${state.label} PCM/context not proven (${publishGate(state).reason}); not publishing`);
+				}
+				// M1 muted existence is not activation: never
+				// unmute while PCM is absent/stale. The muted
+				// track rides the channel; activation waits
+				// for PCM and is retried by the recheck /
+				// lifecycle watchdog. 'not proven' keeps the
+				// upstream no-latch PCM-refusal handling.
+				const gateNow = publishGate(state);
+				const pcmAgeMs = state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null;
+				if (studioActivationBlockedByAbsentPcm(gateNow.reason, pcmAgeMs)) {
+					if (seq === state.activeSeq && state.created != null) {
+						state.created.track.enabled = false;
+					}
+					throw new Error(
+						`${state.label} PCM not proven (${gateNow.reason}); muted publication kept, not unmuting`,
+					);
 				}
 				await withStudioPublishTimeout(
 					applyStudioMasterSendActive(
@@ -1885,15 +2158,57 @@ export async function startStudioPcmBridge(
 				);
 			}
 		};
-		const result = state.activeQueue.enqueue(run).catch((error: unknown) => {
-			// Superseded: the newer transition owns the outcome.
-			if (seq !== state.activeSeq) return;
-			if (error instanceof Error && error.message.includes('timed out')) {
-				publishCounters.activeTimeouts += 1;
-				publishCounters.lastPublishFailureReason = `${state.label}-active-timeout`;
-			}
-			throw error;
-		});
+		const result = state.activeQueue.enqueue(run).then(
+			() => {
+				if (state.activationPendingSeq === seq) state.activationPending = false;
+				if (active && seq === state.activeSeq) {
+					state.activationFailuresConsecutive = 0;
+					state.nextActivationRetryAtMs = 0;
+				}
+			},
+			(error: unknown) => {
+				if (state.activationPendingSeq === seq) state.activationPending = false;
+				// Superseded: the newer transition owns the outcome.
+				if (seq !== state.activeSeq) return;
+				if (error instanceof Error && error.message.includes('timed out')) {
+					publishCounters.activeTimeouts += 1;
+					publishCounters.lastPublishFailureReason = `${state.label}-active-timeout`;
+				}
+				if (active) {
+					publishCounters.activationFailures += 1;
+					publishCounters.lastActivationFailureReason =
+						error instanceof Error ? error.message : String(error);
+					// PCM-absent gate refusals are not a wedged
+					// publication: restarting the bus cannot fix
+					// the PCM hop and would churn the M1 muted
+					// track. Only unmute/placeholder failures
+					// count toward the internal bus restart.
+					const pcmGateRefusal =
+						error instanceof Error && error.message.includes('not proven');
+					if (!pcmGateRefusal) {
+						state.activationFailuresConsecutive += 1;
+						const backoffMs = Math.min(
+							STUDIO_ACTIVATION_RETRY_MS *
+								2 ** Math.max(0, state.activationFailuresConsecutive - 1),
+							8_000,
+						);
+						state.nextActivationRetryAtMs = Date.now() + backoffMs;
+						if (
+							state.activationFailuresConsecutive >=
+							STUDIO_ACTIVATION_RESTART_AFTER_FAILURES
+						) {
+							// Constant failure: restart the bus
+							// even though M1 existence keeps
+							// masterPublished true upstream.
+							void restartBusForActivation(state);
+						}
+					} else {
+						state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+					}
+				}
+				throw error;
+			},
+		);
 		publishCounters.activeCoalesced = masterState.activeQueue.coalesced + shareState.activeQueue.coalesced;
 		return result;
 	}
@@ -1930,7 +2245,10 @@ export async function startStudioPcmBridge(
 		if (!intentChanged && !publishedMismatch) return;
 		state.generation += 1;
 		state.activeSeq += 1;
+		state.activeIntentVersion += 1;
 		state.activeDesired = false;
+		state.activationFailuresConsecutive = 0;
+		state.nextActivationRetryAtMs = 0;
 		if (state.created != null) state.created.track.enabled = false;
 		// Assign intent before any await so PCM frames and
 		// publish gates already see the new episode.
@@ -2025,7 +2343,24 @@ export async function startStudioPcmBridge(
 					? `Master-context-sample-rate-mismatch`
 					: `Master-context-not-running`;
 		}
-		await withStudioPublishTimeout(ensureWorklet(context), STUDIO_WORKLET_READY_TIMEOUT_MS, 'worklet-ready');
+		// Worklet registration failure/timeout must not kill
+		// the bridge (Connected-first: context created after
+		// join, possibly suspended without a gesture).
+		// Throwing here left no PCM subscription, no retry
+		// timer and no Master at all. Start muted-only like
+		// the context-proof path: subscribe PCM, run the
+		// retry/recheck timer, and let publish attempts
+		// re-register the worklet (cache evicted on failure).
+		await withStudioPublishTimeout(ensureWorklet(context), STUDIO_WORKLET_READY_TIMEOUT_MS, 'worklet-ready').catch(
+			(error: unknown) => {
+				publishCounters.workletReadyFailures += 1;
+				publishCounters.lastPublishFailureReason = 'Master-worklet-not-ready';
+				console.warn(
+					'[studio] AudioWorklet not ready at bridge start; bridge starts muted-only, publish retries re-register',
+					error,
+				);
+			},
+		);
 		unsubscribe = globalPcm.subscribe((frame) => {
 			// Wrong-rate or malformed frames are not content:
 			// they must not refresh freshness or reach a ring.
@@ -2091,6 +2426,57 @@ export async function startStudioPcmBridge(
 					console.warn(`[studio] ${state.label} publish retry failed; explicit no-send`, error);
 				});
 			}
+			// activeDesired recheck: desired activation is
+			// re-verified against actual publication/track/
+			// placeholder state, not trusted from the last
+			// setActive call. Drift (externally muted/stale
+			// publication, disabled track, missing
+			// placeholder, or a live track behind a
+			// deactivation) is corrected here; constant
+			// counted failure escalates to a bus restart.
+			for (const state of [masterState, shareState]) {
+				if (
+					state.activationPending ||
+					state.restartInFlight != null ||
+					state.unpublishInFlight != null ||
+					state.publishInFlight != null
+				) {
+					continue;
+				}
+				const publicationPresent =
+					state.publication != null &&
+					isStudioPublicationLiveInParticipant(participant, state.publication) !== false;
+				const action = studioActiveDesiredRecheck({
+					activeDesired: state.activeDesired,
+					desired: state.desired,
+					suppressed: state.suppressed,
+					publicationPresent,
+					publicationMuted: publicationPresent ? (state.publication?.isMuted ?? null) : null,
+					trackEnabled: state.created?.track.enabled ?? null,
+					placeholderMissing:
+						state.bus === 2 &&
+						placeholderWanted() &&
+						!placeholderPublished() &&
+						placeholder.publishInFlight == null,
+					consecutiveActivationFailures: state.activationFailuresConsecutive,
+				});
+				if (action === 'none') continue;
+				if (action !== 'deactivate' && Date.now() < state.nextActivationRetryAtMs) continue;
+				publishCounters.activeDesiredRechecks += 1;
+				publishCounters.activeDesiredDriftCorrections += 1;
+				if (action === 'restart-bus') {
+					void restartBusForActivation(state);
+				} else if (action === 'activate') {
+					publishCounters.activationRetries += 1;
+					void setActive(state, true).catch((error: unknown) => {
+						console.warn(`[studio] ${state.label} activation retry failed; explicit no-send`, error);
+					});
+				} else {
+					void setActive(state, false).catch((error: unknown) => {
+						console.warn(`[studio] ${state.label} deactivation drift correction failed`, error);
+					});
+				}
+			}
 		}, STUDIO_PUBLISH_RETRY_INTERVAL_MS);
 		(publishRetryTimer as {unref?: () => void}).unref?.();
 		// Real-share flows withdraw the placeholder through
@@ -2100,6 +2486,20 @@ export async function startStudioPcmBridge(
 			withdraw: () => withdrawPlaceholder(),
 			isPresenting: () => placeholderWanted() || placeholder.publication != null,
 		});
+		// Connected-first kick: Master (and share) publish
+		// generation starts NOW at bridge start. Waiting for
+		// the first PCM frame / settings flip / timer tick
+		// left a bridge that was started after Connected
+		// with PCM absent unpublished and its gate episode
+		// unstarted. Gate/bypass rules still apply; this
+		// publishes muted only until activation proof.
+		for (const state of [masterState, shareState]) {
+			if (!state.desired || state.suppressed) continue;
+			publishCounters.bridgeStartPublishKicks += 1;
+			void ensurePublished(state).catch((error: unknown) => {
+				console.warn(`[studio] ${state.label} bridge-start publish failed; explicit no-send`, error);
+			});
+		}
 	} catch (error) {
 		await cleanup().catch(() => undefined);
 		throw error;
@@ -2302,6 +2702,10 @@ export async function startStudioPcmBridge(
 				masterState.publication == null
 					? false
 					: isStudioPublicationLiveInParticipant(participant, masterState.publication),
+			masterActiveDesired: masterState.activeDesired,
+			shareActiveDesired: shareState.activeDesired,
+			masterActivationFailuresConsecutive: masterState.activationFailuresConsecutive,
+			shareActivationFailuresConsecutive: shareState.activationFailuresConsecutive,
 		}),
 		stop(): Promise<void> {
 			if (stopPromise != null) return stopPromise;
@@ -2315,6 +2719,7 @@ export async function startStudioPcmBridge(
 			stopped = true;
 			for (const state of [masterState, shareState]) {
 				state.activeSeq += 1;
+				state.activeIntentVersion += 1;
 				state.activeDesired = false;
 				if (state.created != null) state.created.track.enabled = false;
 			}
