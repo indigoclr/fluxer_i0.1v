@@ -24,6 +24,11 @@ vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 	// increase with a live unmuted sender, measured-valid
 	// rate/jitter, non-silent content (unless gate-closed
 	// silence is allowed) and worklet-drawn frames.
+	// Real decision-clock age (mirrors StudioPcmBridge).
+	studioWorkletReportAgeMs: (worklet: any, wallNowMs: number, monoNowMs?: number | null) => {
+		const age = worklet.lastReportMonoMs != null && monoNowMs != null ? monoNowMs - worklet.lastReportMonoMs : wallNowMs - worklet.lastReportAtMs;
+		return age < 0 ? Number.POSITIVE_INFINITY : age;
+	},
 	studioSenderProofAudible: (baseline: any, current: any) =>
 		baseline?.content != null &&
 		current.content != null &&
@@ -135,6 +140,7 @@ import {
 	notifyStudioRoomConnected,
 	onStudioVoiceSendChange,
 	notifyStudioRoomDisconnected,
+	notifyStudioPcmClaimExplicitRecovery,
 	reportStudioScreenShareIntent,
 	clearStudioScreenShareReport,
 	getStudioScreenShareReportState,
@@ -145,6 +151,20 @@ import {
 	shouldStudioReleaseOrphan,
 	STUDIO_ORPHAN_BIND_DEADLINE_MS,
 } from './StudioBridgeLifecycle';
+
+/**
+ * Decision clock is monotonic (performance.now): fake
+ * timers must advance it with the timers, and start it
+ * away from 0 so the 0 = never sentinel stays distinct
+ * (fake performance starts at exactly 0).
+ */
+function fakeDecisionTimers(): void {
+	vi.useFakeTimers({
+		now: 1_000_000,
+		toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date', 'performance'],
+	});
+	vi.advanceTimersByTime(60_000);
+}
 
 describe('studioBridgeKey (restart identity)', () => {
 	const base = {
@@ -456,7 +476,7 @@ describe('Gate 1 Master lifecycle', () => {
 
 describe('batch A: hung initial getState', () => {
 	it('times out into explicit unavailable no-send', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		try {
 			(globalThis as Record<string, unknown>).window = {
 				fluxerStudioPcm: {
@@ -522,7 +542,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			return () => (bytes += 100);
 		})(),
 		options: {
-			readonly lastMasterPcmAtMs?: () => number;
+			readonly lastMasterPcmMonoMs?: () => number;
 			readonly stop?: () => Promise<void>;
 			readonly updateSettings?: (settings: never) => Promise<void>;
 		} = {},
@@ -556,7 +576,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			voiceSend: 'master',
 			publishMaster: true,
 			firstMasterPcm: Promise.resolve(true),
-			lastMasterPcmAtMs: options.lastMasterPcmAtMs ?? (() => Date.now()),
+			lastMasterPcmMonoMs: options.lastMasterPcmMonoMs ?? (() => performance.now()),
 			setSendActive,
 			updateSettings: options.updateSettings ?? (async () => undefined),
 			masterContentCounters: content,
@@ -769,7 +789,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('parallel reconciles join one unmute; its failure counts once and later recovers', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		let rejectUnmute: (error: Error) => void = () => undefined;
 		let unmuteCalls = 0;
 		let failUnmute = true;
@@ -815,7 +835,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			voiceSend: 'master',
 			publishMaster: true,
 			firstMasterPcm: Promise.resolve(true),
-			lastMasterPcmAtMs: () => Date.now(),
+			lastMasterPcmMonoMs: () => performance.now(),
 			setSendActive: (active: boolean) =>
 				active
 					? new Promise<void>((resolve) => {
@@ -909,7 +929,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('0-byte sender never claims Master: explicit unproven no-send', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		installBridge(
 			async () => undefined,
 			() => 0,
@@ -1105,11 +1125,11 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('sender counters advancing over a stopped PCM feed never claim Master', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		let pcmAdvancing = false;
-		const fixedPcmAtMs = Date.now();
+		const fixedPcmAtMs = performance.now();
 		installBridge(async () => undefined, undefined, {
-			lastMasterPcmAtMs: () => (pcmAdvancing ? Date.now() : fixedPcmAtMs),
+			lastMasterPcmMonoMs: () => (pcmAdvancing ? performance.now() : fixedPcmAtMs),
 		});
 		notifyStudioRoomConnected({} as never);
 		// Silence packets advance sender bytes, but no new PCM
@@ -1125,10 +1145,35 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioVoiceSendState().mode).toBe('master');
 	});
 
+	it('wall-clock steps neither expire a live Master nor freeze a dead PCM feed as fresh', async () => {
+		// 06 audit 2026-12-18: freshness/stall/retry decisions
+		// read the monotonic clock. A +1 h wall step used to
+		// expire every wall stamp at once; a -2 h step froze
+		// a stopped feed as fresh forever.
+		fakeDecisionTimers();
+		let pcmLive = true;
+		installBridge(async () => undefined, undefined, {
+			lastMasterPcmMonoMs: () => (pcmLive ? performance.now() : performance.now() - 10_000),
+		});
+		notifyStudioRoomConnected({} as never);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(getStudioVoiceSendState().mode).toBe('master');
+		vi.setSystemTime(Date.now() + 3_600_000);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(getStudioVoiceSendState().mode).toBe('master');
+		vi.setSystemTime(Date.now() - 7_200_000);
+		pcmLive = false;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(getStudioVoiceSendState()).toMatchObject({
+			mode: 'unavailable',
+			reason: 'studio-pcm-stopped',
+		});
+	});
+
 	it('reconnect drops the stale Master claim synchronously and re-proves; watchdog survives', async () => {
 		let pcmLive = true;
 		installBridge(async () => undefined, undefined, {
-			lastMasterPcmAtMs: () => (pcmLive ? Date.now() : Date.now() - 10_000),
+			lastMasterPcmMonoMs: () => (pcmLive ? performance.now() : performance.now() - 10_000),
 		});
 		const participant = {} as never;
 		notifyStudioRoomConnected(participant);
@@ -1159,7 +1204,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('failed bridge stop retires the handle: watchdog never reactivates the old shape', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		const calls: Array<boolean> = [];
 		let stopFailures = 1;
 		installBridge(
@@ -1345,7 +1390,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('state-push churn coalesces to one running + one pending reconcile', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		let hangUpdate = false;
 		let releaseUpdate: () => void = () => undefined;
 		installBridge(
@@ -1391,7 +1436,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('hung voice-send listener is deadline-bounded: delivery moves on, disconnect lands, recovery re-proves', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		installBridge(async () => undefined);
 		let hang = true;
 		let releaseListener: () => void = () => undefined;
@@ -1444,7 +1489,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('reconcile overall deadline abandons a hung reconcile and drains the latest state', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		let hangUpdate = false;
 		let releaseUpdate: () => void = () => undefined;
 		// Each step bounded (update 9 s + send-active 5 s),
@@ -1491,7 +1536,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 
 
 	it('deadline zombie landing late cannot overwrite the drain state or claim', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		let hangFirstUpdate = false;
 		let hangApplyTrue = false;
 		const handle = installBridge(
@@ -1550,7 +1595,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('superseded start becomes a bounded-retry orphan; no double claim beside it', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		const handle = installBridge(async () => undefined);
 		let resolveFirstStart: (value: unknown) => void = () => undefined;
 		bridgeMock.startStudioPcmBridge.mockImplementationOnce(
@@ -1602,7 +1647,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('gate churn accumulates mismatch across PTT taps until fail-closed', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		const handle = installBridge(async () => undefined);
 		// Quiet PCM (frames advance, content silent) keeps
 		// sender liveness; the gate-open worklet report is
@@ -1721,7 +1766,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('rejecting sender probe is counted and named, not silent no-proof', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		// Flush zombie reconciles/activations from prior tests.
 		await vi.advanceTimersByTimeAsync(15_000);
 		const handle = installBridge(async () => undefined);
@@ -1777,7 +1822,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		};
 		Object.assign(handle, {
 			publishShareDirect: true,
-			lastShareDirectPcmAtMs: () => Date.now(),
+			lastShareDirectPcmMonoMs: () => performance.now(),
 			shareDirectPcmFrames: () => shareSeq,
 			shareDirectPublished: () => sharePublished,
 			shareDirectContentCounters: shareContent,
@@ -2063,7 +2108,7 @@ describe('voice publication self-recovery (no-publication latch)', () => {
 	});
 
 	it('retries activity ack + refetches getState at 1 s and starts the bridge when activity lands', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		const before = getStudioVoiceHopCounters();
 		let activityReports = 0;
 		let getStateCalls = 0;
@@ -2079,7 +2124,7 @@ describe('voice publication self-recovery (no-publication latch)', () => {
 			voiceSend: 'master',
 			publishMaster: true,
 			firstMasterPcm: Promise.resolve(false),
-			lastMasterPcmAtMs: () => 0,
+			lastMasterPcmMonoMs: () => 0,
 			setSendActive: async () => undefined,
 			updateSettings: async () => undefined,
 			masterPublished: () => false,
@@ -2267,7 +2312,7 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 	});
 
 	it('escalates to a fresh bridge when replayed intents never publish', async () => {
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		const before = getStudioVoiceHopCounters();
 		let stops = 0;
 		const wanted = {
@@ -2282,7 +2327,7 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			voiceSend: 'master',
 			publishMaster: true,
 			firstMasterPcm: Promise.resolve(false),
-			lastMasterPcmAtMs: () => 0,
+			lastMasterPcmMonoMs: () => 0,
 			setSendActive: async () => undefined,
 			updateSettings: async () => undefined,
 			masterPublished: () => false,
@@ -2331,7 +2376,7 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 			firstMasterPcm: Promise.resolve(true),
 			// PCM fresh, publication present, but unmute/proof
 			// keeps failing: the published-but-dead gap.
-			lastMasterPcmAtMs: () => Date.now(),
+			lastMasterPcmMonoMs: () => performance.now(),
 			setSendActive: async (active: boolean) => {
 				if (active) throw new Error('unmute wedged');
 			},
@@ -2375,7 +2420,7 @@ describe('forced bridge restart escalation (sustained no-publication)', () => {
 		// Gate open: silence is not intended.
 		await reportMasterSendBlocked(false);
 		await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
-		vi.useFakeTimers();
+		fakeDecisionTimers();
 		try {
 			notifyStudioRoomConnected({} as never);
 			await vi.advanceTimersByTimeAsync(0);
@@ -2416,6 +2461,60 @@ describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
 		expect(evaluateStudioActivityClaimReply({claimAck: {isStandby: true}}, true).verdict).toBe('standby');
 		expect(evaluateStudioActivityClaimReply({activity: {inCall: false}}, true).verdict).toBe('mismatch');
 		expect(evaluateStudioActivityClaimReply({claim: {isOwner: false}}, false).verdict).not.toBe('refused');
+		// Named consumer-disqualified automatic refusal: not
+		// unverified (the pcmClaim:null silent loop), not
+		// granted, recoverable carried through.
+		expect(
+			evaluateStudioActivityClaimReply(
+				{
+					pcmClaim: {
+						claimed: false,
+						reason: 'pcm-target-consumer-disqualified',
+						consumerDisqualified: true,
+						provisional: false,
+						recoverable: true,
+						explicitRecoveryRequired: true,
+					},
+				},
+				true,
+			),
+		).toEqual({
+			verdict: 'refused',
+			reason: 'pcm-target-consumer-disqualified',
+			consumerDisqualified: true,
+			recoverable: true,
+		});
+		// Provisional re-election is neither granted nor refused.
+		expect(
+			evaluateStudioActivityClaimReply(
+				{pcmClaim: {claimed: true, consumerDisqualified: true, provisional: true}},
+				true,
+			).verdict,
+		).toBe('provisional');
+		// Precedence: a preceding refused record wins over a
+		// later provisional one, and a later refusal overrides
+		// an earlier provisional — provisional is a verdict,
+		// not a flag sighting.
+		expect(
+			evaluateStudioActivityClaimReply(
+				{claim: {claimed: false}, pcmClaim: {claimed: true, provisional: true}},
+				true,
+			).verdict,
+		).toBe('refused');
+		expect(
+			evaluateStudioActivityClaimReply(
+				{claim: {claimed: true, provisional: true}, pcmClaim: {claimed: false}},
+				true,
+			).verdict,
+		).toBe('refused');
+		// Disqualified claimant serving by promotion is refused,
+		// never granted by wiring.
+		expect(
+			evaluateStudioActivityClaimReply(
+				{pcmClaim: {claimed: true, consumerDisqualified: true, provisional: false}},
+				true,
+			).verdict,
+		).toBe('refused');
 	});
 	it('orphan releases only silent, at deadline or rejoin', () => {
 		const silent = {stopped: true, subscribed: false, tracksSilent: true, contextsClosed: true, publicationsEndedOrAbsent: true, feedsClosed: true};
@@ -2435,7 +2534,7 @@ describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
 		bridgeMock.startStudioPcmBridge.mockReset();
 		bridgeMock.startStudioPcmBridge.mockResolvedValue({
 			stop: async () => undefined, voiceSend: 'master', publishMaster: true,
-			firstMasterPcm: Promise.resolve(false), lastMasterPcmAtMs: () => 0,
+			firstMasterPcm: Promise.resolve(false), lastMasterPcmMonoMs: () => 0,
 			setSendActive: async () => undefined, updateSettings: async () => undefined,
 			masterPublished: () => false,
 		});
@@ -2446,7 +2545,7 @@ describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
 		};
 	};
 	it('joined participant + desynced activity starts the bridge at the deadline', async () => {
-		vi.useFakeTimers(); install({});
+		fakeDecisionTimers(); install({});
 		const before = getStudioVoiceHopCounters();
 		try {
 			notifyStudioRoomConnected({} as never);
@@ -2464,7 +2563,7 @@ describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
 		}
 	});
 	it('explicitly refused claim is never overridden by local truth', async () => {
-		vi.useFakeTimers(); install({claim: {isOwner: false, reason: 'claim-refused'}});
+		fakeDecisionTimers(); install({claim: {isOwner: false, reason: 'claim-refused'}});
 		const before = getStudioVoiceHopCounters();
 		try {
 			notifyStudioRoomConnected({} as never);
@@ -2480,4 +2579,93 @@ describe('claim/activity/consumer + orphan finite resolution (H-3/H-4)', () => {
 			vi.useRealTimers();
 		}
 	});
+	it('consumer-disqualified refusal stops automatic re-assert loop; explicit entries resume', async () => {
+		fakeDecisionTimers();
+		bridgeMock.startStudioPcmBridge.mockReset();
+		bridgeMock.startStudioPcmBridge.mockResolvedValue({
+			stop: async () => undefined, voiceSend: 'master', publishMaster: true,
+			firstMasterPcm: Promise.resolve(false), lastMasterPcmMonoMs: () => 0,
+			setSendActive: async () => undefined, updateSettings: async () => undefined,
+			masterPublished: () => false,
+		});
+		const refusal = {
+			pcmClaim: {
+				claimed: false,
+				reason: 'pcm-target-consumer-disqualified',
+				consumerDisqualified: true,
+				provisional: false,
+				recoverable: true,
+				explicitRecoveryRequired: true,
+			},
+		};
+		let reply: unknown = refusal;
+		const activities: Array<Record<string, unknown>> = [];
+		let getStateCalls = 0;
+		const notWanted = {activity: {inCall: false, liveSharing: false}, settings: {masterRouted: true, fixedInputError: null, audioShare: {enabled: false}}};
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: async (activity: Record<string, unknown>) => {
+					activities.push(activity);
+					return reply;
+				},
+			},
+			fluxerStudioPcm: {
+				getState: async () => {
+					getStateCalls += 1;
+					return notWanted;
+				},
+				onState: () => () => undefined,
+			},
+		};
+		const inCallReports = () => activities.filter((a) => a.inCall === true);
+		const before = getStudioVoiceHopCounters();
+		try {
+			// Automatic reconnect report: one named refusal,
+			// no immediate re-election, no 1 s re-assert loop,
+			// no getState refetch churn while latched.
+			notifyStudioRoomConnected({} as never, undefined, {explicitJoin: false});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(inCallReports()).toHaveLength(1);
+			const getStateAfterJoin = getStateCalls;
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(inCallReports()).toHaveLength(1);
+			expect(getStateCalls).toBe(getStateAfterJoin);
+			const latched = getStudioVoiceHopCounters();
+			expect(latched.activityConsumerDisqualifiedRefusals).toBe(
+				before.activityConsumerDisqualifiedRefusals + 1,
+			);
+			expect(latched.selfRecoverySuppressedConsumerDisqualifiedTicks).toBeGreaterThanOrEqual(5);
+			expect(latched.lastActivityClaimVerdict).toBe('refused');
+			expect(latched.lastActivityClaimReason).toBe('pcm-target-consumer-disqualified');
+			// Badge one-click explicit recovery resumes
+			// self-recovery (proof still decides in main).
+			reply = {pcmClaim: {claimed: true, reason: 'pcm-target-claimed'}};
+			notifyStudioPcmClaimExplicitRecovery('voice');
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(inCallReports().length).toBeGreaterThanOrEqual(2);
+			expect(inCallReports().at(-1)).not.toHaveProperty('explicitOperation');
+			// Explicit user join entry is not blocked by a
+			// fresh refusal latch and carries the binding;
+			// provisional reply is named, not granted.
+			reply = refusal;
+			notifyStudioRoomConnected({} as never, undefined, {explicitJoin: false});
+			await vi.advanceTimersByTimeAsync(0);
+			const beforeExplicit = inCallReports().length;
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(inCallReports()).toHaveLength(beforeExplicit);
+			reply = {
+				pcmClaim: {claimed: true, reason: 'pcm-target-claimed', consumerDisqualified: true, provisional: true},
+			};
+			notifyStudioRoomConnected({} as never, undefined, {explicitJoin: true});
+			await vi.advanceTimersByTimeAsync(0);
+			expect(inCallReports().length).toBe(beforeExplicit + 1);
+			expect(inCallReports().at(-1)).toMatchObject({explicitOperation: 'voice-join'});
+			expect(getStudioVoiceHopCounters().lastActivityClaimVerdict).toBe('provisional');
+		} finally {
+			notifyStudioRoomDisconnected();
+			delete (globalThis as Record<string, unknown>).window;
+			vi.useRealTimers();
+		}
+	});
+
 });
