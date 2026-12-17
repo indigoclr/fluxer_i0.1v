@@ -583,6 +583,82 @@ export interface DiscordBotState {
 	readonly receiveSpeakerEvictions: number;
 	readonly receiveReorderInstallFailures: number;
 	readonly receiveSpeakingHandlerMissing: number;
+	/** B-1 private-API contract: @discordjs/voice version actually
+	 * loaded, the named terminal receive failure when the pinned
+	 * version or the receiver shape (onUdpMessage / ssrcMap.get /
+	 * subscribe / speaking.on) does not match (receiving is blocked
+	 * with this text, never silently degraded), cumulative contract
+	 * failures, and ready-state counter-path failures
+	 * (networking packetsPlayed; named in voiceError, send proof
+	 * unproven, receive itself not killed for a send counter). */
+	readonly receiveVoiceLibVersion: string | null;
+	readonly receiveContractFailure: string | null;
+	readonly receiveContractFailures: number;
+	readonly receiveContractCounterFailures: number;
+	/** B-2 RTP timestamp (48 kHz): DTX/silence gap frames classified
+	 * from a sequence-contiguous timestamp jump (never concealed as
+	 * loss), and declared-lost 20 ms frames sized from the timestamp
+	 * gap (variable Opus frame duration), distinct from lost packets. */
+	readonly receiveDtxGapFrames: number;
+	readonly receiveDeclaredLostFrames: number;
+	/** B-4 adaptive jitter: current largest per-SSRC reorder window
+	 * and p95 relative transit delay (ms). Window starts at the
+	 * 80 ms default and adapts 30..200 ms from the measured
+	 * distribution once enough timestamped packets exist. */
+	readonly receiveAdaptiveWindowMs: number;
+	readonly receiveJitterP95Ms: number;
+	/** B-3 PLC: whether empty-input decode on a throwaway
+	 * decoder instance was non-throwing and returned at least
+	 * one frame (the PLC capability probe; null = not
+	 * probed), libopus PLC frames actually INSERTED for
+	 * declared loss (credited state-only frames are generated
+	 * and discarded, not counted), and waveform-fallback
+	 * concealment frames when no capable decoder existed. */
+	readonly receiveOpusPlcCapable: boolean | null;
+	readonly receiveOpusPlcFrames: number;
+	readonly receiveOpusPlcFallbackFrames: number;
+	/** B-5 NACK availability, researched 2026-12-17 against
+	 * primary sources: Discord's official voice docs (gateway
+	 * v8) define Select Protocol as address/port/encryption-mode
+	 * only — no RTCP feedback, RTX SSRC, or retransmission is
+	 * negotiated for Bot voice, and the transport encryption
+	 * modes are AEAD rtpsize with no SRTCP keying. The pinned
+	 * @discordjs/voice 0.19.2 likewise only ever sends UDP
+	 * keepalive / IP-discovery / encrypted audio and its
+	 * receiver drops every non-Opus payload type, so there is
+	 * no negotiated channel a Generic NACK could ride.
+	 * Sending speculative unencrypted RTCP would be an
+	 * unnegotiated packet, not retransmission support, so it
+	 * is never sent: nackAvailable is false by construction,
+	 * nackRequestsSent stays 0, inbound RTCP-shaped packets
+	 * (PT 200-207) are counted instead of vanishing, and every
+	 * declared-lost frame not recovered by in-band FEC is
+	 * unrecoverable (declaredLost - fecRecovered) — the loss
+	 * ceiling is concealment, specified at
+	 * DISCORD_RECEIVE_LOSS_CEILING. */
+	readonly receiveNackAvailable: boolean;
+	readonly receiveNackRequestsSent: number;
+	readonly receiveRtcpPackets: number;
+	readonly receiveUnrecoverableLostFrames: number;
+	/** B-6 per-speaker sanitize/clip diagnostics, keyed by
+	 * userId, episode-scoped: post-gain pre-clip peak (dBFS,
+	 * -120 = silent), underrun frames (started timeline with
+	 * an empty/short queue at the tick), non-finite samples
+	 * zeroed and samples hard-clipped to [-1, 1] BEFORE the
+	 * mix sum. Totals are the sums over speakers. */
+	readonly receiveSpeakerDiagnostics: Readonly<
+		Record<
+			string,
+			{
+				readonly peakDb: number;
+				readonly underrunFrames: number;
+				readonly nonFiniteSamples: number;
+				readonly clippedSamples: number;
+			}
+		>
+	>;
+	readonly receiveSanitizedNonFiniteSamples: number;
+	readonly receiveSanitizedClippedSamples: number;
 	/** First broken arrival hop, or 'proven' once the renderer
 	 * sink accepted frames. See evaluateDiscordReceiveArrival. */
 	readonly receiveArrivalStage: DiscordReceiveArrivalStage;
@@ -1004,6 +1080,72 @@ interface VoiceReceiverLike {
 	onUdpMessage?: (msg: Buffer) => void;
 	ssrcMap?: {get(ssrc: number): {userId?: string} | undefined};
 }
+
+/**
+ * B-1: the receive path depends on @discordjs/voice internals
+ * that are not a public contract: `receiver.onUdpMessage` (the
+ * UDP entry point the reorder buffer wraps), `receiver.ssrcMap`
+ * (SSRC -> user, without which loss concealment and proactive
+ * subscribe cannot name a speaker), and the networking
+ * `packetsPlayed` counter (send proof). A silent shape change
+ * used to degrade to raw-arrival-order decode or unproven
+ * counters with at most an install-failure count. Defence, in
+ * order: the dependency is exact-pinned in package.json (no
+ * caret), the loaded `version` export is checked against the
+ * pin at import, the receiver shape is probed synchronously at
+ * join before networking attaches, and the counter path is
+ * probed at the ready edge (packetsPlayed only exists once the
+ * session description lands, so probing it at join would
+ * false-fail every healthy connection). Receive-critical
+ * mismatch is a NAMED TERMINAL failure: receiving is blocked
+ * with the failure text instead of pretending to receive
+ * through an API whose behaviour is unknown.
+ */
+export const DISCORD_VOICE_PINNED_VERSION = '0.19.2';
+
+export interface DiscordVoiceContractResult {
+	readonly ok: boolean;
+	/** Named mismatches, e.g. 'receiver.ssrcMap.get'. */
+	readonly failures: ReadonlyArray<string>;
+}
+
+export function probeDiscordVoiceReceiveContract(
+	receiver: VoiceReceiverLike | undefined | null,
+	version: string | null | undefined,
+): DiscordVoiceContractResult {
+	const failures: Array<string> = [];
+	if (version !== DISCORD_VOICE_PINNED_VERSION) {
+		failures.push(`version:${version ?? 'unknown'}!=${DISCORD_VOICE_PINNED_VERSION}`);
+	}
+	if (receiver == null) {
+		failures.push('receiver');
+		return {ok: false, failures};
+	}
+	if (typeof receiver.onUdpMessage !== 'function') failures.push('receiver.onUdpMessage');
+	if (typeof receiver.ssrcMap?.get !== 'function') failures.push('receiver.ssrcMap.get');
+	if (typeof receiver.subscribe !== 'function') failures.push('receiver.subscribe');
+	if (typeof receiver.speaking?.on !== 'function') failures.push('receiver.speaking.on');
+	return {ok: failures.length === 0, failures};
+}
+
+/** Counter path probe, ready edge only (see above). `state` is
+ * the connection state; packetsPlayed must be a finite number. */
+export function probeDiscordVoiceCounterContract(
+	state: unknown,
+): DiscordVoiceContractResult {
+	const networking = (state as {networking?: unknown} | null | undefined)?.networking as
+		| {state?: {connectionData?: {packetsPlayed?: unknown}}}
+		| undefined;
+	const packets = networking?.state?.connectionData?.packetsPlayed;
+	return typeof packets === 'number' && Number.isFinite(packets)
+		? {ok: true, failures: []}
+		: {ok: false, failures: ['networking.state.connectionData.packetsPlayed']};
+}
+
+export function discordVoiceContractFailureText(failures: ReadonlyArray<string>): string {
+	return `Discord音声ライブラリ（@discordjs/voice ${DISCORD_VOICE_PINNED_VERSION}固定）の内部API契約が一致しないため受信を停止しています: ${failures.join('、')}。アプリの更新が必要です。`;
+}
+
 interface VoiceConnectionLike {
 	destroy(): void;
 	subscribe(player: unknown): unknown;
@@ -1694,6 +1836,38 @@ let receiveStreamEvictions = 0;
 let receiveSpeakerEvictions = 0;
 let receiveReorderInstallFailures = 0;
 let receiveSpeakingHandlerMissing = 0;
+let receiveDtxGapFrames = 0;
+let receiveDeclaredLostFrames = 0;
+let receiveOpusPlcFrames = 0;
+let receiveOpusPlcFallbackFrames = 0;
+/** B-5: inbound RTCP-shaped UDP packets (PT 200-207). The
+ * library drops them; counting them is the evidence channel
+ * if Discord ever starts sending receiver feedback to Bots. */
+let receiveRtcpPackets = 0;
+/** B-6 per-speaker diagnostics (see state field). Bounded
+ * like every per-user map; episode-reset with hop counters. */
+interface ReceiveSpeakerDiagnostics {
+	peak: number;
+	underrunFrames: number;
+	nonFiniteSamples: number;
+	clippedSamples: number;
+}
+const receiveSpeakerDiagnostics = new Map<string, ReceiveSpeakerDiagnostics>();
+function speakerDiagnostics(userId: string): ReceiveSpeakerDiagnostics {
+	let entry = receiveSpeakerDiagnostics.get(userId);
+	if (entry == null) {
+		pruneBoundedMap(receiveSpeakerDiagnostics, RECEIVE_USER_MAP_CAP);
+		entry = {peak: 0, underrunFrames: 0, nonFiniteSamples: 0, clippedSamples: 0};
+		receiveSpeakerDiagnostics.set(userId, entry);
+	}
+	return entry;
+}
+/** B-1: cumulative, NOT episode-reset — a contract failure must
+ * stay visible across receiving toggles until a join re-probes. */
+let receiveVoiceLibVersion: string | null = null;
+let receiveContractFailure: string | null = null;
+let receiveContractFailures = 0;
+let receiveContractCounterFailures = 0;
 const receiveUdpSsrcSet = new Set<number>();
 /** Episode scope for every receive hop counter: join and
  * each receiving enable start a fresh arrival proof. The
@@ -1745,6 +1919,12 @@ export function resetReceiveHopCounters(): void {
 	receiveSpeakerEvictions = 0;
 	receiveReorderInstallFailures = 0;
 	receiveSpeakingHandlerMissing = 0;
+	receiveDtxGapFrames = 0;
+	receiveDeclaredLostFrames = 0;
+	receiveOpusPlcFrames = 0;
+	receiveOpusPlcFallbackFrames = 0;
+	receiveRtcpPackets = 0;
+	receiveSpeakerDiagnostics.clear();
 	receiveUdpSsrcSet.clear();
 	receivePeakDb = -120;
 }
@@ -2035,6 +2215,86 @@ export function setDiscordReceiveUserVolumes(volumes: unknown): number {
  * frames sequential; the renderer ring adds the jitter buffer. */
 export const RECEIVE_FRAME_FRAMES = 960; // 20 ms at 48 kHz
 export const RECEIVE_TICK_MS = 20;
+
+/**
+ * B-3 FEC/PLC, measured against the shipped decoder instead of
+ * assumed. opusscript 0.1.1 `decode(buffer)` wraps a 3-argument
+ * native `_decode(ptr, len, out)` with NO decode_fec parameter,
+ * so in-band FEC is genuinely unreachable (counted unavailable
+ * above; never faked by decoding the carrier twice). What the
+ * wrapper DOES pass through is libopus PLC: a zero-length input
+ * reaches opus_decode as a lost packet and returns real
+ * pitch/LPC concealment (measured 2026-12-17 on opusscript
+ * 0.1.1: empty decode -> 2880 stereo frames = 60 ms, the
+ * wrapper's fixed max frame; first-20 ms RMS error vs the true
+ * frame 1089 vs 6965 for silence and 12435 for repeating the
+ * last frame, and the NEXT real packet also decoded closer
+ * (3565 vs 6453) because decoder state advanced through the
+ * gap instead of jumping it).
+ *
+ * Limits, honestly: the wrapper fixes the PLC request at 60 ms,
+ * so one call covers up to 3 lost 20 ms frames and decoder
+ * state advances 60 ms even for a 20 ms loss (measured above to
+ * still beat not advancing it); a longer burst calls again.
+ * PLC runs ONLY for declared loss, in decode order before the
+ * packets behind the gap — never speculatively from the pacing
+ * tick, where the packet may still arrive in order and an
+ * advanced decoder would corrupt it. The tick keeps waveform
+ * concealment for that undecided window.
+ */
+let opusPlcCapable: boolean | null = null;
+
+/** Probe PLC on a THROWAWAY decoder (never a live speaker's:
+ * an empty decode advances state). This proves ONLY that
+ * empty-input decode is non-throwing and returns at least one
+ * full 20 ms stereo frame — not concealment quality, which the
+ * measurement above covers for the shipped opusscript and a
+ * different decoder would need re-measured. */
+export function probeOpusPlcCapability(
+	ctor: (new (rate: number, channels: number) => OpusDecoderLike) | null | undefined,
+): boolean {
+	if (ctor == null) return false;
+	let probe: OpusDecoderLike | null = null;
+	try {
+		probe = new ctor(48000, 2);
+		return probe.decode(Buffer.alloc(0)).length >= 960 * 2 * 2;
+	} catch {
+		return false;
+	} finally {
+		try { probe?.delete(); } catch { /* throwaway */ }
+	}
+}
+
+/** `frames` 20 ms frames of real libopus PLC from this speaker's
+ * decoder, or null (no decoder / short or throwing output) so
+ * the caller falls back to waveform concealment. Advances
+ * decoder state through the gap even when the caller discards
+ * credited frames the tick already played. */
+export function decodeOpusPlcFrames(
+	decoder: OpusDecoderLike | null | undefined,
+	frames: number,
+): Float32Array | null {
+	if (decoder == null || !Number.isFinite(frames) || frames <= 0) return null;
+	const wanted = Math.floor(frames);
+	const out = new Float32Array(wanted * RECEIVE_FRAME_FRAMES * 2);
+	let filled = 0;
+	try {
+		while (filled < wanted) {
+			const pcm = decoder.decode(Buffer.alloc(0));
+			const gotFrames = Math.floor(pcm.length / (RECEIVE_FRAME_FRAMES * 2 * 2));
+			if (gotFrames <= 0) return null;
+			const take = Math.min(gotFrames, wanted - filled);
+			for (let i = 0; i < take * RECEIVE_FRAME_FRAMES * 2; i++) {
+				out[filled * RECEIVE_FRAME_FRAMES * 2 + i] = pcm.readInt16LE(i * 2) / 32768;
+			}
+			filled += take;
+		}
+	} catch {
+		return null;
+	}
+	return out;
+}
+
 /** Per-speaker queue cap. B6: the caps used to mismatch —
  * reorder could release 25 frames, the queue held 15, one tick
  * emitted 12, and stall debt past 12 was forgiven — so one
@@ -2192,6 +2452,52 @@ export function plcFrame(lastFrame: Float32Array | null, step: number): Float32A
 	return out;
 }
 
+/**
+ * B-6: mandatory per-speaker sanitize + clip BEFORE the mix
+ * sum. One speaker's anomaly must never reach other speakers:
+ * before this, a single NaN sample poisoned the whole mix
+ * (soft-knee of NaN is NaN) and a hot speaker (decode fault,
+ * 200% user volume) drove the shared limiter for everyone.
+ * Non-finite samples become 0, finite samples are gained then
+ * hard-clipped to [-1, 1]; peak is post-gain pre-clip so the
+ * diagnostic shows the anomaly magnitude the clip removed.
+ * Every speaker frame — real, PLC, gain 0 included — passes
+ * through here; there is no bypass path into the mix.
+ */
+export interface SanitizedSpeakerFrame {
+	readonly samples: Float32Array;
+	readonly peak: number;
+	readonly nonFiniteSamples: number;
+	readonly clippedSamples: number;
+}
+export function sanitizeReceiveSpeakerFrame(
+	frame: Float32Array,
+	gain: number,
+): SanitizedSpeakerFrame {
+	const samples = new Float32Array(frame.length);
+	const safeGain = Number.isFinite(gain) ? gain : 0;
+	let peak = 0;
+	let nonFiniteSamples = 0;
+	let clippedSamples = 0;
+	for (let i = 0; i < frame.length; i++) {
+		const raw = frame[i] ?? 0;
+		if (!Number.isFinite(raw)) {
+			nonFiniteSamples += 1;
+			continue;
+		}
+		const gained = raw * safeGain;
+		const magnitude = Math.abs(gained);
+		if (magnitude > peak) peak = magnitude;
+		if (magnitude > 1) {
+			clippedSamples += 1;
+			samples[i] = Math.sign(gained);
+		} else {
+			samples[i] = gained;
+		}
+	}
+	return {samples, peak, nonFiniteSamples, clippedSamples};
+}
+
 /** Mix one 20 ms frame from every speaker; null when no speaker
  * timeline remains (all dropped after their silence tails). */
 function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; real: boolean} | null {
@@ -2219,9 +2525,16 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			const consume = Math.min(availableFrames, receiveConsumeFrames(depth));
 			frame = resampleStereoToFrame(speaker.buffer, consume);
 			speaker.buffer = speaker.buffer.slice(consume * 2);
-			speaker.lastFrame = frame;
+			// B-6: the PLC source is stored sanitized (pre-gain),
+			// so a NaN/hot frame cannot re-enter via concealment;
+			// counting happens once, at the mix sanitize below.
+			speaker.lastFrame = sanitizeReceiveSpeakerFrame(frame, 1).samples;
 			speaker.missingTicks = 0;
 		} else {
+			// B-6 per-speaker underrun: a started timeline whose
+			// queue is empty/short at the tick. Onset prebuffer
+			// above is not an underrun (timeline not started).
+			speakerDiagnostics(userId).underrunFrames += 1;
 			// Missing/short: keep the 20 ms timeline with PLC then
 			// explicit silence; drop the speaker only after the
 			// silence tail so a resumed packet lands on-timeline.
@@ -2252,14 +2565,18 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 		}
 		any = true;
 		anyReal = true;
-		// Per-user volume is real PCM gain on this speaker's
-		// frame (PLC frames included: lastFrame is stored
-		// pre-gain) before the mix sum and final clip.
-		const gain = discordReceiveUserGain(userId);
-		if (gain === 1) {
-			for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0);
-		} else if (gain !== 0) {
-			for (let i = 0; i < mix.length; i++) mix[i] = (mix[i] ?? 0) + (frame[i] ?? 0) * gain;
+		// B-6 mandatory: per-user volume gain, non-finite
+		// zeroing and [-1, 1] clip all happen per speaker
+		// BEFORE the mix sum (PLC frames included: lastFrame
+		// is stored pre-gain), so one speaker's NaN/hot frame
+		// is isolated to that speaker and counted by name.
+		const sanitized = sanitizeReceiveSpeakerFrame(frame, discordReceiveUserGain(userId));
+		const diagnostics = speakerDiagnostics(userId);
+		if (sanitized.peak > diagnostics.peak) diagnostics.peak = sanitized.peak;
+		diagnostics.nonFiniteSamples += sanitized.nonFiniteSamples;
+		diagnostics.clippedSamples += sanitized.clippedSamples;
+		for (let i = 0; i < mix.length; i++) {
+			mix[i] = (mix[i] ?? 0) + (sanitized.samples[i] ?? 0);
 		}
 	}
 	if (!any) return null;
@@ -2554,13 +2871,36 @@ export function planReceiveLossConcealment(
 	// order, so a FEC success lands at its exact position.
 	const deferred = deferLastFrameForFec && remaining > 0 ? 1 : 0;
 	const inserted = remaining - deferred;
+	// B-3: declared loss runs the speaker decoder's real libopus
+	// PLC in decode order (the packets behind the gap have not
+	// decoded yet). Credited frames are generated too and then
+	// discarded — the tick already played those slots, but the
+	// decoder state must still advance through them or the next
+	// real packet decodes across a state jump. The deferred FEC
+	// frame is excluded: FEC decode owns that slot. No capable
+	// decoder (not subscribed yet / probe failed / PLC threw) =
+	// waveform fallback, counted by name.
+	const plcWanted = credited + inserted;
+	const opusPlc =
+		plcWanted > 0 && opusPlcCapable !== false
+			? decodeOpusPlcFrames(receiveDecoders.get(userId), plcWanted)
+			: null;
+	// Inserted frames only: credited frames advanced decoder
+	// state but were never played, so they are not PLC output.
+	if (opusPlc != null) receiveOpusPlcFrames += inserted;
+	else if (inserted > 0) receiveOpusPlcFallbackFrames += inserted;
 	if (inserted > 0) {
-		const concealment = new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
-		for (let step = 0; step < inserted; step++) {
-			concealment.set(
-				plcFrame(speaker.lastFrame, step),
-				step * RECEIVE_FRAME_FRAMES * 2,
-			);
+		const concealment =
+			opusPlc != null
+				? opusPlc.slice(credited * RECEIVE_FRAME_FRAMES * 2)
+				: new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
+		if (opusPlc == null) {
+			for (let step = 0; step < inserted; step++) {
+				concealment.set(
+					plcFrame(speaker.lastFrame, step),
+					step * RECEIVE_FRAME_FRAMES * 2,
+				);
+			}
 		}
 		const joined = new Float32Array(speaker.buffer.length + concealment.length);
 		joined.set(speaker.buffer);
@@ -2988,20 +3328,115 @@ export function rtpSeqDiff(seq: number, expected: number): number {
 	return (seq - expected + 0x10000) % 0x10000;
 }
 
+/** B-4 adaptive reorder window bounds. The window only ever
+ * delays a GAP (in-order packets pass immediately), so adapting
+ * it trades loss-declaration latency against late drops, never
+ * steady-state latency. Clean LAN (~0 ms spread) lands on the
+ * floor instead of paying the old fixed 80 ms before concealment
+ * could start; a 150 ms-spread WAN path grows toward the cap
+ * instead of declaring merely-late packets lost at 80 ms. */
+export const RECEIVE_REORDER_WINDOW_MIN_MS = 30;
+export const RECEIVE_REORDER_WINDOW_MAX_MS = 200;
+/** Timestamped packets required before adapting (before that the
+ * 80 ms default stands; untimestamped callers never adapt). */
+export const RECEIVE_JITTER_MIN_SAMPLES = 25;
+/** Rolling transit samples kept per SSRC (~5 s at 50 pps). */
+export const RECEIVE_JITTER_SAMPLE_CAP = 250;
+
+/** B-5 loss ceiling (normative numbers, tied to the caps
+ * by test): with no negotiated NACK/RTX (see
+ * receiveNackAvailable), a declared-lost frame is FINAL —
+ * recovery is bounded to in-band FEC for the last frame of a
+ * gap when the decoder exposes it (opusscript 0.1.1 does
+ * not), and everything else is concealment. The ceiling:
+ * a gap waits at most the adaptive reorder window (30-200 ms)
+ * or 25 buffered packets before loss is declared; declared
+ * loss is at most 3 frames per lost packet; concealment
+ * inserted + credited + FEC-deferred equals declared loss
+ * exactly (never compressed, never double-concealed); the
+ * per-speaker queue holds at most 30 frames (600 ms,
+ * drop-oldest, counted); a starved timeline plays at most
+ * 3 PLC decay frames + 2 silence frames, then the speaker
+ * is dropped. Loss past this ceiling is silence, counted —
+ * never recovered audio, and never claimed as such. */
+export const DISCORD_RECEIVE_NACK_AVAILABLE = false;
+export const DISCORD_RECEIVE_LOSS_CEILING = {
+	nackAvailable: DISCORD_RECEIVE_NACK_AVAILABLE,
+	maxReorderWaitMs: RECEIVE_REORDER_WINDOW_MAX_MS,
+	maxBufferedPackets: RECEIVE_REORDER_MAX_PACKETS,
+	maxLostFramesPerPacket: 3,
+	queueCapFrames: RECEIVE_QUEUE_CAP_FRAMES,
+	plcDecayFrames: RECEIVE_PLC_FRAMES,
+	silenceTailFrames: RECEIVE_SILENCE_FRAMES,
+} as const;
+
+/** Whether a UDP datagram is RTCP-shaped (v2, PT 200-207).
+ * Counted for B-5 evidence; never parsed or answered. */
+export function isRtcpShapedPacket(msg: Buffer): boolean {
+	return msg.length >= 2 && (msg[0]! >> 6) === 2 && msg[1]! >= 200 && msg[1]! <= 207;
+}
+
+/** Signed 32-bit RTP timestamp difference (wrap-safe within
+ * +-12.4 h at 48 kHz; anchors re-base far inside that). */
+export function rtpTimestampDiff(timestamp: number, base: number): number {
+	return ((timestamp - base + 0x80000000) % 0x100000000 + 0x100000000) % 0x100000000 - 0x80000000;
+}
+
 export interface RtpRelease {
 	packets: Array<Buffer>;
+	/** Declared-lost PACKETS (sequence count). */
 	lost: number;
+	/** B-2: declared-lost 20 ms FRAMES, sized from the RTP
+	 * timestamp gap when timestamps exist (a lost 60 ms Opus
+	 * packet is 3 frames, two lost 10 ms packets are 1), else
+	 * equal to `lost`. Concealment uses this, never the packet
+	 * count. Bounded to 3 frames per lost packet so a DTX
+	 * silence inside the gap cannot inflate concealment. */
+	lostFrames: number;
+	/** B-2: DTX/silence frames classified from a
+	 * sequence-contiguous timestamp jump. Counted, never
+	 * concealed: the pause already elapsed in wall clock, and
+	 * inserting it again would lengthen the utterance. */
+	dtxGapFrames: number;
 	droppedLate: number;
 	reordered: number;
 	/** 1 when this push resynced after an utterance gap. */
 	resynced: number;
 }
 
+function emptyRtpRelease(): RtpRelease {
+	return {packets: [], lost: 0, lostFrames: 0, dtxGapFrames: 0, droppedLate: 0, reordered: 0, resynced: 0};
+}
+
 export class RtpReorderBuffer {
 	private expected: number | null = null;
-	private readonly buffered = new Map<number, Buffer>();
+	private readonly buffered = new Map<number, {packet: Buffer; timestamp: number | null}>();
 	private gapSinceMs: number | null = null;
+	/** Missing sequence the gap clock belongs to. The clock is
+	 * keyed to this sequence, never to packet arrivals: later
+	 * packets piling up behind the SAME missing sequence must
+	 * not extend its wait (a continuing stream would postpone
+	 * loss declaration indefinitely), and a gap whose missing
+	 * sequence CHANGED must not inherit the old gap's clock
+	 * (that declared merely-late packets lost under wide jitter;
+	 * measured 6 false losses / 300 packets at 150 ms spread). */
+	private gapSeq: number | null = null;
 	private lastPushAtMs: number | null = null;
+	/** B-2 speech timeline: last released sequence/timestamp and
+	 * the sender's frame duration learned from contiguous
+	 * timestamp steps (960 = 20 ms until measured otherwise). */
+	private lastReleasedSeq: number | null = null;
+	private lastReleasedTimestamp: number | null = null;
+	private frameSamples = 960;
+	/** B-2/B-4: timestamp anchor + rolling transit delays
+	 * (arrival - timestamp/48, anchor-relative). RTP timestamp
+	 * origins are random per SSRC and Discord sends the Bot no
+	 * RTCP sender reports, so ABSOLUTE cross-speaker sync is not
+	 * recoverable; the anchor+minimum transit is the feasible
+	 * speaker offset — each SSRC's speech timeline mapped onto
+	 * the local wall clock, origin-independent. */
+	private anchorTimestamp: number | null = null;
+	private transitsMs: Array<number> = [];
 
 	get bufferedCount(): number {
 		return this.buffered.size;
@@ -3009,6 +3444,115 @@ export class RtpReorderBuffer {
 
 	get hasGap(): boolean {
 		return this.gapSinceMs != null && this.buffered.size > 0;
+	}
+
+	/** Relative transit delays (ms above the rolling minimum),
+	 * sorted. Empty until timestamped packets arrive. */
+	private relativeTransitsMs(): Array<number> {
+		if (this.transitsMs.length === 0) return [];
+		const min = Math.min(...this.transitsMs);
+		return this.transitsMs.map((t) => t - min).sort((a, b) => a - b);
+	}
+
+	private percentileMs(fraction: number): number {
+		const rel = this.relativeTransitsMs();
+		if (rel.length === 0) return 0;
+		return rel[Math.min(rel.length - 1, Math.floor(fraction * rel.length))] ?? 0;
+	}
+
+	/** Measured p95 arrival spread for this SSRC (ms). */
+	jitterP95Ms(): number {
+		return this.percentileMs(0.95);
+	}
+
+	/**
+	 * B-4 target reorder window from the measured distribution:
+	 * p98 spread + one frame of margin, clamped 30..200 ms.
+	 * The gap clock starts when the NEXT packet lands, so the
+	 * wait a merely-late packet needs is at most the spread
+	 * minus one frame. p98+20 is a percentile target, NOT a
+	 * lossless guarantee: delays past p98, a spread that grows
+	 * faster than the rolling sample, or anything beyond the
+	 * 200 ms cap can still declare a late packet lost (counted,
+	 * concealed). It trades that tail against holding every
+	 * real loss for the worst outlier ever seen.
+	 */
+	adaptiveWindowMs(): number {
+		const target = Math.ceil((this.percentileMs(0.98) + RECEIVE_TICK_MS) / 10) * 10;
+		// Grow early, shrink only on evidence: before the minimum
+		// sample count a wide measured spread already widens past
+		// the 80 ms default (warmup packets are not sacrificed to
+		// a window the data already refutes), but the window never
+		// shrinks below the default until the distribution exists.
+		const floor =
+			this.transitsMs.length < RECEIVE_JITTER_MIN_SAMPLES
+				? RECEIVE_REORDER_WINDOW_MS
+				: RECEIVE_REORDER_WINDOW_MIN_MS;
+		return Math.max(floor, Math.min(RECEIVE_REORDER_WINDOW_MAX_MS, target));
+	}
+
+	/** B-2 speaker offset: wall-clock ms this SSRC's anchor
+	 * timestamp maps to at zero jitter (minimum transit), or
+	 * null before any timestamped packet. Origin-independent:
+	 * two speakers with unrelated random timestamp origins get
+	 * offsets differing by their real speech-start difference. */
+	speakerOffsetMs(): number | null {
+		return this.transitsMs.length === 0 ? null : Math.min(...this.transitsMs);
+	}
+
+	/** Wall-clock ms a timestamp of this SSRC maps to. */
+	wallTimeForTimestampMs(timestamp: number): number | null {
+		const offset = this.speakerOffsetMs();
+		if (offset == null || this.anchorTimestamp == null) return null;
+		return offset + rtpTimestampDiff(timestamp, this.anchorTimestamp) / 48;
+	}
+
+	private noteTransit(timestamp: number, nowMs: number): void {
+		if (this.anchorTimestamp == null) this.anchorTimestamp = timestamp;
+		let diff = rtpTimestampDiff(timestamp, this.anchorTimestamp);
+		if (Math.abs(diff) > 0x40000000) {
+			// Half a wrap from the anchor: re-base rather than let
+			// signed arithmetic approach its ambiguity.
+			this.anchorTimestamp = timestamp;
+			this.transitsMs = [];
+			diff = 0;
+		}
+		this.transitsMs.push(nowMs - diff / 48);
+		if (this.transitsMs.length > RECEIVE_JITTER_SAMPLE_CAP) this.transitsMs.shift();
+	}
+
+	private clearTimeline(): void {
+		this.lastReleasedSeq = null;
+		this.lastReleasedTimestamp = null;
+		this.anchorTimestamp = null;
+		this.transitsMs = [];
+	}
+
+	/** Release one in-order packet, advancing the speech
+	 * timeline: learn frame duration from contiguous steps,
+	 * classify a sequence-contiguous timestamp jump as DTX. */
+	private releasePacket(
+		release: RtpRelease,
+		seq: number,
+		packet: Buffer,
+		timestamp: number | null,
+	): void {
+		if (
+			timestamp != null &&
+			this.lastReleasedTimestamp != null &&
+			this.lastReleasedSeq != null &&
+			seq === (this.lastReleasedSeq + 1) % 0x10000
+		) {
+			const delta = rtpTimestampDiff(timestamp, this.lastReleasedTimestamp);
+			if (delta >= 120 && delta <= 2880) {
+				this.frameSamples = delta;
+			} else if (delta - this.frameSamples >= 960) {
+				release.dtxGapFrames += Math.round((delta - this.frameSamples) / 960);
+			}
+		}
+		release.packets.push(packet);
+		this.lastReleasedSeq = seq;
+		if (timestamp != null) this.lastReleasedTimestamp = timestamp;
 	}
 
 	/** Ms until the current gap's flush is due (null = no gap).
@@ -3019,23 +3563,42 @@ export class RtpReorderBuffer {
 	 * for a later arrival that might never come. */
 	flushDueInMs(nowMs: number): number | null {
 		if (!this.hasGap || this.gapSinceMs == null) return null;
-		return Math.max(0, this.gapSinceMs + RECEIVE_REORDER_WINDOW_MS - nowMs);
+		return Math.max(0, this.gapSinceMs + this.adaptiveWindowMs() - nowMs);
+	}
+
+	/** Reconcile the gap clock with the current missing sequence:
+	 * no buffered packets = no gap; same missing sequence = clock
+	 * untouched; new missing sequence = fresh clock from now. */
+	private updateGapClock(nowMs: number): void {
+		if (this.buffered.size === 0 || this.expected == null) {
+			this.gapSinceMs = null;
+			this.gapSeq = null;
+			this.gapSeq = null;
+			return;
+		}
+		if (this.gapSeq !== this.expected) {
+			this.gapSeq = this.expected;
+			this.gapSinceMs = nowMs;
+		}
 	}
 
 	reset(): void {
 		this.expected = null;
 		this.buffered.clear();
 		this.gapSinceMs = null;
+		this.gapSeq = null;
 		this.lastPushAtMs = null;
+		this.clearTimeline();
 	}
 
 	private drain(release: RtpRelease): void {
 		while (this.expected != null && this.buffered.has(this.expected)) {
-			release.packets.push(this.buffered.get(this.expected)!);
+			const entry = this.buffered.get(this.expected)!;
 			this.buffered.delete(this.expected);
+			this.releasePacket(release, this.expected, entry.packet, entry.timestamp);
 			this.expected = (this.expected + 1) % 0x10000;
 		}
-		if (this.buffered.size === 0) this.gapSinceMs = null;
+		if (this.buffered.size === 0) { this.gapSinceMs = null; this.gapSeq = null; }
 	}
 
 	/** Declare every sequence before the lowest buffered one lost
@@ -3053,20 +3616,37 @@ export class RtpReorderBuffer {
 		}
 		if (lowest < 0) return;
 		release.lost += lowestDiff;
+		// B-2 gap length from timestamps, not packet count: the
+		// samples between the end of the last released frame and
+		// the first packet behind the gap. Capped at 60 ms per
+		// lost packet (the Opus maximum) so DTX silence that
+		// happened to fall inside the gap is not concealed as
+		// speech; floored at 1 frame for a real declared loss.
+		let frames = lowestDiff;
+		const behind = this.buffered.get(lowest);
+		if (behind?.timestamp != null && this.lastReleasedTimestamp != null && lowestDiff > 0) {
+			const lostSamples =
+				rtpTimestampDiff(behind.timestamp, this.lastReleasedTimestamp) - this.frameSamples;
+			if (lostSamples > 0) {
+				frames = Math.max(1, Math.min(lowestDiff * 3, Math.round(lostSamples / 960)));
+			}
+		}
+		release.lostFrames += frames;
 		this.expected = lowest;
 		this.drain(release);
-		this.gapSinceMs = this.buffered.size > 0 ? nowMs : null;
+		this.updateGapClock(nowMs);
 	}
 
-	push(seq: number, packet: Buffer, nowMs: number): RtpRelease {
-		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0, resynced: 0};
+	push(seq: number, packet: Buffer, nowMs: number, timestamp: number | null = null): RtpRelease {
+		const release = emptyRtpRelease();
 		seq %= 0x10000;
+		if (timestamp != null) this.noteTransit(timestamp, nowMs);
 		const utteranceGap =
 			this.lastPushAtMs != null && nowMs - this.lastPushAtMs > RECEIVE_REORDER_RESYNC_GAP_MS;
 		this.lastPushAtMs = nowMs;
 		if (this.expected == null) {
 			this.expected = (seq + 1) % 0x10000;
-			release.packets.push(packet);
+			this.releasePacket(release, seq, packet, timestamp);
 			return release;
 		}
 		const diff = rtpSeqDiff(seq, this.expected);
@@ -3093,17 +3673,24 @@ export class RtpReorderBuffer {
 			// as dropped, never delivered under the new one.
 			release.droppedLate += this.buffered.size;
 			this.buffered.clear();
+			this.clearTimeline();
+			if (timestamp != null) this.noteTransit(timestamp, nowMs);
 			this.expected = (seq + 1) % 0x10000;
 			this.gapSinceMs = null;
+			this.gapSeq = null;
 			release.resynced = 1;
-			release.packets.push(packet);
+			this.releasePacket(release, seq, packet, timestamp);
 			return release;
 		}
 		if (diff === 0) {
-			release.packets.push(packet);
+			this.releasePacket(release, seq, packet, timestamp);
 			this.expected = (this.expected + 1) % 0x10000;
 			this.drain(release);
-			if (this.buffered.size > 0 && this.gapSinceMs == null) this.gapSinceMs = nowMs;
+			// Keyed to the missing sequence (updateGapClock): a
+			// gap remaining after this drain waits on a different
+			// sequence and gets a fresh clock; nothing here can
+			// extend a gap whose missing sequence is unchanged.
+			this.updateGapClock(nowMs);
 			return release;
 		}
 		if (diff >= 0x8000) {
@@ -3117,18 +3704,23 @@ export class RtpReorderBuffer {
 			// 500 ms+ loss burst. Resync on this packet.
 			release.droppedLate += this.buffered.size;
 			this.buffered.clear();
+			this.clearTimeline();
+			if (timestamp != null) this.noteTransit(timestamp, nowMs);
 			this.gapSinceMs = null;
+			this.gapSeq = null;
 			this.expected = (seq + 1) % 0x10000;
-			release.packets.push(packet);
+			this.releasePacket(release, seq, packet, timestamp);
 			return release;
 		}
 		if (this.buffered.has(seq)) {
 			release.droppedLate += 1;
 			return release;
 		}
-		this.buffered.set(seq, packet);
+		this.buffered.set(seq, {packet, timestamp});
 		release.reordered += 1;
-		if (this.gapSinceMs == null) this.gapSinceMs = nowMs;
+		// Same missing sequence: clock untouched, however many
+		// later packets arrive behind it.
+		this.updateGapClock(nowMs);
 		if (this.buffered.size >= RECEIVE_REORDER_MAX_PACKETS) {
 			this.declareLoss(release, nowMs);
 		}
@@ -3136,10 +3728,10 @@ export class RtpReorderBuffer {
 	}
 
 	/** Release buffered packets whose missing predecessors have
-	 * been awaited past the reorder window. */
+	 * been awaited past the (adaptive) reorder window. */
 	flushExpired(nowMs: number): RtpRelease {
-		const release: RtpRelease = {packets: [], lost: 0, droppedLate: 0, reordered: 0, resynced: 0};
-		if (this.gapSinceMs == null || nowMs - this.gapSinceMs < RECEIVE_REORDER_WINDOW_MS) {
+		const release = emptyRtpRelease();
+		if (this.gapSinceMs == null || nowMs - this.gapSinceMs < this.adaptiveWindowMs()) {
 			return release;
 		}
 		this.declareLoss(release, nowMs);
@@ -3435,6 +4027,8 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 	};
 	const deliver = (ssrc: number, release: RtpRelease): void => {
 		receivedLostPackets += release.lost;
+		receiveDeclaredLostFrames += release.lostFrames;
+		receiveDtxGapFrames += release.dtxGapFrames;
 		receivedReorderedPackets += release.reordered;
 		receivedLatePackets += release.droppedLate;
 		receiveReorderResyncs += release.resynced;
@@ -3445,7 +4039,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			const {accepted, dropped} = receiveUnknownSsrcHold.push(
 				ssrc,
 				release.packets,
-				release.lost,
+				release.lostFrames,
 				Date.now(),
 			);
 			if (!(dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc))) {
@@ -3460,7 +4054,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				// old drop immediately.
 				receiveUnknownSsrcPackets += dropped;
 				receiveUnknownSsrcExpiredPackets += dropped;
-				receiveLossConcealmentSkippedFrames += release.lost;
+				receiveLossConcealmentSkippedFrames += release.lostFrames;
 			} else {
 				armUnknownSsrcHoldPoll(ssrc);
 			}
@@ -3478,11 +4072,13 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				subscribeReceiveUser?.(releaseUserId);
 			}
 		}
-		if (release.lost > 0) {
+		if (release.lostFrames > 0) {
 			if (releaseUserId != null && receiving) {
-				concealLoss(releaseUserId, release.lost);
+				// B-2: conceal the timestamp-sized frame gap, not
+				// the packet count.
+				concealLoss(releaseUserId, release.lostFrames);
 			} else {
-				receiveLossConcealmentSkippedFrames += release.lost;
+				receiveLossConcealmentSkippedFrames += release.lostFrames;
 			}
 		}
 		deliverPackets(releaseUserId, release.packets);
@@ -3540,6 +4136,11 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			// RTP v2, Opus payload type 120, 12-byte header — the
 			// only packets the library itself would accept.
 			if (msg.length < 12 || (msg[0]! >> 6) !== 2 || (msg[1]! & 0x7f) !== 120) {
+				// B-5: RTCP-shaped datagrams are counted as
+				// evidence, then handed to the library untouched
+				// (it drops non-Opus payload types). Never
+				// answered: no feedback was negotiated.
+				if (isRtcpShapedPacket(msg)) receiveRtcpPackets += 1;
 				try {
 					original(msg);
 				} catch {
@@ -3548,6 +4149,10 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				return;
 			}
 			const seq = msg.readUInt16BE(2);
+			// B-2: RTP timestamp (48 kHz Opus clock), bytes 4..7 —
+			// speech timeline, gap length, DTX and jitter all read
+			// it; the library exposes none of this.
+			const rtpTimestamp = msg.readUInt32BE(4);
 			const ssrc = msg.readUInt32BE(8);
 			if (receiveUdpSsrcSet.size < 512) receiveUdpSsrcSet.add(ssrc);
 			let entry = reorderBySsrc.get(ssrc);
@@ -3569,7 +4174,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			reorderBySsrc.delete(ssrc);
 			reorderBySsrc.set(ssrc, entry);
 			const current = entry;
-			const release = current.buffer.push(seq, msg, Date.now());
+			const release = current.buffer.push(seq, msg, Date.now(), rtpTimestamp);
 			// Deliver outside the fallback catch: if delivery
 			// throws, original(msg) here would re-push a packet
 			// the buffer may already have released (D2).
@@ -4392,6 +4997,8 @@ export function discordSendBlockReason(): string | null {
 }
 /** Why receiving cannot start right now, or null. */
 export function discordReceiveBlockReason(): string | null {
+	// B-1 terminal: unknown private-API shape never receives.
+	if (receiveContractFailure != null) return receiveContractFailure;
 	if (botServerDeaf) return 'Botがサーバースピーカーミュートされています。Discord側で解除してください（受信音声が届きません）。';
 	if (botSelfDeaf) return 'Botが自己スピーカーミュート状態です。再度参加し直してください（受信音声が届きません）。';
 	return null;
@@ -4729,6 +5336,48 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveSpeakerEvictions,
 		receiveReorderInstallFailures,
 		receiveSpeakingHandlerMissing,
+		receiveVoiceLibVersion,
+		receiveContractFailure,
+		receiveContractFailures,
+		receiveContractCounterFailures,
+		receiveDtxGapFrames,
+		receiveDeclaredLostFrames,
+		receiveAdaptiveWindowMs:
+			reorderBySsrc.size === 0
+				? RECEIVE_REORDER_WINDOW_MS
+				: Math.max(...[...reorderBySsrc.values()].map((e) => e.buffer.adaptiveWindowMs())),
+		receiveJitterP95Ms: Math.round(
+			Math.max(0, ...[...reorderBySsrc.values()].map((e) => e.buffer.jitterP95Ms())) * 10,
+		) / 10,
+		receiveOpusPlcCapable: opusPlcCapable,
+		receiveOpusPlcFrames,
+		receiveOpusPlcFallbackFrames,
+		receiveNackAvailable: DISCORD_RECEIVE_NACK_AVAILABLE,
+		receiveNackRequestsSent: 0,
+		receiveRtcpPackets,
+		receiveUnrecoverableLostFrames: Math.max(
+			0,
+			receiveDeclaredLostFrames - receiveFecRecoveredFrames,
+		),
+		receiveSpeakerDiagnostics: Object.fromEntries(
+			[...receiveSpeakerDiagnostics].map(([userId, d]) => [
+				userId,
+				{
+					peakDb: d.peak > 0 ? Math.round(20 * Math.log10(d.peak) * 10) / 10 : -120,
+					underrunFrames: d.underrunFrames,
+					nonFiniteSamples: d.nonFiniteSamples,
+					clippedSamples: d.clippedSamples,
+				},
+			]),
+		),
+		receiveSanitizedNonFiniteSamples: [...receiveSpeakerDiagnostics.values()].reduce(
+			(sum, d) => sum + d.nonFiniteSamples,
+			0,
+		),
+		receiveSanitizedClippedSamples: [...receiveSpeakerDiagnostics.values()].reduce(
+			(sum, d) => sum + d.clippedSamples,
+			0,
+		),
 		receiveArrivalStage: evaluateDiscordReceiveArrival({
 			receiving,
 			deafened: discordBotDeafened(),
@@ -4958,6 +5607,10 @@ async function loginDiscordBotOnce(generation: number): Promise<DiscordActionRes
 	try {
 		const discordJs = (await import(/* @vite-ignore */ 'discord.js')) as Record<string, unknown>;
 		voiceLib = (await import(/* @vite-ignore */ '@discordjs/voice')) as Record<string, unknown>;
+		// B-1: the library's own version export, checked against
+		// the exact pin at join (a caret-resolved or hand-swapped
+		// build must name itself, not silently change internals).
+		receiveVoiceLibVersion = typeof voiceLib.version === 'string' ? voiceLib.version : null;
 		const Client = discordJs.Client as new (options: unknown) => ClientLike;
 		const Options = discordJs.Options as
 			| {cacheWithLimits?: (settings: Record<string, unknown>) => unknown;
@@ -6240,7 +6893,12 @@ export async function joinDiscordVoice(
 				const ctor = (opusModule.default ?? opusModule) as
 					| (new (rate: number, channels: number) => OpusDecoderLike)
 					| undefined;
-				if (typeof ctor === 'function') opusDecoderCtor = ctor;
+				if (typeof ctor === 'function') {
+					opusDecoderCtor = ctor;
+					// B-3: capability-detect real libopus PLC once, on a
+					// throwaway instance, before any speaker decodes.
+					opusPlcCapable = probeOpusPlcCapability(ctor);
+				}
 			} catch {
 				logger.warn('Discord receive: opusscript unavailable, receive playback disabled');
 			}
@@ -6259,10 +6917,28 @@ export async function joinDiscordVoice(
 			// DAVE is enforced by Discord; never opt out.
 			daveEncryption: true,
 		});
-		// Synchronous, before networking attaches UDP: reorder/
-		// loss layer in front of decrypt/DAVE/decode (remote-peer
-		// choppiness; same-host traffic passes through untouched).
-		if (!installReceiveReorder(connection.receiver)) {
+		// B-1 startup shape contract, before any wrapping: pinned
+		// version + receiver.onUdpMessage/ssrcMap.get/subscribe/
+		// speaking.on. Mismatch is terminal for receive (named in
+		// voiceError and state, receiving blocked); the reorder
+		// wrapper is NOT installed into an unknown shape.
+		receiveContractFailure = null;
+		const receiveContract = probeDiscordVoiceReceiveContract(
+			connection.receiver,
+			receiveVoiceLibVersion,
+		);
+		if (!receiveContract.ok) {
+			receiveContractFailures += 1;
+			receiveContractFailure = discordVoiceContractFailureText(receiveContract.failures);
+			voiceError = receiveContractFailure;
+			logger.warn('Discord receive private-API contract failure', {
+				failures: receiveContract.failures,
+				version: receiveVoiceLibVersion,
+			});
+		} else if (!installReceiveReorder(connection.receiver)) {
+			// Synchronous, before networking attaches UDP: reorder/
+			// loss layer in front of decrypt/DAVE/decode (remote-peer
+			// choppiness; same-host traffic passes through untouched).
 			receiveReorderInstallFailures += 1;
 		}
 		const current = connection;
@@ -6301,7 +6977,18 @@ export async function joinDiscordVoice(
 		current.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
 			if (connection !== current) return;
 			if (next.status === 'ready') {
-				voiceStatus = 'ready'; voiceError = null;
+				voiceStatus = 'ready'; voiceError = receiveContractFailure;
+				// B-1 counter contract: packetsPlayed exists only from
+				// the session description on, so this is the first
+				// moment it can be probed without false-failing a
+				// healthy join. Missing = send proof can never prove;
+				// named and counted, receive is not killed for it.
+				const counterContract = probeDiscordVoiceCounterContract(current.state);
+				if (!counterContract.ok) {
+					receiveContractCounterFailures += 1;
+					voiceError ??= `Discord音声ライブラリの送出カウンタ契約が一致しません: ${counterContract.failures.join('、')}（送信証明は未証明のままになります）。`;
+					logger.warn('Discord voice counter contract failure', {failures: counterContract.failures});
+				}
 				if (voiceReconnectPending) {
 					// B2 reconnect-ready: packets held during
 					// signalling belong to neither epoch cleanly;
@@ -6509,11 +7196,13 @@ export async function joinDiscordVoice(
 					// No token (the opusscript norm) = no-op.
 					resolveReceiveFecToken(userId, chunk, decoder);
 					try {
-						// Single PLC layer: no Opus PLC insertion here.
-						// Declared-lost frames were already concealed
-						// by the pacing tick's PLC while the reorder
-						// window ran; inserting decoder PLC frames
-						// before this packet lengthened the same gap
+						// Single PLC layer: no PLC insertion HERE.
+						// Declared loss was concealed exactly once, at
+						// its queue position before this packet was
+						// delivered (libopus PLC when the decoder
+						// passed the empty-input probe, waveform fallback otherwise,
+						// credited against tick PLC); inserting more
+						// frames at decode would lengthen the same gap
 						// a second time (double concealment/drone).
 						const pcm = decoder.decode(chunk);
 						// Decode is not playback: receivedPcmBytes
