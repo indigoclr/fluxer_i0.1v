@@ -240,6 +240,18 @@ interface DiscordBotStateInfo {
 	receiveSpeakingStarts?: number;
 	receiveSubscriptions?: number;
 	receiveReorderResyncs?: number;
+	receiveUnknownSsrcPackets?: number;
+	receiveUnknownSsrcHeldPackets?: number;
+	receiveUnknownSsrcRecoveredPackets?: number;
+	receiveUnknownSsrcExpiredPackets?: number;
+	receiveFecRecoveredFrames?: number;
+	receiveFecUnavailableFrames?: number;
+	receiveFecPlcFrames?: number;
+	receiveWorkletUnderrunFrames?: number;
+	receiveWorkletReprimes?: number;
+	receiveWorkletOverflowFrames?: number;
+	receiveWorkletTrimmedFrames?: number;
+	receiveWorkletNonFiniteSamples?: number;
 	receiveArrivalStage?: string;
 	receiveUserVolumes?: Record<string, number>;
 	connectionStatus?: string;
@@ -2954,7 +2966,7 @@ function DiscordModeScreen() {
 							<h3 className={styles.cardTitle}>ボイス</h3>
 							<p className={styles.note} role="status">
 								{bot?.voiceStatus === 'connecting' ? 'ボイス接続中…' : bot?.voiceStatus === 'ready' && bot?.voiceChannelId ? `参加中: ${joinedVoiceName}` : bot?.voiceStatus === 'disconnected' ? 'ボイス切断（再接続中）' : selVoice ? `選択中: ${voiceName}（未参加）` : '上のボイス選択から選んでください'} {isDiscordVoiceSendUiVisible() ? `／ Mix送信: ${sendUnavailableText != null ? 'Master無送信' : bot?.sendProof === 'failed' ? '失敗（無送信）' : bot?.sending && bot?.sendProof === 'proven' ? '送信中（Opus送出確認済み）' : bot?.sending ? '証明待ち（Opus送出未確認）' : '停止'} ` : ''}／ 受信:{' '}
-								{bot?.receiving ? `受信中（到達:${bot.receiveArrivalStage ?? '不明'} UDP${bot.receiveUdpPackets ?? 0}→解放${bot.receiveUdpReleasedPackets ?? 0}→発話${bot.receiveSpeakingStarts ?? 0}→購読${bot.receiveSubscriptions ?? 0}→${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／再同期${bot.receiveReorderResyncs ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生証明: ${bot.receivePlaybackProof === 'proven' ? `sink到達 ${bot.receiveRendererSinkFrames ?? 0} frame（最終 ${bot.lastReceiveRendererSinkAtMs ? new Date(bot.lastReceiveRendererSinkAtMs).toLocaleTimeString('ja-JP') : '不明'}）` : bot.receivePlaybackProof === 'deafened' ? 'スピーカーミュート中のため無音（再生停止）' : bot.receivePlaybackProof === 'stalled' ? '停滞（sink未到達）' : bot.receivePlaybackProof === 'sink-failed' ? '再生sink失敗' : '証明待ち（sink未到達）'}／sink ${bot.receiveSinkFrames ?? 0} frame・${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）／ Opus送出: ${bot?.opusPacketsSent ?? 0} pkt（DAVE遷移${bot?.daveTransitionId ?? '未'}）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
+								{bot?.receiving ? `受信中（到達:${bot.receiveArrivalStage ?? '不明'} UDP${bot.receiveUdpPackets ?? 0}→解放${bot.receiveUdpReleasedPackets ?? 0}→発話${bot.receiveSpeakingStarts ?? 0}→購読${bot.receiveSubscriptions ?? 0}→${bot.receivedPackets ?? 0} pkt／復号${bot.decodedPackets ?? 0}／欠落${bot.receivedLostPackets ?? 0}（PLC${bot.receivedPlcFrames ?? 0}）／並替${bot.receivedReorderedPackets ?? 0}／遅延破棄${bot.receivedLatePackets ?? 0}／再同期${bot.receiveReorderResyncs ?? 0}／未知SSRC保留${bot.receiveUnknownSsrcHeldPackets ?? 0}→回復${bot.receiveUnknownSsrcRecoveredPackets ?? 0}／期限切れ${bot.receiveUnknownSsrcExpiredPackets ?? 0}／FEC回復${bot.receiveFecRecoveredFrames ?? 0}・不可${bot.receiveFecUnavailableFrames ?? 0}・PLC代替${bot.receiveFecPlcFrames ?? 0}／再生ring破棄 overflow${bot.receiveWorkletOverflowFrames ?? 0}・trim${bot.receiveWorkletTrimmedFrames ?? 0}・非有限${bot.receiveWorkletNonFiniteSamples ?? 0}・underrun${bot.receiveWorkletUnderrunFrames ?? 0}・再プライム${bot.receiveWorkletReprimes ?? 0}／エラー${bot.decodeErrors ?? 0}／ピーク${bot.receivePeakDb ?? -120}dB／再生証明: ${bot.receivePlaybackProof === 'proven' ? `sink到達 ${bot.receiveRendererSinkFrames ?? 0} frame（最終 ${bot.lastReceiveRendererSinkAtMs ? new Date(bot.lastReceiveRendererSinkAtMs).toLocaleTimeString('ja-JP') : '不明'}）` : bot.receivePlaybackProof === 'deafened' ? 'スピーカーミュート中のため無音（再生停止）' : bot.receivePlaybackProof === 'stalled' ? '停滞（sink未到達）' : bot.receivePlaybackProof === 'sink-failed' ? '再生sink失敗' : '証明待ち（sink未到達）'}／sink ${bot.receiveSinkFrames ?? 0} frame・${bot.receivedPcmBytes ?? 0} bytes）` : '停止'} {isDiscordVoiceSendUiVisible() ? `／ 送信PCM: ${bot?.sentPcmBytes ?? 0} bytes（${bot?.sentFrames ?? 0} frame／ピーク${bot?.sendPeakDb ?? -120}dB／破棄${bot?.droppedSendBytes ?? 0} bytes）／ Opus送出: ${bot?.opusPacketsSent ?? 0} pkt（DAVE遷移${bot?.daveTransitionId ?? '未'}）` : ''}{bot?.playerStatus ? ` ／ プレイヤー: ${bot.playerStatus}` : ''}{bot?.connectionStatus ? ` ／ 接続: ${bot.connectionStatus}（再接続${bot.rejoinAttempts ?? 0}）` : ''}{bot?.botServerMute || bot?.botSelfMute ? ' ／ Botミュート中' : ''}{bot?.botServerDeaf || bot?.botSelfDeaf ? ' ／ Botスピーカーミュート中' : ''}
 							</p>
 							{sendUnavailableText ? <p className={styles.error} role="alert" data-flx="discord.mode.send-unavailable">{sendUnavailableText}</p> : null}{bot?.receiving && bot.receivePlaybackError ? <p className={styles.error} role="alert" data-flx="discord.mode.receive-playback-error">{bot.receivePlaybackError}</p> : null}
 							{bot?.voiceError ? <p className={styles.error} role="alert" data-flx="discord.mode.voice-error">{bot.voiceError}</p> : null}
