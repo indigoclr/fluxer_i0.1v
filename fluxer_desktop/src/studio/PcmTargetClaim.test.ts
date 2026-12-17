@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 
 import {ActivityAggregator} from '@electron/studio/Activity';
-import {PcmTargetClaim} from '@electron/studio/PcmTargetClaim';
+import {PcmTargetClaim, ShareOnlyVoiceClaim} from '@electron/studio/PcmTargetClaim';
 
 describe('PCM destination hub entry matrix (per-bus, Fluxer priority)', () => {
 	it('row1 voice alone: bus1+bus2 voice, bus252 voice fallback', () => {
@@ -290,5 +290,142 @@ describe('StudioIpc hub wiring', () => {
 		expect(ipc).toContain('discordPcmDroppedNotSendingFrames += 1');
 		expect(ipc).toContain('discordPcmDeferredExceptions: deferred.exceptions');
 		expect(ipc).toContain('discordPcmDeferredDroppedFrames: deferred.droppedCapFrames');
+		// Monitor alone: non-claim fallback registered from the
+		// mixer/settings activity report, flagged frames only,
+		// arrival counted; reload/gone/destroy unregister it.
+		expect(ipc).toContain('pcmTargetClaim.registerMonitorDestination(event.sender.id, report.source)');
+		expect(ipc).toContain('pcmTargetClaim.unregisterMonitorDestination(event.sender.id, report.source)');
+		expect(ipc).toContain("destination.kind === 'monitor' && options?.localMonitor !== true");
+		expect(ipc).toContain('bus1ForwardedMonitorTargetFrames += 1');
+		expect(ipc).toContain('pcmTargetClaim.clearMonitorDestinations(webContentsId)');
+		// C-4 residual: kind expiry forgets kind-owned ALL buses
+		// and the ack flush is stale-guarded by live destination.
+		expect(ipc).toContain('forgetKindOwnedCreditLanes(');
+		expect(ipc).toContain('pcmTargetClaim.destinationFor(bus).webContentsId !== senderId');
+		expect(ipc).toContain("'stale-credit-flush'");
+		// Effective share enable is intent AND proven, never
+		// unevaluated intent alone.
+		expect(ipc).toContain('enabled: audioShareEffectiveEnabled(');
+	});
+});
+
+describe('share-only liveSharing claim (04)', () => {
+	it('share-only claims bus1+2, never steals a live call, releases on share end', () => {
+		const hub = new PcmTargetClaim(); const share = new ShareOnlyVoiceClaim();
+		expect(share.noteLiveSharing(7, hub.claimantId('voice'), false)).toBe(true);
+		expect(hub.claim('voice', 7).claimed).toBe(true);
+		expect(hub.destinations().bus2.webContentsId).toBe(7);
+		expect(share.holdsDespiteLeave(7, true)).toBe(true);
+		// Another window sharing cannot steal/displace.
+		expect(share.noteLiveSharing(9, hub.claimantId('voice'), false)).toBe(false);
+		expect(hub.claimantId('voice')).toBe(7);
+		expect(share.noteShareEnded(9)).toBeNull();
+		expect(share.noteShareEnded(7)).toBe(7);
+		hub.release('voice', 7); expect(hub.destinations().bus2.webContentsId).toBeNull();
+	});
+	it('inCall converts, call-end share adopts, inCall elsewhere denied', () => {
+		const hub = new PcmTargetClaim(); const share = new ShareOnlyVoiceClaim();
+		hub.claim('voice', 3);
+		expect(share.noteLiveSharing(4, hub.claimantId('voice'), true)).toBe(false);
+		// Same window: call ends, share continues -> adopted.
+		expect(share.noteLiveSharing(3, hub.claimantId('voice'), false)).toBe(false);
+		expect(share.ownerWindowId).toBe(3);
+		share.noteInCall(3); expect(share.ownerWindowId).toBeNull();
+		expect(share.noteShareEnded()).toBeNull();
+	});
+});
+
+describe('Monitor alone non-claim destination (High1)', () => {
+	it('monitor alone arrival: bus1 monitor destination, bus2/252 unclaimed, no claim held', () => {
+		const hub = new PcmTargetClaim();
+		expect(hub.destinationFor(1).webContentsId).toBeNull();
+		expect(hub.registerMonitorDestination(10, 'mixer')).toBe(true);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+		expect(hub.destinationFor(2).webContentsId).toBeNull();
+		expect(hub.destinationFor(252).webContentsId).toBeNull();
+		// Non-claim: no kind claimant, snapshot names the fallback.
+		expect(hub.claimantId('voice')).toBeNull();
+		expect(hub.claimantId('mic-test')).toBeNull();
+		expect(hub.snapshot()).toMatchObject({
+			targetWebContentsId: 10,
+			targetKind: 'monitor',
+			monitorDestinationId: 10,
+		});
+		expect(hub.snapshot().counters.monitorRegistrations).toBe(1);
+		// Re-report (displayVisible churn) does not re-register.
+		hub.registerMonitorDestination(10, 'mixer');
+		expect(hub.snapshot().counters.monitorRegistrations).toBe(1);
+		// Monitor window bridge-state reads are not steal attempts.
+		hub.noteNonClaimantRegistration(10);
+		expect(hub.snapshot().counters.targetStealsPrevented).toBe(0);
+	});
+
+	it('voice priority + voice return: voice displaces monitor, leave hands bus1 back', () => {
+		const hub = new PcmTargetClaim();
+		hub.registerMonitorDestination(10, 'mixer');
+		hub.claim('voice', 20);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 20, kind: 'voice'});
+		// Monitor re-report while voice live cannot steal.
+		expect(hub.registerMonitorDestination(10, 'mixer')).toBe(false);
+		expect(hub.destinationFor(1).webContentsId).toBe(20);
+		// Voice return: still-registered Monitor is destination again.
+		hub.release('voice', 20);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+		// Same through a global voice episode end.
+		hub.claim('voice', 20);
+		hub.releaseKind('voice');
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+	});
+
+	it('mic-test and share-only claim outrank monitor; their end returns to monitor', () => {
+		const hub = new PcmTargetClaim();
+		hub.registerMonitorDestination(10, 'settings');
+		hub.claim('mic-test', 11);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 11, kind: 'mic-test'});
+		hub.release('mic-test', 11);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+		// Share-only still requires its voice claim (proof gates
+		// sounding in StudioIpc); the claim outranks Monitor and
+		// share end returns bus 1 to Monitor, bus 2 to nobody.
+		const share = new ShareOnlyVoiceClaim();
+		expect(share.noteLiveSharing(12, hub.claimantId('voice'), false)).toBe(true);
+		hub.claim('voice', 12);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 12, kind: 'voice'});
+		expect(hub.destinationFor(2)).toEqual({webContentsId: 12, kind: 'voice'});
+		const released = share.noteShareEnded(12);
+		hub.release('voice', released as number);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+		expect(hub.destinationFor(2).webContentsId).toBeNull();
+	});
+
+	it('discord alone + monitor: discord keeps bus252, monitor keeps bus1', () => {
+		const hub = new PcmTargetClaim();
+		hub.claim('discord', 30);
+		expect(hub.registerMonitorDestination(10, 'mixer')).toBe(true);
+		expect(hub.destinationFor(252)).toEqual({webContentsId: 30, kind: 'discord'});
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 10, kind: 'monitor'});
+		hub.releaseKind('discord');
+		expect(hub.destinationFor(1).webContentsId).toBe(10);
+	});
+
+	it('second monitor window cannot steal; close/destroy/reload promotes the next', () => {
+		const hub = new PcmTargetClaim();
+		hub.registerMonitorDestination(10, 'mixer');
+		expect(hub.registerMonitorDestination(11, 'mixer')).toBe(false);
+		expect(hub.destinationFor(1).webContentsId).toBe(10);
+		// Same window, second surface: closing mixer keeps the
+		// settings registration of the same window live.
+		hub.registerMonitorDestination(10, 'settings');
+		hub.unregisterMonitorDestination(10, 'mixer');
+		expect(hub.destinationFor(1).webContentsId).toBe(10);
+		hub.unregisterMonitorDestination(10, 'settings');
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 11, kind: 'monitor'});
+		// Destroy promotes/clears; reload clear does the same.
+		hub.registerMonitorDestination(12, 'mixer');
+		expect(hub.windowDestroyed(11)).toBe(true);
+		expect(hub.destinationFor(1).webContentsId).toBe(12);
+		expect(hub.clearMonitorDestinations(12)).toBe(true);
+		expect(hub.destinationFor(1).webContentsId).toBeNull();
+		expect(hub.snapshot().monitorDestinationId).toBeNull();
 	});
 });
