@@ -13,6 +13,13 @@ import {makeAutoObservable} from 'mobx';
 
 const logger = new Logger('StreamAudioPrefs');
 
+/** Persisted per-stream prefs: TTL pruning alone bounded
+ * nothing within the 6 h window, and every setter spreads
+ * and re-persists the whole record, so an unbounded record
+ * is quadratic. Evict least-recently-accessed past the cap
+ * (the just-written entry is never the victim). */
+export const STREAM_AUDIO_PREFS_MAX_ENTRIES = 512;
+
 interface StreamAudioPrefsEntry {
 	volume: number;
 	muted: boolean;
@@ -24,7 +31,7 @@ class StreamAudioPrefs {
 	outputVolumeRecalibratedV1 = false;
 	audioPrefsRevision = 0;
 	private pruneIntervalId: number | null = null;
-	private listeners = new Set<() => void>();
+	private listeners = new Map<() => void, number>();
 
 	constructor() {
 		makeAutoObservable<this, 'pruneIntervalId' | 'listeners' | 'notifyListeners' | 'hasAnyEntries'>(
@@ -45,6 +52,7 @@ class StreamAudioPrefs {
 
 	private async initPersistence(): Promise<void> {
 		await makePersistent(this, 'StreamAudioPrefs', ['entries', 'outputVolumeRecalibratedV1']);
+		this.capEntries('');
 		this.applyOutputVolumeRecalibration();
 		if (this.hasAnyEntries()) {
 			this.startPruneInterval();
@@ -92,6 +100,7 @@ class StreamAudioPrefs {
 				lastAccessed: Date.now(),
 			},
 		};
+		this.capEntries(streamKey);
 		this.audioPrefsRevision += 1;
 		this.startPruneInterval();
 		this.notifyListeners();
@@ -112,10 +121,31 @@ class StreamAudioPrefs {
 				lastAccessed: Date.now(),
 			},
 		};
+		this.capEntries(streamKey);
 		this.audioPrefsRevision += 1;
 		this.startPruneInterval();
 		this.notifyListeners();
 		logger.debug('Set stream mute', {streamKey, muted});
+	}
+
+	private capEntries(keepKey: string): void {
+		const keys = Object.keys(this.entries);
+		if (keys.length <= STREAM_AUDIO_PREFS_MAX_ENTRIES) return;
+		const byAge = keys
+			.filter((key) => key !== keepKey)
+			.sort(
+				(a, b) =>
+					(this.entries[a]?.lastAccessed ?? 0) -
+					(this.entries[b]?.lastAccessed ?? 0),
+			);
+		const next = {...this.entries};
+		let excess = keys.length - STREAM_AUDIO_PREFS_MAX_ENTRIES;
+		for (const key of byAge) {
+			if (excess <= 0) break;
+			delete next[key];
+			excess -= 1;
+		}
+		this.entries = next;
 	}
 
 	touchStream(streamKey: string): void {
@@ -162,15 +192,30 @@ class StreamAudioPrefs {
 	}
 
 	subscribe(listener: () => void): () => void {
-		this.listeners.add(listener);
+		this.listeners.set(listener, (this.listeners.get(listener) ?? 0) + 1);
+		let disposed = false;
 		return () => {
-			this.listeners.delete(listener);
+			if (disposed) return;
+			disposed = true;
+			const count = this.listeners.get(listener);
+			if (count == null) return;
+			if (count > 1) {
+				this.listeners.set(listener, count - 1);
+			} else {
+				this.listeners.delete(listener);
+			}
 		};
 	}
 
 	private notifyListeners(): void {
-		for (const listener of [...this.listeners]) {
-			listener();
+		// One throwing listener must not block the rest or
+		// propagate into the setter after state changed.
+		for (const listener of [...this.listeners.keys()]) {
+			try {
+				listener();
+			} catch (error) {
+				console.error('StreamAudioPrefs listener threw:', error);
+			}
 		}
 	}
 
