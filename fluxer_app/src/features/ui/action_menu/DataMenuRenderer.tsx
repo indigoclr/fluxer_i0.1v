@@ -8,6 +8,7 @@ import {MenuItemSlider} from '@app/features/ui/action_menu/MenuItemSlider';
 
 import type {
 	MenuCheckboxType,
+	MenuCustomType,
 	MenuGroupType,
 	MenuItemType,
 	MenuRadioType,
@@ -15,10 +16,10 @@ import type {
 	MenuSubmenuItemType,
 } from '@app/features/ui/menu_bottom_sheet/MenuBottomSheet';
 import {observer} from 'mobx-react-lite';
-import type React from 'react';
+import React from 'react';
 import {useMemo} from 'react';
 
-type MenuDataItem = MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType | MenuSubmenuItemType;
+type MenuDataItem = MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType | MenuSubmenuItemType | MenuCustomType;
 
 interface DataMenuRendererProps {
 	groups: Array<MenuGroupType>;
@@ -28,6 +29,10 @@ interface DataMenuRendererProps {
 interface DataMenuItemsRendererProps {
 	items: Array<MenuDataItem>;
 	excludeLabels?: Array<string>;
+}
+
+function isCustomItem(item: MenuDataItem): item is MenuCustomType {
+	return 'customContent' in item;
 }
 
 function isSubmenuItem(item: MenuDataItem): item is MenuSubmenuItemType {
@@ -65,6 +70,9 @@ export const DataMenuItemsRenderer: React.FC<DataMenuItemsRendererProps> = obser
 		<>
 			{filteredItems.map((item, itemIndex) => {
 				const key = 'label' in item ? `${item.label}-${itemIndex}` : `item-${itemIndex}`;
+				if (isCustomItem(item)) {
+					return <React.Fragment key={item.id ?? key}>{item.customContent}</React.Fragment>;
+				}
 				if (isSubmenuItem(item)) {
 					return (
 						<MenuItemSubmenu
