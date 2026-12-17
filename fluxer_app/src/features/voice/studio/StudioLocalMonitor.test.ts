@@ -17,6 +17,10 @@ import {
 	discordReceiveWorkletNonFiniteSampleCount,
 	discordReceiveWorkletUnderrunFrameCount,
 	discordReceiveWorkletReprimeCount,
+	accumulateStudioPlayerWorkletStats,
+	evaluateDiscordReceiveNoPlayback,
+	getStudioLocalPlayerDiagnostics,
+	DISCORD_RECEIVE_BUS,
 } from './StudioLocalMonitor';
 
 const NONE = {
@@ -209,14 +213,24 @@ describe('monitor watchdog lifetime', () => {
 	});
 });
 
+type LocalMonitorPcmFrame = {
+	bus: number;
+	channels: number;
+	sampleRate: number;
+	samples: Float32Array;
+	localMonitor?: boolean;
+};
+let localMonitorPcmCallback: ((frame: LocalMonitorPcmFrame) => boolean) | null = null;
+
 describe('local monitor subscription latch', () => {
 	it('a throwing subscribe does not latch: the next ensure retries and subscribes once', () => {
 		let attempts = 0;
 		(globalThis as Record<string, unknown>).window = {
 			fluxerStudioPcm: {
-				subscribe: () => {
+				subscribe: (callback: (frame: LocalMonitorPcmFrame) => boolean) => {
 					attempts += 1;
 					if (attempts === 1) throw new Error('bridge not ready');
+					localMonitorPcmCallback = callback;
 					return () => undefined;
 				},
 			},
@@ -291,5 +305,138 @@ describe('local monitor start bounds and gesture resume', () => {
 		fire('pointerdown');
 		fire('keydown');
 		expect(resume2).not.toHaveBeenCalled();
+	});
+});
+
+describe('Discord receive player hops (H-7/D-2)', () => {
+	it('worklet drawn/rendered totals accumulate across a player restart', () => {
+		const before = getStudioLocalPlayerDiagnostics().bus252;
+		accumulateStudioPlayerWorkletStats(DISCORD_RECEIVE_BUS, {processFrames: 1000, drawnFrames: 800, drawnNonSilentFrames: 700, renderedFrames: 1000, renderedNonSilentFrames: 650});
+		// Restarted player: totals reset, cumulative must not.
+		accumulateStudioPlayerWorkletStats(DISCORD_RECEIVE_BUS, {processFrames: 100, drawnFrames: 50, drawnNonSilentFrames: 40, renderedFrames: 100, renderedNonSilentFrames: 30});
+		const after = getStudioLocalPlayerDiagnostics().bus252;
+		expect(after.workletDrawnFrames - before.workletDrawnFrames).toBe(850);
+		expect(after.workletRenderedNonSilentFrames - before.workletRenderedNonSilentFrames).toBe(680);
+		expect(after.workletReports).toBeGreaterThan(before.workletReports);
+	});
+	it('no-playback verdict needs running context, sink audio, zero drawn, deadline', () => {
+		const base = {contextState: 'running', episodeAgeMs: 2000, sinkFramesInEpisode: 25, drawnFramesInEpisode: 0, msSinceLastRestart: null};
+		expect(evaluateDiscordReceiveNoPlayback(base)).toBe(true);
+		expect(evaluateDiscordReceiveNoPlayback({...base, drawnFramesInEpisode: 1})).toBe(false);
+		expect(evaluateDiscordReceiveNoPlayback({...base, sinkFramesInEpisode: 3})).toBe(false);
+		expect(evaluateDiscordReceiveNoPlayback({...base, contextState: 'suspended'})).toBe(false);
+		expect(evaluateDiscordReceiveNoPlayback({...base, episodeAgeMs: 1999})).toBe(false);
+		expect(evaluateDiscordReceiveNoPlayback({...base, msSinceLastRestart: 1000})).toBe(false);
+	});
+});
+
+describe('truthful PCM ack (H-2 subscribe return)', () => {
+	it('only a frame fed to the running player acks true; wrong bus/malformed/pending/suspended ack false', async () => {
+		if (localMonitorPcmCallback == null) {
+			// Filtered run: the latch test above was skipped,
+			// so subscribe here instead of depending on order.
+			(globalThis as Record<string, unknown>).window = {
+				fluxerStudioPcm: {
+					subscribe: (callback: (frame: LocalMonitorPcmFrame) => boolean) => {
+						localMonitorPcmCallback = callback;
+						return () => undefined;
+					},
+				},
+			};
+			ensureStudioLocalMonitor();
+			delete (globalThis as Record<string, unknown>).window;
+		}
+		expect(localMonitorPcmCallback).not.toBeNull();
+		const callback = localMonitorPcmCallback as (frame: LocalMonitorPcmFrame) => boolean;
+		const contexts: Array<{state: string}> = [];
+		const posted: Array<Float32Array> = [];
+		class FakeAudioContext {
+			state = 'running';
+			sampleRate = 48000;
+			destination = {};
+			audioWorklet = {addModule: async () => undefined};
+			constructor() {
+				contexts.push(this);
+			}
+			createGain(): unknown {
+				return {gain: {value: 1}, connect: () => undefined, disconnect: () => undefined};
+			}
+			async setSinkId(): Promise<void> {}
+			async resume(): Promise<void> {}
+			async close(): Promise<void> {
+				this.state = 'closed';
+			}
+		}
+		class FakeAudioWorkletNode {
+			port = {
+				onmessage: null,
+				postMessage: (samples: Float32Array) => {
+					posted.push(samples);
+				},
+			};
+			connect(): void {}
+			disconnect(): void {}
+		}
+		const globals = globalThis as Record<string, unknown>;
+		const previous = {window: globals.window, AudioContext: globals.AudioContext, AudioWorkletNode: globals.AudioWorkletNode};
+		globals.window = {};
+		globals.AudioContext = FakeAudioContext;
+		globals.AudioWorkletNode = FakeAudioWorkletNode;
+		const samples = new Float32Array(1920).fill(0.25);
+		const frame = (bus: number, extra: Partial<LocalMonitorPcmFrame> = {}): LocalMonitorPcmFrame => ({
+			bus,
+			channels: 2,
+			sampleRate: 48000,
+			samples,
+			...extra,
+		});
+		try {
+			// Not this player's frame: share bus, unflagged
+			// Master (publish-only), malformed receive frame.
+			expect(callback(frame(2))).toBe(false);
+			expect(callback(frame(1))).toBe(false);
+			expect(callback(frame(DISCORD_RECEIVE_BUS, {channels: 1}))).toBe(false);
+			expect(callback(frame(DISCORD_RECEIVE_BUS, {sampleRate: 44100}))).toBe(false);
+			// Valid receive frame with no player yet: queued
+			// pending start, not fed, so not accepted.
+			expect(callback(frame(DISCORD_RECEIVE_BUS))).toBe(false);
+			// Player start dynamically imports the settings
+			// stores; first load in a cold worker can take
+			// over the default 1 s waitFor budget.
+			await vi.waitFor(
+				() => {
+					const diagnostics = getStudioLocalPlayerDiagnostics().bus252;
+					expect(diagnostics.playerPresent, JSON.stringify(diagnostics)).toBe(true);
+				},
+				{timeout: 10_000, interval: 20},
+			);
+			// Pending frame was flushed to the ring on start;
+			// the next frame is fed to the running player.
+			expect(posted.length).toBeGreaterThan(0);
+			const postedBefore = posted.length;
+			expect(callback(frame(DISCORD_RECEIVE_BUS))).toBe(true);
+			expect(posted.length).toBe(postedBefore + 1);
+			// Suspended context holds frames silently: fed
+			// the ring but not rendering, so no ack.
+			const context = contexts[contexts.length - 1];
+			if (context != null) context.state = 'suspended';
+			expect(callback(frame(DISCORD_RECEIVE_BUS))).toBe(false);
+			if (context != null) context.state = 'running';
+			expect(callback(frame(DISCORD_RECEIVE_BUS))).toBe(true);
+			// Flagged Monitor frame (bus 1): same contract —
+			// pending while its player starts, true once fed
+			// to the running Monitor player.
+			expect(callback(frame(1, {localMonitor: true}))).toBe(false);
+			await vi.waitFor(
+				() => expect(getStudioLocalPlayerDiagnostics().bus1.playerPresent).toBe(true),
+				{timeout: 10_000, interval: 20},
+			);
+			expect(callback(frame(1, {localMonitor: true}))).toBe(true);
+		} finally {
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete globals[key];
+				else globals[key] = value;
+			}
+		}
 	});
 });
