@@ -13,7 +13,9 @@ export interface StoreLike {
 }
 
 export class Store implements StoreLike {
-	private listeners = new Set<StoreListener>();
+	// Refcounted: the same listener subscribed twice (shared
+	// callback, double effect) must survive one dispose.
+	private listeners = new Map<StoreListener, number>();
 	private storeVersion = 0;
 	private updateDepth = 0;
 	private pendingChange = false;
@@ -25,9 +27,18 @@ export class Store implements StoreLike {
 	}
 
 	subscribe = (listener: StoreListener): (() => void) => {
-		this.listeners.add(listener);
+		this.listeners.set(listener, (this.listeners.get(listener) ?? 0) + 1);
+		let disposed = false;
 		return () => {
-			this.listeners.delete(listener);
+			if (disposed) return;
+			disposed = true;
+			const count = this.listeners.get(listener);
+			if (count == null) return;
+			if (count > 1) {
+				this.listeners.set(listener, count - 1);
+			} else {
+				this.listeners.delete(listener);
+			}
 		};
 	};
 
@@ -64,8 +75,15 @@ export class Store implements StoreLike {
 		runInAction(() => {
 			this.storeVersion += 1;
 		});
-		for (const listener of [...this.listeners]) {
-			listener();
+		// One throwing listener must not block the rest or
+		// propagate into the mutator after state already
+		// changed (callers read that as a failed mutation).
+		for (const listener of [...this.listeners.keys()]) {
+			try {
+				listener();
+			} catch (error) {
+				console.error('Store listener threw:', error);
+			}
 		}
 	}
 }
