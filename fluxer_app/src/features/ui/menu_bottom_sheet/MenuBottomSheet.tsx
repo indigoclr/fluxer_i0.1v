@@ -72,7 +72,16 @@ export interface MenuRadioType {
 	disabled?: boolean;
 }
 
-type MenuLeafItem = MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType;
+/** Non-interactive display block inside a menu group (e.g.
+ * the audio-path debug section under "Debug user"). Rendered
+ * as-is by both the context menu and the bottom sheet; it is
+ * never selectable and carries no action. */
+export interface MenuCustomType {
+	id?: string;
+	customContent: React.ReactNode;
+}
+
+type MenuLeafItem = MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType | MenuCustomType;
 export type MenuSheetItem = MenuLeafItem | MenuSubmenuItemType;
 
 export interface MenuGroupType {
@@ -352,10 +361,13 @@ const MenuSubmenuItem: React.FC<{
 	);
 });
 const MenuItem: React.FC<{
-	item: MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType | MenuSubmenuItemType;
+	item: MenuItemType | MenuSliderType | MenuCheckboxType | MenuRadioType | MenuSubmenuItemType | MenuCustomType;
 	isLast?: boolean;
 	onExpandSubmenu?: (item: MenuSubmenuItemType) => void;
 }> = observer(({item, isLast = false, onExpandSubmenu}) => {
+	if ('customContent' in item) {
+		return <>{item.customContent}</>;
+	}
 	if ('checked' in item) {
 		return (
 			<MenuCheckboxItem
