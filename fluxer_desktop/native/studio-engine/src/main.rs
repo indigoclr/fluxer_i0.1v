@@ -2537,7 +2537,10 @@ fn audio_loop(
                     // failures never exceed spawn attempts.
                     share_spawn_retry.on_attempt();
                     share_spawn_retry
-                        .on_failure(started.elapsed().as_millis() as u64);
+                        .on_failure(
+                            started.elapsed().as_millis() as u64,
+                            ShareSpawnFailureReason::ThreadFinished,
+                        );
                 }
             }
             if !audio_share_needed {
@@ -2582,10 +2585,10 @@ fn audio_loop(
                                 captures.audio_share = Some((handle, ring));
                                 share_spawn_retry.on_success();
                             } else {
-                                share_spawn_retry.on_failure(spawn_now_ms);
+                                share_spawn_retry.on_failure(spawn_now_ms, ShareSpawnFailureReason::ThreadNotStarted);
                             }
                         }
-                        None => share_spawn_retry.on_failure(spawn_now_ms),
+                        None => share_spawn_retry.on_failure(spawn_now_ms, ShareSpawnFailureReason::KindUnresolved),
                     }
                 }
             } else {
@@ -3918,9 +3921,23 @@ fn audio_loop(
         // full suppression state so a lost state event heals
         // within a second instead of sticking forever.
         suppressed_peak_max = suppressed_peak_max.max(graph_out.suppressed_peak);
+        // Two wanted definitions, kept mutually explicit in
+        // every report: `audio_share_wanted` here is the
+        // engine INTENT (enabled + designated + a live send,
+        // screen-direct priority NOT excluded, so a share
+        // suppressed by screen direct still reads wanted);
+        // `audio_share_needed` (config::audio_share_capture_needed)
+        // is the engine CAPTURE NEED = intent && !screen-direct,
+        // which is also main's wanted definition
+        // (StudioEngine computeShareMainWanted). Reports carry
+        // both as audioShareEngineWantedIntent /
+        // audioShareEngineCaptureNeeded beside the legacy
+        // audioShareWanted (= intent in engine reports;
+        // main overwrites it with its own wanted on transport).
         let audio_share_wanted = config.settings.audio_share_enabled
             && config.settings.audio_share_output.is_some()
             && (activity.in_call || activity.live_sharing || activity.discord_sending);
+        let share_open_failures = capture::share_wasapi_open_failure_stats();
         let audio_share_suppressed =
             audio_share_wanted && activity.screen_share_audio_direct && !share_direct_live;
         let (proof_shareable, proof_code, proof_reason) = match share_proof {
@@ -3979,7 +3996,11 @@ fn audio_loop(
             "{suppression_base_key}|{suppression_verdict}|{audio_share_wanted}|{}|{proof_code}|{proof_reason}|{share_proof_generation}|{share_proof_episode}|{additional_would_sound}|{share_proof_discarded_events}|{share_proof_stale_events}|{share_capture_live}|{share_capture_stopping}|{share_proof_stop_events}|{}|{}|{share_proof_blocked_events}|{share_proof_resumed_events}|{overlap_excluded}|{overlap_excluded_started_events}|{overlap_excluded_released_events}",
             graph_out.suppressed_routes,
             share_spawn_retry.attempts,
-            share_spawn_retry.failed_attempts
+            share_spawn_retry.failed_attempts,
+        );
+        let suppression_key = format!(
+            "{suppression_key}|{audio_share_needed}|{}|{}",
+            share_open_failures.failures, share_open_failures.last_stage
         );
         if last_suppression_key.as_deref() != Some(suppression_key.as_str()) {
             last_suppression_key = Some(suppression_key);
@@ -4033,6 +4054,27 @@ fn audio_loop(
                 "audioShareProofDiscardedEvents": share_proof_discarded_events,
                 "audioShareSpawnAttempts": share_spawn_retry.attempts,
                 "audioShareSpawnFailures": share_spawn_retry.failed_attempts,
+                "audioShareSpawnKindUnresolved": share_spawn_retry.kind_unresolved,
+                "audioShareSpawnThreadNotStarted": share_spawn_retry.thread_not_started,
+                "audioShareSpawnThreadFinished": share_spawn_retry.thread_finished,
+                "audioShareSpawnLastFailureReason": share_spawn_retry.last_failure_reason,
+                "audioShareEngineWantedIntent": audio_share_wanted,
+                "audioShareEngineCaptureNeeded": audio_share_needed,
+                // WASAPI open layer (below spawn): stage counts
+                // sum to the total; last stage/code are
+                // label-shaped, never free-text error.
+                "audioShareWasapiOpenFailures": share_open_failures.failures,
+                "audioShareWasapiOpenTargetIdentity": share_open_failures.by_stage[0],
+                "audioShareWasapiOpenDeviceResolve": share_open_failures.by_stage[1],
+                "audioShareWasapiOpenClientActivate": share_open_failures.by_stage[2],
+                "audioShareWasapiOpenMixFormat": share_open_failures.by_stage[3],
+                "audioShareWasapiOpenStreamInitialize": share_open_failures.by_stage[4],
+                "audioShareWasapiOpenCaptureService": share_open_failures.by_stage[5],
+                "audioShareWasapiOpenStreamStart": share_open_failures.by_stage[6],
+                "audioShareWasapiOpenLastStage": share_open_failures.last_stage,
+                "audioShareWasapiOpenLastErrorCode": share_open_failures.last_error_code
+                    .map(|code| format!("0x{:08x}", code as u32))
+                    .unwrap_or_default(),
                 "audioShareCaptureLive": share_capture_live,
                 "audioShareCaptureStopping": share_capture_stopping,
                 "audioShareProofStopEvents": share_proof_stop_events,
@@ -4041,6 +4083,7 @@ fn audio_loop(
                 "audioShareCeilingOverSamples": share_ceiling_over_samples,
                 "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
+                "suppressionReportEmittedMonoMs": monotonic_ms_now(),
             }));
         }
         // (busId, leftDb, rightDb, clip) in profile order; JSON is
@@ -4285,6 +4328,27 @@ fn audio_loop(
                 "audioShareProofDiscardedEvents": share_proof_discarded_events,
                 "audioShareSpawnAttempts": share_spawn_retry.attempts,
                 "audioShareSpawnFailures": share_spawn_retry.failed_attempts,
+                "audioShareSpawnKindUnresolved": share_spawn_retry.kind_unresolved,
+                "audioShareSpawnThreadNotStarted": share_spawn_retry.thread_not_started,
+                "audioShareSpawnThreadFinished": share_spawn_retry.thread_finished,
+                "audioShareSpawnLastFailureReason": share_spawn_retry.last_failure_reason,
+                "audioShareEngineWantedIntent": audio_share_wanted,
+                "audioShareEngineCaptureNeeded": audio_share_needed,
+                // WASAPI open layer (below spawn): stage counts
+                // sum to the total; last stage/code are
+                // label-shaped, never free-text error.
+                "audioShareWasapiOpenFailures": share_open_failures.failures,
+                "audioShareWasapiOpenTargetIdentity": share_open_failures.by_stage[0],
+                "audioShareWasapiOpenDeviceResolve": share_open_failures.by_stage[1],
+                "audioShareWasapiOpenClientActivate": share_open_failures.by_stage[2],
+                "audioShareWasapiOpenMixFormat": share_open_failures.by_stage[3],
+                "audioShareWasapiOpenStreamInitialize": share_open_failures.by_stage[4],
+                "audioShareWasapiOpenCaptureService": share_open_failures.by_stage[5],
+                "audioShareWasapiOpenStreamStart": share_open_failures.by_stage[6],
+                "audioShareWasapiOpenLastStage": share_open_failures.last_stage,
+                "audioShareWasapiOpenLastErrorCode": share_open_failures.last_error_code
+                    .map(|code| format!("0x{:08x}", code as u32))
+                    .unwrap_or_default(),
                 "audioShareCaptureLive": share_capture_live,
                 "audioShareCaptureStopping": share_capture_stopping,
                 "audioShareProofStopEvents": share_proof_stop_events,
@@ -4293,6 +4357,7 @@ fn audio_loop(
                 "audioShareCeilingOverSamples": share_ceiling_over_samples,
                 "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
+                "suppressionReportEmittedMonoMs": monotonic_ms_now(),
             }));
             suppressed_peak_max = 0.0;
         }
@@ -4704,11 +4769,30 @@ fn latency_diag_interval_ms(audio_share_wanted: bool) -> u64 {
 /// only captureStopping=true to show for it.
 const RETIRING_STOP_DEADLINE_MS: u64 = 5_000;
 
-/// Wall-clock emission stamp for suppression snapshots.
-/// Main anchors report/proof freshness to emission, not pipe
-/// receipt, so a snapshot queued behind a stalled main loop
-/// or a full stderr pipe cannot read as fresh on arrival.
-/// Same machine, same wall clock as the reader.
+/// Wall-clock emission stamp for suppression snapshots:
+/// DISPLAY only (the monotonic stamp beside it decides
+/// freshness; see monotonic_ms_now). Kept so diagnostics can
+/// show when the engine emitted, and as the fallback base
+/// for a main build that predates the monotonic stamp.
+/// Monotonic emission stamp (ms since this process first
+/// stamped a report, std::time::Instant): the clock main
+/// DECIDES snapshot freshness on. The wall-clock stamp beside
+/// it is display-only -- a system clock step backwards used
+/// to make every later report regress against the last
+/// accepted wall stamp (discarded + downgraded until the
+/// clock caught up, up to the whole step), and a step
+/// forwards aged a young snapshot stale at the entrance.
+/// Instant cannot step, so ordering, the proof-evaluation
+/// anchor and age-at-receipt all ride this stamp; main
+/// calibrates pipe transit against its own monotonic receipt.
+fn monotonic_ms_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 fn epoch_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4844,6 +4928,30 @@ fn share_proof_effective(proof: Option<ShareProof>, age_ms: Option<u64>) -> Opti
 /// return, capture rebuild, share no longer needed) attempts
 /// immediately; counters are cumulative diagnostics and
 /// survive resets.
+/// The three spawn-layer failure shapes, typed so a new
+/// failure path cannot silently fold into thread-finished
+/// (the old string match's default arm): kind unresolved
+/// (validation/designation), thread not started (OS spawn /
+/// instant exit), live thread finished on its own. WASAPI
+/// open failures inside a started thread are NOT spawn
+/// failures; they are counted by open stage in capture.rs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSpawnFailureReason {
+    KindUnresolved,
+    ThreadNotStarted,
+    ThreadFinished,
+}
+
+impl ShareSpawnFailureReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::KindUnresolved => "kind-unresolved",
+            Self::ThreadNotStarted => "thread-not-started",
+            Self::ThreadFinished => "thread-finished",
+        }
+    }
+}
+
 #[derive(Default)]
 struct ShareSpawnRetry {
     key: String,
@@ -4851,6 +4959,14 @@ struct ShareSpawnRetry {
     next_attempt_ms: u64,
     attempts: u64,
     failed_attempts: u64,
+    /// Named failure shapes (a bare failure count could not
+    /// tell a refused process target from a dead thread):
+    /// kind unresolved (validation/designation), thread not
+    /// started (OS spawn / instant exit), live thread finished.
+    kind_unresolved: u64,
+    thread_not_started: u64,
+    thread_finished: u64,
+    last_failure_reason: &'static str,
 }
 
 impl ShareSpawnRetry {
@@ -4875,8 +4991,14 @@ impl ShareSpawnRetry {
         self.attempts += 1;
     }
 
-    fn on_failure(&mut self, now_ms: u64) {
+    fn on_failure(&mut self, now_ms: u64, reason: ShareSpawnFailureReason) {
         self.failed_attempts += 1;
+        self.last_failure_reason = reason.as_str();
+        match reason {
+            ShareSpawnFailureReason::KindUnresolved => self.kind_unresolved += 1,
+            ShareSpawnFailureReason::ThreadNotStarted => self.thread_not_started += 1,
+            ShareSpawnFailureReason::ThreadFinished => self.thread_finished += 1,
+        }
         self.failures += 1;
         let backoff_ms = (250u64 << (self.failures - 1).min(5)).min(5000);
         self.next_attempt_ms = now_ms + backoff_ms;
@@ -6457,11 +6579,11 @@ mod editor_slot_tests {
         let mut retry = ShareSpawnRetry::default();
         assert!(retry.due("dev|default", 0), "first attempt immediate");
         retry.on_attempt();
-        retry.on_failure(0);
+        retry.on_failure(0, ShareSpawnFailureReason::KindUnresolved);
         assert!(!retry.due("dev|default", 249), "backoff holds");
         assert!(retry.due("dev|default", 250), "retry after 250 ms");
         retry.on_attempt();
-        retry.on_failure(250);
+        retry.on_failure(250, ShareSpawnFailureReason::KindUnresolved);
         assert!(!retry.due("dev|default", 749));
         assert!(retry.due("dev|default", 750), "backoff doubles to 500 ms");
         // Backoff caps at 5 s however long the failure lasts.
@@ -6469,7 +6591,7 @@ mod editor_slot_tests {
         let mut last_interval = 0;
         for _ in 0..10 {
             retry.on_attempt();
-            retry.on_failure(now);
+            retry.on_failure(now, ShareSpawnFailureReason::KindUnresolved);
             last_interval = retry.next_attempt_ms - now;
             assert!(last_interval <= 5000, "backoff capped at 5 s, got {last_interval}");
             assert!(!retry.due("dev|default", retry.next_attempt_ms - 1));
@@ -6485,13 +6607,18 @@ mod editor_slot_tests {
         assert!(retry.due("dev|default", now));
         assert_eq!(retry.failed_attempts + 1, retry.attempts);
         // A new designation attempts at once even mid-backoff.
-        retry.on_failure(now);
+        retry.on_failure(now, ShareSpawnFailureReason::KindUnresolved);
         assert!(!retry.due("dev|default", now));
         assert!(retry.due("other|default", now), "key change re-arms");
         // Reset (proof return / rebuild / not needed) too.
-        retry.on_failure(now);
+        retry.on_failure(now, ShareSpawnFailureReason::KindUnresolved);
         retry.reset();
         assert!(retry.due("other|default", now));
+        // Named shapes sum to failures; last reason retained.
+        retry.on_failure(now, ShareSpawnFailureReason::ThreadFinished);
+        assert_eq!(retry.kind_unresolved + retry.thread_not_started + retry.thread_finished, retry.failed_attempts);
+        assert_eq!(retry.thread_finished, 1);
+        assert_eq!(retry.last_failure_reason, "thread-finished");
     }
 
     #[test]
