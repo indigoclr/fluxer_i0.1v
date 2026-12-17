@@ -65,7 +65,8 @@ const WORKLET_SOURCE = studioRingWorkletSource({
 export type MicTestReadyReason =
 	| 'mic-test-pcm-ready'
 	| 'mic-test-ready-deadline-expired'
-	| 'mic-test-stopped-before-ready';
+	| 'mic-test-stopped-before-ready'
+	| 'mic-test-claim-consumer-disqualified';
 
 /** Per-hop proof counters for the mic-test return. */
 export interface FinalOutputHopCounters {
@@ -362,7 +363,7 @@ export async function startFinalOutputMonitor(options: {
 				options.onPlaybackState?.(stalled, reason ?? 'mic-test-playing');
 			}
 		}, 250);
-		await globals.fluxerStudio
+		const activityReply = await globals.fluxerStudio
 			// C-2 explicit binding: only the user's start
 			// operation (the subscriber above is already
 			// installed) may open a provisional recovery
@@ -376,6 +377,23 @@ export async function startFinalOutputMonitor(options: {
 					: {}),
 			})
 			.catch(() => undefined);
+		// Named automatic refusal carried in the reply: fail
+		// ready at once with its own reason instead of
+		// waiting out the ready deadline in silence. An
+		// explicit start opens a provisional episode
+		// (claimed:true, provisional:true) and waits for
+		// probe proof + real frames as before.
+		const micTestClaim = (
+			activityReply as {pcmClaim?: Record<string, unknown>} | null | undefined
+		)?.pcmClaim;
+		if (
+			micTestClaim != null &&
+			micTestClaim.provisional !== true &&
+			(micTestClaim.reason === 'pcm-target-consumer-disqualified' ||
+				micTestClaim.consumerDisqualified === true)
+		) {
+			settleReady(false, 'mic-test-claim-consumer-disqualified');
+		}
 		finalOutputDiagnostics.active = true;
 		finalOutputDiagnostics.contextState = context.state;
 		finalOutputDiagnostics.contextSampleRate = context.sampleRate;
