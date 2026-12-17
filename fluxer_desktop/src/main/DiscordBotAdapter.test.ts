@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
 	botCanViewChannel,
@@ -12,6 +15,9 @@ import {
 	noteDiscordReceivePlaybackReport,
 	performDiscordAction,
 	discordApiErrorCode,
+	recordDmResolveByCode,
+	DISCORD_DM_RESOLVE_BY_CODE_CAP,
+	DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY,
 	DiscordDmSendError,
 	DiscordDmResolveError,
 	discordDmResolveErrorText,
@@ -34,6 +40,7 @@ import {
 	discordHistoryRateLimitError,
 	DISCORD_HISTORY_MAX_RATE_LIMIT_WAIT_MS,
 	disconnectDiscordBot,
+	prefetchDiscordGuild,
 	discordChannelGuildMismatch,
 	discordSendBacklogDropBytes,
 	drainDiscordSendBacklog,
@@ -69,6 +76,7 @@ import {
 	mapDiscordEmbeds,
 	mapDiscordReactions,
 	mapDiscordHistoryMessages,
+	sortDiscordHistoryMessagesForDisplay,
 	pcmPeakDb,
 	queueReceivedPcm,
 	discordSpeakingUserIds,
@@ -99,7 +107,12 @@ import {
 	markDiscordNotificationsRead,
 	clearDiscordNotificationLedger,
 	discordSnowflakeAfter,
+	compareDiscordSnowflakes,
 	selectDiscordCatchupNotices,
+	discordCatchupPageCompleteness,
+	discordNotificationLedgerDiagnostics,
+	resetDiscordNotificationLedgerForTests,
+	runDiscordNotificationCatchup,
 	evaluateDiscordReceiveArrival,
 	normalizeDiscordReceiveUserVolume,
 	setDiscordReceiveUserVolume,
@@ -314,6 +327,24 @@ describe('discordCollectionValues (history shape boundary)', () => {
 		expect(() => validateDiscordHistoryFetch(42)).toThrow('Discord履歴の形式を読み取れませんでした');
 		expect(() => validateDiscordHistoryFetch([message, null])).toThrow('2件目の形式を読み取れませんでした');
 		expect(() => validateDiscordHistoryFetch([{content: 'no id'}])).toThrow('1件目の形式を読み取れませんでした');
+	});
+	it('history display order is oldest-first by snowflake, whatever order the page arrived in', () => {
+		// Differing snowflake lengths: numeric order is the
+		// opposite of lexical order for the first two, so a
+		// string sort (or the old blind reverse) fails here.
+		const ids = ['99999999999999999', '100000000000000000', '100000000000000001', '123456789012345678'];
+		const page = (order: Array<string>) => order.map((id) => ({id}));
+		const shown = (order: Array<string>) =>
+			sortDiscordHistoryMessagesForDisplay(page(order)).map((message) => message.id);
+		expect(shown([...ids].reverse())).toEqual(ids); // newest-first page
+		expect(shown(ids)).toEqual(ids); // oldest-first page: reverse() showed this backwards
+		expect(shown([ids[2]!, ids[0]!, ids[3]!, ids[1]!])).toEqual(ids); // shuffled
+		expect(shown([])).toEqual([]);
+		// Equal ids keep their fetched relative order (stable).
+		const duplicates = sortDiscordHistoryMessagesForDisplay([
+			{id: ids[1]!, tag: 'a'}, {id: ids[0]!, tag: 'b'}, {id: ids[1]!, tag: 'c'},
+		]);
+		expect(duplicates.map((message) => message.tag)).toEqual(['b', 'a', 'c']);
 	});
 	it('sub-field mappers degrade unreadable shapes to [] instead of killing history', () => {
 		expect(mapDiscordAttachments({} as never)).toEqual([]);
@@ -965,6 +996,40 @@ describe('Discord fix regressions (function first)', () => {
 		], '100000000000000002', 'bot1', true);
 		expect(dm.notices.map((notice) => notice.id)).toEqual(['100000000000000003']);
 	});
+	it('ledger evidence reaches bot state: sink exceptions and catch-up cap skips counted', async () => {
+		clearDiscordNotificationLedger();
+		setDiscordNotificationsEnabled(true);
+		const before = getDiscordBotState().notificationLedger;
+		setDiscordNotificationSink(() => { throw new Error('consumer gone'); });
+		try {
+			emitDiscordNotification({kind: 'mention', title: 'Discord メンション', body: 'x', guildId: 'g1', channelId: 'ch1', authorId: 'u1', messageId: '100000000000000099'});
+		} finally { setDiscordNotificationSink(null); }
+		// Lost live delivery counted; retained history intact.
+		expect(getDiscordBotState().notificationLedger.sinkExceptions).toBe((before.sinkExceptions ?? 0) + 1);
+		expect(getDiscordNotifications()).toHaveLength(1);
+		// 205 changed channels against the 200 cap: first login
+		// seeds baselines, second scans 200 and counts 5 skipped
+		// (watermarks stay, so a later login retries them).
+		clearDiscordNotificationLedger();
+		let lastMessageId = '100000000000000001';
+		const channels = new Map(Array.from({length: 205}, (_, i) => {
+			const id = `10000000000000${String(i).padStart(4, '0')}`;
+			return [id, {id, type: 0, get lastMessageId() { return lastMessageId; },
+				messages: {fetch: async () => new Map()}}] as const;
+		}));
+		const guild = {id: '123456789012345678', name: 'g',
+			members: {me: {permissions: {has: () => true}}}, channels: {cache: channels}};
+		const client = {user: {id: '111111111111111111'},
+			guilds: {cache: new Map([[guild.id, guild]])}, channels: {fetch: async () => null}};
+		await runDiscordNotificationCatchup(client as never);
+		const seeded = getDiscordBotState().notificationLedger;
+		lastMessageId = '100000000000000002';
+		await runDiscordNotificationCatchup(client as never);
+		const after = getDiscordBotState().notificationLedger;
+		expect((after.catchupChannelsScanned ?? 0) - (seeded.catchupChannelsScanned ?? 0)).toBe(200);
+		expect((after.catchupSkippedCapChannels ?? 0) - (seeded.catchupSkippedCapChannels ?? 0)).toBe(5);
+		clearDiscordNotificationLedger();
+	});
 	it('voice (VC) notifications are live-only and never retained in replayable history', () => {
 		disconnectDiscordBot();
 		clearDiscordNotificationLedger();
@@ -994,6 +1059,248 @@ describe('Discord fix regressions (function first)', () => {
 			disconnectDiscordBot();
 			clearDiscordNotificationLedger();
 		}
+	});
+});
+
+describe('notification ledger load failure + catch-up page order (round17 residual)', () => {
+	const snow = (n: number): string => String(100000000000000000n + BigInt(n));
+	const BOT = '111111111111111111';
+	const CHANNEL = '300000000000000001';
+	const tmpDirs: Array<string> = [];
+	const ledgerFile = (): {dir: string; file: string} => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxer-ledger-'));
+		tmpDirs.push(dir);
+		return {dir, file: path.join(dir, 'discord-notifications.json')};
+	};
+	const oldLedger = (): string => JSON.stringify({
+		version: 1,
+		notices: [{id: 'old-notice', kind: 'mention', title: 'Discord メンション', body: '旧未読',
+			guildId: '123456789012345678', channelId: CHANNEL, authorId: '400000000000000001',
+			messageId: snow(0), createdAt: '2026-12-17T00:00:00.000Z', read: false}],
+		watermarks: {[CHANNEL]: snow(5)},
+		knownGuildIds: ['123456789012345678'],
+		dmChannels: {'400000000000000001': '300000000000000002'},
+	});
+	const emitMention = (n: number): void => emitDiscordNotification({
+		kind: 'mention', title: 'Discord メンション', body: `m${n}`,
+		guildId: '123456789012345678', channelId: CHANNEL,
+		authorId: '400000000000000001', messageId: snow(n),
+	});
+	const catchupMessage = (n: number) => ({
+		id: snow(n), content: `m${n}`, createdAt: new Date(1_700_000_000_000 + n * 1000),
+		author: {id: '400000000000000001', username: '相手', bot: false},
+		mentions: {users: {has: (id: string) => id === BOT}},
+	});
+	const clientWith = (channel: unknown) => {
+		const guild = {id: '123456789012345678', name: 'g',
+			members: {me: {permissions: {has: () => true}}},
+			channels: {cache: new Map([[CHANNEL, channel]])}};
+		return {user: {id: BOT}, guilds: {cache: new Map([[guild.id, guild]])},
+			channels: {fetch: async () => null}};
+	};
+	afterEach(() => {
+		resetDiscordNotificationLedgerForTests(null);
+		setDiscordNotificationsEnabled(true);
+		setDiscordNotificationSink(null);
+		for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, {recursive: true, force: true});
+	});
+
+	it('corrupt ledger is quarantined with its bytes intact; the fresh save never overwrites them', () => {
+		const {dir, file} = ledgerFile();
+		fs.writeFileSync(file, '{"notices":[unread bytes', 'utf8');
+		resetDiscordNotificationLedgerForTests(file);
+		const before = discordNotificationLedgerDiagnostics();
+		expect(getDiscordNotifications()).toEqual([]);
+		const quarantined = fs.readdirSync(dir).filter((name) => name.includes('.corrupt-'));
+		expect(quarantined).toHaveLength(1);
+		expect(fs.existsSync(file)).toBe(false);
+		emitMention(1);
+		// Fresh ledger written beside the quarantine, whose
+		// original bytes survive for hand recovery.
+		expect(JSON.parse(fs.readFileSync(file, 'utf8')).notices).toHaveLength(1);
+		expect(fs.readFileSync(path.join(dir, quarantined[0]!), 'utf8')).toBe('{"notices":[unread bytes');
+		const after = discordNotificationLedgerDiagnostics();
+		expect(after.loadCorruptQuarantined - before.loadCorruptQuarantined).toBe(1);
+		expect(after.loadIoFailures - before.loadIoFailures).toBe(0);
+		expect(after.savesBlockedUnloaded - before.savesBlockedUnloaded).toBe(0);
+	});
+	it('non-object, empty and newer-version ledgers are corrupt too, not empty v1', () => {
+		for (const raw of ['[]', '', JSON.stringify({version: 2, notices: []})]) {
+			const {dir, file} = ledgerFile();
+			fs.writeFileSync(file, raw, 'utf8');
+			resetDiscordNotificationLedgerForTests(file);
+			const before = discordNotificationLedgerDiagnostics();
+			expect(getDiscordNotifications()).toEqual([]);
+			expect(fs.readdirSync(dir).filter((name) => name.includes('.corrupt-'))).toHaveLength(1);
+			expect(discordNotificationLedgerDiagnostics().loadCorruptQuarantined -
+				before.loadCorruptQuarantined).toBe(1);
+		}
+	});
+	it('IO read failure blocks saves and leaves the file alone; recovery merges old unread with new', () => {
+		const {file} = ledgerFile();
+		fs.mkdirSync(file); // readFileSync fails non-ENOENT (EISDIR/EPERM)
+		resetDiscordNotificationLedgerForTests(file);
+		const before = discordNotificationLedgerDiagnostics();
+		emitMention(1);
+		// In memory, counted as blocked, and nothing written
+		// over the unreadable ledger.
+		expect(getDiscordNotifications().map((notice) => notice.messageId)).toEqual([snow(1)]);
+		expect(fs.statSync(file).isDirectory()).toBe(true);
+		const blocked = discordNotificationLedgerDiagnostics();
+		expect(blocked.loadIoFailures - before.loadIoFailures).toBeGreaterThan(0);
+		expect(blocked.loadCorruptQuarantined - before.loadCorruptQuarantined).toBe(0);
+		expect(blocked.savesBlockedUnloaded - before.savesBlockedUnloaded).toBe(1);
+		// The disk comes back with the old unread intact: the
+		// next save retries the load and merges, losing neither.
+		fs.rmdirSync(file);
+		fs.writeFileSync(file, oldLedger(), 'utf8');
+		emitMention(2);
+		const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+		expect(saved.notices.map((notice: {messageId: string}) => notice.messageId).sort())
+			.toEqual([snow(0), snow(1), snow(2)]);
+		expect(saved.notices.find((notice: {id: string}) => notice.id === 'old-notice').read).toBe(false);
+		expect(saved.watermarks[CHANNEL]).toBe(snow(5));
+		expect(discordNotificationLedgerDiagnostics().loadRecoveredAfterFailure -
+			before.loadRecoveredAfterFailure).toBe(1);
+	});
+	it('explicit clear while IO-blocked is not resurrected by the later successful load', () => {
+		const {file} = ledgerFile();
+		fs.mkdirSync(file);
+		resetDiscordNotificationLedgerForTests(file);
+		emitMention(1);
+		clearDiscordNotificationLedger();
+		fs.rmdirSync(file);
+		fs.writeFileSync(file, oldLedger(), 'utf8');
+		emitMention(2);
+		const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+		expect(saved.notices.map((notice: {messageId: string}) => notice.messageId)).toEqual([snow(2)]);
+		expect(saved.watermarks).toEqual({});
+		expect(saved.dmChannels).toEqual({});
+	});
+	it('notifications OFF while IO-blocked discards notices but keeps the disk DM map', () => {
+		const {file} = ledgerFile();
+		fs.mkdirSync(file);
+		resetDiscordNotificationLedgerForTests(file);
+		emitMention(1);
+		setDiscordNotificationsEnabled(false);
+		fs.rmdirSync(file);
+		fs.writeFileSync(file, oldLedger(), 'utf8');
+		setDiscordNotificationsEnabled(true);
+		emitMention(2);
+		const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+		expect(saved.notices.map((notice: {messageId: string}) => notice.messageId)).toEqual([snow(2)]);
+		expect(saved.dmChannels).toEqual({'400000000000000001': '300000000000000002'});
+	});
+	it('catch-up is skipped, counted, while the ledger is unloaded (no baseline seeded over unread)', async () => {
+		const {file} = ledgerFile();
+		fs.mkdirSync(file);
+		resetDiscordNotificationLedgerForTests(file);
+		let fetches = 0;
+		const channel = {id: CHANNEL, type: 0, lastMessageId: snow(25),
+			messages: {fetch: async () => { fetches += 1; return new Map(); }}};
+		const before = discordNotificationLedgerDiagnostics();
+		await runDiscordNotificationCatchup(clientWith(channel) as never);
+		const after = discordNotificationLedgerDiagnostics();
+		expect(fetches).toBe(0);
+		expect(after.catchupSkippedLedgerUnloaded - before.catchupSkippedLedgerUnloaded).toBe(1);
+		expect(after.catchupScans - before.catchupScans).toBe(0);
+		expect(after.catchupSeededChannels - before.catchupSeededChannels).toBe(0);
+	});
+	it('shuffled, reversed and duplicate-carrying pages judge identically', () => {
+		expect(compareDiscordSnowflakes(snow(3), snow(3))).toBe(0);
+		// Numeric, not lexical: 17 digits below 18.
+		expect(compareDiscordSnowflakes('99999999999999999', '100000000000000000')).toBe(-1);
+		const page = Array.from({length: 10}, (_, i) => ({
+			id: snow(i + 1), authorId: '400000000000000001', authorName: '相手',
+			authorBot: i === 7, mentionsBot: i % 2 === 0 || i === 7,
+			content: `m${i + 1}`, createdAt: null,
+		}));
+		const expected = selectDiscordCatchupNotices(page, snow(0), BOT, false);
+		expect(expected.notices.map((notice) => notice.id))
+			.toEqual([snow(1), snow(3), snow(5), snow(7), snow(9)]);
+		expect(expected.watermark).toBe(snow(10));
+		const permutations = [
+			[...page].reverse(),
+			[4, 9, 0, 7, 2, 5, 8, 1, 6, 3].map((i) => page[i]!),
+			[...page].reverse().flatMap((message) => [message, message]),
+		];
+		for (const shuffled of permutations) {
+			const judged = selectDiscordCatchupNotices(shuffled, snow(0), BOT, false);
+			expect(judged.notices.map((notice) => notice.id))
+				.toEqual(expected.notices.map((notice) => notice.id));
+			expect(judged.watermark).toBe(snow(10));
+		}
+		expect(discordCatchupPageCompleteness(19, 20, snow(19), snow(25))).toBe('complete');
+		expect(discordCatchupPageCompleteness(20, 20, snow(20), snow(25))).toBe('truncated');
+		expect(discordCatchupPageCompleteness(20, 20, snow(25), snow(25))).toBe('possibly-truncated');
+		expect(discordCatchupPageCompleteness(20, 20, snow(25), null)).toBe('possibly-truncated');
+	});
+	it('>20 arrivals, oldest page: truncated is counted and the next login resumes at the max fetched', async () => {
+		const {file} = ledgerFile();
+		resetDiscordNotificationLedgerForTests(file);
+		let lastMessageId = snow(0);
+		const afters: Array<string | undefined> = [];
+		const all = Array.from({length: 25}, (_, i) => catchupMessage(i + 1));
+		const channel = {id: CHANNEL, type: 0, get lastMessageId() { return lastMessageId; },
+			messages: {fetch: async (options: {limit: number; after?: string}) => {
+				afters.push(options.after);
+				// Oldest-anchored page, delivered newest-first:
+				// order must not matter.
+				const page = all.filter((m) => discordSnowflakeAfter(m.id, options.after))
+					.slice(0, options.limit).reverse();
+				return new Map(page.map((m) => [m.id, m]));
+			}}};
+		await runDiscordNotificationCatchup(clientWith(channel) as never); // baseline seed
+		lastMessageId = snow(25);
+		const before = discordNotificationLedgerDiagnostics();
+		await runDiscordNotificationCatchup(clientWith(channel) as never);
+		const truncated = discordNotificationLedgerDiagnostics();
+		expect(truncated.catchupTruncatedChannels - before.catchupTruncatedChannels).toBe(1);
+		expect(truncated.catchupPossiblyTruncatedChannels -
+			before.catchupPossiblyTruncatedChannels).toBe(0);
+		expect(getDiscordNotifications()).toHaveLength(20);
+		await runDiscordNotificationCatchup(clientWith(channel) as never);
+		// Resumed exactly after the maximum fetched, judged the
+		// remaining 5, duplicated none, short page = complete.
+		expect(afters).toEqual([snow(0), snow(20)]);
+		const ids = getDiscordNotifications().map((notice) => notice.messageId);
+		expect(new Set(ids).size).toBe(25);
+		expect(discordNotificationLedgerDiagnostics().catchupTruncatedChannels -
+			truncated.catchupTruncatedChannels).toBe(0);
+	});
+	it('>20 arrivals, newest page: possibly-truncated is counted, page mentions kept, gap not claimed', async () => {
+		const {file} = ledgerFile();
+		resetDiscordNotificationLedgerForTests(file);
+		let lastMessageId = snow(0);
+		let fetches = 0;
+		const all = Array.from({length: 25}, (_, i) => catchupMessage(i + 1));
+		const channel = {id: CHANNEL, type: 0, get lastMessageId() { return lastMessageId; },
+			messages: {fetch: async (options: {limit: number; after?: string}) => {
+				fetches += 1;
+				const page = all.filter((m) => discordSnowflakeAfter(m.id, options.after))
+					.slice(-options.limit).reverse();
+				return new Map(page.map((m) => [m.id, m]));
+			}}};
+		await runDiscordNotificationCatchup(clientWith(channel) as never); // baseline seed
+		lastMessageId = snow(25);
+		const before = discordNotificationLedgerDiagnostics();
+		await runDiscordNotificationCatchup(clientWith(channel) as never);
+		const after = discordNotificationLedgerDiagnostics();
+		// A full page reaching lastMessageId cannot be told from
+		// exactly-20 under the installed discord.js contract:
+		// named as possibly-truncated, never as complete.
+		expect(after.catchupPossiblyTruncatedChannels -
+			before.catchupPossiblyTruncatedChannels).toBe(1);
+		expect(after.catchupTruncatedChannels - before.catchupTruncatedChannels).toBe(0);
+		const ids = getDiscordNotifications().map((notice) => notice.messageId);
+		expect(ids).toHaveLength(20);
+		expect(ids).toContain(snow(6));
+		expect(ids).toContain(snow(25));
+		expect(ids).not.toContain(snow(5)); // the unprovable gap, counted above
+		// Watermark advanced to the maximum fetched: no rescan
+		// of the same page at the next login.
+		await runDiscordNotificationCatchup(clientWith(channel) as never);
+		expect(fetches).toBe(1);
 	});
 });
 
@@ -1263,6 +1570,27 @@ describe('Bot DM send (dm-send hops)', () => {
 		expect(plainDiscordError(noMutual)).toContain('50278');
 		expect(plainDiscordError(noMutual)).toContain('共通サーバーがありません');
 		expect(plainDiscordError(noMutual)).not.toContain('DMを閉じている');
+	});
+	it('non-code error codes are no REST code, never Infinity/fraction keys', () => {
+		expect(discordApiErrorCode({code: '9'.repeat(400)})).toBeNull();
+		expect(discordApiErrorCode({code: 50007.5})).toBeNull();
+		expect(discordApiErrorCode({code: -1})).toBeNull();
+		expect(discordApiErrorCode({code: 1e21})).toBeNull();
+		expect(discordApiErrorCode({code: '50007'})).toBe(50007);
+		expect(discordApiErrorCode({code: 0})).toBe(0);
+	});
+	it('by-code map caps distinct codes into the named overflow bucket, sum preserved', () => {
+		const map = new Map<string, number>();
+		for (let code = 0; code < DISCORD_DM_RESOLVE_BY_CODE_CAP + 5; code++) {
+			recordDmResolveByCode(map, 10000 + code);
+		}
+		recordDmResolveByCode(map, null);
+		recordDmResolveByCode(map, 10000);
+		expect(map.get(DISCORD_DM_RESOLVE_BY_CODE_OVERFLOW_KEY)).toBe(5);
+		expect(map.get('10000')).toBe(2);
+		expect(map.get('none')).toBe(1);
+		expect(map.size).toBe(DISCORD_DM_RESOLVE_BY_CODE_CAP + 2);
+		expect([...map.values()].reduce((a, b) => a + b, 0)).toBe(DISCORD_DM_RESOLVE_BY_CODE_CAP + 7);
 	});
 	it('failure carries the stopped hop and code (create-dm vs send)', async () => {
 		const createFails = {
@@ -2010,6 +2338,16 @@ describe('receive arrival hops + per-user volume (items 4/5)', () => {
 		setDiscordReceiveUserVolume(userId, 100);
 		expect(getDiscordBotState().receiveUserVolumes[userId]).toBeUndefined();
 		expect(discordReceiveUserGain(userId)).toBe(1);
+		// Bulk sync REPLACES: an absent entry is the persisted
+		// map's way of saying 100%, so merging kept main applying
+		// the old gain while the slider showed 100%. A non-map
+		// reply changes nothing.
+		setDiscordReceiveUserVolume(userId, 25);
+		expect(setDiscordReceiveUserVolumes(null)).toBe(0);
+		expect(discordReceiveUserGain(userId)).toBe(0.25);
+		expect(setDiscordReceiveUserVolumes({})).toBe(0);
+		expect(discordReceiveUserGain(userId)).toBe(1);
+		expect(getDiscordBotState().receiveUserVolumes[userId]).toBeUndefined();
 	});
 	it('volume is real PCM gain before the mix (0% silent, 200% doubled)', () => {
 		vi.useFakeTimers();
@@ -2651,5 +2989,40 @@ describe('Discord receive B-5 NACK ceiling + B-6 per-speaker sanitize', () => {
 		expect(starved.receiveSpeakerDiagnostics['user-bad']!.underrunFrames).toBeGreaterThan(0);
 		expect(starved.receiveSpeakerDiagnostics['user-good']!.underrunFrames).toBeGreaterThan(0);
 		expect(out.every((chunk) => chunk.every((v) => Number.isFinite(v)))).toBe(true);
+	});
+});
+
+describe('Discord channel prefetch discards are counted, never silent', () => {
+	it('cap, empty id and session clear count as discards; duplicates do not', () => {
+		vi.useFakeTimers();
+		try {
+			const before = getDiscordBotState();
+			prefetchDiscordGuild('');
+			for (let i = 0; i < 65; i++) prefetchDiscordGuild(`guild-${i}`);
+			// Already queued: dedupe, not a discard.
+			prefetchDiscordGuild('guild-0');
+			const queued = getDiscordBotState();
+			expect(queued.prefetchQueuedCount).toBe(64);
+			expect(queued.prefetchDiscardedCount).toBe(before.prefetchDiscardedCount + 2);
+			// Session clear drops the queue by name instead of
+			// warming the previous session's guilds later.
+			disconnectDiscordBot();
+			const cleared = getDiscordBotState();
+			expect(cleared.prefetchQueuedCount).toBe(0);
+			expect(cleared.prefetchDiscardedCount).toBe(before.prefetchDiscardedCount + 66);
+			vi.advanceTimersByTime(60_000);
+			expect(getDiscordBotState().prefetchFailureCount).toBe(before.prefetchFailureCount);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it('a warming load that fails counts as a prefetch failure', async () => {
+		const before = getDiscordBotState();
+		// No Bot logged in: the warming load resolves {ok:false}.
+		prefetchDiscordGuild('guild-prefetch-failure');
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		const after = getDiscordBotState();
+		expect(after.prefetchQueuedCount).toBe(0);
+		expect(after.prefetchFailureCount).toBe(before.prefetchFailureCount + 1);
 	});
 });
