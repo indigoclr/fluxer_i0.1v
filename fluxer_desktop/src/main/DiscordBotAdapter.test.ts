@@ -66,6 +66,8 @@ import {
 	RECEIVE_MAX_CATCHUP_FRAMES,
 	discordBotDeafenedFromState,
 	discordVoiceBlockReason,
+	discordDaveDecryptFixBlockReason,
+	installDaveDecryptFix,
 	getDiscordBotState,
 	invalidateDiscordMessageCache,
 	invalidateMembers,
@@ -3056,5 +3058,16 @@ describe('Discord channel prefetch discards are counted, never silent', () => {
 		const after = getDiscordBotState();
 		expect(after.prefetchQueuedCount).toBe(0);
 		expect(after.prefetchFailureCount).toBe(before.prefetchFailureCount + 1);
+	});
+});
+
+describe('DAVE decrypt fix fail-closed', () => {
+	it('not installed is a named receive block; installed clears it', () => {
+		expect(discordDaveDecryptFixBlockReason(false)).toContain('DAVE');
+		expect(discordDaveDecryptFixBlockReason(true)).toBeNull();
+		// Shape mismatch installs nothing and reports false.
+		expect(installDaveDecryptFix(null)).toBe(false);
+		expect(installDaveDecryptFix({})).toBe(false);
+		expect(installDaveDecryptFix({DAVESession: {prototype: {}}})).toBe(false);
 	});
 });
