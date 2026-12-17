@@ -480,6 +480,19 @@ export interface StudioBridgePublishCounters {
  * the publication rather than churn on absent evidence.
  * Pure, exported for tests.
  */
+export function findStudioPublicationByTrack<T extends {readonly track?: {readonly mediaStreamTrack?: unknown} | null}>(
+	participant: {readonly trackPublications?: {values(): Iterable<T>} | null} | null | undefined,
+	track: unknown,
+): T | null {
+	if (track == null) return null;
+	try {
+		for (const candidate of participant?.trackPublications?.values() ?? []) {
+			if (candidate?.track?.mediaStreamTrack === track) return candidate;
+		}
+	} catch { return null; }
+	return null;
+}
+
 export function isStudioPublicationLiveInParticipant(
 	participant: {
 		readonly trackPublications?: {
@@ -546,15 +559,31 @@ export function shouldBypassStudioPublishGate(input: {
 	readonly reason: StudioPublishGateReason;
 	readonly desired: boolean;
 	readonly suppressed: boolean;
+	/** Bus 1 = Master OUT. Sustained PCM absence on Master
+	 * still publishes MUTED for existence (M1): the track
+	 * must ride the voice channel so PCM arrival only has
+	 * to activate it, instead of the call sitting at
+	 * 送信トラックがありません forever when the PCM hop is
+	 * the broken one. Activation remains proof-gated, so
+	 * existence never claims audio is sending. Share (bus
+	 * 2) keeps requiring fresh PCM. */
+	readonly bus?: 1 | 2;
 	/** Age of latest PCM frame; null = none yet. */
 	readonly pcmAgeMs: number | null;
 	/** How long this refusal episode has persisted. */
 	readonly refusedForMs: number;
 }): boolean {
 	if (!input.desired || input.suppressed) return false;
+	if (input.refusedForMs < STUDIO_PUBLISH_GATE_BYPASS_MS) return false;
+	if (
+		input.bus === 1 &&
+		(input.reason === 'pcm-not-proven' || input.reason === 'pcm-stale')
+	) {
+		return true;
+	}
 	if (!STUDIO_PUBLISH_BYPASSABLE_REASONS.has(input.reason)) return false;
 	if (input.pcmAgeMs == null || input.pcmAgeMs > STUDIO_PCM_FRESH_MS) return false;
-	return input.refusedForMs >= STUDIO_PUBLISH_GATE_BYPASS_MS;
+	return true;
 }
 
 export interface StudioWorkletProofCounters {
@@ -1533,8 +1562,20 @@ export async function startStudioPcmBridge(
 			// through to republish on the still-proven PCM
 			// episode (same bus feed; no intent flip happened).
 			state.lastStaleCheckAtMs = Date.now();
-			if (isStudioPublicationLiveInParticipant(participant, state.publication) !== false) {
+			const trackEnded = state.created?.track.readyState === 'ended';
+			if (!trackEnded && isStudioPublicationLiveInParticipant(participant, state.publication) !== false) {
 				return Promise.resolve(state.publication);
+			}
+			if (!trackEnded && state.created != null) {
+				// LiveKit signal-restart/E2EE republish: same MST,
+				// new publication object. Adopt it; stopping the
+				// track here killed the republished Master and
+				// created a duplicate ended publication.
+				const adopted = findStudioPublicationByTrack(participant, state.created.track) as LocalTrackPublication | null;
+				if (adopted != null) {
+					state.publication = adopted;
+					return Promise.resolve(adopted);
+				}
 			}
 			publishCounters.staleRepublishes += 1;
 			console.warn(`[studio] ${state.label} publication stale (absent from participant); republishing`);
@@ -1569,6 +1610,7 @@ export async function startStudioPcmBridge(
 				reason: gate.reason,
 				desired: state.desired,
 				suppressed: state.suppressed,
+				bus: state.bus,
 				pcmAgeMs: state.lastPcmAtMs > 0 ? nowMs - state.lastPcmAtMs : null,
 				refusedForMs: nowMs - state.gateRefusedSinceMs,
 			});
@@ -1578,7 +1620,7 @@ export async function startStudioPcmBridge(
 			// full proof, so nothing claims to send.
 			publishCounters.gateBypassPublishes += 1;
 			console.warn(
-				`[studio] ${state.label} publish gate refused (${gate.reason}) for ${nowMs - state.gateRefusedSinceMs}ms with fresh PCM; publishing muted, activation still proof-gated`,
+				`[studio] ${state.label} publish gate refused (${gate.reason}) for ${nowMs - state.gateRefusedSinceMs}ms; publishing muted, activation still proof-gated`,
 			);
 		} else {
 			state.gateRefusedSinceMs = 0;
@@ -1629,6 +1671,7 @@ export async function startStudioPcmBridge(
 								reason: gateNow.reason,
 								desired: state.desired,
 								suppressed: state.suppressed,
+								bus: state.bus,
 								pcmAgeMs: state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null,
 								refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS,
 							})
@@ -1951,7 +1994,7 @@ export async function startStudioPcmBridge(
 	};
 
 	try {
-		if (context.state === 'suspended') {
+		if (context.state !== 'running' && context.state !== 'closed') {
 			await withStudioPublishTimeout(context.resume(), STUDIO_WORKLET_READY_TIMEOUT_MS, 'context-resume').catch(
 				() => undefined,
 			);
@@ -2033,7 +2076,7 @@ export async function startStudioPcmBridge(
 		publishRetryTimer = setInterval(() => {
 			if (stopped) return;
 			reconcilePlaceholder();
-			if (context.state === 'suspended') {
+			if (context.state !== 'running' && context.state !== 'closed') {
 				publishCounters.contextResumeAttempts += 1;
 				void context.resume().catch(() => undefined);
 			}
@@ -2129,7 +2172,7 @@ export async function startStudioPcmBridge(
 			// destination while DTX-off packets keep flowing:
 			// counters alone would claim a live Master that
 			// sends nothing. Void the proof and try to resume.
-			if (context.state === 'suspended') {
+			if (context.state !== 'running' && context.state !== 'closed') {
 				void context.resume().catch(() => undefined);
 			}
 			return {
@@ -2239,6 +2282,7 @@ export async function startStudioPcmBridge(
 		},
 		masterPublished: () =>
 			masterState.publication != null &&
+			masterState.created?.track.readyState !== 'ended' &&
 			isStudioPublicationLiveInParticipant(participant, masterState.publication) !== false,
 		shareDirectPublished: () =>
 			shareState.publication != null &&
