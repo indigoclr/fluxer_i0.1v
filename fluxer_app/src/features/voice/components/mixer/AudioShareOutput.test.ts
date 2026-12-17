@@ -7,6 +7,7 @@ import {
 	audioShareOutputShareability,
 	audioShareOutputCandidates,
 	audioShareOutputValue,
+	audioShareStatusLabel,
 	isAudioShareOutputShareable,
 	maxChannelPairStartForPlatform,
 	parseAudioShareOutput,
@@ -125,6 +126,22 @@ describe('audio share designated output', () => {
 		expect(audioShareIsActive({audioShareEnabled: false, audioShareOutput: output})).toBe(false);
 		expect(audioShareIsActive(null)).toBe(false);
 		expect(audioShareIsActive(undefined)).toBe(false);
+	});
+
+	it('status label claims 共有中 only on proven send, never on enabled intent', () => {
+		expect(audioShareStatusLabel({active: false, mode: 'proven', outputName: 'DAW'})).toBe('');
+		expect(audioShareStatusLabel({active: true, mode: 'proven', outputName: 'DAW'})).toBe('共有中: DAW');
+		for (const mode of ['proving', 'inactive', null, undefined]) {
+			const label = audioShareStatusLabel({active: true, mode, outputName: 'DAW'});
+			expect(label).toContain('共有開始待ち');
+			expect(label).not.toContain('共有中');
+		}
+		expect(audioShareStatusLabel({active: true, mode: 'failed', outputName: 'DAW'})).toContain(
+			'共有できていません',
+		);
+		expect(audioShareStatusLabel({active: true, mode: 'suppressed', outputName: 'DAW'})).toContain(
+			'優先中',
+		);
 	});
 
 	it('region share audio: chosen app rides the direct path only, never display audio', () => {
