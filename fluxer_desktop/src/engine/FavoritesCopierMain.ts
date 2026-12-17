@@ -125,7 +125,7 @@ function safeRelativePath(relative: string, root: string, platform: NodeJS.Platf
 	return joined;
 }
 
-class FavoritesCopier {
+export class FavoritesCopier {
 	private config: CopierConfig | null = null;
 	private online = true;
 	private error: FavoritesCopiesError | null = null;
@@ -385,6 +385,7 @@ class FavoritesCopier {
 			const current = this.manifest.get(id);
 			if (generation !== this.generation || !current || !this.desired?.has(id)) {
 				await fs.rm(partial, {force: true});
+				this.requeueDiscarded(id);
 				return;
 			}
 			const target = path.join(root, ...relative.split('/'));
@@ -397,7 +398,10 @@ class FavoritesCopier {
 			this.emitProgress();
 		} catch (error) {
 			await fs.rm(partial, {force: true}).catch(() => undefined);
-			if (generation !== this.generation) return;
+			if (generation !== this.generation) {
+				this.requeueDiscarded(id);
+				return;
+			}
 			const rootMissing = await fs
 				.stat(root)
 				.then(() => false)
@@ -424,6 +428,17 @@ class FavoritesCopier {
 		} finally {
 			this.active.delete(id);
 		}
+	}
+
+	// A copy discarded because configure() bumped the generation mid-flight
+	// was already filtered out of the queue reconcile() rebuilt (it was still
+	// active then), so without requeueing here the item would stay file-less
+	// and unfailed until the next sync. Items no longer desired, already
+	// copied, or already failed are not requeued.
+	private requeueDiscarded(id: string): void {
+		if (!this.desired?.has(id) || this.failed.has(id) || this.queue.includes(id)) return;
+		if (this.manifest.get(id)?.file) return;
+		this.queue.push(id);
 	}
 
 	private goOffline(): void {
