@@ -45,11 +45,12 @@ describe('truthful PCM ack (H-2 subscribe return)', () => {
 		const globals = globalThis as Record<string, unknown>;
 		const previous = {window: globals.window, AudioContext: globals.AudioContext, AudioWorkletNode: globals.AudioWorkletNode};
 		const activities: Array<Record<string, unknown>> = [];
+		let activityReply: unknown = {};
 		globals.window = {
 			fluxerStudio: {
 				updateActivity: async (activity: Record<string, unknown>) => {
 					activities.push(activity);
-					return {};
+					return activityReply;
 				},
 			},
 			fluxerStudioPcm: {
@@ -109,6 +110,23 @@ describe('truthful PCM ack (H-2 subscribe return)', () => {
 			expect(activities.at(-1)).toMatchObject({source: 'mic-test', micTestMonitor: true});
 			expect(activities.at(-1)).not.toHaveProperty('explicitOperation');
 			restarted?.stop();
+			// Named consumer-disqualified automatic refusal:
+			// ready fails at once with its own reason, not
+			// after the 20 s deadline in silence.
+			activityReply = {
+				pcmClaim: {
+					claimed: false,
+					reason: 'pcm-target-consumer-disqualified',
+					consumerDisqualified: true,
+					provisional: false,
+					recoverable: true,
+				},
+			};
+			const refused = await startFinalOutputMonitor({outputGain: 1, delaySeconds: 0});
+			expect(refused).not.toBeNull();
+			await expect(refused?.ready).resolves.toBe(false);
+			expect(refused?.readyReason()).toBe('mic-test-claim-consumer-disqualified');
+			refused?.stop();
 		} finally {
 			for (const [key, value] of Object.entries(previous)) {
 				if (value === undefined) delete globals[key];
