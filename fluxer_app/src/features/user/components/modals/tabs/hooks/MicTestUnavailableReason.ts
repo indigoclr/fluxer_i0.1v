@@ -20,7 +20,8 @@ export type MicTestUnavailableReason =
 	| 'mic-test-stopped-before-ready'
 	| 'mic-test-pcm-stopped'
 	| 'mic-test-render-stopped'
-	| 'mic-test-start-failed';
+	| 'mic-test-start-failed'
+	| 'mic-test-claim-consumer-disqualified';
 
 const WORDING: Record<MicTestUnavailableReason, string> = {
 	'mic-test-standard-input-unresolved':
@@ -44,6 +45,8 @@ const WORDING: Record<MicTestUnavailableReason, string> = {
 		'Master OUT不可（再生描画停止）。標準マイクで代替しません（無送信）',
 	'mic-test-start-failed':
 		'Master OUT不可（開始失敗）。標準マイクで代替しません（無送信）',
+	'mic-test-claim-consumer-disqualified':
+		'Master OUT不可（消費証明なしで停止中。明示回復が必要です）。標準マイクで代替しません（無送信）',
 };
 
 const GATE_CLOSED_LABEL: Record<StudioVoiceGateClosedReason, string> = {
