@@ -243,6 +243,45 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		expect(processor.primed).toBe(true);
 		expect(Math.max(...[...left!].map(Math.abs))).toBeGreaterThan(0);
 	});
+	it('overflow and trim drops are counted in stats, never silent', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-overflow', defaultChannels: 1},
+			1,
+		);
+		// Capacity 3840 frames: feeding 5000 drops the oldest
+		// 1160 whole frames on write.
+		feed(processor, new Array(5000).fill(0.5));
+		render(processor, 1, 4800);
+		expect(posted.at(-1)).toMatchObject({overflowFrames: 1160, overflowFramesDelta: 1160});
+		expect((posted.at(-1)!.trimmedFrames as number)).toBeGreaterThan(0);
+	});
+
+	it('non-finite samples are silenced and counted, never poison the fade', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-nonfinite', defaultChannels: 1},
+			1,
+		);
+		feed(processor, [Number.NaN, Number.POSITIVE_INFINITY, 0.5]);
+		const [out] = render(processor, 1, 3);
+		expect([...out!]).toEqual([0, 0, 0.5]);
+		render(processor, 1, 4800);
+		expect(posted.at(-1)).toMatchObject({nonFiniteSamples: 2});
+	});
+
+	it('outputs beyond two channels never read past the fade state (no NaN)', () => {
+		const {processor} = createProcessor(
+			{processorName: 'test-surround', defaultChannels: 2, duplicateLastChannel: true},
+			2,
+		);
+		feed(processor, [0.5, -0.5]);
+		const output = render(processor, 4, 8); // 1 drawn + 7 underrun
+		for (const channel of output) {
+			expect([...channel].every((v) => Number.isFinite(v))).toBe(true);
+		}
+		expect(output[2]![0]).toBe(-0.5); // duplicate last channel
+		expect(output[2]![1]).toBe(0); // underrun fade, not NaN
+	});
+
 	it('default (no jitter buffer) still drains immediately', () => {
 		const {processor} = createProcessor({processorName: 'test-plain', defaultChannels: 2}, 2);
 		feed(processor, [0.5, -0.5]);
