@@ -701,7 +701,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('join wiring: roomReady and microphone ensure/enable both start the bridge from the room they hold', () => {
-		const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
+		const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		const connection = read('../engine/v2/VoiceEngineV2AppConnectionHostAdapter.ts');
 		const roomReadyAt = connection.indexOf("type: 'connection.roomReady'");
 		expect(roomReadyAt).toBeGreaterThan(-1);
