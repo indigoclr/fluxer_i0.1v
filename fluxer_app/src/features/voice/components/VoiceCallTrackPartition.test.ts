@@ -34,7 +34,13 @@ import {
 	selectAudioSharePresentation,
 } from './mixer/AudioShareOutput';
 
-type FakePublication = {source: string; trackName?: string; trackSid?: string; isMuted?: boolean};
+type FakePublication = {
+	source: string;
+	trackName?: string;
+	trackSid?: string;
+	isMuted?: boolean;
+	dimensions?: {width: number; height: number};
+};
 
 function fakeParticipant(identity: string, publications: Array<FakePublication>) {
 	return {
@@ -94,7 +100,7 @@ describe('audio-share-only screen-share presentation', () => {
 		expect(isAudioSharePlaceholderVideoPublication({source: 'screen_share', trackName: 'screen'})).toBe(false);
 		expect(isAudioShareOnlyPublications([placeholderVideo, liveShareAudio])).toBe(true);
 		const presentation = selectAudioSharePresentation([placeholderVideo, liveShareAudio]);
-		expect(presentation?.audio.trackSid).toBe('share-audio-1');
+		expect(presentation?.audio?.trackSid).toBe('share-audio-1');
 		expect(presentation?.video?.trackSid).toBe('share-video-1');
 		// Real video beside the placeholder wins: no duplicate.
 		expect(
@@ -104,9 +110,57 @@ describe('audio-share-only screen-share presentation', () => {
 				liveShareAudio,
 			]),
 		).toBeNull();
-		// Placeholder alone without live audio is not a share.
-		expect(selectAudioSharePresentation([placeholderVideo])).toBeNull();
-		expect(selectAudioSharePresentation([placeholderVideo, {...liveShareAudio, isMuted: true}])).toBeNull();
+		// Placeholder publishes BEFORE PCM/unmute: alone, or
+		// beside still-muted share audio, it already presents
+		// the card/black picture (audioLive stays false; the
+		// presentation never claims the sound is sending).
+		const prePcm = selectAudioSharePresentation([placeholderVideo]);
+		expect(prePcm?.video?.trackSid).toBe('share-video-1');
+		expect(prePcm?.audio).toBeNull();
+		expect(prePcm?.audioLive).toBe(false);
+		const mutedBeside = selectAudioSharePresentation([
+			placeholderVideo,
+			{...liveShareAudio, isMuted: true},
+		]);
+		expect(mutedBeside?.audio?.trackSid).toBe('share-audio-1');
+		expect(mutedBeside?.audioLive).toBe(false);
+		expect(presentation?.audioLive).toBe(true);
+	});
+
+	it('placeholder judgment does not hinge on the marker name (dimensions / pairing)', () => {
+		// Name rewritten away: distinctive placeholder
+		// dimensions still identify it, even with no audio yet.
+		const renamed: FakePublication = {
+			source: 'screen_share',
+			trackName: 'screen',
+			trackSid: 'share-video-2',
+			isMuted: false,
+			dimensions: {width: 320, height: 182},
+		};
+		expect(isAudioSharePlaceholderVideoPublication(renamed)).toBe(true);
+		expect(selectAudioSharePresentation([renamed])?.video?.trackSid).toBe('share-video-2');
+		// Legacy 320x180 placeholder whose video name was
+		// rewritten: pairing with marker-named share audio at
+		// placeholder size still presents as audio share.
+		const legacy: FakePublication = {
+			source: 'screen_share',
+			trackName: 'screen',
+			trackSid: 'share-video-3',
+			isMuted: false,
+			dimensions: {width: 320, height: 180},
+		};
+		expect(isAudioSharePlaceholderVideoPublication(legacy)).toBe(false);
+		expect(selectAudioSharePresentation([legacy, liveShareAudio])?.video?.trackSid).toBe(
+			'share-video-3',
+		);
+		// A real share at normal size with markerless audio is
+		// still real video and wins.
+		expect(
+			selectAudioSharePresentation([
+				{source: 'screen_share', trackName: 'screen', isMuted: false, dimensions: {width: 1920, height: 1080}},
+				{source: 'screen_share_audio', trackName: 'Speakers', isMuted: false},
+			]),
+		).toBeNull();
 	});
 
 	it('muted video with live share audio still presents the card', () => {
@@ -159,6 +213,24 @@ describe('audioShareOnlyScreenShareTracks placeholder synthesis', () => {
 			publication: {source: 'screen_share', trackName: 'screen', trackSid: 'real-1', isMuted: false},
 		} as never;
 		expect(isAudioShareOnlyScreenShareTrackRef(realRef)).toBe(false);
+	});
+
+	it('placeholder-only participant (pre-PCM) still gets its card', () => {
+		const placeholderVideo: FakePublication = {
+			source: 'screen_share',
+			trackName: '音声共有: Speakers',
+			trackSid: 'share-video-1',
+			isMuted: false,
+		};
+		const participant = fakeParticipant('user_1_conn1', [placeholderVideo]);
+		const tracks = audioShareOnlyScreenShareTracks([participant], []);
+		expect(tracks).toHaveLength(1);
+		expect(isAudioShareOnlyScreenShareTrackRef(tracks[0] as never)).toBe(true);
+		// The placeholder track ref itself is the card even
+		// before any audio publication exists.
+		const trackRef = {participant, source: 'screen_share', publication: placeholderVideo} as never;
+		expect(isAudioShareOnlyScreenShareTrackRef(trackRef)).toBe(true);
+		expect(audioSharePresentationForTrackRef(trackRef)?.audioLive).toBe(false);
 	});
 
 	it('no card for muted share audio or live video share', () => {
