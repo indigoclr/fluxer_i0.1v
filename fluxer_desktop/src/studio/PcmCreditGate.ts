@@ -145,10 +145,23 @@ export class PcmCreditGate<T> {
 
 	/** Renderer consumed `count` frames: release credit, flush queue. */
 	ack(targetId: number, bus: number, count: number, nowMs: number): Array<T> {
+		if (!Number.isFinite(count) || count <= 0) return [];
 		const lane = this.lanes.get(`${targetId}:${bus}`);
-		if (lane == null || !Number.isFinite(count) || count <= 0) return [];
+		if (lane == null) {
+			// Ack for a lane that never sent or was forgotten
+			// (window gone / reload racing the preload): the
+			// frames it claims to release do not exist here, so
+			// it is over-ack evidence, not a silent no-op.
+			this.overAckFrames += Math.floor(count);
+			return [];
+		}
 		const applied = Math.min(Math.floor(count), lane.inFlight);
 		this.overAckFrames += Math.floor(count) - applied;
+		// An ack that releases nothing (fractional count, or
+		// nothing in flight) is not progress: stamping it let
+		// repeated bogus acks hold the credit lease open
+		// forever, so a wedged renderer never reset.
+		if (applied === 0) return [];
 		this.ackedFrames += applied;
 		lane.inFlight -= applied;
 		lane.lastProgressMs = nowMs;
