@@ -314,7 +314,12 @@ unsafe extern "system" fn stream_read(
     let stream = &mut *(this as *mut MemoryStream);
     let available = stream.data.len().saturating_sub(stream.position);
     let take = available.min(num_bytes.max(0) as usize);
-    std::ptr::copy_nonoverlapping(stream.data.as_ptr().add(stream.position), buffer as *mut u8, take);
+    if take > 0 {
+        // Only now is `position` provably inside `data`: a
+        // seek past the end (legal, capped) with a zero-byte
+        // read must not even form an out-of-bounds pointer.
+        std::ptr::copy_nonoverlapping(stream.data.as_ptr().add(stream.position), buffer as *mut u8, take);
+    }
     stream.position += take;
     if !num_bytes_read.is_null() {
         *num_bytes_read = take as i32;
@@ -331,7 +336,7 @@ unsafe extern "system" fn stream_write(
     let bytes = std::slice::from_raw_parts(buffer as *const u8, num_bytes.max(0) as usize);
     // Size validation: unbounded state writes must not OOM the
     // engine. Reject (never truncate into a corrupt restore).
-    if stream.position + bytes.len() > crate::vst3::MAX_PLUGIN_STATE_BYTES {
+    if stream.position.saturating_add(bytes.len()) > crate::vst3::MAX_PLUGIN_STATE_BYTES {
         if !num_bytes_written.is_null() {
             *num_bytes_written = 0;
         }
@@ -359,7 +364,14 @@ unsafe extern "system" fn stream_seek(
         1 => stream.position as i64,      // kIBSeekCur
         _ => stream.data.len() as i64,    // kIBSeekEnd
     };
-    stream.position = (base + pos).max(0) as usize;
+    // Vendor-controlled offset: `base + pos` overflowed i64
+    // (debug panic / release wrap to a small position) and an
+    // uncapped seek left `position` far outside the state the
+    // write cap allows. Saturate, then clamp to the same
+    // ceiling writes enforce.
+    stream.position = base
+        .saturating_add(pos)
+        .clamp(0, crate::vst3::MAX_PLUGIN_STATE_BYTES as i64) as usize;
     if !result.is_null() {
         *result = stream.position as i64;
     }
@@ -448,10 +460,16 @@ unsafe extern "system" fn handler_begin_edit(_this: *mut c_void, _id: u32) -> Tr
 }
 unsafe extern "system" fn handler_perform_edit(this: *mut c_void, id: u32, value: f64) -> Tresult {
     // Editor edits must reach the processor: queue for the next
-    // process block's inputParameterChanges.
+    // process block's inputParameterChanges. A poisoned lock
+    // still queues (the queue itself is intact; mirrors
+    // Linux); dropping the edit silently would strand the
+    // editor value.
     let handler = &*(this as *const ComponentHandler);
-    if let Ok(mut edits) = handler.param_edits.lock() {
-        if edits.len() < 4096 { edits.push((id, value)); }
+    match handler.param_edits.lock() {
+        Ok(mut edits) => crate::vst3::queue_param_edit(&mut edits, id, value),
+        Err(poisoned) => {
+            crate::vst3::queue_param_edit(&mut poisoned.into_inner(), id, value)
+        }
     }
     K_RESULT_OK
 }
@@ -981,6 +999,22 @@ struct ProcessContext {
 // Parameter changes: editor performEdit values reach the processor
 // through ProcessData inputParameterChanges, or the editor is
 // decorative for separated plug-ins.
+//
+// IParameterChanges / IParamValueQueue, reusable across blocks
+// (mirrors vst3_linux.rs). Both objects live in WindowsPlugin and
+// are reset, never reallocated, in steady state: queue objects
+// are pooled (active count resets, overflow capacity is
+// retained), points are inline up to PARAM_POINTS_INLINE, and
+// the queues Vec is pre-reserved. A block whose
+// distinct-parameter count exceeds every previous block (or the
+// pre-reserve) may grow the pool once; that capacity is then
+// retained, so allocation is bounded by the peak, not per block.
+// The objects are host-owned and only valid during process(), per
+// the SDK contract; addRef/release therefore never free them.
+
+const PARAM_CHANGES_PREALLOC: usize = 256;
+const PARAM_POINTS_INLINE: usize = 4;
+
 #[repr(C)]
 struct IParamValueQueueVTable {
     unknown: FUnknownVTable,
@@ -989,54 +1023,141 @@ struct IParamValueQueueVTable {
     get_point: unsafe extern "system" fn(*mut c_void, i32, *mut i32, *mut f64) -> Tresult,
     add_point: unsafe extern "system" fn(*mut c_void, i32, f64, *mut i32) -> Tresult,
 }
+
 #[repr(C)]
 struct ParamValueQueue {
     vtable: *const IParamValueQueueVTable,
-    ref_count: u32,
+    ref_count: std::sync::atomic::AtomicU32,
     parameter_id: u32,
-    points: Vec<(i32, f64)>,
+    points: [(i32, f64); PARAM_POINTS_INLINE],
+    point_count: usize,
+    overflow: Vec<(i32, f64)>,
 }
+
+impl ParamValueQueue {
+    fn new(parameter_id: u32) -> Self {
+        ParamValueQueue {
+            vtable: &QUEUE_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            parameter_id,
+            points: [(0, 0.0); PARAM_POINTS_INLINE],
+            point_count: 0,
+            overflow: Vec::new(),
+        }
+    }
+    fn reset(&mut self, parameter_id: u32) {
+        self.parameter_id = parameter_id;
+        self.point_count = 0;
+        self.overflow.clear();
+        self.ref_count
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn point(&self, index: usize) -> Option<(i32, f64)> {
+        if index >= self.point_count {
+            return None;
+        }
+        if index < PARAM_POINTS_INLINE {
+            Some(self.points[index])
+        } else {
+            self.overflow.get(index - PARAM_POINTS_INLINE).copied()
+        }
+    }
+    fn add_point(&mut self, offset: i32, value: f64) -> i32 {
+        let index = self.point_count;
+        if index < PARAM_POINTS_INLINE {
+            self.points[index] = (offset, value);
+        } else {
+            self.overflow.push((offset, value));
+        }
+        self.point_count += 1;
+        index as i32
+    }
+}
+
+/// Decrement a pooled object's refcount, floored at 1: the
+/// pool owns the storage, so release must never reach zero
+/// (and a buggy over-release must not wrap the count).
+fn pooled_release(ref_count: &std::sync::atomic::AtomicU32) -> u32 {
+    let previous = ref_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if previous <= 1 {
+        ref_count.store(1, std::sync::atomic::Ordering::SeqCst);
+        1
+    } else {
+        previous - 1
+    }
+}
+
 unsafe extern "system" fn queue_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
     let iid = &*iid;
     if *iid == iid_funknown() || *iid == iid_iparam_value_queue() {
-        *out = this; queue_add_ref(this); K_RESULT_OK
-    } else { *out = std::ptr::null_mut(); -1 }
+        *out = this;
+        queue_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1
+    }
 }
 unsafe extern "system" fn queue_add_ref(this: *mut c_void) -> u32 {
-    let queue = &mut *(this as *mut ParamValueQueue);
-    queue.ref_count += 1; queue.ref_count
+    (*(this as *const ParamValueQueue))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
 }
 unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
-    let queue = &mut *(this as *mut ParamValueQueue);
-    queue.ref_count = queue.ref_count.saturating_sub(1);
-    let count = queue.ref_count;
-    if count == 0 { drop(Box::from_raw(this as *mut ParamValueQueue)); }
-    count
+    // Pool-owned: never frees (see module comment above).
+    pooled_release(&(*(this as *const ParamValueQueue)).ref_count)
 }
 unsafe extern "system" fn queue_get_id(this: *mut c_void) -> u32 {
     (*(this as *const ParamValueQueue)).parameter_id
 }
 unsafe extern "system" fn queue_get_count(this: *mut c_void) -> i32 {
-    (*(this as *const ParamValueQueue)).points.len() as i32
+    (*(this as *const ParamValueQueue)).point_count as i32
 }
-unsafe extern "system" fn queue_get_point(this: *mut c_void, index: i32, offset: *mut i32, value: *mut f64) -> Tresult {
-    match (&(*(this as *const ParamValueQueue)).points).get(index.max(0) as usize) {
+unsafe extern "system" fn queue_get_point(
+    this: *mut c_void,
+    index: i32,
+    offset: *mut i32,
+    value: *mut f64,
+) -> Tresult {
+    // A negative index is out of range, not point 0.
+    let Ok(index) = usize::try_from(index) else {
+        return 1;
+    };
+    match (*(this as *const ParamValueQueue)).point(index) {
         Some((found_offset, found_value)) => {
-            if !offset.is_null() { *offset = *found_offset; }
-            if !value.is_null() { *value = *found_value; }
+            if !offset.is_null() {
+                *offset = found_offset;
+            }
+            if !value.is_null() {
+                *value = found_value;
+            }
             K_RESULT_OK
         }
         None => 1,
     }
 }
-unsafe extern "system" fn queue_add_point(this: *mut c_void, offset: i32, value: f64, index: *mut i32) -> Tresult {
-    let queue = &mut *(this as *mut ParamValueQueue);
-    queue.points.push((offset, value));
-    if !index.is_null() { *index = queue.points.len() as i32 - 1; }
+unsafe extern "system" fn queue_add_point(
+    this: *mut c_void,
+    offset: i32,
+    value: f64,
+    index: *mut i32,
+) -> Tresult {
+    let added = (*(this as *mut ParamValueQueue)).add_point(offset, value);
+    if !index.is_null() {
+        *index = added;
+    }
     K_RESULT_OK
 }
 static QUEUE_VTABLE: IParamValueQueueVTable = IParamValueQueueVTable {
-    unknown: FUnknownVTable { query_interface: queue_qi, add_ref: queue_add_ref, release: queue_release },
+    unknown: FUnknownVTable {
+        query_interface: queue_qi,
+        add_ref: queue_add_ref,
+        release: queue_release,
+    },
     get_parameter_id: queue_get_id,
     get_point_count: queue_get_count,
     get_point: queue_get_point,
@@ -1048,76 +1169,131 @@ struct IParameterChangesVTable {
     unknown: FUnknownVTable,
     get_parameter_count: unsafe extern "system" fn(*mut c_void) -> i32,
     get_parameter_data: unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void,
-    add_parameter_data: unsafe extern "system" fn(*mut c_void, *const u32, *mut i32) -> *mut c_void,
+    add_parameter_data:
+        unsafe extern "system" fn(*mut c_void, *const u32, *mut i32) -> *mut c_void,
 }
+
 #[repr(C)]
 struct ParameterChanges {
     vtable: *const IParameterChangesVTable,
-    ref_count: u32,
-    queues: Vec<*mut c_void>,
+    ref_count: std::sync::atomic::AtomicU32,
+    /// Pooled queue objects; only the first `active` are live
+    /// for the current block. Capacity is pre-reserved and
+    /// retained, so queue pointers stay stable within a block.
+    queues: Vec<ParamValueQueue>,
+    active: usize,
 }
-unsafe extern "system" fn changes_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
-    let iid = &*iid;
-    if *iid == iid_funknown() || *iid == iid_iparameter_changes() {
-        *out = this; changes_add_ref(this); K_RESULT_OK
-    } else { *out = std::ptr::null_mut(); -1 }
-}
-unsafe extern "system" fn changes_add_ref(this: *mut c_void) -> u32 {
-    let changes = &mut *(this as *mut ParameterChanges);
-    changes.ref_count += 1; changes.ref_count
-}
-unsafe extern "system" fn changes_release(this: *mut c_void) -> u32 {
-    let changes = &mut *(this as *mut ParameterChanges);
-    changes.ref_count = changes.ref_count.saturating_sub(1);
-    let count = changes.ref_count;
-    if count == 0 {
-        for queue in &changes.queues { release(*queue); }
-        drop(Box::from_raw(this as *mut ParameterChanges));
-    }
-    count
-}
-unsafe extern "system" fn changes_get_count(this: *mut c_void) -> i32 {
-    (*(this as *const ParameterChanges)).queues.len() as i32
-}
-unsafe extern "system" fn changes_get_data(this: *mut c_void, index: i32) -> *mut c_void {
-    (&(*(this as *const ParameterChanges)).queues).get(index.max(0) as usize).copied().unwrap_or(std::ptr::null_mut())
-}
-unsafe extern "system" fn changes_add_data(this: *mut c_void, id: *const u32, index: *mut i32) -> *mut c_void {
-    if id.is_null() { return std::ptr::null_mut(); }
-    let changes = &mut *(this as *mut ParameterChanges);
-    for (position, queue) in changes.queues.iter().enumerate() {
-        if (*( *queue as *const ParamValueQueue)).parameter_id == *id {
-            if !index.is_null() { *index = position as i32; }
-            return *queue;
+
+impl ParameterChanges {
+    fn new() -> Self {
+        ParameterChanges {
+            vtable: &CHANGES_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            queues: Vec::with_capacity(PARAM_CHANGES_PREALLOC),
+            active: 0,
         }
     }
-    let queue = Box::into_raw(Box::new(ParamValueQueue {
-        vtable: &QUEUE_VTABLE, ref_count: 1, parameter_id: *id, points: Vec::new(),
-    })) as *mut c_void;
-    changes.queues.push(queue);
-    if !index.is_null() { *index = changes.queues.len() as i32 - 1; }
-    queue
+    fn reset(&mut self) {
+        self.active = 0;
+        self.ref_count
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Queue for `id`, reusing a pooled slot. None only past
+    /// the bounded edit-queue ceiling.
+    fn add_data(&mut self, id: u32) -> Option<(usize, *mut c_void)> {
+        for position in 0..self.active {
+            if self.queues[position].parameter_id == id {
+                return Some((
+                    position,
+                    &mut self.queues[position] as *mut ParamValueQueue as *mut c_void,
+                ));
+            }
+        }
+        if self.active >= crate::vst3::PARAM_EDIT_QUEUE_CAP {
+            return None;
+        }
+        if self.active == self.queues.len() {
+            self.queues.push(ParamValueQueue::new(id));
+        } else {
+            self.queues[self.active].reset(id);
+        }
+        let position = self.active;
+        self.active += 1;
+        Some((
+            position,
+            &mut self.queues[position] as *mut ParamValueQueue as *mut c_void,
+        ))
+    }
+    fn as_ptr(&mut self) -> *mut c_void {
+        self as *mut ParameterChanges as *mut c_void
+    }
+}
+
+unsafe extern "system" fn changes_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2;
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iparameter_changes() {
+        *out = this;
+        changes_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1
+    }
+}
+unsafe extern "system" fn changes_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const ParameterChanges))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "system" fn changes_release(this: *mut c_void) -> u32 {
+    // Host-owned and reused next block: never frees.
+    pooled_release(&(*(this as *const ParameterChanges)).ref_count)
+}
+unsafe extern "system" fn changes_get_count(this: *mut c_void) -> i32 {
+    (*(this as *const ParameterChanges)).active as i32
+}
+unsafe extern "system" fn changes_get_data(this: *mut c_void, index: i32) -> *mut c_void {
+    let Ok(index) = usize::try_from(index) else {
+        return std::ptr::null_mut();
+    };
+    let changes = &mut *(this as *mut ParameterChanges);
+    if index >= changes.active {
+        return std::ptr::null_mut();
+    }
+    &mut changes.queues[index] as *mut ParamValueQueue as *mut c_void
+}
+unsafe extern "system" fn changes_add_data(
+    this: *mut c_void,
+    id: *const u32,
+    index: *mut i32,
+) -> *mut c_void {
+    if id.is_null() {
+        return std::ptr::null_mut();
+    }
+    match (*(this as *mut ParameterChanges)).add_data(*id) {
+        Some((position, queue)) => {
+            if !index.is_null() {
+                *index = position as i32;
+            }
+            queue
+        }
+        None => std::ptr::null_mut(),
+    }
 }
 static CHANGES_VTABLE: IParameterChangesVTable = IParameterChangesVTable {
-    unknown: FUnknownVTable { query_interface: changes_qi, add_ref: changes_add_ref, release: changes_release },
+    unknown: FUnknownVTable {
+        query_interface: changes_qi,
+        add_ref: changes_add_ref,
+        release: changes_release,
+    },
     get_parameter_count: changes_get_count,
     get_parameter_data: changes_get_data,
     add_parameter_data: changes_add_data,
 };
-fn parameter_changes(edits: &[(u32, f64)]) -> *mut c_void {
-    let changes = Box::into_raw(Box::new(ParameterChanges {
-        vtable: &CHANGES_VTABLE, ref_count: 1, queues: Vec::new(),
-    })) as *mut c_void;
-    unsafe {
-        for (id, value) in edits {
-            let queue = changes_add_data(changes, id, std::ptr::null_mut());
-            if !queue.is_null() {
-                let _ = queue_add_point(queue, 0, *value, std::ptr::null_mut());
-            }
-        }
-    }
-    changes
-}
 
 fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
@@ -1306,7 +1482,7 @@ fn factory_class_inventory(factory: &Factory) -> ClassInventory {
         let vtable = &**(factory.factory as *const *const IPluginFactoryVTable);
         let count = (vtable.count_classes)(factory.factory);
         let mut classes = Vec::new(); let mut failures = 0;
-        for index in 0..count.max(0) {
+        for index in 0..count.clamp(0, crate::vst3::MAX_PLUGIN_CLASSES) {
             let mut info = PClassInfo { cid: [0; 16], cardinality: 0, category: [0; 32], name: [0; 64] };
             if (vtable.get_class_info)(factory.factory, index, &mut info) == K_RESULT_OK { classes.push((index, info)); } else { failures += 1; }
         }
@@ -1456,7 +1632,15 @@ unsafe impl Send for EditorShared {}
 
 pub struct WindowsPlugin {
     capture_gate: std::sync::Arc<crate::vst3::StateCaptureGate>,
+    /// Editor performEdit queue (UI thread writes, audio
+    /// thread drains). Shared with the ComponentHandler.
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
+    /// Spare edit buffer swapped with the queue at drain time,
+    /// so neither side allocates in steady state.
+    drained_edits: Vec<(u32, f64)>,
+    /// Reusable ProcessData parameter-change objects.
+    input_changes: ParameterChanges,
+    output_changes: ParameterChanges,
     state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     component: *mut c_void,
     processor: *mut c_void,
@@ -1494,7 +1678,16 @@ pub struct WindowsPlugin {
     out_left: Vec<f32>,
     out_right: Vec<f32>,
     silence: Vec<f32>,
+    /// Distinct scratch per aux output channel (capped at
+    /// AUX_OUT_CHANNELS), never one aliased buffer.
     aux_out: Vec<f32>,
+    /// Preallocated per-bus channel pointer arrays and bus
+    /// descriptors, refreshed in place each block. Rebuilt
+    /// only when the bus shape changes (load / kIoChanged).
+    in_channel_ptrs: Vec<Vec<*mut f32>>,
+    out_channel_ptrs: Vec<Vec<*mut f32>>,
+    in_buses: Vec<AudioBusBuffers>,
+    out_buses: Vec<AudioBusBuffers>,
     input_events: *mut c_void,
     output_events: *mut c_void,
     process_samples: i64,
@@ -1504,6 +1697,9 @@ pub struct WindowsPlugin {
 unsafe impl Send for WindowsPlugin {}
 
 const MAX_BLOCK: usize = 4096;
+/// Aux output channels with a distinct scratch buffer; beyond
+/// this they share the last slot (discarded either way).
+const AUX_OUT_CHANNELS: usize = 64;
 const K_AUDIO: i32 = 0;
 const K_INPUT: i32 = 0;
 const K_OUTPUT: i32 = 1;
@@ -1683,21 +1879,26 @@ fn load_plugin_inner(
         // bus to a plugin that rejected it is never done silently.
         let input_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_INPUT);
         let output_buses = (component_vtable.get_bus_count)(component, K_AUDIO, K_OUTPUT);
-        if output_buses < 1 {
+        if !crate::vst3::plugin_bus_counts_sane(input_buses, output_buses) {
             (component_vtable.terminate)(component);
             release(processor);
             release(component);
             release(factory.factory);
             release(factory.host);
             release_module(&factory.dll_path);
-            return Err(format!("plugin has no audio output bus inputBuses={input_buses} outputBuses={output_buses} (stage=bus-count classId={class_id} name={name})"));
+            return Err(format!("plugin audio bus counts unusable (none, or past the sane ceiling) inputBuses={input_buses} outputBuses={output_buses} (stage=bus-count classId={class_id} name={name})"));
         }
+        // Channel counts clamp to 1..=8 (mirrors Linux): the
+        // mixer is stereo and arrangements past 8 channels are
+        // not supported, so an unclamped count_ones (0..=64)
+        // must not size the per-bus buffers or alias aux
+        // channels onto the main pair.
         let bus_channels = |direction: i32, index: i32| -> usize {
             let mut arrangement: u64 = 0;
             if (processor_vtable.get_bus_arrangement)(processor, direction, index, &mut arrangement)
                 == K_RESULT_OK
             {
-                arrangement.count_ones() as usize
+                (arrangement.count_ones() as usize).clamp(1, 8)
             } else {
                 2
             }
@@ -1757,7 +1958,7 @@ fn load_plugin_inner(
         // plug-ins do not refuse process().
         for direction in [K_INPUT, K_OUTPUT] {
             let event_buses = (component_vtable.get_bus_count)(component, 1, direction);
-            for index in 0..event_buses.max(0) {
+            for index in 0..event_buses.clamp(0, crate::vst3::MAX_PLUGIN_BUSES) {
                 let mut info = BusInfo { media_type: 1, direction, channel_count: 0, name: [0; 128], bus_type: 0, flags: 0 };
                 if (component_vtable.get_bus_info)(component, 1, direction, index, &mut info as *mut BusInfo as *mut c_void) == K_RESULT_OK && info.flags & 1 != 0 {
                     let _ = (component_vtable.activate_bus)(component, 1, direction, index, 1);
@@ -1829,7 +2030,9 @@ fn load_plugin_inner(
             inner: {
                 let restart_flags =
                     std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
-                let param_edits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let param_edits = std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::with_capacity(PARAM_CHANGES_PREALLOC),
+                ));
                 let state_dirty =
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let handler = component_handler(
@@ -1841,9 +2044,12 @@ fn load_plugin_inner(
                 let output_events = empty_event_list();
                 let editor_desired_open =
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                WindowsPlugin {
+                let mut plugin = WindowsPlugin {
                     capture_gate: capture_gate.clone(),
                     param_edits,
+                    drained_edits: Vec::with_capacity(PARAM_CHANGES_PREALLOC),
+                    input_changes: ParameterChanges::new(),
+                    output_changes: ParameterChanges::new(),
                     state_dirty,
                     component,
                     processor,
@@ -1890,21 +2096,196 @@ fn load_plugin_inner(
                     out_left: vec![0.0; MAX_BLOCK],
                     out_right: vec![0.0; MAX_BLOCK],
                     silence: vec![0.0; MAX_BLOCK],
-                    aux_out: vec![0.0; MAX_BLOCK * 64],
+                    aux_out: vec![0.0; MAX_BLOCK * AUX_OUT_CHANNELS],
+                    in_channel_ptrs: Vec::new(),
+                    out_channel_ptrs: Vec::new(),
+                    in_buses: Vec::new(),
+                    out_buses: Vec::new(),
                     input_events,
                     output_events,
                     process_samples: 0,
-                }
+                };
+                plugin.rebuild_bus_buffers();
+                plugin
             },
         })
     }
 }
 
 impl WindowsPlugin {
+    #[cfg(test)]
+    pub fn dummy_for_test() -> Self {
+        let capture_gate = std::sync::Arc::new(crate::vst3::StateCaptureGate::default());
+        let editor_desired_open =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input_events = empty_event_list();
+        let output_events = empty_event_list();
+        let mut plugin = WindowsPlugin {
+            capture_gate: capture_gate.clone(),
+            param_edits: std::sync::Arc::new(std::sync::Mutex::new(
+                Vec::with_capacity(PARAM_CHANGES_PREALLOC),
+            )),
+            drained_edits: Vec::with_capacity(PARAM_CHANGES_PREALLOC),
+            input_changes: ParameterChanges::new(),
+            output_changes: ParameterChanges::new(),
+            state_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            component: std::ptr::null_mut(),
+            processor: std::ptr::null_mut(),
+            editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
+                factory: std::ptr::null_mut(),
+                host: std::ptr::null_mut(),
+                component: std::ptr::null_mut(),
+                controller: std::ptr::null_mut(),
+                component_connection: std::ptr::null_mut(),
+                controller_connection: std::ptr::null_mut(),
+                controller_separated: false,
+                view: std::ptr::null_mut(),
+                frame: std::ptr::null_mut(),
+                editor_hwnd: None,
+                handler: std::ptr::null_mut(),
+                name: "dummy".into(),
+                slot_id: "dummy".into(),
+                always_on_top: false,
+                position: None,
+                processor: std::ptr::null_mut(),
+                input_events,
+                output_events,
+                dll_path: String::new(),
+                editor_opening: false,
+                // Already torn down: Drop's teardown fallback
+                // returns without touching the null COM objects
+                // (the empty event lists leak, test-only).
+                torn_down: true,
+                controller_state: Vec::new(),
+                capture_gate,
+                desired_open: editor_desired_open.clone(),
+            })),
+            ui_tx: None,
+            ui_thread_id: 0,
+            ui_thread: None,
+            editor_open_started: None,
+            editor_desired_open,
+            restart_flags: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            in_channels: 2,
+            out_channels: 2,
+            input_buses: 1,
+            output_buses: 1,
+            in_bus_channels: vec![2],
+            out_bus_channels: vec![2],
+            in_left: vec![0.0; MAX_BLOCK],
+            in_right: vec![0.0; MAX_BLOCK],
+            out_left: vec![0.0; MAX_BLOCK],
+            out_right: vec![0.0; MAX_BLOCK],
+            silence: vec![0.0; MAX_BLOCK],
+            aux_out: Vec::new(),
+            in_channel_ptrs: Vec::new(),
+            out_channel_ptrs: Vec::new(),
+            in_buses: Vec::new(),
+            out_buses: Vec::new(),
+            input_events,
+            output_events,
+            process_samples: 0,
+        };
+        plugin.rebuild_bus_buffers();
+        plugin
+    }
+
+    /// (Re)build the preallocated bus descriptor / channel
+    /// pointer arrays for the current bus shape. Called at load
+    /// and on kIoChanged only; process() refreshes the pointers
+    /// in place and allocates nothing in steady state.
+    fn rebuild_bus_buffers(&mut self) {
+        let build = |bus_channels: &[usize]| -> (Vec<Vec<*mut f32>>, Vec<AudioBusBuffers>) {
+            let mut channel_ptrs: Vec<Vec<*mut f32>> = Vec::with_capacity(bus_channels.len());
+            let mut buses: Vec<AudioBusBuffers> = Vec::with_capacity(bus_channels.len());
+            for &channels in bus_channels {
+                channel_ptrs.push(vec![std::ptr::null_mut(); channels]);
+                buses.push(AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: 0,
+                    channel_buffers: std::ptr::null_mut(),
+                });
+            }
+            (channel_ptrs, buses)
+        };
+        let (in_ptrs, in_buses) = build(&self.in_bus_channels);
+        let (out_ptrs, out_buses) = build(&self.out_bus_channels);
+        self.in_channel_ptrs = in_ptrs;
+        self.in_buses = in_buses;
+        self.out_channel_ptrs = out_ptrs;
+        self.out_buses = out_buses;
+        // Distinct aux scratch, sized once for the shape.
+        let aux_channels: usize = self
+            .out_bus_channels
+            .iter()
+            .enumerate()
+            .map(|(bus, &channels)| {
+                if bus == 0 {
+                    channels.saturating_sub(2)
+                } else {
+                    channels
+                }
+            })
+            .sum();
+        let needed = aux_channels.min(AUX_OUT_CHANNELS) * MAX_BLOCK;
+        if self.aux_out.len() < needed {
+            self.aux_out.resize(needed, 0.0);
+        }
+    }
+
+    fn bus_shape_matches(&self) -> bool {
+        self.in_buses.len() == self.in_bus_channels.len()
+            && self.out_buses.len() == self.out_bus_channels.len()
+            && self
+                .in_channel_ptrs
+                .iter()
+                .zip(&self.in_bus_channels)
+                .all(|(ptrs, &channels)| ptrs.len() == channels)
+            && self
+                .out_channel_ptrs
+                .iter()
+                .zip(&self.out_bus_channels)
+                .all(|(ptrs, &channels)| ptrs.len() == channels)
+            && self.aux_out.len()
+                >= self
+                    .out_bus_channels
+                    .iter()
+                    .enumerate()
+                    .map(|(bus, &channels)| {
+                        if bus == 0 {
+                            channels.saturating_sub(2)
+                        } else {
+                            channels
+                        }
+                    })
+                    .sum::<usize>()
+                    .min(AUX_OUT_CHANNELS)
+                    * MAX_BLOCK
+    }
+
     pub fn process(&mut self, interleaved_stereo: &mut [f32]) -> bool {
+        if self.processor.is_null() {
+            // Fail closed (track silenced), never dereference a
+            // null processor or pass dry audio.
+            return false;
+        }
         let frames = interleaved_stereo.len() / 2;
         if frames == 0 || frames > MAX_BLOCK {
             return false;
+        }
+        // Fail closed instead of panicking on the audio thread
+        // if a buffer is shorter than the block (never for a
+        // real load, which allocates MAX_BLOCK each).
+        if self.in_left.len() < frames
+            || self.in_right.len() < frames
+            || self.out_left.len() < frames
+            || self.out_right.len() < frames
+            || self.silence.len() < frames
+        {
+            return false;
+        }
+        if !self.bus_shape_matches() {
+            self.rebuild_bus_buffers();
         }
         // Adapt to the negotiated main-bus shape: mono plugins get
         // the L+R sum, stereo plugins get L/R as-is.
@@ -1918,65 +2299,96 @@ impl WindowsPlugin {
             }
         }
         self.silence[..frames].fill(0.0);
-        self.aux_out.fill(0.0);
-        // Pre-zero outputs: a plug-in that writes nothing must not
-        // replay the previous block.
+        // Pre-zero outputs: a plug-in may legitimately write
+        // nothing and set the output silence flags instead (VST3
+        // silence handling), and without this the previous block
+        // replayed at full level for as long as the plug-in
+        // stayed silent. Aux outputs are discarded scratch and
+        // are not zeroed.
         self.out_left[..frames].fill(0.0);
         self.out_right[..frames].fill(0.0);
-        unsafe {
-            // One AudioBusBuffers per bus. Main bus carries the
-            // signal; aux/sidechain inputs are silence (flagged),
-            // aux outputs are discarded into a scratch buffer.
-            // Providing fewer buses than the plugin declared is a
-            // common host crash with sidechain plugins.
-            let mut in_ptrs: Vec<Vec<*mut f32>> = Vec::new();
-            let mut in_buses: Vec<AudioBusBuffers> = Vec::new();
-            for (bus_index, &channels) in self.in_bus_channels.iter().enumerate() {
-                let mut ptrs: Vec<*mut f32> = Vec::new();
-                for channel in 0..channels {
-                    ptrs.push(if bus_index == 0 && channel == 0 {
-                        self.in_left.as_mut_ptr()
-                    } else if bus_index == 0 && channel == 1 {
-                        self.in_right.as_mut_ptr()
-                    } else {
-                        self.silence.as_mut_ptr()
-                    });
-                }
-                in_buses.push(AudioBusBuffers {
-                    num_channels: channels as i32,
-                    silence_flags: if bus_index == 0 { 0 } else { (1u64 << channels.min(63)) - 1 },
-                    channel_buffers: ptrs.as_mut_ptr(),
-                });
-                in_ptrs.push(ptrs);
+
+        // Drain editor performEdit values without blocking the
+        // audio thread on the UI thread: if the queue lock is
+        // contended this block, the edits land next block (one
+        // block late, never lost, never a stall). The swap
+        // keeps both buffers' capacity, so neither side
+        // allocates in steady state. Edits were already
+        // coalesced latest-intent-per-parameter at queue time
+        // (crate::vst3::queue_param_edit).
+        self.drained_edits.clear();
+        match self.param_edits.try_lock() {
+            Ok(mut queue) => std::mem::swap(&mut *queue, &mut self.drained_edits),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::swap(&mut *poisoned.into_inner(), &mut self.drained_edits)
             }
-            let mut out_ptrs: Vec<Vec<*mut f32>> = Vec::new();
-            let mut out_buses: Vec<AudioBusBuffers> = Vec::new();
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        self.input_changes.reset();
+        for index in 0..self.drained_edits.len() {
+            let (id, value) = self.drained_edits[index];
+            if let Some((_, queue)) = self.input_changes.add_data(id) {
+                unsafe {
+                    let _ = queue_add_point(queue, 0, value, std::ptr::null_mut());
+                }
+            }
+        }
+        self.output_changes.reset();
+
+        unsafe {
+            // One AudioBusBuffers per bus, preallocated. Main bus
+            // carries the signal; aux/sidechain inputs are
+            // silence (flagged), aux outputs go to distinct
+            // scratch per channel (aliasing one buffer made aux
+            // channels overwrite each other). Providing fewer
+            // buses than the plugin declared is a common host
+            // crash with sidechain plugins.
+            for (bus_index, &channels) in self.in_bus_channels.iter().enumerate() {
+                for channel in 0..channels {
+                    self.in_channel_ptrs[bus_index][channel] =
+                        if bus_index == 0 && channel == 0 {
+                            self.in_left.as_mut_ptr()
+                        } else if bus_index == 0 && channel == 1 {
+                            self.in_right.as_mut_ptr()
+                        } else {
+                            self.silence.as_mut_ptr()
+                        };
+                }
+                self.in_buses[bus_index] = AudioBusBuffers {
+                    num_channels: channels as i32,
+                    silence_flags: if bus_index == 0 {
+                        0
+                    } else {
+                        (1u64 << channels.min(63)) - 1
+                    },
+                    channel_buffers: self.in_channel_ptrs[bus_index].as_mut_ptr(),
+                };
+            }
             let mut aux_channel = 0usize;
             for (bus_index, &channels) in self.out_bus_channels.iter().enumerate() {
-                let mut ptrs: Vec<*mut f32> = Vec::new();
                 for channel in 0..channels {
-                    ptrs.push(if bus_index == 0 && channel == 0 {
-                        self.out_left.as_mut_ptr()
-                    } else if bus_index == 0 && channel == 1 {
-                        self.out_right.as_mut_ptr()
-                    } else {
-                        // Distinct buffer per aux channel: aliasing
-                        // one scratch makes channels overwrite.
-                        let offset = (aux_channel * MAX_BLOCK).min(self.aux_out.len().saturating_sub(MAX_BLOCK));
-                        aux_channel += 1;
-                        self.aux_out.as_mut_ptr().add(offset)
-                    });
+                    self.out_channel_ptrs[bus_index][channel] =
+                        if bus_index == 0 && channel == 0 {
+                            self.out_left.as_mut_ptr()
+                        } else if bus_index == 0 && channel == 1 {
+                            self.out_right.as_mut_ptr()
+                        } else {
+                            let slot = aux_channel.min(AUX_OUT_CHANNELS - 1);
+                            aux_channel += 1;
+                            // aux_out is sized for the shape in
+                            // rebuild_bus_buffers; the min() keeps
+                            // a short buffer (test dummy) in bounds.
+                            let offset = (slot * MAX_BLOCK)
+                                .min(self.aux_out.len().saturating_sub(frames));
+                            self.aux_out.as_mut_ptr().add(offset)
+                        };
                 }
-                out_buses.push(AudioBusBuffers {
+                self.out_buses[bus_index] = AudioBusBuffers {
                     num_channels: channels as i32,
                     silence_flags: 0,
-                    channel_buffers: ptrs.as_mut_ptr(),
-                });
-                out_ptrs.push(ptrs);
+                    channel_buffers: self.out_channel_ptrs[bus_index].as_mut_ptr(),
+                };
             }
-            let edits: Vec<(u32, f64)> = self.param_edits.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
-            let changes = parameter_changes(&edits);
-            let changes_out = parameter_changes(&[]);
             // kPlaying | kTempoValid | kTimeSigValid | kProjectTimeMusicValid | kBarPositionValid
             let mut context = ProcessContext {
                 state: (1 << 1) | (1 << 10) | (1 << 13) | (1 << 9) | (1 << 11),
@@ -2006,30 +2418,29 @@ impl WindowsPlugin {
                 num_samples: frames as i32,
                 num_inputs: self.input_buses.max(0),
                 num_outputs: self.output_buses.max(0),
-                inputs: in_buses.as_mut_ptr(), // non-null even with 0 buses
-                outputs: out_buses.as_mut_ptr(),
-                input_parameter_changes: changes,
-                output_parameter_changes: changes_out,
+                inputs: self.in_buses.as_mut_ptr(), // non-null even with 0 buses
+                outputs: self.out_buses.as_mut_ptr(),
+                input_parameter_changes: self.input_changes.as_ptr(),
+                output_parameter_changes: self.output_changes.as_ptr(),
                 input_events: self.input_events,
                 output_events: self.output_events,
                 process_context: &mut context as *mut ProcessContext as *mut c_void,
             };
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
-            let processed = (vtable.process)(self.processor, &mut data) == K_RESULT_OK;
-            if processed {
-                if let Some(main_out) = out_buses.first() {
-                    if main_out.silence_flags & 1 != 0 { self.out_left[..frames].fill(0.0); }
-                    if main_out.silence_flags & 2 != 0 { self.out_right[..frames].fill(0.0); }
-                }
-            }
-            release(changes);
-            release(changes_out);
-            if !processed {
+            if (vtable.process)(self.processor, &mut data) != K_RESULT_OK {
                 return false;
             }
-            // Keep pointer vectors alive until process returns.
-            drop(in_ptrs);
-            drop(out_ptrs);
+            // Honour the main output's silence flags even when
+            // the plug-in left samples in the buffer: flagged
+            // silence is silence.
+            if let Some(main_out) = self.out_buses.first() {
+                if main_out.silence_flags & 1 != 0 {
+                    self.out_left[..frames].fill(0.0);
+                }
+                if main_out.silence_flags & 2 != 0 {
+                    self.out_right[..frames].fill(0.0);
+                }
+            }
         }
         for (index, frame) in interleaved_stereo.chunks_exact_mut(2).enumerate() {
             frame[0] = crate::dsp::sanitize(self.out_left[index]);
@@ -2049,28 +2460,54 @@ impl WindowsPlugin {
         let flags = self
             .restart_flags
             .swap(0, std::sync::atomic::Ordering::SeqCst);
-        if flags == 0 {
+        if flags == 0 || self.processor.is_null() {
             return None;
         }
         unsafe {
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
-            // kIoChanged (2): re-read bus shapes instead of assuming.
-            if flags & 2 != 0 {
+            // kIoChanged (1 << 1): re-read the bus shape instead
+            // of processing the old one forever, and rebuild the
+            // preallocated descriptors for it here (never in
+            // process()). An absurd re-declaration keeps the
+            // shape that is already sounding whole: allocating
+            // per-bus vectors for a corrupt i32 count on the
+            // audio loop would OOM the call, not adapt to it.
+            // Channel counts clamp to the same 1..=8 the load
+            // path uses (mirrors Linux; an unclamped count_ones
+            // could declare 64 channels per bus).
+            if flags & 2 != 0 && !self.component.is_null() {
                 let component_vtable = &**(self.component as *const *const IComponentVTable);
-                self.input_buses = (component_vtable.get_bus_count)(self.component, K_AUDIO, K_INPUT).max(0);
-                self.output_buses = (component_vtable.get_bus_count)(self.component, K_AUDIO, K_OUTPUT).max(1);
-                let channels = |direction: i32, count: i32| -> Vec<usize> {
-                    (0..count).map(|index| {
-                        let mut arrangement: u64 = 0;
-                        if (vtable.get_bus_arrangement)(self.processor, direction, index, &mut arrangement) == K_RESULT_OK {
-                            arrangement.count_ones() as usize
-                        } else { 2 }
-                    }).collect()
-                };
-                self.in_bus_channels = channels(K_INPUT, self.input_buses);
-                self.out_bus_channels = channels(K_OUTPUT, self.output_buses);
-                self.in_channels = self.in_bus_channels.first().copied().unwrap_or(0);
-                self.out_channels = self.out_bus_channels.first().copied().unwrap_or(2);
+                let declared_in =
+                    (component_vtable.get_bus_count)(self.component, K_AUDIO, K_INPUT);
+                let declared_out =
+                    (component_vtable.get_bus_count)(self.component, K_AUDIO, K_OUTPUT);
+                if crate::vst3::plugin_bus_counts_sane(declared_in, declared_out) {
+                    self.input_buses = declared_in;
+                    self.output_buses = declared_out;
+                    let channels = |direction: i32, count: i32| -> Vec<usize> {
+                        (0..count)
+                            .map(|index| {
+                                let mut arrangement: u64 = 0;
+                                if (vtable.get_bus_arrangement)(
+                                    self.processor,
+                                    direction,
+                                    index,
+                                    &mut arrangement,
+                                ) == K_RESULT_OK
+                                {
+                                    (arrangement.count_ones() as usize).clamp(1, 8)
+                                } else {
+                                    2
+                                }
+                            })
+                            .collect()
+                    };
+                    self.in_bus_channels = channels(K_INPUT, self.input_buses);
+                    self.out_bus_channels = channels(K_OUTPUT, self.output_buses);
+                    self.in_channels = self.in_bus_channels.first().copied().unwrap_or(0);
+                    self.out_channels = self.out_bus_channels.first().copied().unwrap_or(2);
+                    self.rebuild_bus_buffers();
+                }
             }
             Some((vtable.get_latency_samples)(self.processor))
         }
@@ -3186,5 +3623,363 @@ impl Drop for WindowsPlugin {
         // UI thread already gone: tear down here as a fallback.
         teardown_plugin(&self.editor);
         let _ = GUID::zeroed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mock IAudioProcessor whose behaviour the test switches:
+    /// 0 = write a known signal, 1 = write nothing and flag both
+    /// channels silent (legitimate VST3 silence), 2 = flag the
+    /// left channel silent but leave samples in both buffers,
+    /// 3 = aux-bus aliasing probe. Mirrors vst3_linux.rs tests.
+    static MOCK_PROCESS_MODE: std::sync::atomic::AtomicU8 =
+        std::sync::atomic::AtomicU8::new(0);
+    /// Serializes tests that drive the shared mock mode.
+    static MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Parameter edits the mock processor received through
+    /// ProcessData.inputParameterChanges, in delivery order.
+    static MOCK_PARAM_EDITS: std::sync::Mutex<Vec<(u32, f64)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    #[repr(C)]
+    struct MockProcessor {
+        vtable: *const IAudioProcessorVTable,
+    }
+
+    unsafe extern "system" fn mock_qi(
+        _this: *mut c_void,
+        _iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        *out = std::ptr::null_mut();
+        -1
+    }
+    unsafe extern "system" fn mock_add_ref(_this: *mut c_void) -> u32 {
+        2
+    }
+    unsafe extern "system" fn mock_release(this: *mut c_void) -> u32 {
+        drop(Box::from_raw(this as *mut MockProcessor));
+        0
+    }
+    unsafe extern "system" fn mock_process(_this: *mut c_void, data: *mut ProcessData) -> Tresult {
+        let data = &mut *data;
+        let frames = data.num_samples.max(0) as usize;
+        // Read inputParameterChanges exactly as a separated
+        // processor would: count, per-queue id, points.
+        if !data.input_parameter_changes.is_null() {
+            let changes = &**(data.input_parameter_changes
+                as *const *const IParameterChangesVTable);
+            let mut received = MOCK_PARAM_EDITS.lock().expect("mock edits lock");
+            for index in 0..(changes.get_parameter_count)(data.input_parameter_changes) {
+                let queue = (changes.get_parameter_data)(data.input_parameter_changes, index);
+                assert!(!queue.is_null());
+                let queue_vtable = &**(queue as *const *const IParamValueQueueVTable);
+                let id = (queue_vtable.get_parameter_id)(queue);
+                for point in 0..(queue_vtable.get_point_count)(queue) {
+                    let (mut offset, mut value) = (-1i32, f64::NAN);
+                    assert_eq!(
+                        (queue_vtable.get_point)(queue, point, &mut offset, &mut value),
+                        K_RESULT_OK
+                    );
+                    assert_eq!(offset, 0);
+                    received.push((id, value));
+                }
+            }
+        }
+        let main = &mut *data.outputs;
+        let left = *main.channel_buffers;
+        let right = *main.channel_buffers.add(1);
+        match MOCK_PROCESS_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => main.silence_flags = 3,
+            2 => {
+                main.silence_flags = 1;
+                for index in 0..frames {
+                    *left.add(index) = 0.9;
+                    *right.add(index) = 0.9;
+                }
+            }
+            3 => {
+                // Aux-bus aliasing probe: write distinct values
+                // to both aux channels, then copy aux channel 0
+                // to the main left. One aliased scratch buffer
+                // would read back the second channel's value.
+                let aux = &*data.outputs.add(1);
+                let aux_left = *aux.channel_buffers;
+                let aux_right = *aux.channel_buffers.add(1);
+                for index in 0..frames {
+                    *aux_left.add(index) = 0.1;
+                    *aux_right.add(index) = 0.2;
+                    *left.add(index) = *aux_left.add(index);
+                    *right.add(index) = *aux_right.add(index);
+                }
+            }
+            _ => {
+                for index in 0..frames {
+                    *left.add(index) = 0.5;
+                    *right.add(index) = -0.5;
+                }
+            }
+        }
+        K_RESULT_OK
+    }
+    unsafe extern "system" fn mock_arrangements(
+        _t: *mut c_void, _a: *mut u64, _b: i32, _c: *mut u64, _d: i32,
+    ) -> Tresult { K_RESULT_OK }
+    unsafe extern "system" fn mock_arrangement(
+        _t: *mut c_void, _a: i32, _b: i32, _c: *mut u64,
+    ) -> Tresult { K_RESULT_OK }
+    unsafe extern "system" fn mock_i32(_t: *mut c_void, _a: i32) -> Tresult { K_RESULT_OK }
+    unsafe extern "system" fn mock_u8(_t: *mut c_void, _a: u8) -> Tresult { K_RESULT_OK }
+    unsafe extern "system" fn mock_setup(_t: *mut c_void, _a: *mut ProcessSetup) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "system" fn mock_zero(_t: *mut c_void) -> u32 { 0 }
+
+    static MOCK_VTABLE: IAudioProcessorVTable = IAudioProcessorVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_qi,
+            add_ref: mock_add_ref,
+            release: mock_release,
+        },
+        set_bus_arrangements: mock_arrangements,
+        get_bus_arrangement: mock_arrangement,
+        can_process_sample_size: mock_i32,
+        get_latency_samples: mock_zero,
+        setup_processing: mock_setup,
+        set_processing: mock_u8,
+        process: mock_process,
+        get_tail_samples: mock_zero,
+    };
+
+    fn mock_plugin() -> WindowsPlugin {
+        let mut plugin = WindowsPlugin::dummy_for_test();
+        plugin.processor = Box::into_raw(Box::new(MockProcessor {
+            vtable: &MOCK_VTABLE,
+        })) as *mut c_void;
+        plugin
+    }
+
+    #[test]
+    fn silent_plugin_never_replays_the_previous_block() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        let mut plugin = mock_plugin();
+        let mode = |value: u8| {
+            MOCK_PROCESS_MODE.store(value, std::sync::atomic::Ordering::SeqCst)
+        };
+        mode(0);
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        assert!(block.chunks_exact(2).all(|f| f == [0.5, -0.5]));
+        // Writes nothing + silence flags: silence, not the
+        // previous block at full level.
+        mode(1);
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        assert!(block.iter().all(|s| *s == 0.0), "stale block replayed");
+        // Flagged-left with samples left behind: the flag wins,
+        // the unflagged channel sounds.
+        mode(2);
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        assert!(block.chunks_exact(2).all(|f| f == [0.0, 0.9]));
+        mode(0);
+    }
+
+    /// performEdit (UI thread) -> coalescing queue ->
+    /// inputParameterChanges at the next process block, latest
+    /// intent per parameter.
+    #[test]
+    fn perform_edit_reaches_processor_coalesced_latest_intent() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        MOCK_PROCESS_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        MOCK_PARAM_EDITS.lock().expect("mock edits").clear();
+        let mut plugin = mock_plugin();
+        let handler = component_handler(
+            plugin.restart_flags.clone(),
+            plugin.param_edits.clone(),
+            plugin.state_dirty.clone(),
+        );
+        unsafe {
+            // A drag on parameter 7 plus one edit on 9, and a
+            // non-finite edit that must never queue.
+            assert_eq!(handler_perform_edit(handler, 7, 0.1), K_RESULT_OK);
+            assert_eq!(handler_perform_edit(handler, 7, 0.2), K_RESULT_OK);
+            assert_eq!(handler_perform_edit(handler, 9, 0.75), K_RESULT_OK);
+            assert_eq!(handler_perform_edit(handler, 7, 0.3), K_RESULT_OK);
+            assert_eq!(handler_perform_edit(handler, 11, f64::NAN), K_RESULT_OK);
+        }
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        assert_eq!(
+            *MOCK_PARAM_EDITS.lock().expect("mock edits"),
+            vec![(9, 0.75), (7, 0.3)],
+            "latest value per parameter, recency order, no NaN"
+        );
+        // Delivered once: the next block carries no edits.
+        MOCK_PARAM_EDITS.lock().expect("mock edits").clear();
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        assert!(MOCK_PARAM_EDITS.lock().expect("mock edits").is_empty());
+        unsafe { handler_release(handler) };
+    }
+
+    /// Steady-state process allocates nothing host-side: bus
+    /// descriptors, channel pointer arrays, the edit queue /
+    /// drain buffer and the parameter-change pool are all
+    /// preallocated and reused. Capacities (and the pooled
+    /// queue count) must be identical after warm-up blocks
+    /// that include editor edits. Before this, every block
+    /// allocated the bus/pointer Vecs plus two boxed
+    /// ParameterChanges (with a boxed queue and points Vec
+    /// per edit).
+    #[test]
+    fn process_reuses_preallocated_buffers_in_steady_state() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        MOCK_PROCESS_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut plugin = mock_plugin();
+        let capacities = |plugin: &WindowsPlugin| {
+            (
+                plugin.in_buses.capacity(),
+                plugin.out_buses.capacity(),
+                plugin.in_channel_ptrs[0].capacity(),
+                plugin.out_channel_ptrs[0].capacity(),
+                plugin.drained_edits.capacity(),
+                plugin.input_changes.queues.capacity(),
+                plugin.input_changes.queues.len(),
+                plugin.output_changes.queues.capacity(),
+                plugin.param_edits.lock().expect("queue").capacity(),
+            )
+        };
+        for _ in 0..3 {
+            crate::vst3::queue_param_edit(
+                &mut plugin.param_edits.lock().expect("queue"),
+                7,
+                0.5,
+            );
+            let mut block = vec![0.25f32; 480];
+            assert!(plugin.process(&mut block));
+        }
+        let warmed = capacities(&plugin);
+        for _ in 0..100 {
+            crate::vst3::queue_param_edit(
+                &mut plugin.param_edits.lock().expect("queue"),
+                7,
+                0.6,
+            );
+            let mut block = vec![0.25f32; 480];
+            assert!(plugin.process(&mut block));
+            assert_eq!(capacities(&plugin), warmed, "steady-state capacity grew");
+        }
+    }
+
+    /// Aux output channels get distinct scratch buffers.
+    #[test]
+    fn aux_output_channels_do_not_alias_one_scratch() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        let mut plugin = mock_plugin();
+        plugin.output_buses = 2;
+        plugin.out_bus_channels = vec![2, 2];
+        MOCK_PROCESS_MODE.store(3, std::sync::atomic::Ordering::SeqCst);
+        let mut block = vec![0.25f32; 480];
+        assert!(plugin.process(&mut block));
+        MOCK_PROCESS_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            block.chunks_exact(2).all(|frame| frame == [0.1, 0.2]),
+            "aux channels aliased: {block:?}"
+        );
+    }
+
+    /// IParameterChanges/IParamValueQueue vtable contract:
+    /// dedupe on add, inline+overflow points, out-of-range
+    /// (including negative) indices rejected, QI by IID.
+    #[test]
+    fn parameter_changes_vtable_contract() {
+        let mut changes = ParameterChanges::new();
+        let ptr = changes.as_ptr();
+        unsafe {
+            let vtable = &**(ptr as *const *const IParameterChangesVTable);
+            assert_eq!((vtable.get_parameter_count)(ptr), 0);
+            assert!((vtable.get_parameter_data)(ptr, 0).is_null());
+            assert!((vtable.get_parameter_data)(ptr, -1).is_null());
+            let (mut index_a, mut index_b) = (-1i32, -1i32);
+            let id = 42u32;
+            let queue_a = (vtable.add_parameter_data)(ptr, &id, &mut index_a);
+            let queue_b = (vtable.add_parameter_data)(ptr, &id, &mut index_b);
+            assert_eq!(queue_a, queue_b, "same id dedupes to one queue");
+            assert_eq!((index_a, index_b), (0, 0));
+            assert_eq!((vtable.get_parameter_count)(ptr), 1);
+            let queue_vtable = &**(queue_a as *const *const IParamValueQueueVTable);
+            assert_eq!((queue_vtable.get_parameter_id)(queue_a), 42);
+            for point in 0..6 {
+                let mut added = -1i32;
+                assert_eq!(
+                    (queue_vtable.add_point)(queue_a, point, point as f64 / 10.0, &mut added),
+                    K_RESULT_OK
+                );
+                assert_eq!(added, point);
+            }
+            assert_eq!((queue_vtable.get_point_count)(queue_a), 6);
+            let (mut offset, mut value) = (-1i32, f64::NAN);
+            assert_eq!(
+                (queue_vtable.get_point)(queue_a, 5, &mut offset, &mut value),
+                K_RESULT_OK
+            );
+            assert_eq!((offset, value), (5, 0.5));
+            // Negative / past-end indices fail, never alias 0.
+            assert_eq!(
+                (queue_vtable.get_point)(queue_a, -1, &mut offset, &mut value),
+                1
+            );
+            assert_eq!(
+                (queue_vtable.get_point)(queue_a, 6, &mut offset, &mut value),
+                1
+            );
+            // QI: own IID and FUnknown pass, others refuse.
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (vtable.unknown.query_interface)(ptr, &iid_iparameter_changes(), &mut out),
+                K_RESULT_OK
+            );
+            assert_eq!(out, ptr);
+            assert_eq!(
+                (vtable.unknown.query_interface)(ptr, &iid_icomponent(), &mut out),
+                -1
+            );
+            assert!(out.is_null());
+            // Release never frees the pooled host object.
+            assert_eq!((vtable.unknown.release)(ptr), 1);
+            assert_eq!((vtable.get_parameter_count)(ptr), 1);
+        }
+        // Reset reuses the pooled queue for the next block.
+        changes.reset();
+        assert_eq!(changes.active, 0);
+        let (_, queue) = changes.add_data(7).expect("queue slot");
+        assert!(!queue.is_null());
+        assert_eq!(changes.queues.len(), 1, "pool reused, not regrown");
+        assert_eq!(changes.queues[0].parameter_id, 7);
+        assert_eq!(changes.queues[0].point_count, 0);
+    }
+
+    /// restartComponent with no processor (dummy) or an
+    /// io-change with no component must not dereference null;
+    /// process() with no processor fails closed.
+    #[test]
+    fn poll_latency_change_null_guards() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        let mut plugin = WindowsPlugin::dummy_for_test();
+        plugin
+            .restart_flags
+            .store(2 | 8, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(plugin.poll_latency_change(), None);
+        let mut block = vec![0.25f32; 480];
+        assert!(!plugin.process(&mut block), "null processor fails closed");
+        let mut plugin = mock_plugin();
+        plugin
+            .restart_flags
+            .store(2 | 8, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(plugin.poll_latency_change(), Some(0));
     }
 }
