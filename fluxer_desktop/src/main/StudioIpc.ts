@@ -29,6 +29,7 @@ import {
 	vst3BlacklistKey,
 	vst3CatalogDecision,
 	vst3ModuleFingerprint,
+	vst3RepointedPath,
 	withAuthorizationInfo,
 	type DiscoveredPlugin,
 } from '@electron/studio/Vst3Host';
@@ -85,6 +86,8 @@ import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
 import {PcmCreditGate} from '@electron/studio/PcmCreditGate';
 import {PcmTargetClaim, type PcmTargetClaimKind} from '@electron/studio/PcmTargetClaim';
+import {DiscordPcmDeferredQueue, handleDeferredDiscordPcmFrame, type DiscordPcmFrameDeps} from '@electron/studio/DiscordPcmDeferredQueue';
+import type {StudioPcmRoutingSnapshot} from '@fluxer/desktop_ipc/src/StudioPcmRoutingContract';
 import type {MasterPcmStamp} from '@electron/studio/MasterPcmStamp';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
@@ -775,27 +778,27 @@ let bus252DroppedTargetDestroyedFrames = 0;
 let bus1ForwardedDiscordTargetFrames = 0;
 let bus2ForwardedFrames = 0;
 let bus2DroppedNoTargetFrames = 0;
+/** Bus-2 proven frames main's gate re-check dropped (not in
+ * call/share, share disabled/unselected, screen direct won,
+ * proof no longer Proven): was silent, unlike bus 1. */
+let bus2DroppedGateFrames = 0;
+/** Bus-253/252 frames arriving while Discord sending is off. */
+let discordPcmDroppedNotSendingFrames = 0;
 /** Fluxer-priority order proof: Discord send-tap frames
- * deferred one microtask behind same-chunk bus1/2 frames. */
-let discordPcmDeferredFrames = 0;
-let discordPcmDeferredFlushes = 0;
-let discordPcmDeferredDroppedFrames = 0;
-const discordPcmDeferredQueue: Array<() => void> = [];
-let discordPcmDeferredScheduled = false;
+ * deferred one microtask behind same-chunk bus1/2 frames
+ * (DiscordPcmDeferredQueue owns cap/order/exception isolation;
+ * a throwing frame never loses the rest of the flush, and the
+ * parser try/catch cannot see these exceptions because
+ * onDiscordPcm only queues the microtask). */
+const discordPcmDeferred = new DiscordPcmDeferredQueue({
+	onException: (error) => {
+		logger.warn('Discord PCM deferred handler failed', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	},
+});
 function deferDiscordPcm(frame: () => void): void {
-	if (discordPcmDeferredQueue.length >= 1000) {
-		discordPcmDeferredDroppedFrames += 1;
-		return;
-	}
-	discordPcmDeferredQueue.push(frame);
-	discordPcmDeferredFrames += 1;
-	if (discordPcmDeferredScheduled) return;
-	discordPcmDeferredScheduled = true;
-	queueMicrotask(() => {
-		discordPcmDeferredScheduled = false;
-		discordPcmDeferredFlushes += 1;
-		for (const run of discordPcmDeferredQueue.splice(0)) run();
-	});
+	discordPcmDeferred.defer(frame);
 }
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
@@ -807,7 +810,9 @@ function registerStudioWindow(
 	registeredWindowIds.add(webContentsId);
 	if (claimKind != null) {
 		const result = pcmTargetClaim.claim(claimKind, webContentsId);
-		if (!result.claimed) {
+		// Once per denial episode: activity reports re-assert
+		// claims and a truthful denial must not warn per report.
+		if (!result.claimed && !result.denialRepeated) {
 			logger.warn('Studio PCM target claim denied', {
 				claimKind,
 				webContentsId,
@@ -1104,40 +1109,61 @@ function suppressionMaterialKey(): string {
 	return `${suppressionMaterialKeyOf(studioEngine.getSuppressionState())}|${retiringKey}`;
 }
 
+/** PCM routing hop evidence, one producer for bridge state
+ * and engine status. The settings diagnostics read engine
+ * status at 1 Hz; riding that read (instead of a bridge-state
+ * poll) keeps a settings window from registering itself as a
+ * studio window just to look at counters. Typed by the shared
+ * contract, so a dropped/renamed counter fails compilation
+ * here rather than silently vanishing from the UI. */
+function pcmRoutingSnapshot(): StudioPcmRoutingSnapshot {
+	const pcmParser = studioEngine.getPcmParserCounters();
+	const claim = pcmTargetClaim.snapshot();
+	const deferred = discordPcmDeferred.counters();
+	return {
+		...claim,
+		forwardedFrames: pcmForwardedFrames,
+		droppedNoTargetFrames: pcmDroppedNoTargetFrames,
+		targetStealsPrevented: claim.counters.targetStealsPrevented,
+		targetClaims: claim.counters.targetClaims,
+		bus1ForwardedFrames,
+		bus1ForwardedVoiceTargetFrames,
+		bus1ForwardedMicTestTargetFrames,
+		bus1DroppedNoTargetFrames,
+		bus1DroppedNoTargetWhileMicTestFrames,
+		bus1DroppedActivityGateFrames,
+		bus1ForwardedDiscordTargetFrames,
+		bus252ForwardedFrames,
+		bus252ForwardedVoiceTargetFrames,
+		bus252ForwardedDiscordTargetFrames,
+		bus252ForwardedMicTestTargetFrames,
+		bus252DroppedNoTargetFrames,
+		bus252DroppedTargetDestroyedFrames,
+		bus2ForwardedFrames,
+		bus2DroppedNoTargetFrames,
+		bus2DroppedGateFrames,
+		discordPcmDroppedNotSendingFrames,
+		discordPcmDeferredFrames: deferred.deferredFrames,
+		discordPcmDeferredFlushes: deferred.flushes,
+		discordPcmDeferredDroppedFrames: deferred.droppedCapFrames,
+		discordPcmDeferredExceptions: deferred.exceptions,
+		activityOwners: activityAggregator.activityOwners(),
+		engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
+		engineDiscordMasterDroppedFrames: studioEngine.getDiscordMasterPcmDroppedFrames(),
+		enginePcmCorruptHeaderResyncs: pcmParser.pcmCorruptHeaderResyncs,
+		enginePcmResyncDiscardedBytes: pcmParser.pcmResyncDiscardedBytes,
+		enginePcmUnknownBusFrames: pcmParser.pcmUnknownBusFrames,
+		enginePcmCallbackExceptions: pcmParser.pcmCallbackExceptions,
+		pcmCredit: pcmCreditGate.snapshot(),
+	};
+}
+
 function bridgeState(): unknown {
 	const settings = cachedProfile?.settings;
 	const diag = studioEngine.getLatencyDiagnostics();
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
-		pcmRouting: {
-			...pcmTargetClaim.snapshot(),
-			forwardedFrames: pcmForwardedFrames,
-			droppedNoTargetFrames: pcmDroppedNoTargetFrames,
-			targetStealsPrevented:
-				pcmTargetClaim.snapshot().counters.targetStealsPrevented,
-			targetClaims: pcmTargetClaim.snapshot().counters.targetClaims,
-			bus1ForwardedFrames,
-			bus1ForwardedVoiceTargetFrames,
-			bus1ForwardedMicTestTargetFrames,
-			bus1DroppedNoTargetFrames,
-			bus1DroppedNoTargetWhileMicTestFrames,
-			bus1DroppedActivityGateFrames,
-			bus1ForwardedDiscordTargetFrames,
-			bus252ForwardedFrames,
-			bus252ForwardedVoiceTargetFrames,
-			bus252ForwardedDiscordTargetFrames,
-			bus252ForwardedMicTestTargetFrames,
-			bus252DroppedNoTargetFrames,
-			bus252DroppedTargetDestroyedFrames,
-			bus2ForwardedFrames,
-			bus2DroppedNoTargetFrames,
-			discordPcmDeferredFrames,
-			discordPcmDeferredFlushes,
-			discordPcmDeferredDroppedFrames,
-			activityOwners: activityAggregator.activityOwners(),
-			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
-			pcmCredit: pcmCreditGate.snapshot(),
-		},
+		pcmRouting: pcmRoutingSnapshot(),
 		// Retiring capture evidence at top level (renderer
 		// reach): source, count, reaped, pending age, named
 		// no-send sources, episode/expiry/recovery/discarded
@@ -1365,37 +1391,28 @@ function flushQueuedDiscordShareBacklog(): void {
 	flushDiscordShareBacklog();
 	lastDiscordPcmContainedShare = false;
 }
+// Decision (flush-time sending recheck, share-backlog flush,
+// accepted-only flag) lives in DiscordPcmDeferredQueue so it is
+// behavior-testable; this wiring only supplies main's state and
+// effects (closures read the live lets; one deps object, no
+// per-frame allocation). Only the displayed Discord send gain
+// applies on top of the tap.
+const discordPcmFrameDeps: DiscordPcmFrameDeps = {
+	isSending: () => isDiscordVoiceSendGateOpen() && lastActivity.discordSending,
+	flushQueuedShareBacklog: flushQueuedDiscordShareBacklog,
+	flushShareBacklog: flushDiscordShareBacklog,
+	lastContainedShare: () => lastDiscordPcmContainedShare,
+	setLastContainedShare: (value) => {
+		lastDiscordPcmContainedShare = value;
+	},
+	push: (frame, share) =>
+		pushDiscordPcm(scaleDiscordSendPcm(frame, cachedProfile?.discord.gainDb ?? 0), share),
+	noteDroppedNotSending: () => {
+		discordPcmDroppedNotSendingFrames += 1;
+	},
+};
 function handleDiscordPcm(samples: Float32Array, containsShare: boolean): void {
-		// Engine Discord tap: bus 253 Master-only, bus 252
-		// Master + designated-output direct share (proof-gated
-		// in StudioEngine by episode stamp). Screen-share
-		// direct audio is never added. Only the displayed
-		// Discord send gain applies on top.
-		if (!isDiscordVoiceSendGateOpen() || !lastActivity.discordSending) {
-			// Sending already ended (gate closed / activity
-			// off) but a share frame still arrived: the queued
-			// share-containing backlog must not survive into
-			// the next send episode, and the flag must not stay
-			// set to charge its Master backlog to the share
-			// counter.
-			flushQueuedDiscordShareBacklog();
-			return;
-		}
-		if (!containsShare && lastDiscordPcmContainedShare) {
-			// Share left the Discord mix (proof flip): discard
-			// the queued share-containing backlog instead of
-			// letting it play out, then queue Master-only.
-			flushDiscordShareBacklog();
-		}
-		const accepted = pushDiscordPcm(
-			scaleDiscordSendPcm(samples, cachedProfile?.discord.gainDb ?? 0),
-			containsShare,
-		);
-		// Only a queued frame moves the flag: a frame the
-		// adapter rejected (not sending / not ready) queued
-		// nothing, and flagging it would charge the next
-		// episode's Master backlog to the share counter.
-		if (accepted) lastDiscordPcmContainedShare = containsShare;
+	handleDeferredDiscordPcmFrame(samples, containsShare, discordPcmFrameDeps);
 }
 const studioEngine = new StudioEngine({
 	// Latch transitions reach the renderer mirror immediately,
@@ -1446,6 +1463,8 @@ const studioEngine = new StudioEngine({
 			lastActivity.screenShareAudioDirect !== true
 		) {
 			queuePcmForRenderer(2, 2, samples);
+		} else {
+			bus2DroppedGateFrames += 1;
 		}
 	},
 	onDiscordPcm: (samples, containsShare) => {
@@ -2158,6 +2177,8 @@ export function registerStudioIpcHandlers(): void {
 		// Parallelism is bounded so a large plugin folder cannot
 		// saturate a low-spec machine.
 		let scanCache = force ? emptyVst3ScanCache() : loadVst3ScanCache(dataBase());
+		let forceCacheClearFailed = false;
+		let scanCacheSaveFailed = false;
 		if (force) {
 			// Discard the old cache up front, in the file as well as
 			// memory: a background scan from before the force must
@@ -2165,7 +2186,10 @@ export function registerStudioIpcHandlers(): void {
 			// (its generation is stale, so its writes are dropped),
 			// and merging this scan's entries over the file must not
 			// bring the old entries back either.
-			saveVst3ScanCache(dataBase(), scanCache);
+			forceCacheClearFailed = !saveVst3ScanCache(dataBase(), scanCache);
+			if (forceCacheClearFailed) {
+				logger.warn('VST3 scan cache force-clear could not be written; this scan will not merge the discarded file back');
+			}
 		}
 		// Entries this scan actually produced. Saves merge only these
 		// over the file's current contents, so a concurrent scan's
@@ -2173,10 +2197,21 @@ export function registerStudioIpcHandlers(): void {
 		let dirtyScanCache = emptyVst3ScanCache();
 		const persistScanCache = (): void => {
 			if (!isCurrentGeneration()) return;
-			saveVst3ScanCache(
+			// A failed force-clear left discarded entries in the
+			// file: merging over it would resurrect them, so the
+			// first successful write is this scan's entries only.
+			const saved = saveVst3ScanCache(
 				dataBase(),
-				mergeVst3ScanCaches(loadVst3ScanCache(dataBase()), dirtyScanCache),
+				mergeVst3ScanCaches(
+					forceCacheClearFailed ? emptyVst3ScanCache() : loadVst3ScanCache(dataBase()),
+					dirtyScanCache,
+				),
 			);
+			if (saved) forceCacheClearFailed = false;
+			if (!saved && !scanCacheSaveFailed) {
+				logger.warn('VST3 scan cache could not be written (read-only data folder?); scanning continues, cache stays in memory');
+			}
+			scanCacheSaveFailed = !saved;
 		};
 		// Coalesce cache persistence: each finished module used to
 		// reload + rewrite the whole cache file (O(n²) on a large
@@ -2510,17 +2545,16 @@ export function registerStudioIpcHandlers(): void {
 		// saved slots: re-point them by classId to the scanned path.
 		// A superseded scan must not rewrite the profile from its
 		// stale catalog; the force scan that replaced it will.
-		try {
-			if (scanMode === 'catalog') throw new Error('catalog read: no re-pointing');
-			if (!isCurrentGeneration()) throw new Error('scan superseded');
+		if (scanMode !== 'catalog' && isCurrentGeneration()) try {
 			const current = currentProfile();
 			let changed = false;
 			const repoint = <T extends {classId: string | null; path: string}>(slot: T): T => {
-				if (slot.classId == null || slot.path === '') return slot;
-				const match = catalog.find((plugin) => plugin.classId != null && plugin.classId.toLowerCase() === slot.classId!.toLowerCase());
-				if (match == null || match.path === slot.path) return slot;
+				// Duplicate classId copies: a slot whose own path
+				// is still catalogued is never moved (Vst3Host).
+				const repointed = vst3RepointedPath(slot, catalog);
+				if (repointed == null) return slot;
 				changed = true;
-				return {...slot, path: match.path};
+				return {...slot, path: repointed};
 			};
 			const slots = current.voiceFx.vst3Slots.map(repoint);
 			const strips = current.strips.map((strip) =>
@@ -2543,7 +2577,14 @@ export function registerStudioIpcHandlers(): void {
 				cachedProfile = saved;
 				studioEngine.configure(saved);
 			}
-		} catch { /* re-resolution is best-effort */ }
+		} catch (error) {
+			// Best-effort for the catalog, but a failed profile
+			// save here must not vanish: slots keep the old path
+			// and the log names why.
+			logger.warn('VST3 slot re-pointing after scan failed', {
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
 		// Blacklist read once for the whole catalog (this used to load
 		// + migrate the profile once per plug-in — hundreds of times
 		// with WaveShell expanded).
@@ -3079,6 +3120,11 @@ export function registerStudioIpcHandlers(): void {
 		activeSources: activityAggregator.activeSources(),
 		gateOverwritePrevented: activityAggregator.gateOverwritePrevented,
 		pttGateOverwritePrevented: activityAggregator.pttGateOverwritePrevented,
+		// Same hop evidence bridge state carries: the settings
+		// diagnostics already read this at 1 Hz, so the counters
+		// reach the UI without a second poll or a window
+		// registration side effect.
+		pcmRouting: pcmRoutingSnapshot(),
 	}));
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
 		if (!isPluginGateOpen()) {
