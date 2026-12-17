@@ -1137,6 +1137,29 @@ describe('parseEngineEvent editor diagnostics', () => {
 		engine.shutdownNow();
 	});
 
+	it('counts Master bus-1 parser drops (non-stereo, duplicate seq), never silent', () => {
+		let masterFrames = 0;
+		const engine = new StudioEngine({onMasterPcm: () => { masterFrames += 1; }});
+		const priv = engine as unknown as {handlePcmChunk: (chunk: Buffer) => void};
+		const frame = (seq: number, channels = 2): Buffer => {
+			const buf = Buffer.alloc(16 + 2 * channels * 4);
+			buf.write('FXP2', 0, 'ascii');
+			buf[4] = 1;
+			buf[5] = channels;
+			buf.writeUInt16LE(2, 6);
+			buf.writeUInt32LE(seq, 8);
+			buf.writeUInt32LE(0, 12);
+			return buf;
+		};
+		priv.handlePcmChunk(frame(1));
+		priv.handlePcmChunk(frame(1)); // duplicate seq
+		priv.handlePcmChunk(frame(2, 1)); // non-stereo
+		priv.handlePcmChunk(frame(2));
+		expect(masterFrames).toBe(2);
+		expect(engine.getMasterPcmDroppedFrames()).toBe(2);
+		engine.shutdownNow();
+	});
+
 	it('forwards share PCM only for the current Proven episode stamp', () => {
 		let shareFrames = 0;
 		const discord: Array<boolean> = [];
