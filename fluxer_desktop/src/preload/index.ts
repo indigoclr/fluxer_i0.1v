@@ -1110,6 +1110,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	scanVst3: (folders: unknown, force?: unknown) =>
 		ipcRenderer.invoke('fluxer-studio:scan-vst3', folders, force === true ? true : force === 'explicit' ? 'explicit' : false),
 	updateActivity: (activity: unknown) => ipcRenderer.invoke('fluxer-studio:update-activity', activity),
+	recoverPcmClaim: (kind: unknown) => ipcRenderer.invoke('fluxer-studio:recover-pcm-claim', kind),
 	powerPlan: () => ipcRenderer.invoke('fluxer-studio:power-plan'),
 	clearBlacklist: () => ipcRenderer.invoke('fluxer-studio:clear-blacklist'),
 	clearBlacklistEntry: (entry: unknown) => ipcRenderer.invoke('fluxer-studio:clear-blacklist-entry', entry),
