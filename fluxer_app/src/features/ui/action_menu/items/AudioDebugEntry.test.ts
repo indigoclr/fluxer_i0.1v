@@ -13,7 +13,8 @@ import {describe, expect, it} from 'vitest';
  * regression being pinned.
  */
 function source(relative: string): string {
-	return readFileSync(new URL(relative, import.meta.url), 'utf8');
+	// Windows checkout is CRLF; wiring assertions are LF-shaped.
+	return readFileSync(new URL(relative, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 }
 
 const ENTRY = '<AudioDebugMenuSection';
