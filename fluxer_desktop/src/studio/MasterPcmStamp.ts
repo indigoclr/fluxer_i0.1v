@@ -36,7 +36,9 @@ export interface MasterGateValues {
 	readonly voiceSendMuted: boolean;
 	readonly pushToTalkGated: boolean;
 	/** Effective block: renderer block OR fixed-input
-	 * failure OR gate-ack latch. */
+	 * failure OR gate-ack latch (incl. its provisional
+	 * lift, which unblocks the wire only to obtain proof
+	 * while every snapshot still reports failed). */
 	readonly masterSendBlocked: boolean;
 }
 
