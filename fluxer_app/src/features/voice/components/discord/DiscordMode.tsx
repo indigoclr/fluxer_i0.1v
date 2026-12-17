@@ -391,6 +391,9 @@ export interface DiscordNotificationInfo {
 	voiceAction?: 'join' | 'leave' | null;
 	voicePreviousChannelId?: string | null;
 	createdAt: string;
+	/** Persisted read/unread judgment (mention/DM/guild only;
+	 * voice notices are non-retained and never carry it). */
+	read?: boolean;
 }
 interface StudioProfileLike {
 	discord: {
@@ -428,6 +431,9 @@ interface DiscordModeApi {
 	discordAction(action: string, payload: unknown): Promise<DiscordActionResult<Record<string, unknown>>>;
 	discordSetReceiving(enabled: boolean): Promise<DiscordActionResult<DiscordBotStateInfo>>;
 	discordNotifications(): Promise<Array<DiscordNotificationInfo>>;
+	discordNotificationsMarkRead?(selector: {
+		ids?: Array<string>; channelId?: string | null; authorId?: string | null; guildId?: string | null;
+	}): Promise<{markedRead: number}>;
 	engineStatus?(): Promise<{
 		running?: boolean;
 		ready?: boolean;
@@ -519,8 +525,38 @@ function totalUnreadCount(): number {
 	return discordUnreadTotal(unreadByChannel);
 }
 
+/** Report opened/on-screen targets to main's persisted
+ * read/unread ledger so replay after restart/re-login never
+ * re-badges what was already seen. Fire-and-forget: a failed
+ * report only risks a stale badge, never blocks the UI. */
+function reportDiscordNotificationsRead(selector: {
+	ids?: Array<string>; channelId?: string | null; authorId?: string | null; guildId?: string | null;
+}): void {
+	// Flip the local list rows too, so ［未読］ matches the badge
+	// in this session without waiting for a replay.
+	const ids = selector.ids != null ? new Set(selector.ids) : null;
+	let flipped = false;
+	notifications = notifications.map((notice) => {
+		if (notice.kind === 'voice' || notice.read === true) return notice;
+		const match =
+			(ids != null && ids.has(notice.id)) ||
+			(selector.channelId != null && notice.channelId === selector.channelId) ||
+			(selector.authorId != null && notice.kind === 'dm' && notice.authorId === selector.authorId) ||
+			(selector.guildId != null && notice.kind === 'guild' && notice.guildId === selector.guildId);
+		if (!match) return notice;
+		flipped = true;
+		return {...notice, read: true};
+	});
+	if (flipped) emit();
+	try {
+		void getDiscordModeApi()?.discordNotificationsMarkRead?.(selector)?.catch(() => null);
+	} catch {
+		// Bridge absence must never break badge clearing.
+	}
+}
 /** Clear only the opened channel/voice/thread badge. */
 function clearChannelBadge(channelId: string): void {
+	reportDiscordNotificationsRead({channelId});
 	const next = clearDiscordUnread(unreadByChannel, channelId);
 	if (next !== unreadByChannel) {
 		unreadByChannel = next;
@@ -537,6 +573,7 @@ function clearChannelBadgeThrough(channelId: string, throughMs: number | null): 
 	if (next !== unreadByChannel) {
 		unreadByChannel = next;
 		emit();
+		reportDiscordNotificationsRead({channelId});
 	}
 	return !unreadByChannel.has(channelId);
 }
@@ -545,11 +582,13 @@ function clearDmBadgeThrough(authorId: string, throughMs: number | null): boolea
 	if (next !== unreadByChannel) {
 		unreadByChannel = next;
 		emit();
+		reportDiscordNotificationsRead({authorId});
 	}
 	return discordDmUnread(unreadByChannel, authorId) === 0;
 }
 /** Clear only the guild-level (server added) badge for a guild. */
 function clearGuildBadge(guildId: string): void {
+	reportDiscordNotificationsRead({guildId});
 	clearChannelBadge(`guild:${guildId}`);
 }
 /** Bot voice leave/disconnect: drop live voice badges (one
@@ -562,14 +601,24 @@ function clearVoiceBadges(channelId: string | null = null): void {
 		emit();
 	}
 }
-/** Logout / token deletion: no old badges, notices or toast remain. */
-function clearAllDiscordBadges(): void {
-	unreadByChannel = new Map();
-	notifications = [];
+/** Session clear. Default (logout/disconnect/login failure):
+ * mention/DM/guild read/unread judgment is retained — badges
+ * and the notice list survive the logged-out period, matching
+ * main's persisted ledger; only live voice badges and the
+ * toast go (VC non-retention). `full` (token deletion / Bot
+ * identity change) drops everything, as main's ledger was
+ * cleared with the token. */
+function clearAllDiscordBadges(full: boolean = false): void {
+	if (full) {
+		unreadByChannel = new Map();
+		notifications = [];
+		seenNotificationIds.clear();
+	} else {
+		unreadByChannel = clearDiscordVoiceUnread(unreadByChannel);
+	}
 	toast = null;
 	if (toastTimer != null) window.clearTimeout(toastTimer);
 	toastTimer = null;
-	seenNotificationIds.clear();
 	emit();
 }
 function setOpenDestination(
@@ -664,6 +713,10 @@ function pushNotification(notification: DiscordNotificationInfo, replayedHistory
 	// list row or toast. The id stays in the seen set above so a
 	// repeated replay cannot revive it either.
 	if (replayedHistory && notification.kind === 'voice') return;
+	// A notice already judged read in main's ledger (seen
+	// before logout/restart) is listed for reference but never
+	// re-badges or toasts.
+	const alreadyRead = notification.kind !== 'voice' && notification.read === true;
 	notifications = [notification, ...notifications].slice(0, 50);
 	// Mention/DM/guild live events and startup history badge
 	// identically: a notice that arrived while Discord mode was
@@ -677,12 +730,18 @@ function pushNotification(notification: DiscordNotificationInfo, replayedHistory
 		notification.kind === 'dm'
 			? notification.title.replace(/^Discord DM:\s*/, '') || null
 			: null;
+	const beforeUnread = unreadByChannel;
 	unreadByChannel = applyDiscordNotificationUnread(
 		unreadByChannel,
 		{...notification, authorName, replayedHistory},
 		{modeOpen, ...openDestination},
 	);
-	if (!modeOpen) {
+	if (!alreadyRead && notification.kind !== 'voice' && unreadByChannel === beforeUnread) {
+		// Arrived while its target was already on screen: judged
+		// read immediately so it cannot badge after a restart.
+		reportDiscordNotificationsRead({ids: [notification.id]});
+	}
+	if (!modeOpen && !alreadyRead) {
 		toast = notification;
 		if (toastTimer != null) window.clearTimeout(toastTimer);
 		toastTimer = window.setTimeout(() => {
@@ -1280,7 +1339,9 @@ function DiscordModeScreen() {
 
 
 	// Logout / token deletion / login failure: old guilds, channels,
-	// members, overview, history, selection, URLs and badges go.
+	// members, overview, history, selection and URLs go. Mention/
+	// DM/guild read/unread badges are retained across logout
+	// (persisted ledger judgment); token deletion clears fully.
 	// The history generation bumps and every flight is abandoned
 	// first, so a late old-session result cannot repaint,
 	// repopulate the cleared cache, or resurrect its proof.
@@ -1322,6 +1383,10 @@ function DiscordModeScreen() {
 		setHistoryLoading(false); historyLoadingOwnerRef.current = '';
 		pendingBadgeClearRef.current = null;
 		guildCache.clear(); historyCache.clear();
+		// Different Bot: main cleared the old ledger with the
+		// token, so old read/unread judgment goes too; the new
+		// Bot's notices arrive live / by catch-up from here.
+		clearAllDiscordBadges(true);
 	}, []);
 
 	const refreshGuild = useCallback(
@@ -2913,7 +2978,7 @@ function DiscordModeScreen() {
 										}
 										data-flx="discord.mode.notification"
 									>
-										{notice.title}: {notice.body}
+										{notice.kind !== 'voice' && notice.read !== true ? '［未読］' : ''}{notice.title}: {notice.body}
 									</button>
 								</li>
 							))}
@@ -3460,7 +3525,7 @@ function DiscordModeScreen() {
 								onClick={saveToken} data-flx="discord.settings.token-save">保存</button>
 							<button type="button" className={styles.button} disabled={!hasToken}
 								onClick={() => { if (!window.confirm('保存済みトークンを削除しますか？')) return;
-									(() => { clearDiscordSessionState(); return api.clearDiscordToken(); })().then(async () => { setBot(null); setHasToken(false); say('トークンを削除しました。'); await loadDiscordSettings(); await refreshAll(); }).catch(() => say('トークン削除に失敗しました。再度お試しください。', false));
+									(() => { clearDiscordSessionState(); clearAllDiscordBadges(true); return api.clearDiscordToken(); })().then(async () => { setBot(null); setHasToken(false); say('トークンを削除しました。'); await loadDiscordSettings(); await refreshAll(); }).catch(() => say('トークン削除に失敗しました。再度お試しください。', false));
 								}} data-flx="discord.settings.token-delete">削除</button>
 							<button type="button" className={styles.button}
 								onClick={() => void (() => { if (!loggedIn) clearDiscordSessionState(); return api.discordValidate(); })().then(async (result) => {
