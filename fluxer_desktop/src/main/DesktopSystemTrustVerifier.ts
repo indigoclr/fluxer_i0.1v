@@ -440,14 +440,41 @@ function verifyAgainstDesktopSystemTrust(
 	return CHROMIUM_DEFAULT_RESULT;
 }
 
+// Bounded like the trusted-certificate store itself (64): without
+// a cap, every authority fingerprint ever seen in the process
+// lifetime is retained across certificate rotation.
+const MAX_INSTANCE_AUTHORITY_ANCHORS = 64;
 const instanceAuthorityAnchors = new Map<string, DesktopTrustAnchors>();
 
-function instanceAuthorityAnchorsFor(entry: TrustedInstanceCertificateRecord, now: number): DesktopTrustAnchors {
-	const cached = instanceAuthorityAnchors.get(entry.certificate.fingerprint256);
-	if (cached !== undefined) return cached;
+export function instanceAuthorityAnchorsFor(
+	entry: TrustedInstanceCertificateRecord,
+	now: number,
+): DesktopTrustAnchors {
+	const fingerprint = entry.certificate.fingerprint256;
+	const cached = instanceAuthorityAnchors.get(fingerprint);
+	if (cached !== undefined) {
+		instanceAuthorityAnchors.delete(fingerprint);
+		instanceAuthorityAnchors.set(fingerprint, cached);
+		return cached;
+	}
 	const anchors = buildDesktopTrustAnchors([entry.pem], now);
-	instanceAuthorityAnchors.set(entry.certificate.fingerprint256, anchors);
+	// Never cache an empty result: usability is time-dependent, so
+	// an authority evaluated before its validity window (or during
+	// clock skew) must become usable once validity starts, without
+	// a restart. Expiry needs no such guard: path building
+	// rechecks anchor validity at verification time.
+	if (anchors.size === 0) return anchors;
+	instanceAuthorityAnchors.set(fingerprint, anchors);
+	while (instanceAuthorityAnchors.size > MAX_INSTANCE_AUTHORITY_ANCHORS) {
+		const oldest = instanceAuthorityAnchors.keys().next().value;
+		if (oldest === undefined) break;
+		instanceAuthorityAnchors.delete(oldest);
+	}
 	return anchors;
+}
+
+export function instanceAuthorityAnchorCacheSizeForTests(): number {
+	return instanceAuthorityAnchors.size;
 }
 
 function acceptsTrustedInstanceCertificate(
