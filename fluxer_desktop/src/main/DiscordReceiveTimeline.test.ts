@@ -349,3 +349,75 @@ describe('B-4 gap clock is keyed to the missing sequence', () => {
 		expect(flushed.packets).toEqual([pkt(14)]);
 	});
 });
+
+describe('DAVE decrypt fix (upstream 0.19.2 transition-0 throw)', () => {
+	function fakeSessionClass(behavior: {ready?: boolean; error?: string}) {
+		const recovered: Array<number> = [];
+		class FakeDaveSession {
+			session = {
+				ready: behavior.ready ?? true,
+				canPassthrough: () => false,
+				decrypt: (_userId: string, _mediaType: number, packet: Buffer) => {
+					if (behavior.error) throw new Error(behavior.error);
+					return Buffer.concat([Buffer.from('opus:'), packet]);
+				},
+			};
+			protocolVersion = 1;
+			lastTransitionId: number | undefined = 0;
+			pendingTransitions = new Map<number, number>();
+			reinitializing = false;
+			consecutiveFailures = 0;
+			failureTolerance = 36;
+			recoverFromInvalidTransition(id: number) {
+				recovered.push(id);
+				this.consecutiveFailures = 0;
+			}
+			emit() {}
+			decrypt(_packet: Buffer, _userId: string): Buffer | null {
+				throw new Error('library decrypt must be replaced');
+			}
+		}
+		return {FakeDaveSession, recovered};
+	}
+
+	it('transition 0 recovers instead of throwing into the UDP handler', async () => {
+		const {installDaveDecryptFix} = await import('./DiscordBotAdapter');
+		const {FakeDaveSession, recovered} = fakeSessionClass({error: 'DecryptionFailed'});
+		expect(installDaveDecryptFix({DAVESession: FakeDaveSession})).toBe(true);
+		const session = new FakeDaveSession();
+		for (let i = 0; i < 40; i++) {
+			expect(session.decrypt(Buffer.from([1, 2, 3]), 'user')).toBeNull();
+		}
+		expect(recovered).toEqual([0]);
+	});
+
+	it('not-ready DAVE packet is dropped, never returned as Opus', async () => {
+		const {installDaveDecryptFix} = await import('./DiscordBotAdapter');
+		const {FakeDaveSession} = fakeSessionClass({ready: false});
+		installDaveDecryptFix({DAVESession: FakeDaveSession});
+		const session = new FakeDaveSession();
+		expect(session.decrypt(Buffer.from([9, 9, 9]), 'user')).toBeNull();
+		session.protocolVersion = 0;
+		expect(session.decrypt(Buffer.from([9, 9, 9]), 'user')).toEqual(Buffer.from([9, 9, 9]));
+	});
+
+	it('unencrypted Opus passes through and does not feed failure tolerance', async () => {
+		const {installDaveDecryptFix} = await import('./DiscordBotAdapter');
+		const {FakeDaveSession, recovered} = fakeSessionClass({
+			error: 'UnencryptedWhenPassthroughDisabled',
+		});
+		installDaveDecryptFix({DAVESession: FakeDaveSession});
+		const session = new FakeDaveSession();
+		for (let i = 0; i < 40; i++) {
+			expect(session.decrypt(Buffer.from([4, 5]), 'user')).toEqual(Buffer.from([4, 5]));
+		}
+		expect(recovered).toEqual([]);
+		expect(session.consecutiveFailures).toBe(0);
+	});
+
+	it('shape mismatch leaves the library untouched and reports false', async () => {
+		const {installDaveDecryptFix} = await import('./DiscordBotAdapter');
+		expect(installDaveDecryptFix({})).toBe(false);
+		expect(installDaveDecryptFix(null)).toBe(false);
+	});
+});
