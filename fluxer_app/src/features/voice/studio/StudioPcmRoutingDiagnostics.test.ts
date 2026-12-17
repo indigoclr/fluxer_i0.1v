@@ -36,6 +36,7 @@ function snapshot(
 		voiceStandbyId: null,
 		discordStandbyId: null,
 		micTestStandbyId: null,
+		monitorDestinationId: null,
 		counters: zeros(STUDIO_PCM_CLAIM_COUNTER_KEYS),
 		activityOwners: {
 			voiceOwnerWindowId: null,
@@ -105,6 +106,21 @@ describe('readStudioPcmRouting', () => {
 			{...live.destinations, bus2: {webContentsId: 10, kind: 'mic-test' as const}},
 			{...live.destinations, bus2: {webContentsId: 30, kind: 'discord' as const}},
 			{...live.destinations, bus252: {webContentsId: 10, kind: 'mic-test' as const}},
+		]) {
+			expect(readStudioPcmRouting({...live, destinations}).kind).toBe('malformed');
+		}
+		// Monitor alone: non-claim bus-1 destination is a legal
+		// row; monitor on bus2/252 is impossible and malformed.
+		expect(readStudioPcmRouting(snapshot({
+			targetWebContentsId: 10, targetKind: 'monitor', monitorDestinationId: 10,
+			bus1ForwardedMonitorTargetFrames: 42,
+			destinations: {bus1: {webContentsId: 10, kind: 'monitor'},
+				bus2: {webContentsId: null, kind: null},
+				bus252: {webContentsId: null, kind: null}},
+		})).kind).toBe('ok');
+		for (const destinations of [
+			{...live.destinations, bus2: {webContentsId: 10, kind: 'monitor' as const}},
+			{...live.destinations, bus252: {webContentsId: 10, kind: 'monitor' as const}},
 		]) {
 			expect(readStudioPcmRouting({...live, destinations}).kind).toBe('malformed');
 		}
@@ -182,7 +198,7 @@ describe('formatStudioPcmRoutingDiagnostics', () => {
 		expect(text).toContain('Master=通話#20');
 		expect(text).toContain('Discord受信=Discord#30');
 		expect(text).toContain('横取り防止2');
-		expect(text).toContain('Master 転送1200（通話1200・マイクテスト0）・宛先なし5');
+		expect(text).toContain('Master 転送1200（通話1200・マイクテスト0・Monitor0）・宛先なし5');
 		expect(text).toContain('gate9');
 		expect(text).toContain('Discord受信 転送800');
 		expect(text).toContain('Discord送信 遅延1100・flush550');
