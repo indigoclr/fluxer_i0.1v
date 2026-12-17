@@ -1612,7 +1612,13 @@ fn push_pw_bytes(
         return false;
     }
     corrector.push_to_ring(&samples, ring);
-    true
+    // Proof is a frame in the ring, not input consumed: the
+    // resampler holds a lookahead tail, so the first small
+    // chunk(s) legitimately emit nothing. Returning true there
+    // announced capture-recovered (clearing the fixed-input
+    // error / no-send) before any frame had landed, unlike the
+    // Pulse path, which establishes on its first pushed frame.
+    !corrector.out().is_empty()
 }
 
 fn process_session(
@@ -2895,6 +2901,33 @@ mod tests {
             .flat_map(|v| v.to_ne_bytes())
             .collect();
         assert_eq!(bytes_to_stereo_f32(&mut carry, &bad), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn pw_establishment_proof_waits_for_a_frame_in_the_ring() {
+        // The drift resampler holds a lookahead tail, so a
+        // one-frame first chunk emits nothing into the ring.
+        // That must not count as the establishment proof
+        // (capture-recovered would clear the fixed-input
+        // error / no-send on no delivered frame); a chunk
+        // that lands frames does.
+        let ring = Ring::new(super::super::CAPTURE_RING_CAPACITY_FRAMES);
+        let mut carry = Vec::new();
+        let mut corrector = DriftCorrector::new(TrimMode::Process);
+        let one_frame: Vec<u8> = [0.5f32, -0.5]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        assert!(!push_pw_bytes(&one_frame, &mut carry, &mut corrector, &ring));
+        assert_eq!(ring.fill_frames(), 0);
+        assert_eq!(ring.frames_pushed(), 0);
+        let block: Vec<u8> = vec![0.25f32; 480 * 2]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        assert!(push_pw_bytes(&block, &mut carry, &mut corrector, &ring));
+        assert!(ring.fill_frames() > 0);
+        assert!(ring.frames_pushed() > 0);
     }
 
     #[test]
