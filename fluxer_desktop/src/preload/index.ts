@@ -953,11 +953,51 @@ ipcRenderer.on(RELEASE_RENDERER_MEMORY_CHANNEL, () => {
 contextBridge.exposeInMainWorld('electron', api);
 
 // Studio engine PCM bridge (separate global; existing ElectronAPI untouched).
+// A-9 backpressure: one IPC listener fans out to subscribers and
+// acks each frame (batched per bus on a microtask) after they
+// consumed it, so main's credit gate bounds the IPC queue during
+// a renderer stall. Acking happens even with zero subscribers or
+// a throwing subscriber: a lost ack must never wedge credit
+// (main also lease-expires credit as a second line of defence).
+const studioPcmSubscribers = new Set<(frame: unknown) => void>();
+const studioPcmPendingAcks = new Map<number, number>();
+let studioPcmAckScheduled = false;
+function scheduleStudioPcmAck(bus: number): void {
+	studioPcmPendingAcks.set(bus, (studioPcmPendingAcks.get(bus) ?? 0) + 1);
+	if (studioPcmAckScheduled) return;
+	studioPcmAckScheduled = true;
+	queueMicrotask(() => {
+		studioPcmAckScheduled = false;
+		for (const [ackBus, count] of studioPcmPendingAcks) {
+			try {
+				ipcRenderer.send('fluxer-studio:pcm-ack', {bus: ackBus, count});
+			} catch {
+				// Main gone / reloading: credit lease recovers.
+			}
+		}
+		studioPcmPendingAcks.clear();
+	});
+}
+ipcRenderer.on('fluxer-studio:pcm', ((_event: unknown, frame: unknown) => {
+	try {
+		for (const callback of [...studioPcmSubscribers]) {
+			try {
+				callback(frame);
+			} catch {
+				// One consumer must not starve the others or the ack.
+			}
+		}
+	} finally {
+		const bus = (frame as {bus?: unknown} | null)?.bus;
+		if (bus === 1 || bus === 2 || bus === 252) scheduleStudioPcmAck(bus);
+	}
+}) as never);
 contextBridge.exposeInMainWorld('fluxerStudioPcm', {
 	subscribe(callback: (frame: unknown) => void): () => void {
-		const listener = (_event: unknown, frame: unknown) => callback(frame);
-		ipcRenderer.on('fluxer-studio:pcm', listener as never);
-		return () => ipcRenderer.removeListener('fluxer-studio:pcm', listener as never);
+		studioPcmSubscribers.add(callback);
+		return () => {
+			studioPcmSubscribers.delete(callback);
+		};
 	},
 	getState(): Promise<unknown> {
 		return ipcRenderer.invoke('fluxer-studio:bridge-state');
