@@ -539,3 +539,35 @@ export function evaluateStudioPublishGate(input: {
 	}
 	return {allowed: true, reason: 'publish-allowed'};
 }
+
+/**
+ * First-zero hop for one PCM bus. Pure, exported for tests.
+ * Subscriber at zero IS the first zero (named, never null):
+ * returning null there made "nothing ever arrived" read the
+ * same as "every hop moved" in the copied debug text, so the
+ * copy alone could not name where audio stopped. Null now
+ * means only that every applicable hop carried frames.
+ */
+export function studioPcmFirstZeroHop(input: {
+	readonly subscriberFrames: number;
+	readonly acceptedFrames: number;
+	readonly consumedFrames: number;
+	readonly drawnFrames: number | null;
+	readonly renderedNonSilentFrames: number | null;
+	/** Non-silent accepted content: rendered-non-silent is
+	 * only a broken hop when audible content existed. */
+	readonly nonSilentAccepted?: boolean;
+}): string | null {
+	if (input.subscriberFrames <= 0) return 'subscriber';
+	if (input.acceptedFrames <= 0) return 'accepted';
+	if (input.consumedFrames <= 0) return 'consumed';
+	if (input.drawnFrames != null && input.drawnFrames <= 0) return 'worklet-drawn';
+	if (
+		input.nonSilentAccepted === true &&
+		input.renderedNonSilentFrames != null &&
+		input.renderedNonSilentFrames <= 0
+	) {
+		return 'worklet-rendered-non-silent';
+	}
+	return null;
+}
