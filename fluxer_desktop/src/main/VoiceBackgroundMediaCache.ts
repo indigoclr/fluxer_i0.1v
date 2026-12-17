@@ -119,6 +119,12 @@ async function findCachedVoiceBackgroundMedia(
 	const cacheDir = getCacheDir();
 	const cacheKey = getCacheKey(id);
 	const entries = await fs.readdir(cacheDir, {withFileTypes: true}).catch(() => []);
+	// The same id may have stale files in other formats (the media
+	// was re-cached as a different type). Returning the first
+	// readdir hit can resurrect the old background, so pick the
+	// newest candidate. Oversize/empty files are skipped here so
+	// readVoiceBackgroundMedia never loads an unbounded file.
+	let best: {path: string; mimeType: string; mediaKind: VoiceBackgroundMediaKind; mtimeMs: number} | null = null;
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
 		const extension = path.extname(entry.name).slice(1);
@@ -126,19 +132,19 @@ async function findCachedVoiceBackgroundMedia(
 		const mediaType = MEDIA_TYPES_BY_EXTENSION.get(extension);
 		if (!mediaType) continue;
 		const filePath = path.join(cacheDir, entry.name);
+		const stats = await fs.stat(filePath).catch(() => null);
+		if (!stats || stats.size === 0 || stats.size > MAX_BACKGROUND_MEDIA_BYTES) continue;
+		if (best !== null && stats.mtimeMs <= best.mtimeMs) continue;
 		let mediaKind = mediaType.mediaKind;
 		if (mediaType.extension === 'webp') {
 			const header = await readMediaHeader(filePath, WEBP_HEADER_BYTES);
 			if (!header) continue;
 			mediaKind = classifyMediaKind(mediaType, header);
 		}
-		return {
-			path: filePath,
-			mimeType: mediaType.mimeType,
-			mediaKind,
-		};
+		best = {path: filePath, mimeType: mediaType.mimeType, mediaKind, mtimeMs: stats.mtimeMs};
 	}
-	return null;
+	if (best === null) return null;
+	return {path: best.path, mimeType: best.mimeType, mediaKind: best.mediaKind};
 }
 
 async function trimVoiceBackgroundMediaCache(cacheDir: string): Promise<void> {
@@ -173,14 +179,22 @@ async function cacheVoiceBackgroundMedia(
 	const cacheDir = getCacheDir();
 	const cacheKey = getCacheKey(options.id);
 	const mediaType = getMediaType(options);
-	const data = Buffer.from(options.data);
-	if (data.byteLength === 0 || data.byteLength > MAX_BACKGROUND_MEDIA_BYTES) {
+	if (options.data.byteLength === 0 || options.data.byteLength > MAX_BACKGROUND_MEDIA_BYTES) {
 		throw new Error('Voice background media size is invalid');
 	}
+	const data = Buffer.from(options.data);
 	const mediaKind = classifyMediaKind(mediaType, data);
 	await fs.mkdir(cacheDir, {recursive: true});
 	const filePath = path.join(cacheDir, `${cacheKey}.${mediaType.extension}`);
 	await writeFileAtomically(filePath, data, 0o600);
+	// Remove stale files for this id in other formats, otherwise a
+	// later read may return the previous background.
+	const entries = await fs.readdir(cacheDir, {withFileTypes: true}).catch(() => []);
+	await Promise.all(
+		entries
+			.filter((entry) => entry.isFile() && entry.name.startsWith(`${cacheKey}.`) && entry.name !== path.basename(filePath))
+			.map((entry) => fs.rm(path.join(cacheDir, entry.name), {force: true}).catch(() => undefined)),
+	);
 	await trimVoiceBackgroundMediaCache(cacheDir);
 	return {path: filePath, mediaKind};
 }
