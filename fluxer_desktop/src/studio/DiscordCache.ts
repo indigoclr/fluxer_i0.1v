@@ -526,7 +526,12 @@ export class SerializedLoadGate<T> {
 	private readonly now: () => number;
 
 	constructor(private options: SerializedLoadGateOptions<T>) {
-		this.now = options.now ?? Date.now;
+		// Durations only (deadlines, backoff, 429 not-before):
+		// monotonic, never wall clock. Date.now granularity and
+		// clock adjustments on Windows let a 120 ms retry_after
+		// measure 92 ms elapsed (arm64 CI) and could equally jump
+		// forward and issue inside the wait.
+		this.now = options.now ?? (() => performance.now());
 	}
 
 	/** Abandoned loads still running underneath (diagnostics/tests). */
