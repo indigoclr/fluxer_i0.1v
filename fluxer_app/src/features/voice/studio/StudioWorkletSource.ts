@@ -68,9 +68,15 @@
  * audibly dulls HF at half-sample phase; sample slip
  * clicks). The integral term learns the crystal offset so
  * standing returns to the prebuffer target; integration
- * freezes while unprimed/starved and anti-windup holds at
- * saturation, so stalls and bursts never teach it a false
- * clock. Gradual trim stays as the large-backlog safety
+ * freezes while unprimed and while the low-passed standing
+ * is far from target (starved recovery after a stall, or a
+ * burst backlog), and anti-windup holds at saturation, so
+ * stalls and bursts never teach it a false clock. Without
+ * the far-from-target freeze, a 200 ms stall wound the
+ * integral hundreds of ppm past the crystal offset during
+ * the minute-long standing rebuild and the servo rang at
+ * saturation for minutes (synthetic, 2026-12-17). Gradual
+ * trim stays as the large-backlog safety
  * only. Other paths (share, monitor, Discord receive)
  * keep the exact integer-read behaviour.
  *
@@ -105,6 +111,29 @@ export const STUDIO_WORKLET_ASRC_MAX_PPM = 500;
  * and no underrun/trim (worklet test, 600 s each way). */
 export const STUDIO_WORKLET_ASRC_KP_PPM_PER_FRAME = 0.5;
 export const STUDIO_WORKLET_ASRC_KI_PPM_PER_FRAME_SEC = 0.05;
+/** Integral freeze latch (hysteresis): when the low-passed
+ * standing error exceeds the enter threshold (15 ms) the
+ * ring is recovering from a stall or absorbing a burst —
+ * not measuring a crystal — so the integral holds until
+ * the error returns inside the exit threshold (2 ms), and
+ * only the proportional term (clamped) walks standing
+ * back. A plain freeze band is not enough: standing
+ * rebuilds at most 24 frames/s (500 ppm), so traversing
+ * even a 15 ms band integrates hundreds of ppm of false
+ * clock (measured); and a tight 2 ms band alone blocks
+ * legitimate acquisition, whose steady error at the
+ * +-500 ppm authority limit is ~+-390 frames. The enter
+ * threshold sits above that, so full-authority drift
+ * still learns, while a stall (error ~-1500 frames)
+ * latches the freeze for the whole rebuild. */
+export const STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_ENTER_FRAMES = 720;
+export const STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_EXIT_FRAMES = 96;
+/** Instantaneous-standing enter threshold (30 ms from
+ * target): a stall drains standing through this in tens
+ * of ms, long before the low-pass crosses its threshold,
+ * while 20 ms burst feeding only dips standing ~21 ms
+ * below target and must not latch the freeze. */
+export const STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_STANDING_FRAMES = 1440;
 
 export interface StudioRingWorkletOptions {
 	readonly processorName: string;
@@ -175,6 +204,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.trimmedFramesSinceReport = 0;
 		this.nonFiniteSamplesTotal = 0;
 		this.nonFiniteSamplesSinceReport = 0;
+		this.partialFrameSamplesTotal = 0;
 		// Drawn-frame proof: cumulative, so proof baselines are
 		// simple deltas like the PCM content counters.
 		this.processFramesTotal = 0;
@@ -198,6 +228,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		this.asrcTargetFrames = prebufferFrames > 0 ? prebufferFrames : this.targetStanding / this.channels;
 		this.asrcStandingLp = this.asrcTargetFrames;
 		this.asrcIntegralPpm = 0;
+		this.asrcIntegralFrozen = false;
 		this.asrcPpm = 0;
 		this.asrcFrac = 0;
 		this.asrcPrev = [0, 0];
@@ -233,7 +264,11 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 				if (!samples || typeof samples.length !== 'number') return;
 			}
 			// Whole frames only: a partial frame would swap L/R forever.
+			// The discarded tail is counted: a mis-shaped feed
+			// losing a sample per chunk was the ring's one silent
+			// timeline discard left.
 			const usable = samples.length - (samples.length % this.channels);
+			this.partialFrameSamplesTotal += samples.length - usable;
 			for (let i = 0; i < usable; i++) {
 				if (this.available >= this.capacity) {
 					// Drop the oldest whole frame, never a single sample.
@@ -301,8 +336,28 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 		const proportional = ${STUDIO_WORKLET_ASRC_KP_PPM_PER_FRAME} * err;
 		const unsaturated = proportional + this.asrcIntegralPpm;
 		// Anti-windup: never integrate further into saturation
-		// (a burst backlog is the trim's job, not a clock).
-		if (!((unsaturated >= max && err > 0) || (unsaturated <= -max && err < 0))) {
+		// (a burst backlog is the trim's job, not a clock), and
+		// never integrate while standing is far from target:
+		// starved recovery trickles chunks in (available > 0),
+		// so the available===0 gate above does not freeze it,
+		// and minutes of large negative error would wind the
+		// integral far past the crystal offset.
+		// Enter on instantaneous standing too (wider
+		// threshold): the low-pass takes ~1 s to cross its
+		// threshold after a stall, and that second of large
+		// error already slews the integral tens of ppm,
+		// while burst-fed standing dips stay inside the
+		// wider threshold and never latch.
+		if (err > ${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_ENTER_FRAMES}
+			|| err < -${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_ENTER_FRAMES}
+			|| standing > this.asrcTargetFrames + ${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_STANDING_FRAMES}
+			|| standing < this.asrcTargetFrames - ${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_STANDING_FRAMES}) {
+			this.asrcIntegralFrozen = true;
+		} else if (err < ${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_EXIT_FRAMES}
+			&& err > -${STUDIO_WORKLET_ASRC_INTEGRAL_FREEZE_EXIT_FRAMES}) {
+			this.asrcIntegralFrozen = false;
+		}
+		if (!this.asrcIntegralFrozen && !((unsaturated >= max && err > 0) || (unsaturated <= -max && err < 0))) {
 			this.asrcIntegralPpm += ${STUDIO_WORKLET_ASRC_KI_PPM_PER_FRAME_SEC} * err * (blockFrames / 48000);
 			this.asrcIntegralPpm = Math.max(-max, Math.min(max, this.asrcIntegralPpm));
 		}
@@ -345,6 +400,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			trimmedFramesDelta: this.trimmedFramesSinceReport,
 			nonFiniteSamples: this.nonFiniteSamplesTotal,
 			nonFiniteSamplesDelta: this.nonFiniteSamplesSinceReport,
+			partialFrameSamples: this.partialFrameSamplesTotal,
 			processFrames: this.processFramesTotal,
 			drawnFrames: this.drawnFramesTotal,
 			drawnNonSilentFrames: this.drawnNonSilentFramesTotal,
