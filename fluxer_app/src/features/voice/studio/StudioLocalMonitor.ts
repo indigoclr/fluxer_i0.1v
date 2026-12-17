@@ -81,6 +81,9 @@ let discordReceiveSinkFrames = 0;
 let discordReceivePendingDroppedFrames = 0;
 let discordReceiveWorkletUnderrunFrames = 0;
 let discordReceiveWorkletReprimes = 0;
+let discordReceiveWorkletOverflowFrames = 0;
+let discordReceiveWorkletTrimmedFrames = 0;
+let discordReceiveWorkletNonFiniteSamples = 0;
 export function discordReceivePendingDroppedFrameCount(): number {
 	return discordReceivePendingDroppedFrames;
 }
@@ -89,6 +92,42 @@ export function discordReceiveWorkletUnderrunFrameCount(): number {
 }
 export function discordReceiveWorkletReprimeCount(): number {
 	return discordReceiveWorkletReprimes;
+}
+export function discordReceiveWorkletOverflowFrameCount(): number {
+	return discordReceiveWorkletOverflowFrames;
+}
+export function discordReceiveWorkletTrimmedFrameCount(): number {
+	return discordReceiveWorkletTrimmedFrames;
+}
+export function discordReceiveWorkletNonFiniteSampleCount(): number {
+	return discordReceiveWorkletNonFiniteSamples;
+}
+
+/**
+ * Fold one Discord-receive worklet stats report into the
+ * cumulative counters reported to main. Per-report deltas are
+ * summed (player totals reset on restart; these never go
+ * backwards). Every ring discard hop the worklet counts —
+ * underrun, reprime, capacity overflow, standing trim,
+ * non-finite input — reaches main; overflow/trim/non-finite
+ * used to stop at the renderer, so main's receive state
+ * could not name a ring that was discarding timeline.
+ * Invalid/negative deltas are ignored, never subtracted.
+ */
+export function accumulateDiscordReceiveWorkletStats(stats: unknown): void {
+	if (stats == null || typeof stats !== 'object') return;
+	const record = stats as Record<string, unknown>;
+	const add = (key: string, apply: (delta: number) => void): void => {
+		const value = record[key];
+		if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+			apply(Math.floor(value));
+		}
+	};
+	add('underrunFramesDelta', (delta) => { discordReceiveWorkletUnderrunFrames += delta; });
+	add('reprimesDelta', (delta) => { discordReceiveWorkletReprimes += delta; });
+	add('overflowFramesDelta', (delta) => { discordReceiveWorkletOverflowFrames += delta; });
+	add('trimmedFramesDelta', (delta) => { discordReceiveWorkletTrimmedFrames += delta; });
+	add('nonFiniteSamplesDelta', (delta) => { discordReceiveWorkletNonFiniteSamples += delta; });
 }
 
 /** Pending-chunk cap while a player context starts. */
@@ -151,6 +190,9 @@ function reportDiscordReceivePlayback(
 			pendingDroppedFrames: discordReceivePendingDroppedFrames,
 			workletUnderrunFrames: discordReceiveWorkletUnderrunFrames,
 			workletReprimes: discordReceiveWorkletReprimes,
+			workletOverflowFrames: discordReceiveWorkletOverflowFrames,
+			workletTrimmedFrames: discordReceiveWorkletTrimmedFrames,
+			workletNonFiniteSamples: discordReceiveWorkletNonFiniteSamples,
 		});
 	} catch {
 		// Bridge absent (web): main keeps proof unproven, honestly.
@@ -651,19 +693,7 @@ async function startPlayer(bus: number): Promise<void> {
 			recordStudioWorkletStats(path, event.data);
 			if (bus === MASTER_OUT_BUS) monitorLastRenderedAtMs = Date.now();
 			if (bus === DISCORD_RECEIVE_BUS) {
-				// Sum per-report deltas: this player's totals
-				// reset on restart, the cumulative evidence
-				// reported to main must not.
-				const stats = event.data as {
-					underrunFramesDelta?: unknown;
-					reprimesDelta?: unknown;
-				} | null;
-				if (typeof stats?.underrunFramesDelta === 'number' && stats.underrunFramesDelta > 0) {
-					discordReceiveWorkletUnderrunFrames += Math.floor(stats.underrunFramesDelta);
-				}
-				if (typeof stats?.reprimesDelta === 'number' && stats.reprimesDelta > 0) {
-					discordReceiveWorkletReprimes += Math.floor(stats.reprimesDelta);
-				}
+				accumulateDiscordReceiveWorkletStats(event.data);
 			}
 		};
 		recordStudioContextLatency(path, context);
