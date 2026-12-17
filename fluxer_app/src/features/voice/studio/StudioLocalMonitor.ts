@@ -32,6 +32,7 @@ import {
 	evaluateStudioAudioContextProof,
 	STUDIO_PCM_SAMPLE_RATE,
 	StudioPcmContentMeter,
+	studioPcmFirstZeroHop,
 } from '@app/features/voice/studio/StudioPcmContent';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
@@ -153,6 +154,156 @@ export function appendPendingFrame(
 	}
 	return {pending: next.slice(next.length - cap), droppedFrames};
 }
+/**
+ * Per-bus player hop counters (H-7/D-2): subscriber ->
+ * accepted -> consumed (posted to the worklet) -> worklet
+ * drawn -> rendered output, drops by reason. Discord receive
+ * used to count only sink posts and ring discards, so "PCM
+ * arrives, nothing sounds" could not name whether the
+ * subscriber, the player, the ring or the output was the
+ * first zero. Worklet totals reset per player; cumulative
+ * here never goes backwards (a total below the last seen is
+ * a restarted player, counted from zero).
+ */
+export interface StudioPlayerBusDiagnostics {
+	readonly subscriberFrames: number;
+	readonly acceptedFrames: number;
+	readonly consumedFrames: number;
+	readonly droppedByReason: Readonly<Record<string, number>>;
+	readonly workletProcessFrames: number;
+	readonly workletDrawnFrames: number;
+	readonly workletDrawnNonSilentFrames: number;
+	readonly workletRenderedFrames: number;
+	readonly workletRenderedNonSilentFrames: number;
+	readonly workletReports: number;
+	/** First zero hop ('subscriber' = nothing arrived);
+	 * null only when every applicable hop moved. */
+	readonly firstZeroHop: string | null;
+	readonly playerPresent: boolean;
+	readonly contextState: string | null;
+	readonly startFailures: number;
+	readonly noPlaybackRestarts: number;
+	readonly lastFrameAtMs: number;
+}
+interface PlayerHops {
+	subscriberFrames: number;
+	acceptedFrames: number;
+	consumedFrames: number;
+	droppedByReason: Record<string, number>;
+	cumulative: Record<string, number>;
+	lastTotals: Record<string, number>;
+	workletReports: number;
+	noPlaybackRestarts: number;
+	lastFrameAtMs: number;
+}
+const playerHops = new Map<number, PlayerHops>();
+function hopsFor(bus: number): PlayerHops {
+	let hops = playerHops.get(bus);
+	if (hops == null) {
+		hops = {
+			subscriberFrames: 0, acceptedFrames: 0, consumedFrames: 0,
+			droppedByReason: {}, cumulative: {}, lastTotals: {},
+			workletReports: 0, noPlaybackRestarts: 0, lastFrameAtMs: 0,
+		};
+		playerHops.set(bus, hops);
+	}
+	return hops;
+}
+function dropPlayerBus(bus: number, reason: string, count = 1): void {
+	const hops = hopsFor(bus);
+	hops.droppedByReason[reason] = (hops.droppedByReason[reason] ?? 0) + count;
+}
+const WORKLET_TOTAL_KEYS = [
+	'processFrames', 'drawnFrames', 'drawnNonSilentFrames',
+	'renderedFrames', 'renderedNonSilentFrames',
+] as const;
+export function accumulateStudioPlayerWorkletStats(bus: number, stats: unknown): void {
+	if (stats == null || typeof stats !== 'object') return;
+	const record = stats as Record<string, unknown>;
+	const hops = hopsFor(bus);
+	let saw = false;
+	for (const key of WORKLET_TOTAL_KEYS) {
+		const value = record[key];
+		if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+		saw = true;
+		const total = Math.floor(value);
+		const last = hops.lastTotals[key] ?? 0;
+		hops.cumulative[key] = (hops.cumulative[key] ?? 0) + (total >= last ? total - last : total);
+		hops.lastTotals[key] = total;
+	}
+	if (saw) hops.workletReports += 1;
+}
+
+/** Non-silent sink audio posted this long with the ring never
+ * drawn is explicit no-playback: restart the player instead
+ * of holding a running-but-silent context for the call. */
+export const DISCORD_RECEIVE_NO_PLAYBACK_MS = 2_000;
+export const DISCORD_RECEIVE_NO_PLAYBACK_MIN_SINK_FRAMES = 25;
+export const DISCORD_RECEIVE_NO_PLAYBACK_RESTART_MIN_INTERVAL_MS = 5_000;
+/** Pure no-playback verdict, exported for tests. */
+export function evaluateDiscordReceiveNoPlayback(input: {
+	readonly contextState: string | null;
+	readonly episodeAgeMs: number;
+	readonly sinkFramesInEpisode: number;
+	readonly drawnFramesInEpisode: number;
+	readonly msSinceLastRestart: number | null;
+}): boolean {
+	return (
+		input.contextState === 'running' &&
+		input.episodeAgeMs >= DISCORD_RECEIVE_NO_PLAYBACK_MS &&
+		input.sinkFramesInEpisode >= DISCORD_RECEIVE_NO_PLAYBACK_MIN_SINK_FRAMES &&
+		input.drawnFramesInEpisode <= 0 &&
+		(input.msSinceLastRestart == null ||
+			input.msSinceLastRestart >= DISCORD_RECEIVE_NO_PLAYBACK_RESTART_MIN_INTERVAL_MS)
+	);
+}
+let discordNoPlaybackLastRestartAtMs = 0;
+
+export function getStudioLocalPlayerDiagnostics(): {
+	readonly bus1: StudioPlayerBusDiagnostics;
+	readonly bus252: StudioPlayerBusDiagnostics;
+	readonly discordReceiveSinkFrames: number;
+	readonly discordReceivePendingDroppedFrames: number;
+} {
+	const snapshot = (bus: number): StudioPlayerBusDiagnostics => {
+		const hops = hopsFor(bus);
+		const state = busState(bus);
+		const drawn = hops.cumulative.drawnFrames ?? 0;
+		const renderedNonSilent = hops.cumulative.renderedNonSilentFrames ?? 0;
+		return {
+			subscriberFrames: hops.subscriberFrames,
+			acceptedFrames: hops.acceptedFrames,
+			consumedFrames: hops.consumedFrames,
+			droppedByReason: {...hops.droppedByReason},
+			workletProcessFrames: hops.cumulative.processFrames ?? 0,
+			workletDrawnFrames: drawn,
+			workletDrawnNonSilentFrames: hops.cumulative.drawnNonSilentFrames ?? 0,
+			workletRenderedFrames: hops.cumulative.renderedFrames ?? 0,
+			workletRenderedNonSilentFrames: renderedNonSilent,
+			workletReports: hops.workletReports,
+			firstZeroHop: studioPcmFirstZeroHop({
+				subscriberFrames: hops.subscriberFrames,
+				acceptedFrames: hops.acceptedFrames,
+				consumedFrames: hops.consumedFrames,
+				drawnFrames: hops.workletReports > 0 ? drawn : null,
+				renderedNonSilentFrames: hops.workletReports > 0 ? renderedNonSilent : null,
+				nonSilentAccepted: state.meter.snapshot().nonSilentFrames > 0,
+			}),
+			playerPresent: state.player != null,
+			contextState: state.player?.context.state ?? null,
+			startFailures: state.startFailures,
+			noPlaybackRestarts: hops.noPlaybackRestarts,
+			lastFrameAtMs: hops.lastFrameAtMs,
+		};
+	};
+	return {
+		bus1: snapshot(MASTER_OUT_BUS),
+		bus252: snapshot(DISCORD_RECEIVE_BUS),
+		discordReceiveSinkFrames,
+		discordReceivePendingDroppedFrames,
+	};
+}
+
 let discordReceiveLastReportAtMs = 0;
 let discordReceiveLastContextState: string | null = null;
 function reportDiscordReceivePlayback(
@@ -193,6 +344,9 @@ function reportDiscordReceivePlayback(
 			workletOverflowFrames: discordReceiveWorkletOverflowFrames,
 			workletTrimmedFrames: discordReceiveWorkletTrimmedFrames,
 			workletNonFiniteSamples: discordReceiveWorkletNonFiniteSamples,
+			// Subscriber/player/output hops (main may ignore
+			// unknown fields; the debug popup reads them here).
+			playerHops: getStudioLocalPlayerDiagnostics().bus252,
 		});
 	} catch {
 		// Bridge absent (web): main keeps proof unproven, honestly.
@@ -258,6 +412,10 @@ interface Player {
 	stopTimer: ReturnType<typeof setInterval>;
 	/** Removes the one-shot gesture-resume listeners, if armed. */
 	disarmGestureResume: (() => void) | null;
+	/** No-playback episode baselines (bus 252). */
+	readonly startedAtMs: number;
+	readonly episodeSinkBaseline: number;
+	readonly episodeDrawnBaseline: number;
 }
 
 /** Deadline for worklet registration / context resume during
@@ -523,6 +681,8 @@ export interface StudioMonitorState {
 	readonly silentFrames: number;
 	readonly nonFiniteSamples: number;
 	readonly startFailures: number;
+	/** Per-bus player hops at read time (debug popup dump). */
+	readonly pcmBuses?: ReturnType<typeof getStudioLocalPlayerDiagnostics>;
 }
 
 /** 750 ms frame stall = 150 missed 5 ms frames: fail named
@@ -602,7 +762,7 @@ const monitorListeners = new Set<(state: StudioMonitorState) => void>();
 let monitorWatchdog: ReturnType<typeof setInterval> | null = null;
 
 export function getStudioMonitorState(): StudioMonitorState {
-	return monitorState;
+	return {...monitorState, pcmBuses: getStudioLocalPlayerDiagnostics()};
 }
 
 export function onStudioMonitorChange(
@@ -766,6 +926,7 @@ async function startPlayer(bus: number): Promise<void> {
 		const path = bus === DISCORD_RECEIVE_BUS ? 'discord-receive' : 'local-monitor';
 		node.port.onmessage = (event) => {
 			recordStudioWorkletStats(path, event.data);
+			accumulateStudioPlayerWorkletStats(bus, event.data);
 			if (bus === MASTER_OUT_BUS) monitorLastRenderedAtMs = Date.now();
 			if (bus === DISCORD_RECEIVE_BUS) {
 				accumulateDiscordReceiveWorkletStats(event.data);
@@ -804,6 +965,9 @@ async function startPlayer(bus: number): Promise<void> {
 			element,
 			elementDestination,
 			lastFrameAt: Date.now(),
+			startedAtMs: Date.now(),
+			episodeSinkBaseline: discordReceiveSinkFrames,
+			episodeDrawnBaseline: hopsFor(bus).cumulative.drawnFrames ?? 0,
 			disarmGestureResume: null,
 			stopTimer: setInterval(() => {
 				if (current.context.state === 'running') {
@@ -845,6 +1009,33 @@ async function startPlayer(bus: number): Promise<void> {
 				// renderer stall) plus a cold prebuffer. Keep the
 				// receive player warm for 30 s; local monitor keeps
 				// the short release.
+				if (
+					bus === DISCORD_RECEIVE_BUS &&
+					busState(bus).player === current &&
+					evaluateDiscordReceiveNoPlayback({
+						contextState: current.context.state,
+						episodeAgeMs: Date.now() - current.startedAtMs,
+						sinkFramesInEpisode: discordReceiveSinkFrames - current.episodeSinkBaseline,
+						drawnFramesInEpisode:
+							(hopsFor(bus).cumulative.drawnFrames ?? 0) - current.episodeDrawnBaseline,
+						msSinceLastRestart:
+							discordNoPlaybackLastRestartAtMs > 0
+								? Date.now() - discordNoPlaybackLastRestartAtMs
+								: null,
+					})
+				) {
+					// Explicit no-playback stop: non-silent PCM was
+					// posted to a running context and the ring was
+					// never drawn. Drop this player; the next frame
+					// starts a fresh context/worklet/sink instead
+					// of silence for the rest of the call.
+					discordNoPlaybackLastRestartAtMs = Date.now();
+					hopsFor(bus).noPlaybackRestarts += 1;
+					console.warn('[studio] Discord receive no-playback (sink moved, ring never drawn); restarting player');
+					stopPlayer(bus);
+					reportDiscordReceivePlayback(null, 'discord-receive-no-playback-restart', true);
+					return;
+				}
 				const idleLimitMs = bus === DISCORD_RECEIVE_BUS ? 30_000 : 3000;
 				if (Date.now() - current.lastFrameAt > idleLimitMs) stopPlayer(bus);
 			}, 250),
@@ -867,6 +1058,7 @@ async function startPlayer(bus: number): Promise<void> {
 		state.lastStartError = null;
 		state.player = current;
 		for (const frame of state.pendingFrames) {
+			hopsFor(bus).consumedFrames += 1;
 			node.port.postMessage(frame);
 			if (bus === DISCORD_RECEIVE_BUS) noteDiscordReceiveSinkChunk(frame, context.state);
 		}
@@ -954,7 +1146,18 @@ export function ensureStudioLocalMonitor(): void {
 	try {
 		const globalPcm = (
 			window as unknown as {
-				fluxerStudioPcm?: {subscribe(callback: (frame: StudioPcmFrame) => void): () => void};
+				// Truthful PCM ack (H-2): true only when the
+				// frame was actually fed to a running player;
+				// false = not this player's bus/monitor frame,
+				// malformed, queued while starting, or the
+				// player is not running. Never void (legacy
+				// unproven cannot expire a dead player).
+				fluxerStudioPcm?: {
+				subscribe(
+					callback: (frame: StudioPcmFrame) => boolean,
+					identity?: {readonly role: 'voice-bridge' | 'mic-test' | 'local-monitor'},
+				): () => void;
+			};
 			}
 		).fluxerStudioPcm;
 		if (globalPcm == null) return;
@@ -969,13 +1172,25 @@ export function ensureStudioLocalMonitor(): void {
 				isStudioMixerUiVisible() &&
 				frame.bus === MASTER_OUT_BUS &&
 				frame.localMonitor === true;
+			if (frame.bus === DISCORD_RECEIVE_BUS || isMonitorFrame) {
+				const hops = hopsFor(frame.bus);
+				hops.subscriberFrames += 1;
+				hops.lastFrameAtMs = Date.now();
+			}
 			if (
 				(!isMonitorFrame && frame.bus !== DISCORD_RECEIVE_BUS) ||
 				frame.channels !== 2 ||
 				frame.sampleRate !== STUDIO_PCM_SAMPLE_RATE
 			) {
-				return;
+				if (frame.bus === DISCORD_RECEIVE_BUS || isMonitorFrame) {
+					dropPlayerBus(frame.bus, frame.channels !== 2 ? 'channels' : 'sample-rate');
+				}
+				// Not fed to any player: wrong bus, an
+				// unflagged/suppressed Monitor frame, or a
+				// malformed frame on our bus.
+				return false;
 			}
+			hopsFor(frame.bus).acceptedFrames += 1;
 			if (isMonitorFrame) noteMonitorFrame(Date.now());
 			recordStudioPcmReceipt(
 				frame.bus,
@@ -998,8 +1213,10 @@ export function ensureStudioLocalMonitor(): void {
 					if (frame.bus === DISCORD_RECEIVE_BUS) {
 						reportDiscordReceivePlayback(null, state.lastStartError, true);
 					}
+					dropPlayerBus(frame.bus, 'context-rate-mismatch');
 					if (isMonitorFrame) publishStudioMonitorProof(Date.now());
-					return;
+					// Player stopped, frame not fed.
+					return false;
 				}
 				// A context suspended by autoplay policy must not
 				// stay silent forever: retry resume on live frames
@@ -1008,17 +1225,26 @@ export function ensureStudioLocalMonitor(): void {
 					void state.player.context.resume().catch(() => undefined);
 				}
 				state.player.lastFrameAt = Date.now();
+				hopsFor(frame.bus).consumedFrames += 1;
 				state.player.node.port.postMessage(frame.samples);
 				if (frame.bus === DISCORD_RECEIVE_BUS) {
 					noteDiscordReceiveSinkChunk(frame.samples, state.player.context.state);
 				}
-				return;
+				// Fed the player ring; ack true only while
+				// the context actually renders. A suspended
+				// context holds the frame silently, so it
+				// must not read as accepted playback (the
+				// resume retry above still runs).
+				return state.player.context.state === 'running';
 			}
 			// Keep only the newest frames while the context starts
 			// (bounded standing latency, same policy as the bridge);
 			// dropped Discord-receive frames are counted.
 			const appended = appendPendingFrame(state.pendingFrames, frame.samples);
 			state.pendingFrames = appended.pending;
+			if (appended.droppedFrames > 0) {
+				dropPlayerBus(frame.bus, 'pending-cap', appended.droppedFrames);
+			}
 			if (frame.bus === DISCORD_RECEIVE_BUS) {
 				discordReceivePendingDroppedFrames += appended.droppedFrames;
 			}
@@ -1032,7 +1258,14 @@ export function ensureStudioLocalMonitor(): void {
 					state.starting = null;
 				});
 			}
-		});
+			// Queued pending a player start (or held in
+			// start-failure backoff): not fed yet, so not
+			// accepted. A healthy start flushes the queue
+			// and later frames ack true; a player that
+			// never starts reads as proven non-consumption
+			// instead of masking behind the queue.
+			return false;
+		}, {role: 'local-monitor'});
 		subscribed = true;
 	} catch {
 		// Desktop bridge absent (web) or subscribe threw:
