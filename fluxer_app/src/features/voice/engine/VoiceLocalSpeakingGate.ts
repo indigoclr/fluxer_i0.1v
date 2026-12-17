@@ -7,8 +7,22 @@ interface LocalSpeakingSuppressionInput {
 	microphonePublicationMuted: boolean;
 }
 
+/** Named suppression reason (debug evidence), or null when
+ * the local green may follow send evidence. Call mute and
+ * PTT ride effectiveSelfMute, so suppression extinguishes
+ * immediately even before the next post-send report lands
+ * silent; mixer mute / fader / input volume are NOT here —
+ * they extinguish through the post-send PCM itself. */
+export function localSpeakingSuppressionReason(
+	input: LocalSpeakingSuppressionInput,
+): string | null {
+	if (input.selfDeaf) return 'self-deaf';
+	if (input.effectiveSelfMute) return 'effective-self-mute';
+	if (!input.hasMicrophonePublication) return 'no-publication';
+	if (input.microphonePublicationMuted) return 'publication-muted';
+	return null;
+}
+
 export function isLocalSpeakingSuppressed(input: LocalSpeakingSuppressionInput): boolean {
-	return (
-		input.selfDeaf || input.effectiveSelfMute || !input.hasMicrophonePublication || input.microphonePublicationMuted
-	);
+	return localSpeakingSuppressionReason(input) != null;
 }
