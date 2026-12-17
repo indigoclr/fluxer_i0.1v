@@ -4,9 +4,9 @@ const LOCAL_MIN_RMS = 0.0003;
 export const LOCAL_AUTO_MIN_RMS = 0.000003;
 const LOCAL_DEFAULT_RMS = 0.008;
 export const LOCAL_MAX_RMS = 0.04;
-const SPEAKING_AUDIBLE_RMS = LOCAL_MIN_RMS;
+export const SPEAKING_AUDIBLE_RMS = LOCAL_MIN_RMS;
 export const SPEAKING_LOCAL_RELEASE_MS = 180;
-const SPEAKING_REMOTE_RELEASE_MS = 220;
+export const SPEAKING_REMOTE_RELEASE_MS = 220;
 const SLIDER_DEFAULT = 50;
 
 export interface SpeakingHysteresis {
