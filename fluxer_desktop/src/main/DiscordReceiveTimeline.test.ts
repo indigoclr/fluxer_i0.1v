@@ -2,7 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
 	decodeOpusPlcFrames,
 	DISCORD_VOICE_PINNED_VERSION,
@@ -14,6 +14,16 @@ import {
 	RECEIVE_REORDER_WINDOW_MIN_MS,
 	rtpTimestampDiff,
 	RtpReorderBuffer,
+	getDiscordBotState,
+	plcFrame,
+	queueReceivedPcm,
+	queueReceiveLossConcealment,
+	receiveConsumeFrames,
+	receiveOnsetPlan,
+	receivePacketFrames,
+	resetReceiveHopCounters,
+	setDiscordReceivePcmSink,
+	setDiscordReceiving,
 } from './DiscordBotAdapter';
 
 /** Deterministic RNG so every synthetic network is reproducible. */
@@ -419,5 +429,139 @@ describe('DAVE decrypt fix (upstream 0.19.2 transition-0 throw)', () => {
 		const {installDaveDecryptFix} = await import('./DiscordBotAdapter');
 		expect(installDaveDecryptFix({})).toBe(false);
 		expect(installDaveDecryptFix(null)).toBe(false);
+	});
+});
+
+describe('.88 60 ms packet crackle', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		setDiscordReceivePcmSink(null);
+		setDiscordReceiving(false);
+		resetReceiveHopCounters();
+	});
+	it('60 ms RTP: one lost packet is 3 declared frames (414 = 138 x 3), DTX is not loss', () => {
+		const b = new RtpReorderBuffer();
+		// 60 ms packets: timestamp step 2880, seq contiguous.
+		b.push(1, pkt(1), 0, 0);
+		b.push(2, pkt(2), 60, 2880);
+		b.push(4, pkt(4), 180, 8640); // seq 3 lost, held behind gap
+		const flushed = b.flushExpired(180 + 500);
+		expect(flushed.lost).toBe(1);
+		expect(flushed.lostFrames).toBe(3);
+		// Seq-contiguous timestamp jump = sender DTX silence.
+		const dtx = b.push(5, pkt(5), 1000, 8640 + 2880 + 9600);
+		expect(dtx.lost).toBe(0);
+		expect(dtx.dtxGapFrames).toBe(10);
+	});
+	it('jitter sizing scales with packet duration, 20 ms unchanged', () => {
+		expect(receivePacketFrames(960)).toBe(1);
+		expect(receivePacketFrames(2880)).toBe(3);
+		expect(receiveOnsetPlan(1)).toEqual({prebufferFrames: 2, maxWaitMs: 40, targetDepthFrames: 2});
+		expect(receiveOnsetPlan(3)).toEqual({prebufferFrames: 6, maxWaitMs: 120, targetDepthFrames: 5});
+		// Depth 6 was time-compressed (+36 samples/frame) under
+		// the fixed target 2; for a 60 ms speaker it is bit-exact.
+		expect(receiveConsumeFrames(6)).toBe(996);
+		expect(receiveConsumeFrames(6, 5)).toBe(960);
+	});
+	it('tick PLC has no zero-then-restart click between steps', () => {
+		const last = new Float32Array(960 * 2);
+		for (let i = 0; i < 960; i++) last[i * 2] = Math.sin(i / 20);
+		const a = plcFrame(last, 0);
+		const b = plcFrame(last, 1);
+		expect(Math.abs((b[0] ?? 0) - (a[a.length - 2] ?? 0))).toBeLessThan(0.05);
+		expect(plcFrame(last, 2)[a.length - 2]).toBeCloseTo(0, 3);
+	});
+	it('60 ms packets with a 40 ms-late packet play with zero tick PLC', () => {
+		vi.useFakeTimers();
+		resetReceiveHopCounters();
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		const pkt60 = (v: number) => new Float32Array(2880 * 2).fill(v);
+		queueReceivedPcm('u60', pkt60(0.1));
+		vi.advanceTimersByTime(60); // onset: one packet is not enough
+		queueReceivedPcm('u60', pkt60(0.2)); // 6 standing frames
+		vi.advanceTimersByTime(60);
+		vi.advanceTimersByTime(40); // next packet 40 ms late
+		queueReceivedPcm('u60', pkt60(0.3));
+		vi.advanceTimersByTime(60);
+		const state = getDiscordBotState();
+		expect(state.receivePackets60ms).toBe(3);
+		expect(state.receivePackets20ms).toBe(0);
+		expect(state.receiveSpeakersRoundedMax3Frames).toBe(1);
+		expect(state.receiveSpeakersExact60msObserved).toBe(1);
+		expect(state.receiveSpeakerDiagnostics['u60']).toMatchObject({
+			decodedPackets: 3, decodedPackets60ms: 3, roundedMaxPacketFrames: 3,
+		});
+		expect(state.receiveDecodedFrames20ms).toBe(9);
+		expect(state.receiveTickPlcFrames).toBe(0);
+		expect(state.receiveUnderrunEpisodes).toBe(0);
+		expect(out.length).toBeGreaterThan(0);
+	});
+	it('exact-length buckets: 10 ms is under-20, never rounded into 20 ms; RTP step learned vs default', () => {
+		vi.useFakeTimers();
+		resetReceiveHopCounters();
+		setDiscordReceivePcmSink(() => {});
+		queueReceivedPcm('u10', new Float32Array(480 * 2).fill(0.1)); // 10 ms
+		queueReceivedPcm('u10', new Float32Array(960 * 2).fill(0.1)); // 20 ms
+		queueReceivedPcm('u10', new Float32Array(3840 * 2).fill(0.1)); // 80 ms
+		const state = getDiscordBotState();
+		expect(state.receivePacketsUnder20ms).toBe(1);
+		expect(state.receivePackets20ms).toBe(1);
+		expect(state.receivePackets60ms).toBe(0);
+		expect(state.receivePacketsOver60ms).toBe(1);
+		expect(state.receiveSpeakerDiagnostics['u10']).toMatchObject({
+			decodedPackets: 3, decodedPackets60ms: 0,
+		});
+		// RTP: default is unlearned, a contiguous 2880 step learns 60 ms.
+		const b = new RtpReorderBuffer();
+		expect(b.learnedFrameSamples()).toBeNull();
+		b.push(1, pkt(1), 0, 0);
+		expect(b.learnedFrameSamples()).toBeNull();
+		b.push(2, pkt(2), 60, 2880);
+		expect(b.learnedFrameSamples()).toBe(2880);
+	});
+	it('rounded-3 is not 60 ms evidence; gap excess normalizes preceding duration', () => {
+		vi.useFakeTimers();
+		resetReceiveHopCounters();
+		setDiscordReceivePcmSink(() => {});
+		const before = getDiscordBotState();
+		// 50 ms packet: rounds to 3 frames for sizing, but the
+		// exact-60 evidence must not move.
+		queueReceivedPcm('u50', new Float32Array(2400 * 2).fill(0.1));
+		let state = getDiscordBotState();
+		expect(state.receiveSpeakersRoundedMax3Frames).toBe(before.receiveSpeakersRoundedMax3Frames + 1);
+		expect(state.receiveSpeakersExact60msObserved).toBe(before.receiveSpeakersExact60msObserved);
+		expect(state.receiveSpeakerDiagnostics['u50']).toMatchObject({
+			decodedPackets: 1, decodedPackets60ms: 0, roundedMaxPacketFrames: 3,
+		});
+		// Same raw 160 ms queue gap: after a 60 ms packet the
+		// excess is 100 ms (not over), after a 20 ms packet it
+		// is 140 ms (over) — raw counters cannot tell these
+		// apart, excess counters can. Cause stays unnamed.
+		queueReceivedPcm('u-gap60', new Float32Array(2880 * 2).fill(0.1));
+		queueReceivedPcm('u-gap20', new Float32Array(960 * 2).fill(0.1));
+		vi.advanceTimersByTime(160);
+		queueReceivedPcm('u-gap60', new Float32Array(2880 * 2).fill(0.1));
+		queueReceivedPcm('u-gap20', new Float32Array(960 * 2).fill(0.1));
+		state = getDiscordBotState();
+		expect(state.receiveArrivalGapsOver100Ms).toBe(2);
+		expect(state.receiveArrivalGapExcessOver100Ms).toBe(1);
+		expect(state.receiveArrivalGapExcessMaxMs).toBe(140);
+	});
+	it('pause inside retention keeps concealed credit: declared loss is not concealed twice', () => {
+		vi.useFakeTimers();
+		resetReceiveHopCounters();
+		setDiscordReceivePcmSink(() => {});
+		const frame = () => new Float32Array(960 * 2).fill(0.25);
+		queueReceivedPcm('u-credit', frame());
+		queueReceivedPcm('u-credit', frame());
+		vi.advanceTimersByTime(40); // play both
+		vi.advanceTimersByTime(200); // PLC + retained silence (old code dropped at 100 ms)
+		// Tick already bridged >=3 slots, so insertion is 0.
+		expect(queueReceiveLossConcealment('u-credit', 3)).toBe(0);
+		const state = getDiscordBotState();
+		expect(state.receiveUnderrunEpisodes).toBe(1);
+		expect(state.receiveTickPlcFrames).toBe(3);
+		expect(state.receiveSpeakerTailDrops).toBe(0);
 	});
 });
