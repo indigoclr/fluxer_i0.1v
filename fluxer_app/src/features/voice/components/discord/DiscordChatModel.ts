@@ -1438,3 +1438,26 @@ export function mergeDiscordOverview<T extends DiscordOverviewSectionsLike>(
 		invitesError: previous.invitesError,
 	};
 }
+
+/** Settings-only notification-ledger evidence: '' while healthy
+ * (no new text), otherwise the moved failure/skip counters from
+ * main's `notificationLedger`, so a clobbered or cap-starved
+ * ledger never looks like plain "no unread". Non-finite or
+ * absent fields are unknown, never rendered as zeros. */
+export function formatDiscordNotificationLedgerDiagnostics(
+	ledger: Readonly<Record<string, number>> | null | undefined,
+): string {
+	if (ledger == null) return '';
+	const parts: Array<string> = [];
+	const whenMoved = (label: string, value: number | undefined): void => {
+		if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+			parts.push(`${label}${value}`);
+		}
+	};
+	whenMoved('読込失敗', ledger.loadFailures);
+	whenMoved('保存失敗', ledger.saveFailures);
+	whenMoved('追いつき失敗', ledger.catchupFailures);
+	whenMoved('上限で未判定チャンネル', ledger.catchupSkippedCapChannels);
+	whenMoved('配信例外', ledger.sinkExceptions);
+	return parts.length === 0 ? '' : `通知台帳: ${parts.join('・')}`;
+}
