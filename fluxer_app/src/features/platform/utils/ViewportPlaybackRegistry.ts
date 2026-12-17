@@ -106,19 +106,28 @@ export function trackViewportPlayback(
 		throw new Error('trackViewportPlayback: element is already tracked, untrack it before tracking it again');
 	}
 	trackedNodes.set(element, toggle);
-	const release = observeIntersection(
-		element,
-		(entry) => {
-			const current = trackedNodes.get(entry.target);
-			if (current == null) return;
-			if (isPlaybackVisible(entry)) {
-				handleEntered(entry, current);
-			} else {
-				handleExited(entry.target, current);
-			}
-		},
-		{root: clipRoot, threshold: PLAYBACK_RATIO_STEPS},
-	);
+	let release: () => void;
+	try {
+		release = observeIntersection(
+			element,
+			(entry) => {
+				const current = trackedNodes.get(entry.target);
+				if (current == null) return;
+				if (isPlaybackVisible(entry)) {
+					handleEntered(entry, current);
+				} else {
+					handleExited(entry.target, current);
+				}
+			},
+			{root: clipRoot, threshold: PLAYBACK_RATIO_STEPS},
+		);
+	} catch (error) {
+		// Roll back: leaving the element in trackedNodes after a
+		// throwing observe made every retry fail with 'already
+		// tracked' for a node nothing was observing.
+		trackedNodes.delete(element);
+		throw error;
+	}
 	let untracked = false;
 	return () => {
 		if (untracked) return;
