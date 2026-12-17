@@ -43,7 +43,10 @@ import {
 } from '@app/features/voice/studio/StudioPcmContent';
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import type {StudioVoiceGateAckSnapshot} from '@app/features/voice/engine/StudioVoiceGate';
-import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
+import {
+	STUDIO_WORKLET_PUBLISH_REPRIME_UNDERRUN_FRAMES,
+	studioRingWorkletSource,
+} from '@app/features/voice/studio/StudioWorkletSource';
 import {
 	evaluateStudioMasterContextHealth,
 	studioContextHealthyProven,
@@ -55,6 +58,18 @@ import {
 	type StudioShareFeedCounters,
 } from '@app/features/voice/studio/StudioMasterSendIntegrity';
 import {LocalAudioTrack, type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
+
+/**
+ * Decision clock in this bridge (06 audit 2026-12-18):
+ * PCM freshness, proof episodes, gate-refusal duration,
+ * retry/backoff deadlines, context-health stall timing and
+ * stale-publication throttles all read performance.now()
+ * (monotonic), so a wall-clock step can neither expire a
+ * live feed nor freeze a dead one as fresh. The only wall
+ * reads left stamp display/fallback ages: the worklet
+ * report wall base beside its mono stamp, the sender-proof
+ * atMs beside monoAtMs, and lastMasterPublishAttemptAtMs.
+ */
 
 export {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 export type {StudioPcmContentCounters} from '@app/features/voice/studio/StudioPcmContent';
@@ -366,11 +381,11 @@ export interface StudioBridgeHandle {
 	 * stay in explicit unavailable no-send.
 	 */
 	readonly firstMasterPcm: Promise<boolean>;
-	/** Date.now() of the latest Master PCM frame, or 0. The
+	/** performance.now() of the latest Master PCM frame, or 0. The
 	 * lifecycle watchdog uses this to show explicit no-send if
 	 * PCM stops mid-call instead of leaving a dead Master track
 	 * looking live. */
-	readonly lastMasterPcmAtMs: () => number;
+	readonly lastMasterPcmMonoMs: () => number;
 	/**
 	 * Activate/deactivate the Master track as the audible send.
 	 * Activation (lifecycle confirmed PCM) enables
@@ -400,10 +415,10 @@ export interface StudioBridgeHandle {
 	 * False while screen-share direct audio wins (suppressed)
 	 * or no output is designated. */
 	readonly publishShareDirect: boolean;
-	/** Date.now() of the latest bus-2 PCM frame, or 0. The
+	/** performance.now() of the latest bus-2 PCM frame, or 0. The
 	 * share watchdog requires fresh PCM: a published share
 	 * track fed by a dead engine path is not sending audio. */
-	readonly lastShareDirectPcmAtMs: () => number;
+	readonly lastShareDirectPcmMonoMs: () => number;
 	/** Bus-2 PCM frames received by this bridge (proof counter,
 	 * distinct from Master bus-1 frames). */
 	readonly shareDirectPcmFrames: () => number;
@@ -575,7 +590,7 @@ export interface StudioBridgePublishCounters {
 	readonly participantAbsentPublishes?: number;
 	/** AudioContext resume attempts from the retry timer. */
 	readonly contextResumeAttempts?: number;
-	/** Date.now() of the latest Master publish attempt, 0 none. */
+	/** performance.now() of the latest Master publish attempt, 0 none. */
 	readonly lastMasterPublishAttemptAtMs?: number;
 	/** Master publication verified present in the participant
 	 * at counter-read time (null = presence unknown). */
@@ -672,6 +687,39 @@ export interface StudioPcmBusHopCounters {
 	readonly workletDrawnFrames: number | null;
 	readonly workletRenderedFrames: number | null;
 	readonly workletRenderedNonSilentFrames: number | null;
+	/** Ring health (.88 underrun total alone could not separate
+	 * one outage from perpetual zero-standing crackle, and
+	 * reprime/trim/overflow/ASRC never left the worklet). */
+	readonly workletUnderrunFrames?: number | null;
+	readonly workletUnderrunEpisodes?: number | null;
+	readonly workletMaxContinuousUnderrunFrames?: number | null;
+	readonly workletReprimes?: number | null;
+	/** Reprime premise label ('burst-gap-unverified' on the
+	 * Master ring until a real-device copy decides it) plus
+	 * the burst-vs-sustained evidence counters: completed
+	 * underrun-episode lengths, input chunk shape, and
+	 * unprimed frames spent rebuilding after a reprime. */
+	readonly workletReprimePremise?: string | null;
+	readonly workletReprimeThresholdFrames?: number | null;
+	readonly workletPrebufferFrameCount?: number | null;
+	readonly workletCurrentContinuousUnderrunFrames?: number | null;
+	readonly workletUnderrunEpisodesCompleted?: number | null;
+	readonly workletLastCompletedUnderrunFrames?: number | null;
+	readonly workletUnderrunEpisodesOver480Frames?: number | null;
+	readonly workletUnderrunEpisodesOver2880Frames?: number | null;
+	readonly workletUnderrunEpisodesOver14400Frames?: number | null;
+	readonly workletInputChunks?: number | null;
+	readonly workletLastInputChunkFrames?: number | null;
+	readonly workletMaxInputChunkFrames?: number | null;
+	readonly workletInputChunksOver960Frames?: number | null;
+	readonly workletMaxFramesBetweenInputChunks?: number | null;
+	readonly workletInputGapsOver480Frames?: number | null;
+	readonly workletUnprimedFramesAfterReprime?: number | null;
+	readonly workletMaxUnprimedFramesAfterReprime?: number | null;
+	readonly workletLastUnprimedFramesAfterReprime?: number | null;
+	readonly workletTrimmedFrames?: number | null;
+	readonly workletOverflowFrames?: number | null;
+	readonly workletAsrcPpm?: number | null;
 	/** First hop still at zero ('subscriber' when nothing
 	 * ever arrived), or null when every hop moved. */
 	readonly firstZeroHop: string | null;
@@ -1012,7 +1060,14 @@ export interface StudioWorkletProofCounters {
 	/** Rendered output peak since the previous report. */
 	readonly renderedPeakSinceReport: number;
 	readonly underrunFrames: number;
+	/** Wall-clock receipt stamp (display / debug age only). */
 	readonly lastReportAtMs: number;
+	/** Monotonic receipt stamp (performance.now()): the clock
+	 * every worklet-freshness DECISION reads. Wall freshness
+	 * extended a dead worklet's proof by a backwards clock
+	 * step and staled a live one on a forwards step. Absent
+	 * only on hand-built older fixtures (wall fallback). */
+	readonly lastReportMonoMs?: number;
 	/** Master clock-servo state (0/absent on integer-read
 	 * paths): current and learned crystal offset, and
 	 * input frames actually consumed. */
@@ -1026,6 +1081,28 @@ export interface StudioWorkletProofCounters {
 	readonly gateEpoch?: number | null;
 	readonly standingMs?: number;
 	readonly trimmedFrames?: number;
+	readonly reprimes?: number;
+	readonly overflowFrames?: number;
+	readonly underrunEpisodes?: number;
+	readonly maxContinuousUnderrunFrames?: number;
+	readonly reprimePremise?: string;
+	readonly reprimeThresholdFrames?: number;
+	readonly prebufferFrameCount?: number;
+	readonly currentContinuousUnderrunFrames?: number;
+	readonly underrunEpisodesCompleted?: number;
+	readonly lastCompletedUnderrunFrames?: number;
+	readonly underrunEpisodesOver480Frames?: number;
+	readonly underrunEpisodesOver2880Frames?: number;
+	readonly underrunEpisodesOver14400Frames?: number;
+	readonly inputChunks?: number;
+	readonly lastInputChunkFrames?: number;
+	readonly maxInputChunkFrames?: number;
+	readonly inputChunksOver960Frames?: number;
+	readonly maxFramesBetweenInputChunks?: number;
+	readonly inputGapsOver480Frames?: number;
+	readonly unprimedFramesAfterReprime?: number;
+	readonly maxUnprimedFramesAfterReprime?: number;
+	readonly lastUnprimedFramesAfterReprime?: number;
 }
 
 /** Parse one worklet stats message into proof counters.
@@ -1034,6 +1111,7 @@ export interface StudioWorkletProofCounters {
 export function parseStudioWorkletProofStats(
 	data: unknown,
 	nowMs: number = Date.now(),
+	monoNowMs: number = performance.now(),
 ): StudioWorkletProofCounters | null {
 	if (data == null || typeof data !== 'object') return null;
 	const record = data as Record<string, unknown>;
@@ -1064,6 +1142,7 @@ export function parseStudioWorkletProofStats(
 		renderedPeakSinceReport: record.renderedPeakSinceReport as number,
 		underrunFrames: record.underrunFrames as number,
 		lastReportAtMs: nowMs,
+		lastReportMonoMs: monoNowMs,
 		...Object.fromEntries(
 			(
 				[
@@ -1075,12 +1154,36 @@ export function parseStudioWorkletProofStats(
 					'staleEpochFrames',
 					'standingMs',
 					'trimmedFrames',
+					'reprimes',
+					'overflowFrames',
+					'underrunEpisodes',
+					'maxContinuousUnderrunFrames',
+					'reprimeThresholdFrames',
+					'prebufferFrameCount',
+					'currentContinuousUnderrunFrames',
+					'underrunEpisodesCompleted',
+					'lastCompletedUnderrunFrames',
+					'underrunEpisodesOver480Frames',
+					'underrunEpisodesOver2880Frames',
+					'underrunEpisodesOver14400Frames',
+					'inputChunks',
+					'lastInputChunkFrames',
+					'maxInputChunkFrames',
+					'inputChunksOver960Frames',
+					'maxFramesBetweenInputChunks',
+					'inputGapsOver480Frames',
+					'unprimedFramesAfterReprime',
+					'maxUnprimedFramesAfterReprime',
+					'lastUnprimedFramesAfterReprime',
 				] as const
 			)
 				.filter((field) => typeof record[field] === 'number' && Number.isFinite(record[field]))
 				.map((field) => [field, record[field]]),
 		),
 		gateEpoch: typeof record.gateEpoch === 'number' ? record.gateEpoch : null,
+		...(typeof record.reprimePremise === 'string'
+			? {reprimePremise: record.reprimePremise}
+			: {}),
 	};
 }
 
@@ -1108,6 +1211,9 @@ export interface StudioMasterSenderProof {
 	readonly localEgressStatsTimestampMs: number | null;
 	readonly localEgressStatsAgeMs: number | null;
 	readonly atMs: number;
+	/** Monotonic probe stamp beside the wall atMs: freshness
+	 * and elapsed-window decisions read this when present. */
+	readonly monoAtMs?: number;
 	/** Actual bridge AudioContext state/sampleRate/render
 	 * clock at probe time: counters from a suspended,
 	 * wrong-rate or clock-frozen context are silence /
@@ -1331,6 +1437,23 @@ export type StudioSenderProofReason =
 	| 'sender-energy-silent'
 	| 'sender-energy-reset';
 
+/** Worklet report age on the DECISION clock: monotonic when
+ * both the report and the read carry mono stamps, wall only
+ * as the older-fixture fallback. A negative age (clock fault)
+ * is unmeasurable, returned as Infinity so freshness fails
+ * closed instead of reading fresh-forever. */
+export function studioWorkletReportAgeMs(
+	worklet: Pick<StudioWorkletProofCounters, 'lastReportAtMs' | 'lastReportMonoMs'>,
+	wallNowMs: number,
+	monoNowMs?: number | null,
+): number {
+	const age =
+		worklet.lastReportMonoMs != null && monoNowMs != null
+			? monoNowMs - worklet.lastReportMonoMs
+			: wallNowMs - worklet.lastReportAtMs;
+	return age < 0 ? Number.POSITIVE_INFINITY : age;
+}
+
 /** Worklet report older than this is not a live render path
  * (reports land every 100 ms of processed audio). */
 export const STUDIO_WORKLET_PROOF_FRESH_MS = 750;
@@ -1442,7 +1565,7 @@ export function evaluateStudioSenderProof(
 	if (
 		baseline.worklet == null ||
 		current.worklet == null ||
-		current.atMs - current.worklet.lastReportAtMs > STUDIO_WORKLET_PROOF_FRESH_MS ||
+		studioWorkletReportAgeMs(current.worklet, current.atMs, current.monoAtMs) > STUDIO_WORKLET_PROOF_FRESH_MS ||
 		current.worklet.drawnFrames - baseline.worklet.drawnFrames < STUDIO_WORKLET_MIN_DRAWN_ADVANCE_FRAMES
 	) {
 		return fail('worklet-not-drawing');
@@ -1500,7 +1623,11 @@ export function evaluateStudioSenderProof(
 	) {
 		return rebaseline('sender-energy-reset');
 	}
-	if (current.atMs - baseline.atMs >= STUDIO_SENDER_STATS_CONTENT_MIN_MS) {
+	const probeElapsedMs =
+		current.monoAtMs != null && baseline.monoAtMs != null
+			? current.monoAtMs - baseline.monoAtMs
+			: current.atMs - baseline.atMs;
+	if (probeElapsedMs >= STUDIO_SENDER_STATS_CONTENT_MIN_MS) {
 		if (
 			baseline.samplesDurationSec != null &&
 			current.samplesDurationSec != null &&
@@ -1712,6 +1839,18 @@ function ensureWorklet(context: AudioContext): Promise<void> {
  * over the added send latency.
  */
 export const STUDIO_PUBLISH_JITTER_MS = 40;
+/** Master ring only (.88: 7 arrival gaps >50 ms in ~23 s, so a
+ * 40 ms prebuffer underran on every one by construction).
+ * 60 ms covers the inferred gap class and equals the credit
+ * gate's max recovery burst (8 in flight + 4 queued 5 ms
+ * frames), so IF recovery arrives as that burst a re-prime
+ * refills at once instead of adding a prebuffer of silence.
+ * The burst premise is unverified on device (see
+ * StudioWorkletSource): the worklet counters and the
+ * burst-gap-unverified label ride every Master report until
+ * a real-device copy with reprimes decides it. Share ring
+ * unchanged. */
+export const STUDIO_MASTER_JITTER_MS = 60;
 
 async function createBusTrack(
 	context: AudioContext,
@@ -1726,7 +1865,13 @@ async function createBusTrack(
 		outputChannelCount: [channels],
 		processorOptions: {
 				channels,
-				jitterBufferMs: STUDIO_PUBLISH_JITTER_MS,
+				jitterBufferMs: bus === 1 ? STUDIO_MASTER_JITTER_MS : STUDIO_PUBLISH_JITTER_MS,
+				...(bus === 1
+					? {
+							reprimeUnderrunFrames: STUDIO_WORKLET_PUBLISH_REPRIME_UNDERRUN_FRAMES,
+							reprimePremiseUnverified: true,
+						}
+					: {}),
 				// Clock servo for the Master ring only: the
 				// engine capture crystal vs this context's.
 				asrc: bus === 1,
@@ -1989,9 +2134,9 @@ export async function startStudioPcmBridge(
 		 * undesired/suppressed (meter keeps counting, ring
 		 * gets nothing) or before a republish flip can
 		 * never publish the track on old PCM. */
-		proofStartMs: number;
+		proofStartMonoMs: number;
 		framesAtProofStart: number;
-		lastPcmAtMs: number;
+		lastPcmMonoMs: number;
 		nextPublishRetryAtMs: number;
 		/** Send-active transitions are serialized and sequenced
 		 * per track: a rapid activate/deactivate/activate cannot
@@ -2004,7 +2149,7 @@ export async function startStudioPcmBridge(
 		 * (0 = gate allowed / no refusal). A refusal sustained
 		 * past STUDIO_PUBLISH_GATE_BYPASS_MS with fresh PCM
 		 * publishes muted instead of latching no-publication. */
-		gateRefusedSinceMs: number;
+		gateRefusedSinceMonoMs: number;
 		/** Consecutive counted activation failures (unmute/
 		 * placeholder, not PCM-absent gate refusals). NOT
 		 * reset by deactivation — the lifecycle force-
@@ -2041,14 +2186,14 @@ export async function startStudioPcmBridge(
 		meter: new StudioPcmContentMeter(),
 		worklet: null,
 		lastSenderSample: null,
-		proofStartMs: Date.now(),
+		proofStartMonoMs: performance.now(),
 		framesAtProofStart: 0,
-		lastPcmAtMs: 0,
+		lastPcmMonoMs: 0,
 		nextPublishRetryAtMs: 0,
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
-		gateRefusedSinceMs: 0,
+		gateRefusedSinceMonoMs: 0,
 		activationFailuresConsecutive: 0,
 		nextActivationRetryAtMs: 0,
 		activationPending: false,
@@ -2075,14 +2220,14 @@ export async function startStudioPcmBridge(
 		meter: new StudioPcmContentMeter(),
 		worklet: null,
 		lastSenderSample: null,
-		proofStartMs: Date.now(),
+		proofStartMonoMs: performance.now(),
 		framesAtProofStart: 0,
-		lastPcmAtMs: 0,
+		lastPcmMonoMs: 0,
 		nextPublishRetryAtMs: 0,
 		activeSeq: 0,
 		activeQueue: new StudioCoalescedTransitionQueue(STUDIO_PUBLISH_TIMEOUT_MS + STUDIO_TRACK_ACTIVE_TIMEOUT_MS + 1_000),
 		lastStaleCheckAtMs: 0,
-		gateRefusedSinceMs: 0,
+		gateRefusedSinceMonoMs: 0,
 		activationFailuresConsecutive: 0,
 		nextActivationRetryAtMs: 0,
 		activationPending: false,
@@ -2108,7 +2253,7 @@ export async function startStudioPcmBridge(
 	// pre-publish on schedule even if no frame/flip ever
 	// drives ensurePublished before the retry timer.
 	for (const state of [masterState, shareState]) {
-		if (state.desired && !state.suppressed) state.gateRefusedSinceMs = state.proofStartMs;
+		if (state.desired && !state.suppressed) state.gateRefusedSinceMonoMs = state.proofStartMonoMs;
 	}
 
 	/**
@@ -2271,7 +2416,7 @@ export async function startStudioPcmBridge(
 			}
 			return Promise.resolve('suppressed');
 		}
-		if (Date.now() < placeholder.nextRetryAtMs) {
+		if (performance.now() < placeholder.nextRetryAtMs) {
 			return Promise.reject(
 				new Error('Direct share placeholder video publish backing off after failure; not sharing'),
 			);
@@ -2331,7 +2476,7 @@ export async function startStudioPcmBridge(
 					publishCounters.lastPublishFailureReason =
 						error instanceof Error ? error.message : String(error);
 				}
-				placeholder.nextRetryAtMs = Date.now() + 1_000;
+				placeholder.nextRetryAtMs = performance.now() + 1_000;
 				const publication = placeholder.publication;
 				if (publication?.track != null) {
 					const removed = await withStudioPublishTimeout(
@@ -2376,7 +2521,7 @@ export async function startStudioPcmBridge(
 	 * ensurePlaceholderPublished directly.
 	 */
 	function reconcilePlaceholder(force = false): void {
-		const nowMs = Date.now();
+		const nowMs = performance.now();
 		if (!force && nowMs - placeholder.lastReconcileAtMs < 250) return;
 		placeholder.lastReconcileAtMs = nowMs;
 		if (placeholder.publication != null && (!placeholderWanted() || realScreenShareVideoPresent())) {
@@ -2399,22 +2544,22 @@ export async function startStudioPcmBridge(
 	 * are lifetime evidence); the episode baseline is what
 	 * separates current proof from old PCM. */
 	const resetProofEpisode = (state: BusState): void => {
-		state.proofStartMs = Date.now();
+		state.proofStartMonoMs = performance.now();
 		state.framesAtProofStart = state.meter.snapshot().frames;
 		// The measured window must contain only post-flip
 		// frames, freshness must be re-earned by post-flip
 		// PCM, and drawn-frame evidence belongs to the old
 		// track/ring: none of it may prove the flipped track.
 		state.meter.resetEpisode();
-		state.lastPcmAtMs = 0;
+		state.lastPcmMonoMs = 0;
 		state.worklet = null;
 		// Episode start is the refusal start for a desired,
 		// unsuppressed bus: sustained PCM absence reaches
 		// the M1 bypass STUDIO_PUBLISH_GATE_BYPASS_MS after
 		// the flip/start even if ensurePublished is first
 		// driven later. Gate-allowed publishes clear it.
-		state.gateRefusedSinceMs =
-			state.desired && !state.suppressed ? state.proofStartMs : 0;
+		state.gateRefusedSinceMonoMs =
+			state.desired && !state.suppressed ? state.proofStartMonoMs : 0;
 	};
 
 	const publishGate = (state: BusState) => {
@@ -2423,10 +2568,10 @@ export async function startStudioPcmBridge(
 		return evaluateStudioPublishGate({
 			desired: state.desired,
 			suppressed: state.suppressed,
-			pcmAgeMs: state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null,
+			pcmAgeMs: state.lastPcmMonoMs > 0 ? performance.now() - state.lastPcmMonoMs : null,
 			rateValid: content.rateValid,
 			jitterValid: content.jitterValid,
-			proofCurrent: isStudioPcmProofCurrent(content, state.proofStartMs, state.framesAtProofStart),
+			proofCurrent: isStudioPcmProofCurrent(content, state.proofStartMonoMs, state.framesAtProofStart),
 			contextState: context.state,
 			contextSampleRate: context.sampleRate,
 		});
@@ -2592,7 +2737,7 @@ export async function startStudioPcmBridge(
 			// local flag said published. Clear it and fall
 			// through to republish on the still-proven PCM
 			// episode (same bus feed; no intent flip happened).
-			state.lastStaleCheckAtMs = Date.now();
+			state.lastStaleCheckAtMs = performance.now();
 			const trackEnded = state.created?.track.readyState === 'ended';
 			if (!trackEnded && isStudioPublicationLiveInParticipant(participant, state.publication) !== false) {
 				return Promise.resolve(state.publication);
@@ -2636,7 +2781,7 @@ export async function startStudioPcmBridge(
 			}
 		}
 		if (state.publishInFlight != null) return state.publishInFlight;
-		if (Date.now() < state.nextPublishRetryAtMs) return Promise.resolve(null);
+		if (performance.now() < state.nextPublishRetryAtMs) return Promise.resolve(null);
 		const gate = publishGate(state);
 		let gateBypass = false;
 		if (!gate.allowed) {
@@ -2649,15 +2794,15 @@ export async function startStudioPcmBridge(
 					(publishCounters.gateRefusalsByReason[key] ?? 0) + 1;
 				publishCounters.lastGateReason = key;
 			}
-			const nowMs = Date.now();
-			if (state.gateRefusedSinceMs === 0) state.gateRefusedSinceMs = nowMs;
+			const nowMs = performance.now();
+			if (state.gateRefusedSinceMonoMs === 0) state.gateRefusedSinceMonoMs = nowMs;
 			gateBypass = shouldBypassStudioPublishGate({
 				reason: gate.reason,
 				desired: state.desired,
 				suppressed: state.suppressed,
 				bus: state.bus,
-				pcmAgeMs: state.lastPcmAtMs > 0 ? nowMs - state.lastPcmAtMs : null,
-				refusedForMs: nowMs - state.gateRefusedSinceMs,
+				pcmAgeMs: state.lastPcmMonoMs > 0 ? nowMs - state.lastPcmMonoMs : null,
+				refusedForMs: nowMs - state.gateRefusedSinceMonoMs,
 			});
 			if (!gateBypass) return Promise.resolve(null);
 			// Sustained refusal with fresh PCM: publish MUTED
@@ -2665,10 +2810,10 @@ export async function startStudioPcmBridge(
 			// full proof, so nothing claims to send.
 			publishCounters.gateBypassPublishes += 1;
 			console.warn(
-				`[studio] ${state.label} publish gate refused (${gate.reason}) for ${nowMs - state.gateRefusedSinceMs}ms; publishing muted, activation still proof-gated`,
+				`[studio] ${state.label} publish gate refused (${gate.reason}) for ${nowMs - state.gateRefusedSinceMonoMs}ms; publishing muted, activation still proof-gated`,
 			);
 		} else {
-			state.gateRefusedSinceMs = 0;
+			state.gateRefusedSinceMonoMs = 0;
 		}
 		const generation = state.generation;
 		const publishName = state.name;
@@ -2716,7 +2861,7 @@ export async function startStudioPcmBridge(
 								desired: state.desired,
 								suppressed: state.suppressed,
 								bus: state.bus,
-								pcmAgeMs: state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null,
+								pcmAgeMs: state.lastPcmMonoMs > 0 ? performance.now() - state.lastPcmMonoMs : null,
 								refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS,
 							})
 						))
@@ -2818,7 +2963,7 @@ export async function startStudioPcmBridge(
 				if (state.bus === 1) publishCounters.masterPublishes += 1;
 				else publishCounters.sharePublishes += 1;
 				publishCounters.lastGateReason = null;
-				state.gateRefusedSinceMs = 0;
+				state.gateRefusedSinceMonoMs = 0;
 				if (
 					stopped ||
 					generation !== state.generation ||
@@ -2849,7 +2994,7 @@ export async function startStudioPcmBridge(
 				// Backoff, then PCM frames / activation retry
 				// with a FRESH track: recovery never depends
 				// on the hung operation settling.
-				state.nextPublishRetryAtMs = Date.now() + 1_000;
+				state.nextPublishRetryAtMs = performance.now() + 1_000;
 				const publication = state.publication;
 				if (publication?.track != null) {
 					const removed = await withStudioPublishTimeout(
@@ -2881,9 +3026,9 @@ export async function startStudioPcmBridge(
 				// refusal episode survives a publish failure:
 				// resetting it here made every bypass retry
 				// wait another full bypass interval.
-				const gateRefusedSinceMs = state.gateRefusedSinceMs;
+				const gateRefusedSinceMonoMs = state.gateRefusedSinceMonoMs;
 				resetProofEpisode(state);
-				state.gateRefusedSinceMs = gateRefusedSinceMs;
+				state.gateRefusedSinceMonoMs = gateRefusedSinceMonoMs;
 				throw error;
 			}
 		})();
@@ -2908,7 +3053,7 @@ export async function startStudioPcmBridge(
 		if (stopped || state.restartInFlight != null) {
 			return state.restartInFlight ?? Promise.resolve();
 		}
-		const nowMs = Date.now();
+		const nowMs = performance.now();
 		if (
 			state.lastActivationRestartAtMs > 0 &&
 			nowMs - state.lastActivationRestartAtMs < STUDIO_ACTIVATION_RESTART_MIN_INTERVAL_MS
@@ -2921,7 +3066,7 @@ export async function startStudioPcmBridge(
 		publishCounters.activationRestarts += 1;
 		const intentVersion = state.activeIntentVersion;
 		const wantedActive = state.activeDesired;
-		const gateRefusedSinceMs = state.gateRefusedSinceMs;
+		const gateRefusedSinceMonoMs = state.gateRefusedSinceMonoMs;
 		console.warn(
 			`[studio] ${state.label} activation failed ${state.activationFailuresConsecutive} times consecutively; restarting bus (fresh track, muted republish)`,
 		);
@@ -2934,15 +3079,15 @@ export async function startStudioPcmBridge(
 				// re-attempts activation and, on further
 				// counted failures, another spaced restart.
 				console.warn(`[studio] ${state.label} bus-restart unpublish failed`, error);
-				state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+				state.nextActivationRetryAtMs = performance.now() + STUDIO_ACTIVATION_RETRY_MS;
 				return;
 			}
 			// Fresh episode, but the PCM-absence clock
 			// survives: restarting must not push the M1
 			// muted pre-publish another full bypass interval.
-			if (gateRefusedSinceMs > 0) state.gateRefusedSinceMs = gateRefusedSinceMs;
+			if (gateRefusedSinceMonoMs > 0) state.gateRefusedSinceMonoMs = gateRefusedSinceMonoMs;
 			state.activationFailuresConsecutive = 0;
-			state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+			state.nextActivationRetryAtMs = performance.now() + STUDIO_ACTIVATION_RETRY_MS;
 			if (state.desired && !state.suppressed && !stopped) {
 				await ensurePublished(state, true).catch((error: unknown) => {
 					console.warn(`[studio] ${state.label} bus-restart republish failed; explicit no-send`, error);
@@ -2980,7 +3125,7 @@ export async function startStudioPcmBridge(
 	let masterContextEverRan = false;
 	let masterContextNonRunningSinceMs = 0;
 	let masterClockLastTimeSec = 0;
-	let masterClockLastAdvanceAtMs = Date.now();
+	let masterClockLastAdvanceAtMs = performance.now();
 	let masterContextRegenInFlight: Promise<void> | null = null;
 	let masterContextLastRegenAtMs = 0;
 	let masterContextRateRegenerations = 0;
@@ -2999,10 +3144,10 @@ export async function startStudioPcmBridge(
 
 	function resetMasterContextHealth(): void {
 		masterContextEverRan = masterContext.state === 'running';
-		masterContextNonRunningSinceMs = masterContextEverRan ? 0 : Date.now();
+		masterContextNonRunningSinceMs = masterContextEverRan ? 0 : performance.now();
 		masterClockLastTimeSec = masterContext.currentTime;
 		masterClockBaselineSec = masterContext.currentTime;
-		masterClockLastAdvanceAtMs = Date.now();
+		masterClockLastAdvanceAtMs = performance.now();
 	}
 
 	function attachMasterContextStateListener(ctx: AudioContext): void {
@@ -3049,7 +3194,7 @@ export async function startStudioPcmBridge(
 	function checkMasterContextHealth(): void {
 		if (stopped || masterContextRegenInFlight != null) return;
 		const ctx = masterContext;
-		const nowMs = Date.now();
+		const nowMs = performance.now();
 		if (ctx.state === 'running') {
 			masterContextEverRan = true;
 			if (masterContextNonRunningSinceMs > 0) {
@@ -3120,10 +3265,10 @@ export async function startStudioPcmBridge(
 		const wantedActive = masterState.activeDesired || masterContextRegenWantedActive;
 		if (wantedActive) masterContextRegenWantedActive = true;
 		const intentVersion = masterState.activeIntentVersion;
-		const gateRefusedSinceMs = masterState.gateRefusedSinceMs;
+		const gateRefusedSinceMonoMs = masterState.gateRefusedSinceMonoMs;
 		const run = runStudioContextRegenerationAttempt({
 			begin: () => {
-				masterContextLastRegenAtMs = Date.now();
+				masterContextLastRegenAtMs = performance.now();
 				masterContextRegenerationsSinceHealthy += 1;
 				if (reason === 'regenerate-rate') masterContextRateRegenerations += 1;
 				publishCounters.masterContextLastRegenReason = reason;
@@ -3180,7 +3325,7 @@ export async function startStudioPcmBridge(
 						// the verdict on the fresh context.
 					}
 				}
-				if (gateRefusedSinceMs > 0) masterState.gateRefusedSinceMs = gateRefusedSinceMs;
+				if (gateRefusedSinceMonoMs > 0) masterState.gateRefusedSinceMonoMs = gateRefusedSinceMonoMs;
 				if (masterState.desired && !masterState.suppressed && !stopped) {
 					await ensurePublished(masterState, true).catch((error: unknown) => {
 						publishCounters.masterContextRegenFailures += 1;
@@ -3224,7 +3369,7 @@ export async function startStudioPcmBridge(
 	let shareContextEverRan = false;
 	let shareContextNonRunningSinceMs = 0;
 	let shareClockLastTimeSec = 0;
-	let shareClockLastAdvanceAtMs = Date.now();
+	let shareClockLastAdvanceAtMs = performance.now();
 	let shareContextRegenInFlight: Promise<void> | null = null;
 	let shareContextLastRegenAtMs = 0;
 	let shareContextRateRegenerations = 0;
@@ -3237,10 +3382,10 @@ export async function startStudioPcmBridge(
 
 	function resetShareContextHealth(): void {
 		shareContextEverRan = shareContext.state === 'running';
-		shareContextNonRunningSinceMs = shareContextEverRan ? 0 : Date.now();
+		shareContextNonRunningSinceMs = shareContextEverRan ? 0 : performance.now();
 		shareClockLastTimeSec = shareContext.currentTime;
 		shareClockBaselineSec = shareContext.currentTime;
-		shareClockLastAdvanceAtMs = Date.now();
+		shareClockLastAdvanceAtMs = performance.now();
 	}
 
 	function attachShareContextStateListener(ctx: AudioContext): void {
@@ -3286,7 +3431,7 @@ export async function startStudioPcmBridge(
 	function checkShareContextHealth(): void {
 		if (stopped || shareContextRegenInFlight != null) return;
 		const ctx = shareContext;
-		const nowMs = Date.now();
+		const nowMs = performance.now();
 		if (ctx.state === 'running') {
 			shareContextEverRan = true;
 			if (shareContextNonRunningSinceMs > 0) {
@@ -3350,10 +3495,10 @@ export async function startStudioPcmBridge(
 		const wantedActive = shareState.activeDesired || shareContextRegenWantedActive;
 		if (wantedActive) shareContextRegenWantedActive = true;
 		const intentVersion = shareState.activeIntentVersion;
-		const gateRefusedSinceMs = shareState.gateRefusedSinceMs;
+		const gateRefusedSinceMonoMs = shareState.gateRefusedSinceMonoMs;
 		const run = runStudioContextRegenerationAttempt({
 			begin: () => {
-				shareContextLastRegenAtMs = Date.now();
+				shareContextLastRegenAtMs = performance.now();
 				shareContextRegenerationsSinceHealthy += 1;
 				if (reason === 'regenerate-rate') shareContextRateRegenerations += 1;
 				publishCounters.shareContextLastRegenReason = reason;
@@ -3430,7 +3575,7 @@ export async function startStudioPcmBridge(
 					}
 					return;
 				}
-				if (gateRefusedSinceMs > 0) shareState.gateRefusedSinceMs = gateRefusedSinceMs;
+				if (gateRefusedSinceMonoMs > 0) shareState.gateRefusedSinceMonoMs = gateRefusedSinceMonoMs;
 				if (shareState.desired && !shareState.suppressed) {
 					// Muted republish on the fresh context +
 					// worklet track; the publish gate re-proves
@@ -3521,7 +3666,7 @@ export async function startStudioPcmBridge(
 				// lifecycle watchdog. 'not proven' keeps the
 				// upstream no-latch PCM-refusal handling.
 				const gateNow = publishGate(state);
-				const pcmAgeMs = state.lastPcmAtMs > 0 ? Date.now() - state.lastPcmAtMs : null;
+				const pcmAgeMs = state.lastPcmMonoMs > 0 ? performance.now() - state.lastPcmMonoMs : null;
 				if (studioActivationBlockedByAbsentPcm(gateNow.reason, pcmAgeMs)) {
 					if (seq === state.activeSeq && state.created != null) {
 						state.created.track.enabled = false;
@@ -3674,7 +3819,7 @@ export async function startStudioPcmBridge(
 								2 ** Math.max(0, state.activationFailuresConsecutive - 1),
 							8_000,
 						);
-						state.nextActivationRetryAtMs = Date.now() + backoffMs;
+						state.nextActivationRetryAtMs = performance.now() + backoffMs;
 						if (
 							state.activationFailuresConsecutive >=
 							STUDIO_ACTIVATION_RESTART_AFTER_FAILURES
@@ -3685,7 +3830,7 @@ export async function startStudioPcmBridge(
 							void restartBusForActivation(state);
 						}
 					} else {
-						state.nextActivationRetryAtMs = Date.now() + STUDIO_ACTIVATION_RETRY_MS;
+						state.nextActivationRetryAtMs = performance.now() + STUDIO_ACTIVATION_RETRY_MS;
 					}
 				}
 				throw error;
@@ -3786,6 +3931,31 @@ export async function startStudioPcmBridge(
 			workletDrawnFrames: state.worklet?.drawnFrames ?? null,
 			workletRenderedFrames: state.worklet?.renderedFrames ?? null,
 			workletRenderedNonSilentFrames: state.worklet?.renderedNonSilentFrames ?? null,
+			workletUnderrunFrames: state.worklet?.underrunFrames ?? null,
+			workletUnderrunEpisodes: state.worklet?.underrunEpisodes ?? null,
+			workletMaxContinuousUnderrunFrames: state.worklet?.maxContinuousUnderrunFrames ?? null,
+			workletReprimes: state.worklet?.reprimes ?? null,
+			workletReprimePremise: state.worklet?.reprimePremise ?? null,
+			workletReprimeThresholdFrames: state.worklet?.reprimeThresholdFrames ?? null,
+			workletPrebufferFrameCount: state.worklet?.prebufferFrameCount ?? null,
+			workletCurrentContinuousUnderrunFrames: state.worklet?.currentContinuousUnderrunFrames ?? null,
+			workletUnderrunEpisodesCompleted: state.worklet?.underrunEpisodesCompleted ?? null,
+			workletLastCompletedUnderrunFrames: state.worklet?.lastCompletedUnderrunFrames ?? null,
+			workletUnderrunEpisodesOver480Frames: state.worklet?.underrunEpisodesOver480Frames ?? null,
+			workletUnderrunEpisodesOver2880Frames: state.worklet?.underrunEpisodesOver2880Frames ?? null,
+			workletUnderrunEpisodesOver14400Frames: state.worklet?.underrunEpisodesOver14400Frames ?? null,
+			workletInputChunks: state.worklet?.inputChunks ?? null,
+			workletLastInputChunkFrames: state.worklet?.lastInputChunkFrames ?? null,
+			workletMaxInputChunkFrames: state.worklet?.maxInputChunkFrames ?? null,
+			workletInputChunksOver960Frames: state.worklet?.inputChunksOver960Frames ?? null,
+			workletMaxFramesBetweenInputChunks: state.worklet?.maxFramesBetweenInputChunks ?? null,
+			workletInputGapsOver480Frames: state.worklet?.inputGapsOver480Frames ?? null,
+			workletUnprimedFramesAfterReprime: state.worklet?.unprimedFramesAfterReprime ?? null,
+			workletMaxUnprimedFramesAfterReprime: state.worklet?.maxUnprimedFramesAfterReprime ?? null,
+			workletLastUnprimedFramesAfterReprime: state.worklet?.lastUnprimedFramesAfterReprime ?? null,
+			workletTrimmedFrames: state.worklet?.trimmedFrames ?? null,
+			workletOverflowFrames: state.worklet?.overflowFrames ?? null,
+			workletAsrcPpm: state.worklet?.asrcPpm ?? null,
 			firstZeroHop: studioPcmFirstZeroHop({
 				subscriberFrames: hops.subscriberFrames,
 				acceptedFrames: hops.acceptedFrames,
@@ -3970,9 +4140,9 @@ export async function startStudioPcmBridge(
 			pcmBusHops[frame.bus as 1 | 2].acceptedFrames += 1;
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			const state = frame.bus === 1 ? masterState : shareState;
-			const nowMs = Date.now();
+			const nowMs = performance.now();
 			state.meter.note(frame.samples, frame.channels, nowMs);
-			state.lastPcmAtMs = nowMs;
+			state.lastPcmMonoMs = nowMs;
 			if (frame.bus === 1 && !firstMasterPcmSeen) {
 				firstMasterPcmSeen = true;
 				resolveFirstMasterPcm(true);
@@ -4074,7 +4244,7 @@ export async function startStudioPcmBridge(
 				if (!state.desired || state.suppressed || state.publishInFlight != null) continue;
 				const needsPublish = state.publication == null;
 				const needsStaleCheck =
-					state.publication != null && Date.now() - state.lastStaleCheckAtMs >= 1_000;
+					state.publication != null && performance.now() - state.lastStaleCheckAtMs >= 1_000;
 				if (!needsPublish && !needsStaleCheck) continue;
 				publishCounters.publishRetryTicks += 1;
 				void ensurePublished(state).catch((error: unknown) => {
@@ -4137,7 +4307,7 @@ export async function startStudioPcmBridge(
 					consecutiveActivationFailures: state.activationFailuresConsecutive,
 				});
 				if (action === 'none') continue;
-				if (action !== 'deactivate' && Date.now() < state.nextActivationRetryAtMs) continue;
+				if (action !== 'deactivate' && performance.now() < state.nextActivationRetryAtMs) continue;
 				publishCounters.activeDesiredRechecks += 1;
 				publishCounters.activeDesiredDriftCorrections += 1;
 				if (action === 'restart-bus') {
@@ -4192,6 +4362,7 @@ export async function startStudioPcmBridge(
 	const probeSender = async (state: BusState): Promise<StudioMasterSenderProof> => {
 		const context = contextForBus(state.bus);
 		const atMs = Date.now();
+		const monoAtMs = performance.now();
 		const content = state.meter.snapshot();
 		const absent = (error: string): StudioMasterSenderProof => ({
 			publicationPresent: false,
@@ -4203,6 +4374,7 @@ export async function startStudioPcmBridge(
 			localEgressStatsTimestampMs: null,
 			localEgressStatsAgeMs: null,
 			atMs,
+			monoAtMs,
 			contextState: context.state,
 			contextSampleRate: context.sampleRate,
 			contextCurrentTimeSec: context.currentTime,
@@ -4248,6 +4420,7 @@ export async function startStudioPcmBridge(
 			localEgressStatsTimestampMs: null,
 			localEgressStatsAgeMs: null,
 			atMs,
+			monoAtMs,
 			contextState: context.state,
 			contextSampleRate: context.sampleRate,
 			contextCurrentTimeSec: context.currentTime,
@@ -4309,6 +4482,7 @@ export async function startStudioPcmBridge(
 			const measuredBitrateBps = computeMeasuredBitrateBps(state.lastSenderSample, {
 				bytesSent: stats.localEgressBytesSent,
 				atMs,
+				monoAtMs,
 			});
 			if (stats.localEgressBytesSent != null) {
 				state.lastSenderSample = {bytesSent: stats.localEgressBytesSent, atMs};
@@ -4346,7 +4520,7 @@ export async function startStudioPcmBridge(
 			return masterState.desired;
 		},
 		firstMasterPcm,
-		lastMasterPcmAtMs: () => masterState.lastPcmAtMs,
+		lastMasterPcmMonoMs: () => masterState.lastPcmMonoMs,
 		setSendActive(active: boolean): Promise<void> {
 			return setActive(masterState, active);
 		},
@@ -4356,7 +4530,7 @@ export async function startStudioPcmBridge(
 		get publishShareDirect() {
 			return shareState.desired && !shareState.suppressed;
 		},
-		lastShareDirectPcmAtMs: () => shareState.lastPcmAtMs,
+		lastShareDirectPcmMonoMs: () => shareState.lastPcmMonoMs,
 		shareDirectPcmFrames: () => shareState.meter.snapshot().frames,
 		probeShareDirectSender(): Promise<StudioMasterSenderProof> {
 			return probeSender(shareState);
