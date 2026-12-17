@@ -59,6 +59,7 @@ import {
 	noteMixerMeterRendered,
 } from '@app/features/voice/components/mixer/MixerMeterProof';
 import {mixerLevelsMaterialKey} from '@app/features/voice/components/mixer/MixerRenderStability';
+import {attachWindowPointerDrag} from '@app/features/voice/components/mixer/WindowPointerDrag';
 import {
 	BUILTIN_EDITOR_HEIGHT_PX,
 	BUILTIN_EDITOR_WIDTH_PX,
@@ -552,7 +553,9 @@ function VerticalFader({
 // ---------------------------------------------------------------------------
 
 type MixerLevelsListener = (levels: MixerLevels) => void;
-const mixerLevelsListeners = new Set<MixerLevelsListener>();
+// Refcounted: the same listener subscribed twice must
+// survive one dispose (shared callback / double effect).
+const mixerLevelsListeners = new Map<MixerLevelsListener, number>();
 
 /** Validate + fan out one pushed levels payload. Returns false
  * for a malformed payload so the receiving bank can count it in
@@ -568,14 +571,32 @@ export function publishMixerLevels(raw: unknown): boolean {
 		return false;
 	}
 	const levels = record as unknown as MixerLevels;
-	for (const listener of mixerLevelsListeners) listener(levels);
+	// Snapshot + isolate: one strip's throwing meter
+	// listener must not starve every other strip or
+	// propagate into the IPC handler at display rate.
+	for (const listener of [...mixerLevelsListeners.keys()]) {
+		try {
+			listener(levels);
+		} catch (error) {
+			console.error('Mixer levels listener threw:', error);
+		}
+	}
 	return true;
 }
 
 function subscribeMixerLevels(listener: MixerLevelsListener): () => void {
-	mixerLevelsListeners.add(listener);
+	mixerLevelsListeners.set(listener, (mixerLevelsListeners.get(listener) ?? 0) + 1);
+	let disposed = false;
 	return () => {
-		mixerLevelsListeners.delete(listener);
+		if (disposed) return;
+		disposed = true;
+		const count = mixerLevelsListeners.get(listener);
+		if (count == null) return;
+		if (count > 1) {
+			mixerLevelsListeners.set(listener, count - 1);
+		} else {
+			mixerLevelsListeners.delete(listener);
+		}
 	};
 }
 
@@ -1450,13 +1471,7 @@ function ParamKnob(props: ParamKnobProps) {
 			// Plain vertical drag: 160px of travel = full range.
 			dragChange.emit(knobValue(props, startPos + (startY - ev.clientY) / 160));
 		};
-		const up = () => {
-			window.removeEventListener('pointermove', move);
-			window.removeEventListener('pointerup', up);
-			dragChange.flush();
-		};
-		window.addEventListener('pointermove', move);
-		window.addEventListener('pointerup', up);
+		attachWindowPointerDrag(window, move, () => dragChange.flush());
 	};
 	const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
 		if (props.disabled) return;
@@ -1946,14 +1961,10 @@ function BuiltinHero(props: {
 			lastX = ev.clientX;
 			if (raf == null) raf = requestAnimationFrame(applyLast);
 		};
-		const up = () => {
-			window.removeEventListener('pointermove', move);
-			window.removeEventListener('pointerup', up);
+		attachWindowPointerDrag(window, move, () => {
 			if (raf != null) cancelAnimationFrame(raf);
 			applyLast();
-		};
-		window.addEventListener('pointermove', move);
-		window.addEventListener('pointerup', up);
+		});
 	};
 	const thrDb = props.kind === 'gain' ? num('limiterCeilingDb', -1) : num('thresholdDb', props.kind === 'gate' ? -45 : -18);
 	const thrShown = props.kind === 'gain' ? dnum('limiterCeilingDb', -1) : dnum('thresholdDb', props.kind === 'gate' ? -45 : -18);
@@ -2051,14 +2062,10 @@ function BuiltinHero(props: {
 											last = {x: ev.clientX, y: ev.clientY};
 											if (raf == null) raf = requestAnimationFrame(applyLast);
 										};
-										const up = () => {
-											window.removeEventListener('pointermove', move);
-											window.removeEventListener('pointerup', up);
+										attachWindowPointerDrag(window, move, () => {
 											if (raf != null) cancelAnimationFrame(raf);
 											applyLast();
-										};
-										window.addEventListener('pointermove', move);
-										window.addEventListener('pointerup', up);
+										});
 									}}
 								/>
 								<text ref={(el) => {eqTextRefs.current[sec] = el;}} x={x} y={y + 3} className={styles.paramHandleText}>{sec}</text>
@@ -2335,21 +2342,15 @@ export function ChannelStrip(props: ChannelStripProps) {
 				});
 			}
 		};
-		const up = () => {
+		attachWindowPointerDrag(window, move, () => {
 			if (raf != null) cancelAnimationFrame(raf);
-			window.removeEventListener('pointermove', move);
-			window.removeEventListener('pointerup', up);
-			window.removeEventListener('pointercancel', up);
 			setBuiltinPopups((popups) => {
 				const next = moveBuiltinEditorPopup(popups, popup.slotId, last, popupViewport());
 				const moved = next.find((candidate) => candidate.slotId === popup.slotId);
 				if (moved != null) props.onEditorPositionChange?.(popup.slotId, {x: moved.x, y: moved.y});
 				return next;
 			});
-		};
-		window.addEventListener('pointermove', move);
-		window.addEventListener('pointerup', up);
-		window.addEventListener('pointercancel', up);
+		});
 	};
 	// Keyboard parity for menus/pickers: arrows/Home/End move focus, Esc closes.
 	const menuKeyDown = (e: {key: string; currentTarget: HTMLElement; preventDefault: () => void; stopPropagation?: () => void}, close: () => void) => {
