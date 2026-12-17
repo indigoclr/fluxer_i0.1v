@@ -289,6 +289,9 @@ export interface ActivityReport extends Partial<ActivityState> {
  * without a clear) and window destruction clear the screen
  * contribution with counters, so a stale direct claim can
  * neither suppress forever nor leave doubling unreported.
+ * `nowMs` is MONOTONIC (performance.now() in main): a
+ * wall-clock step must neither extend a stale screen lease
+ * nor expire a live one early.
  */
 export interface ScreenReportLeaseSnapshot {
 	readonly ownerWindowId: number | null;
