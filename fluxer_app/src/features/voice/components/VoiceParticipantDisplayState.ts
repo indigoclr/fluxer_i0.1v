@@ -51,7 +51,13 @@ function resolveSelfMute({
 }
 
 export function resolveVoiceParticipantSpeaking(args: ResolveVoiceParticipantSpeakingArgs): boolean {
-	if (!isVoiceEngineV2AppParticipantSpeaking(args.participant)) return false;
+	// isLocalConnection is the display's own local verdict
+	// (a snapshot may lack isLocal): the local green follows
+	// the post-send detector alone, never SFU isSpeaking.
+	const speaking = args.isLocalConnection
+		? Boolean(args.participant?.isAudioLevelSpeaking)
+		: isVoiceEngineV2AppParticipantSpeaking(args.participant);
+	if (!speaking) return false;
 	if (resolveSelfMute(args)) return false;
 	if (args.permissionMuted) return false;
 	if (args.voiceState?.mute ?? false) return false;
