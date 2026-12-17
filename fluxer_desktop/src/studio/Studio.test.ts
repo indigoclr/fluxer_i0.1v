@@ -1758,14 +1758,20 @@ describe('bug hunt regressions 2026-12-14 (desktop core)', () => {
 		expect(fromPortableRelative('plugins/X.vst3', 'C:/Fluxer')).toBe('C:/Fluxer/plugins/X.vst3');
 	});
 
-	it('virtual devices rank last and brand-only is not loopback', async () => {
+	it('virtual devices rank last; IF brand pair is a loopback candidate (TotalMix keeps the ordinary WDM name)', async () => {
 		const {rankShareInputEndpoints, classifyWindowsEndpoint} = await import('@electron/studio/WindowsAudio');
 		const ranked = rankShareInputEndpoints([
 			{id: 'vb', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2},
 			{id: 'mic', name: 'Microphone (USB)', channels: 1},
 		]);
 		expect(ranked[ranked.length - 1]?.id).toBe('vb');
-		expect(classifyWindowsEndpoint({id: 'rme', name: 'Analog 1/2 (RME Babyface)', channels: 2}).kind).toBe('other');
+		// TotalMix loopback feeds this same 2ch pair under its
+		// ordinary name; 'other' dropped it from share candidates.
+		const rme = classifyWindowsEndpoint({id: 'rme', name: 'Analog 1/2 (RME Babyface)', channels: 2});
+		expect(rme.kind).toBe('wasapi-loopback');
+		expect(rme.inputKind).toBe('hardware-loopback');
+		expect(rme.hearsExclusiveDaw).toBe(false);
+		expect(classifyWindowsEndpoint({id: 'usb', name: 'Line In (USB Audio)', channels: 2}).kind).toBe('other');
 		expect(classifyWindowsEndpoint({id: 'lb', name: 'Loopback (RME Babyface)', channels: 2}).kind).toBe('asio-loopback');
 	});
 
