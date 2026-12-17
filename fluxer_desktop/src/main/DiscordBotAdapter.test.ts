@@ -132,6 +132,12 @@ import {
 	clearReceiveFecTokens,
 	opusDecoderSupportsFec,
 	tryDecodeOpusFec,
+	sanitizeReceiveSpeakerFrame,
+	isRtcpShapedPacket,
+	DISCORD_RECEIVE_NACK_AVAILABLE,
+	DISCORD_RECEIVE_LOSS_CEILING,
+	RECEIVE_REORDER_WINDOW_MAX_MS,
+	RECEIVE_REORDER_MAX_PACKETS,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -2534,5 +2540,116 @@ describe('Discord receive residuals: unknown-SSRC hold + Opus FEC', () => {
 		expect(state.receiveUnknownSsrcExpiredPackets).toBe(0);
 		expect(state.receiveFecRecoveredFrames).toBe(0);
 		expect(state.receiveFecUnavailableFrames).toBe(0);
+	});
+});
+
+describe('Discord receive B-5 NACK ceiling + B-6 per-speaker sanitize', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		setDiscordReceivePcmSink(null);
+		setDiscordReceiving(false);
+		resetReceiveHopCounters();
+	});
+
+	it('B-5: NACK is unavailable by construction and the loss ceiling is pinned to the caps', () => {
+		expect(DISCORD_RECEIVE_NACK_AVAILABLE).toBe(false);
+		expect(DISCORD_RECEIVE_LOSS_CEILING).toEqual({
+			nackAvailable: false,
+			maxReorderWaitMs: RECEIVE_REORDER_WINDOW_MAX_MS,
+			maxBufferedPackets: RECEIVE_REORDER_MAX_PACKETS,
+			maxLostFramesPerPacket: 3,
+			queueCapFrames: RECEIVE_QUEUE_CAP_FRAMES,
+			plcDecayFrames: 3,
+			silenceTailFrames: 2,
+		});
+		const state = getDiscordBotState();
+		expect(state.receiveNackAvailable).toBe(false);
+		expect(state.receiveNackRequestsSent).toBe(0);
+		// Unrecoverable = declared lost minus FEC-recovered.
+		expect(state.receiveUnrecoverableLostFrames).toBe(
+			Math.max(0, state.receiveDeclaredLostFrames - state.receiveFecRecoveredFrames),
+		);
+	});
+
+	it('B-5: inbound RTCP-shaped packets are counted, handed to the library, never answered', () => {
+		const seen: Array<number> = [];
+		const receiver = {onUdpMessage: (msg: Buffer) => { seen.push(msg[1] ?? -1); }};
+		installReceiveReorder(receiver as never);
+		const rtcp = Buffer.alloc(32);
+		rtcp[0] = 0x81; // v2, RC=1
+		rtcp[1] = 201; // receiver report
+		expect(isRtcpShapedPacket(rtcp)).toBe(true);
+		const opus = Buffer.alloc(12);
+		opus[0] = 0x80;
+		opus[1] = 120;
+		expect(isRtcpShapedPacket(opus)).toBe(false);
+		const before = getDiscordBotState().receiveRtcpPackets;
+		receiver.onUdpMessage(rtcp);
+		expect(seen).toEqual([201]); // library still receives it (and drops it)
+		expect(getDiscordBotState().receiveRtcpPackets).toBe(before + 1);
+		expect(getDiscordBotState().receiveNackRequestsSent).toBe(0);
+	});
+
+	it('B-6: sanitize zeroes non-finite, gains, clips to [-1, 1], reports pre-clip peak', () => {
+		const out = sanitizeReceiveSpeakerFrame(
+			new Float32Array([Number.NaN, Number.POSITIVE_INFINITY, 0.25, -3, 0.6]),
+			2,
+		);
+		expect([...out.samples]).toEqual([0, 0, 0.5, -1, 1]);
+		expect(out.nonFiniteSamples).toBe(2);
+		expect(out.clippedSamples).toBe(2);
+		expect(out.peak).toBe(6);
+		const muted = sanitizeReceiveSpeakerFrame(new Float32Array([Number.NaN, 5]), 0);
+		expect([...muted.samples]).toEqual([0, 0]);
+		expect(muted.nonFiniteSamples).toBe(1); // counted even at gain 0: no bypass
+	});
+
+	it('B-6: one anomalous speaker cannot poison or drive the mix for others', () => {
+		vi.useFakeTimers();
+		resetReceiveHopCounters();
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		const bad = new Float32Array(960 * 2);
+		for (let i = 0; i < 960; i++) {
+			bad[i * 2] = Number.NaN;
+			bad[i * 2 + 1] = 5;
+		}
+		const good = new Float32Array(960 * 2).fill(0.25);
+		queueReceivedPcm('user-bad', bad);
+		queueReceivedPcm('user-bad', bad);
+		queueReceivedPcm('user-good', good);
+		queueReceivedPcm('user-good', good);
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(1);
+		const mix = out[0]!;
+		expect(mix.every((v) => Number.isFinite(v))).toBe(true);
+		// Left: bad NaN isolated to 0, good speaker exact.
+		expect(mix[0]).toBeCloseTo(0.25, 6);
+		// Right: bad clipped to 1 before the sum, so the shared
+		// soft-knee sees 1.25, not 5.25.
+		expect(mix[1]).toBeGreaterThan(0.8);
+		expect(mix[1]).toBeLessThan(1);
+		const state = getDiscordBotState();
+		expect(state.receiveSpeakerDiagnostics['user-bad']).toMatchObject({
+			nonFiniteSamples: 960,
+			clippedSamples: 960,
+			underrunFrames: 0,
+		});
+		expect(state.receiveSpeakerDiagnostics['user-bad']!.peakDb).toBeCloseTo(14, 0);
+		expect(state.receiveSpeakerDiagnostics['user-good']).toMatchObject({
+			nonFiniteSamples: 0,
+			clippedSamples: 0,
+		});
+		expect(state.receiveSpeakerDiagnostics['user-good']!.peakDb).toBeCloseTo(-12, 0);
+		expect(state.receiveSanitizedNonFiniteSamples).toBe(960);
+		expect(state.receiveSanitizedClippedSamples).toBe(960);
+		// Drain + starve: per-speaker underrun frames accrue
+		// for both, and PLC from the sanitized last frame
+		// stays finite (no NaN re-entry via concealment).
+		vi.advanceTimersByTime(20 * 6);
+		const starved = getDiscordBotState();
+		expect(starved.receiveSpeakerDiagnostics['user-bad']!.underrunFrames).toBeGreaterThan(0);
+		expect(starved.receiveSpeakerDiagnostics['user-good']!.underrunFrames).toBeGreaterThan(0);
+		expect(out.every((chunk) => chunk.every((v) => Number.isFinite(v)))).toBe(true);
 	});
 });
