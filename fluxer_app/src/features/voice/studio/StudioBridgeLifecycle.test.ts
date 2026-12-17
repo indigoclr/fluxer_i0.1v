@@ -14,7 +14,7 @@ vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 			settings.audioShare?.outputGroup ?? '',
 			settings.audioShare?.channelPairStart ?? '',
 		].join('|'),
-	// Real proof evaluation (mirrors StudioPcmBridge): counters
+	// Real proof evaluation (mirrors StudioPcmBridge): local-egress counters, destination/clock/rendered hops, reset/stale re-baseline. Counters
 	// increase with a live unmuted sender, measured-valid
 	// rate/jitter, non-silent content (unless gate-closed
 	// silence is allowed) and worklet-drawn frames.
@@ -24,17 +24,25 @@ vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 		current.content.nonSilentFrames > baseline.content.nonSilentFrames &&
 		baseline.worklet != null &&
 		current.worklet != null &&
-		current.worklet.drawnNonSilentFrames > baseline.worklet.drawnNonSilentFrames,
+		current.worklet.drawnNonSilentFrames > baseline.worklet.drawnNonSilentFrames &&
+		current.worklet.renderedAudibleFrames > baseline.worklet.renderedAudibleFrames,
 	evaluateStudioSenderProof: (baseline: any, current: any, options?: {allowSilence?: boolean; requireAudible?: boolean}) => {
 		const fail = (reason: string) => ({advanced: false, reason});
+		const rebaseline = (reason: string) => ({advanced: false, reason, rebaseline: true});
 		if (current.error != null) return fail('sender-proof-error');
 		if (!current.publicationPresent || !current.senderPresent) return fail('sender-missing');
 		if (current.publicationMuted !== false) return fail('sender-muted');
 		if (current.senderTrackState !== 'live') return fail('sender-track-ended');
 		if (current.trackEnabled !== true) return fail('sender-track-disabled');
+		if (current.destinationTrackState !== 'live') return fail('destination-track-ended');
+		if (current.destinationTrackMuted !== false) return fail('destination-track-muted');
 		if (current.contextSampleRate !== 48000) return fail('context-sample-rate-mismatch');
 		if (current.contextState !== 'running') return fail('context-not-running');
 		if (baseline == null) return fail('sender-baseline-missing');
+		if (baseline.contextCurrentTimeSec != null && current.contextCurrentTimeSec != null) {
+			if (current.contextCurrentTimeSec < baseline.contextCurrentTimeSec) return rebaseline('context-clock-stalled');
+			if (current.contextCurrentTimeSec <= baseline.contextCurrentTimeSec) return fail('context-clock-stalled');
+		} else if (current.contextCurrentTimeSec == null) return fail('context-clock-stalled');
 		if (baseline.content == null || current.content == null) return fail('content-missing');
 		if (
 			current.content.frames <= baseline.content.frames ||
@@ -53,6 +61,7 @@ vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 		if (options?.requireAudible === true && current.content.nonSilentFrames <= baseline.content.nonSilentFrames) {
 			return fail('content-silent');
 		}
+		if (baseline.worklet != null && current.worklet != null && (current.worklet.drawnFrames < baseline.worklet.drawnFrames || current.worklet.renderedFrames < baseline.worklet.renderedFrames || current.worklet.processFrames < baseline.worklet.processFrames)) return rebaseline('worklet-counters-reset');
 		if (
 			baseline.worklet == null ||
 			current.worklet == null ||
@@ -61,15 +70,19 @@ vi.mock('@app/features/voice/studio/StudioPcmBridge', () => ({
 		) {
 			return fail('worklet-not-drawing');
 		}
+		if (current.worklet.renderedFrames - baseline.worklet.renderedFrames < 480) return fail('worklet-not-rendering');
 		if (
 			(current.content.nonSilentFrames > baseline.content.nonSilentFrames || options?.requireAudible === true) &&
 			current.worklet.drawnNonSilentFrames <= baseline.worklet.drawnNonSilentFrames
 		) {
 			return fail('worklet-content-silent');
 		}
+		if ((current.content.nonSilentFrames > baseline.content.nonSilentFrames || options?.requireAudible === true) && current.worklet.renderedAudibleFrames <= baseline.worklet.renderedAudibleFrames) return fail('worklet-rendered-silent');
+		if ((baseline.localEgressBytesSent != null && current.localEgressBytesSent != null && current.localEgressBytesSent < baseline.localEgressBytesSent) || (baseline.localEgressPacketsSent != null && current.localEgressPacketsSent != null && current.localEgressPacketsSent < baseline.localEgressPacketsSent) || (baseline.localEgressStatsTimestampMs != null && current.localEgressStatsTimestampMs != null && current.localEgressStatsTimestampMs < baseline.localEgressStatsTimestampMs)) return rebaseline('sender-counters-reset');
+		if (current.localEgressStatsAgeMs == null || current.localEgressStatsAgeMs > 2000 || (baseline.localEgressStatsTimestampMs != null && current.localEgressStatsTimestampMs != null && current.localEgressStatsTimestampMs <= baseline.localEgressStatsTimestampMs)) return rebaseline('sender-stats-stale');
 		const advanced =
-			(baseline.bytesSent != null && current.bytesSent != null && current.bytesSent > baseline.bytesSent) ||
-			(baseline.packetsSent != null && current.packetsSent != null && current.packetsSent > baseline.packetsSent);
+			(baseline.localEgressBytesSent != null && current.localEgressBytesSent != null && current.localEgressBytesSent > baseline.localEgressBytesSent) ||
+			(baseline.localEgressPacketsSent != null && current.localEgressPacketsSent != null && current.localEgressPacketsSent > baseline.localEgressPacketsSent);
 		return advanced ? {advanced: true, reason: 'sender-proven'} : fail('sender-counters-stalled');
 	},
 }));
@@ -287,17 +300,25 @@ describe('direct share proof (bus 2, independent of Master)', () => {
 	});
 });
 
-describe('gate-open audible re-proof (drawn content, not PCM alone)', () => {
+describe('gate-open audible re-proof (rendered content, not PCM/drawn alone)', () => {
 	const baseline = {
 		pcmNonSilentFrames: 100,
 		pcmFrames: 200,
 		workletDrawnFrames: 10_000,
 		workletDrawnNonSilentFrames: 0,
+		workletRenderedFrames: 10_000,
+		workletRenderedAudibleFrames: 0,
+		contextCurrentTimeSec: 5,
 	};
 	const worklet = (over: Record<string, number> = {}) => ({
 		processFrames: 20_000,
 		drawnFrames: 10_960,
 		drawnNonSilentFrames: 960,
+		renderedFrames: 10_960,
+		renderedNonSilentFrames: 960,
+		renderedAudibleFrames: 960,
+		renderedPeak: 0.5,
+		renderedPeakSinceReport: 0.5,
 		underrunFrames: 0,
 		lastReportAtMs: 5_000,
 		...over,
@@ -371,6 +392,15 @@ describe('gate-open audible re-proof (drawn content, not PCM alone)', () => {
 				nowMs: 5_200,
 			}).proven,
 		).toBe(true);
+	});
+	it('drawn non-silence rendered inaudible / unrendered / muted destination fail by name', () => {
+		const at = {pcmNonSilentFrames: 150, nowMs: 5_100, contextCurrentTimeSec: 5.1};
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({renderedAudibleFrames: 0})}).reason).toBe('master-worklet-rendered-silent');
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({renderedFrames: 10_100})}).reason).toBe('master-worklet-not-rendering');
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet(), destinationTrackMuted: true}).reason).toBe('master-destination-track-muted');
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet(), contextState: 'suspended'}).reason).toBe('master-context-not-running');
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet(), contextCurrentTimeSec: 5}).reason).toBe('master-context-clock-stalled');
+		expect(evaluateStudioGateOpenAudibleProof(baseline, {...at, worklet: worklet({drawnFrames: 100, renderedFrames: 100})}).reason).toBe('master-worklet-counters-reset');
 	});
 	it('no PCM frame advance at all is content-silent (dead input hop)', () => {
 		expect(
@@ -520,17 +550,27 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				senderPresent: true,
 				publicationMuted: false,
 				senderTrackState: 'live',
-				bytesSent: probeBytes(),
-				packetsSent: null,
+				localEgressBytesSent: probeBytes(),
+				localEgressPacketsSent: null,
+				localEgressStatsTimestampMs: Date.now(),
+				localEgressStatsAgeMs: 0,
 				atMs: Date.now(),
 				contextState: 'running',
 				contextSampleRate: 48000,
+				contextCurrentTimeSec: Date.now() / 1000,
+				destinationTrackState: 'live',
+				destinationTrackMuted: false,
 				trackEnabled: true,
 				content: content(),
 				worklet: {
 					processFrames: contentSeq * 960,
 					drawnFrames: contentSeq * 960,
 					drawnNonSilentFrames: contentSeq * 960,
+					renderedFrames: contentSeq * 960,
+					renderedNonSilentFrames: contentSeq * 960,
+					renderedAudibleFrames: contentSeq * 960,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.5,
 					underrunFrames: 0,
 					lastReportAtMs: Date.now(),
 				},
@@ -661,17 +701,27 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				senderPresent: true,
 				publicationMuted: false,
 				senderTrackState: 'live',
-				bytesSent: (secondBytes += 100),
-				packetsSent: null,
+				localEgressBytesSent: (secondBytes += 100),
+				localEgressPacketsSent: null,
+				localEgressStatsTimestampMs: Date.now(),
+				localEgressStatsAgeMs: 0,
 				atMs: Date.now(),
 				contextState: 'running',
 				contextSampleRate: 48000,
+				contextCurrentTimeSec: Date.now() / 1000,
+				destinationTrackState: 'live',
+				destinationTrackMuted: false,
 				trackEnabled: true,
 				content: second.masterContentCounters(),
 				worklet: {
 					processFrames: secondContentSeq * 960,
 					drawnFrames: secondContentSeq * 960,
 					drawnNonSilentFrames: secondContentSeq * 960,
+					renderedFrames: secondContentSeq * 960,
+					renderedNonSilentFrames: secondContentSeq * 960,
+					renderedAudibleFrames: secondContentSeq * 960,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.5,
 					underrunFrames: 0,
 					lastReportAtMs: Date.now(),
 				},
@@ -1440,6 +1490,11 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				processFrames: 10_000,
 				drawnFrames: 10_000,
 				drawnNonSilentFrames: 0,
+				renderedFrames: 10_000,
+				renderedNonSilentFrames: 0,
+				renderedAudibleFrames: 0,
+				renderedPeak: 0,
+				renderedPeakSinceReport: 0,
 				underrunFrames: 0,
 				lastReportAtMs: Date.now(),
 			}),
@@ -1448,17 +1503,27 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				senderPresent: true,
 				publicationMuted: false,
 				senderTrackState: 'live',
-				bytesSent: (bytes += 100),
-				packetsSent: null,
+				localEgressBytesSent: (bytes += 100),
+				localEgressPacketsSent: null,
+				localEgressStatsTimestampMs: Date.now(),
+				localEgressStatsAgeMs: 0,
 				atMs: Date.now(),
 				contextState: 'running',
 				contextSampleRate: 48000,
+				contextCurrentTimeSec: Date.now() / 1000,
+				destinationTrackState: 'live',
+				destinationTrackMuted: false,
 				trackEnabled: true,
 				content: content(),
 				worklet: {
 					processFrames: seq * 960,
 					drawnFrames: seq * 960,
 					drawnNonSilentFrames: seq * 960,
+					renderedFrames: seq * 960,
+					renderedNonSilentFrames: seq * 960,
+					renderedAudibleFrames: seq * 960,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.5,
 					underrunFrames: 0,
 					lastReportAtMs: Date.now(),
 				},
@@ -1584,17 +1649,27 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				senderPresent: true,
 				publicationMuted: false,
 				senderTrackState: 'live',
-				bytesSent: shareSeq * 100 + 100,
-				packetsSent: null,
+				localEgressBytesSent: shareSeq * 100 + 100,
+				localEgressPacketsSent: null,
+				localEgressStatsTimestampMs: Date.now(),
+				localEgressStatsAgeMs: 0,
 				atMs: Date.now(),
 				contextState: 'running',
 				contextSampleRate: 48000,
+				contextCurrentTimeSec: Date.now() / 1000,
+				destinationTrackState: 'live',
+				destinationTrackMuted: false,
 				trackEnabled: true,
 				content: shareContent(),
 				worklet: {
 					processFrames: shareSeq * 960,
 					drawnFrames: shareSeq * 960,
 					drawnNonSilentFrames: shareSeq * 960,
+					renderedFrames: shareSeq * 960,
+					renderedNonSilentFrames: shareSeq * 960,
+					renderedAudibleFrames: shareSeq * 960,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.5,
 					underrunFrames: 0,
 					lastReportAtMs: Date.now(),
 				},
