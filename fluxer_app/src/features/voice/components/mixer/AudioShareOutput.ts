@@ -251,6 +251,8 @@ export interface AudioShareOutputCandidate extends AudioShareOutputSelection {
 	/** Endpoint channel count when enumeration reports it; capture
 	 * candidates expand into one selectable pair per 2 channels. */
 	channelCount?: number;
+	/** Brand-unknown IF candidate warning from main (04). */
+	shareCandidateWarning?: string;
 }
 
 /** Normalize an IF channel-pair start: even, 0..62. */
@@ -293,7 +295,15 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup, maxPairStar
 		// Capture endpoints are only designated outputs when they
 		// carry an output back in (IF loopback pair / stereo-mix
 		// style loopback); plain mic/line inputs are not outputs.
-		if (group === 'capture' && inputKind !== 'asio-loopback' && inputKind !== 'wasapi-loopback' && !(inputKind === 'hardware-loopback' && record.kind === 'wasapi-loopback')) continue;
+		if (
+			group === 'capture' &&
+			inputKind !== 'asio-loopback' &&
+			inputKind !== 'wasapi-loopback' &&
+			!(inputKind === 'hardware-loopback' && record.kind === 'wasapi-loopback') &&
+			// 04: brand-unknown stereo IF candidate, warning-
+			// bearing only (mic/virtual/mono carry none).
+			!(inputKind === 'hardware-loopback' && record.kind === 'other' && typeof record.shareCandidateWarning === 'string' && record.shareCandidateWarning !== '')
+		) continue;
 		const channelCount =
 			typeof record.channels === 'number' && Number.isFinite(record.channels)
 				? Math.max(0, Math.floor(record.channels))
@@ -313,6 +323,9 @@ function parseCandidates(raw: unknown, group: AudioShareOutputGroup, maxPairStar
 				? {isDefaultRenderEndpoint: record.isDefault}
 				: {}),
 			...(channelCount != null ? {channelCount} : {}),
+			...(typeof record.shareCandidateWarning === 'string' && record.shareCandidateWarning !== ''
+				? {shareCandidateWarning: record.shareCandidateWarning}
+				: {}),
 		};
 		if (group === 'capture' && channelCount != null && channelCount > 2) {
 			// One selectable candidate per IF pair (1-2, 3-4, ...):
@@ -536,7 +549,7 @@ export function audioShareCandidateLabel(
 					(isStereoMixCaptureName(candidate.name) || isStereoMixCaptureName(candidate.deviceName))
 				? '（共有不可・分離証明なし）'
 				: '';
-	return `${candidate.name}${pairLabel}${renderLabel}${candidate.hearsExclusiveDaw ? ' ★' : ''}`;
+	return `${candidate.name}${pairLabel}${renderLabel}${candidate.shareCandidateWarning != null ? `（⚠${candidate.shareCandidateWarning}）` : ''}${candidate.hearsExclusiveDaw ? ' ★' : ''}`;
 }
 
 export function toAudioShareOutputSelection(
@@ -546,6 +559,7 @@ export function toAudioShareOutputSelection(
 		hearsExclusiveDaw: _hearsExclusiveDaw,
 		channelCount: _channelCount,
 		isDefaultRenderEndpoint: _isDefaultRenderEndpoint,
+		shareCandidateWarning: _shareCandidateWarning,
 		...selection
 	} = candidate;
 	return selection;
