@@ -317,6 +317,14 @@ describe('LiveKit Master sender proof', () => {
 		samplesPerChannel: seq * 960,
 		silentFrames: 0,
 		nonSilentFrames: seq,
+		audibleFrames: seq,
+		lastAudibleFrameAtMs: seq * 20,
+		peakBuckets: [0, 0, seq, 0, 0],
+		recentPeak: 0.5,
+		consecutiveInvalidRateWindows: 0,
+		seqGaps: 0,
+		seqDuplicates: 0,
+		seqResets: 0,
 		lastNonSilentFrameAtMs: seq * 20,
 		nonFiniteSamples: 0,
 		peak: 0.5,
@@ -336,6 +344,8 @@ describe('LiveKit Master sender proof', () => {
 		processFrames: seq * 960,
 		drawnFrames: seq * 960,
 		drawnNonSilentFrames: seq * 960,
+		drawnAudibleFrames: seq * 960,
+		drawnPeak: 0.5,
 		renderedFrames: seq * 960,
 		renderedNonSilentFrames: seq * 960,
 		renderedAudibleFrames: seq * 960,
@@ -470,7 +480,7 @@ describe('LiveKit Master sender proof', () => {
 	});
 
 	it('quiet-but-live proves liveness; audible proof is separate; undrawn/unmeasured fail by name', () => {
-		const silentContent = {...content(2), nonSilentFrames: 1, silentFrames: 1};
+		const silentContent = {...content(2), nonSilentFrames: 1, audibleFrames: 1, silentFrames: 1};
 		// All-silence PCM drawn as silence with advancing
 		// counters is a live quiet path, not a dead send.
 		expect(
@@ -478,7 +488,7 @@ describe('LiveKit Master sender proof', () => {
 				proof(),
 				advanced({
 					content: silentContent,
-					worklet: {...worklet(2), drawnNonSilentFrames: 960},
+					worklet: {...worklet(2), drawnNonSilentFrames: 960, drawnAudibleFrames: 960},
 				}),
 			),
 		).toEqual({advanced: true, reason: 'sender-proven'});
@@ -489,6 +499,20 @@ describe('LiveKit Master sender proof', () => {
 			advanced: false,
 			reason: 'content-silent',
 		});
+		// Residue-only PCM (non-silent advances, audible does
+		// not) names itself under requireAudible, and a
+		// worklet report without drawnAudibleFrames never
+		// falls back to drawn non-silence as audible proof.
+		const residueContent = {...content(2), audibleFrames: 1};
+		expect(
+			evaluateStudioSenderProof(proof(), advanced({content: residueContent}), {requireAudible: true}),
+		).toEqual({advanced: false, reason: 'content-residue-silent'});
+		const noDrawnAudible = {...worklet(2)};
+		delete noDrawnAudible.drawnAudibleFrames;
+		expect(evaluateStudioSenderProof(proof(), advanced({worklet: noDrawnAudible}))).toEqual({
+			advanced: false,
+			reason: 'worklet-content-silent',
+		});
 		expect(evaluateStudioSenderProof(proof(), advanced({worklet: worklet(1)}))).toEqual({
 			advanced: false,
 			reason: 'worklet-not-drawing',
@@ -497,7 +521,7 @@ describe('LiveKit Master sender proof', () => {
 			advanced: false,
 			reason: 'worklet-not-drawing',
 		});
-		expect(evaluateStudioSenderProof(proof(), advanced({worklet: {...worklet(2), drawnNonSilentFrames: 960}}))).toEqual(
+		expect(evaluateStudioSenderProof(proof(), advanced({worklet: {...worklet(2), drawnNonSilentFrames: 960, drawnAudibleFrames: 960}}))).toEqual(
 			{advanced: false, reason: 'worklet-content-silent'},
 		);
 		expect(evaluateStudioSenderProof(proof(), advanced({content: {...content(2), rateValid: null}}))).toEqual({
