@@ -465,6 +465,8 @@ export interface StudioBridgeHandle {
 	shareDirectVideoPublished(): boolean;
 	/** Per-bus PCM content/rate/jitter counters (proof). */
 	masterContentCounters(): StudioPcmContentCounters;
+	masterFedContentCounters?(): StudioPcmContentCounters;
+	shareDirectFedContentCounters?(): StudioPcmContentCounters;
 	shareDirectContentCounters(): StudioPcmContentCounters;
 	/** Per-bus worklet drawn + rendered-output counters, or
 	 * null before the processor first reports (unknown,
@@ -1045,6 +1047,9 @@ export interface StudioWorkletProofCounters {
 	readonly processFrames: number;
 	readonly drawnFrames: number;
 	readonly drawnNonSilentFrames: number;
+	readonly drawnAudibleFrames?: number;
+	readonly drawnPeak?: number;
+	readonly drawnPeakSinceReport?: number;
 	/** Frames actually written to the worklet output
 	 * (drawn + underrun fade + unprimed silence): the last
 	 * renderer hop before the destination track. */
@@ -1175,6 +1180,9 @@ export function parseStudioWorkletProofStats(
 					'unprimedFramesAfterReprime',
 					'maxUnprimedFramesAfterReprime',
 					'lastUnprimedFramesAfterReprime',
+					'drawnAudibleFrames',
+					'drawnPeak',
+					'drawnPeakSinceReport',
 				] as const
 			)
 				.filter((field) => typeof record[field] === 'number' && Number.isFinite(record[field]))
@@ -1583,18 +1591,23 @@ export function evaluateStudioSenderProof(
 	// path (empty-but-valid): failing it dropped a healthy
 	// send 2 s after gate open and demanded speech before
 	// any recovery.
-	const pcmNonSilentAdvanced =
+	const pcmAudibleAdvanced =
 		baseline.content != null &&
 		current.content != null &&
-		current.content.nonSilentFrames > baseline.content.nonSilentFrames;
+		current.content.audibleFrames > baseline.content.audibleFrames;
+	// No non-silent fallback: a worklet report without the
+	// audible counter is unproven audible (named failure
+	// below), never residue counted as audible proof.
+	const drawnAudible = (worklet: StudioWorkletProofCounters): number =>
+		worklet.drawnAudibleFrames ?? 0;
 	if (
-		(pcmNonSilentAdvanced || options?.requireAudible === true) &&
-		current.worklet.drawnNonSilentFrames <= baseline.worklet.drawnNonSilentFrames
+		(pcmAudibleAdvanced || options?.requireAudible === true) &&
+		drawnAudible(current.worklet) <= drawnAudible(baseline.worklet)
 	) {
 		return fail('worklet-content-silent');
 	}
 	if (
-		(pcmNonSilentAdvanced || options?.requireAudible === true) &&
+		(pcmAudibleAdvanced || options?.requireAudible === true) &&
 		current.worklet.renderedAudibleFrames <= baseline.worklet.renderedAudibleFrames
 	) {
 		// Drawn non-silence that renders below audible level
@@ -1695,10 +1708,12 @@ export function studioSenderProofAudible(
 	return (
 		baseline?.content != null &&
 		current.content != null &&
-		current.content.nonSilentFrames > baseline.content.nonSilentFrames &&
+		current.content.audibleFrames > baseline.content.audibleFrames &&
 		baseline.worklet != null &&
 		current.worklet != null &&
-		current.worklet.drawnNonSilentFrames > baseline.worklet.drawnNonSilentFrames &&
+		current.worklet.drawnAudibleFrames != null &&
+		baseline.worklet.drawnAudibleFrames != null &&
+		current.worklet.drawnAudibleFrames > baseline.worklet.drawnAudibleFrames &&
 		current.worklet.renderedAudibleFrames > baseline.worklet.renderedAudibleFrames
 	);
 }
@@ -2045,6 +2060,7 @@ export async function startStudioPcmBridge(
 		activeCoalesced: 0,
 		lastGateReason: null as string | null,
 		gateRefusalsByReason: {} as Record<string, number>,
+		lastGateReasonByBus: {} as Record<string, string>,
 		staleRepublishes: 0,
 		masterPublishAttempts: 0,
 		publishRetryTicks: 0,
@@ -2122,6 +2138,7 @@ export async function startStudioPcmBridge(
 		 * resurrect the superseded track. */
 		generation: number;
 		readonly meter: StudioPcmContentMeter;
+		readonly fedMeter: StudioPcmContentMeter;
 		/** Latest worklet drawn-frame proof for this bus;
 		 * null until the processor first reports. */
 		worklet: StudioWorkletProofCounters | null;
@@ -2184,6 +2201,7 @@ export async function startStudioPcmBridge(
 		unpublishInFlight: null,
 		generation: 0,
 		meter: new StudioPcmContentMeter(),
+		fedMeter: new StudioPcmContentMeter(),
 		worklet: null,
 		lastSenderSample: null,
 		proofStartMonoMs: performance.now(),
@@ -2218,6 +2236,7 @@ export async function startStudioPcmBridge(
 		unpublishInFlight: null,
 		generation: 0,
 		meter: new StudioPcmContentMeter(),
+		fedMeter: new StudioPcmContentMeter(),
 		worklet: null,
 		lastSenderSample: null,
 		proofStartMonoMs: performance.now(),
@@ -2787,11 +2806,12 @@ export async function startStudioPcmBridge(
 		if (!gate.allowed) {
 			// Count each distinct refusal reason once per
 			// episode, not once per 5 ms PCM frame.
-			if (publishCounters.lastGateReason !== `${state.label}:${gate.reason}`) {
+			const key = `${state.label}:${gate.reason}`;
+			if (publishCounters.lastGateReasonByBus[state.label] !== key) {
 				publishCounters.gateRefusals += 1;
-				const key = `${state.label}:${gate.reason}`;
 				publishCounters.gateRefusalsByReason[key] =
 					(publishCounters.gateRefusalsByReason[key] ?? 0) + 1;
+				publishCounters.lastGateReasonByBus[state.label] = key;
 				publishCounters.lastGateReason = key;
 			}
 			const nowMs = performance.now();
@@ -4141,7 +4161,7 @@ export async function startStudioPcmBridge(
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			const state = frame.bus === 1 ? masterState : shareState;
 			const nowMs = performance.now();
-			state.meter.note(frame.samples, frame.channels, nowMs);
+			state.meter.note(frame.samples, frame.channels, nowMs, frame.seq);
 			state.lastPcmMonoMs = nowMs;
 			if (frame.bus === 1 && !firstMasterPcmSeen) {
 				firstMasterPcmSeen = true;
@@ -4167,6 +4187,9 @@ export async function startStudioPcmBridge(
 					dropPcmBus(1, 'no-track');
 				}
 				if (masterDecision.action !== 'drop' && state.created != null) {
+					if (masterDecision.action === 'feed') {
+						state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
+					}
 					pcmBusHops[1].consumedFrames += 1;
 					state.created.node.port.postMessage({
 						type: 'studio-pcm-frame',
@@ -4193,6 +4216,7 @@ export async function startStudioPcmBridge(
 				} else if (state.created == null) {
 					dropPcmBus(2, 'no-track');
 				} else {
+					if (shareDecision.action === 'feed') state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
 					pcmBusHops[2].consumedFrames += 1;
 					state.created.node.port.postMessage(
 						shareDecision.action === 'feed'
@@ -4610,6 +4634,8 @@ export async function startStudioPcmBridge(
 			isStudioPublicationLiveInParticipant(participant, shareState.publication) !== false,
 		shareDirectVideoPublished: () => placeholderPublished(),
 		masterContentCounters: () => masterState.meter.snapshot(),
+		masterFedContentCounters: () => masterState.fedMeter.snapshot(),
+		shareDirectFedContentCounters: () => shareState.fedMeter.snapshot(),
 		shareDirectContentCounters: () => shareState.meter.snapshot(),
 		masterWorkletCounters: () => (masterState.worklet == null ? null : {...masterState.worklet}),
 		shareDirectWorkletCounters: () => (shareState.worklet == null ? null : {...shareState.worklet}),
