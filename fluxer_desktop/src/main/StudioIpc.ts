@@ -7,7 +7,7 @@ import {getConfiguredUserDataPaths, isPortableMode} from '@electron/common/UserD
 import {localMonitorPlaybackEnabled, validateRouting} from '@electron/studio/Mixer';
 import {isDiscordVoiceSendGateOpen, isPluginGateOpen, isRoutingGateOpen} from '@electron/studio/Gate';
 import {fixedTrackRoutedToMaster, projectRuntimeProfile} from '@electron/studio/RuntimeProfile';
-import {applyProfilePatch, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
+import {applyProfilePatch, initializeAudioShareForSession, legacyProfileHints, loadStudioProfile, migrateStudioProfile, saveStudioProfile, type ProfileLoadResult} from '@electron/studio/ProfileStore';
 import {DeferredProfileSave} from '@electron/studio/DeferredProfileSave';
 import {discordInviteUrl, isPlausibleApplicationId, isPlausibleBotToken} from '@electron/studio/DiscordSetup';
 import {
@@ -81,6 +81,7 @@ import {audioShareProofBlockedState, audioShareProofProvenState, locateStudioEng
 import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
+import {PcmTargetClaim, type PcmTargetClaimKind} from '@electron/studio/PcmTargetClaim';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
@@ -605,12 +606,61 @@ const deferredProfileSave = new DeferredProfileSave<StudioProfile>({
 	},
 });
 
+/**
+ * Audio-share session-boundary initialization, once per
+ * main-process (app) session: a persisted audioShareEnabled
+ * ON initializes OFF (output selection preserved) on the
+ * first profile load, persisted back so picker, mixer,
+ * bridge state and engine all agree. Any in-session profile
+ * save marks the boundary consumed, so an explicit toggle
+ * ON is never reverted by a later load. Counters are the
+ * external evidence the reset actually ran.
+ */
+let audioShareSessionInitialized = false;
+const audioShareSessionInitCounters = {
+	resets: 0,
+	lastResetAtMs: null as number | null,
+	outputPreservedResets: 0,
+	saveFailures: 0,
+};
+
+function ensureAudioShareSessionInit(profile: StudioProfile, dataBase: string): StudioProfile {
+	if (audioShareSessionInitialized) return profile;
+	audioShareSessionInitialized = true;
+	const {profile: resetProfile, reset} = initializeAudioShareForSession(profile);
+	if (!reset) return profile;
+	audioShareSessionInitCounters.resets += 1;
+	audioShareSessionInitCounters.lastResetAtMs = Date.now();
+	if (resetProfile.settings.audioShareOutput != null) {
+		audioShareSessionInitCounters.outputPreservedResets += 1;
+	}
+	let effective = resetProfile;
+	try {
+		effective = saveStudioProfile(dataBase, resetProfile, {preMigrated: true});
+		deferredProfileSave.adoptPersisted();
+	} catch (error) {
+		// In-memory OFF is authoritative for this session even
+		// if the reset cannot persist yet; deferred retry
+		// lands it, and the next session re-initializes anyway.
+		audioShareSessionInitCounters.saveFailures += 1;
+		deferredProfileSave.schedule(resetProfile);
+		logger.warn('Audio-share session reset could not persist; retained OFF in memory', {
+			message: error instanceof Error ? error.message : String(error),
+		});
+	}
+	cachedProfile = effective;
+	logger.info('Audio share initialized OFF for this session (output selection preserved)', {
+		outputName: effective.settings.audioShareOutput?.name ?? null,
+	});
+	return effective;
+}
+
 /** Pending deferred profile if any, else the on-disk profile. */
 function latestProfile(dataBase: string): StudioProfile {
 	if (deferredProfileSave.pending != null) return deferredProfileSave.pending;
 	const loaded = loadStudioProfile(dataBase);
 	noteLegacyHints(loaded);
-	return loaded.profile;
+	return ensureAudioShareSessionInit(loaded.profile, dataBase);
 }
 
 /**
@@ -651,45 +701,64 @@ const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
  * the window that publishes PCM and shows meters. Title matching
  * could pick devtools/auxiliary/stale windows.
  */
-let pcmTargetWebContentsId: number | null = null;
-/** PCM routing evidence (M2/D5): frames forwarded, frames
- * dropped with no live target, and non-voice registrations
- * prevented from stealing the target. Master bus 1 and
- * Discord receive bus 252 share this destination, so a
- * steal silences both with no error anywhere. */
+/**
+ * PCM target claim owner (PcmTargetClaim): voice (in-call)
+ * has priority; mic test claims when no voice claimant holds
+ * the target, so mic test alone receives Master OUT instead
+ * of dropping every frame (A8/B5 regression: voice-only claim
+ * left mic-test-alone unclaimed). Settings/DM/auxiliary and
+ * bridgeState registrations never claim (M2/D5/A8/B5: they
+ * stole Master + Discord-receive PCM into a window with no
+ * bridge/worklet). No title-guess fallback.
+ */
+const pcmTargetClaim = new PcmTargetClaim();
+/** PCM routing hop evidence: frames forwarded, frames
+ * dropped with no live target. Master bus 1 and Discord
+ * receive bus 252 share this destination, so a steal or an
+ * unclaimed target silences both with no error anywhere. */
 let pcmForwardedFrames = 0;
 let pcmDroppedNoTargetFrames = 0;
-let pcmTargetStealsPrevented = 0;
 /** Bus-1 (Master) hop counters, split from share/receive:
- * engine emitted -> forwarded / dropped-no-target /
- * dropped-activity-gate. bus1Forwarded>0 with renderer
- * bus1Frames=0 names the IPC/window hop; activity-gate
- * drops name main's inCall aggregate, not the engine. */
+ * engine emitted -> forwarded (by claim kind) /
+ * dropped-no-target (incl. while mic test is the live
+ * listener) / dropped-activity-gate. bus1Forwarded>0 with
+ * renderer bus1Frames=0 names the IPC/window hop;
+ * activity-gate drops name main's activity aggregate, not
+ * the engine; dropped-no-target while micTestMonitor names
+ * the claim hop. */
 let bus1ForwardedFrames = 0;
+let bus1ForwardedVoiceTargetFrames = 0;
+let bus1ForwardedMicTestTargetFrames = 0;
 let bus1DroppedNoTargetFrames = 0;
+let bus1DroppedNoTargetWhileMicTestFrames = 0;
 let bus1DroppedActivityGateFrames = 0;
-let pcmTargetClaims = 0;
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
-function registerStudioWindow(webContentsId: number, claimPcmTarget = false): void {
+function registerStudioWindow(
+	webContentsId: number,
+	claimKind: PcmTargetClaimKind | null = null,
+): void {
 	registeredWindowIds.add(webContentsId);
-	// Only the voice-activity owner claims the PCM target.
-	// Settings/mixer/DM/auxiliary windows registering later
-	// used to steal Master + Discord-receive PCM into a
-	// window with no bridge/worklet: silent loss (M2/D5).
-	// A8/B5: first-registrant claim was itself the misroute:
-	// bridgeState from settings/DM/aux windows claimed before
-	// the voice owner ever reported, and PCM then flowed to a
-	// window with no bridge/worklet (silent loss). Only the
-	// voice-activity owner claims; until then frames drop
-	// counted (droppedNoTarget) instead of misrouting.
-	if (claimPcmTarget) {
-		if (pcmTargetWebContentsId !== webContentsId) pcmTargetClaims += 1;
-		pcmTargetWebContentsId = webContentsId;
-	} else if (pcmTargetWebContentsId !== webContentsId) {
-		pcmTargetStealsPrevented += 1;
+	if (claimKind != null) {
+		const result = pcmTargetClaim.claim(claimKind, webContentsId);
+		if (!result.claimed) {
+			logger.warn('Studio PCM target claim denied', {
+				claimKind,
+				webContentsId,
+				reason: result.reason,
+				targetWebContentsId: result.targetWebContentsId,
+				targetKind: result.targetKind,
+			});
+		}
+	} else {
+		pcmTargetClaim.noteNonClaimantRegistration(webContentsId);
 	}
+}
+
+/** Release a voice / mic-test PCM claim (leave / test stop). */
+function releasePcmTargetClaim(kind: PcmTargetClaimKind, webContentsId: number): void {
+	pcmTargetClaim.release(kind, webContentsId);
 }
 
 /**
@@ -726,7 +795,7 @@ function pruneRegisteredWindows(): void {
 		if (windowByWebContentsId(id) == null) {
 			registeredWindowIds.delete(id);
 			metersVisibleByWindow.delete(id);
-			if (pcmTargetWebContentsId === id) pcmTargetWebContentsId = null;
+			pcmTargetClaim.windowDestroyed(id);
 		}
 	}
 }
@@ -737,27 +806,47 @@ function queuePcmForRenderer(
 	samples: Float32Array,
 	options?: {readonly localMonitor?: boolean},
 ): boolean {
-	let target =
-		pcmTargetWebContentsId != null ? windowByWebContentsId(pcmTargetWebContentsId) : null;
-	if (target == null && pcmTargetWebContentsId != null) {
-		// Registered window is gone: drop frames rather than
+	const targetId = pcmTargetClaim.targetWebContentsId;
+	let target = targetId != null ? windowByWebContentsId(targetId) : null;
+	if (target == null && targetId != null) {
+		// Claimed window is gone: clear its claims (restoring
+		// the other claimant) and drop this frame rather than
 		// retargeting audio to an arbitrary window.
-		pcmTargetWebContentsId = null;
+		pcmTargetClaim.windowDestroyed(targetId);
 		pcmDroppedNoTargetFrames += 1;
-		if (bus === 1) bus1DroppedNoTargetFrames += 1;
+		if (bus === 1) {
+			bus1DroppedNoTargetFrames += 1;
+			if (lastActivity.micTestMonitor === true) {
+				bus1DroppedNoTargetWhileMicTestFrames += 1;
+			}
+		}
 		return false;
 	}
 	// A8/B5: no title-guess fallback. An unclaimed target drops
 	// counted below; guessing the first non-settings window
 	// could deliver Master/Discord PCM to a window without the
-	// bridge, which is indistinguishable from silence.
+	// bridge, which is indistinguishable from silence. Mic
+	// test alone claims via its activity report, so a drop
+	// here while micTestMonitor is live names the claim hop.
 	if (target == null) {
 		pcmDroppedNoTargetFrames += 1;
-		if (bus === 1) bus1DroppedNoTargetFrames += 1;
+		if (bus === 1) {
+			bus1DroppedNoTargetFrames += 1;
+			if (lastActivity.micTestMonitor === true) {
+				bus1DroppedNoTargetWhileMicTestFrames += 1;
+			}
+		}
 		return false;
 	}
 	pcmForwardedFrames += 1;
-	if (bus === 1) bus1ForwardedFrames += 1;
+	if (bus === 1) {
+		bus1ForwardedFrames += 1;
+		if (pcmTargetClaim.targetKind === 'mic-test') {
+			bus1ForwardedMicTestTargetFrames += 1;
+		} else if (pcmTargetClaim.targetKind === 'voice') {
+			bus1ForwardedVoiceTargetFrames += 1;
+		}
+	}
 	target.webContents.send(PCM_FORWARD_CHANNEL, {
 		bus,
 		channels,
@@ -893,13 +982,17 @@ function bridgeState(): unknown {
 	return {
 		activity: {inCall: lastActivity.inCall, liveSharing: lastActivity.liveSharing},
 		pcmRouting: {
-			targetWebContentsId: pcmTargetWebContentsId,
+			...pcmTargetClaim.snapshot(),
 			forwardedFrames: pcmForwardedFrames,
 			droppedNoTargetFrames: pcmDroppedNoTargetFrames,
-			targetStealsPrevented: pcmTargetStealsPrevented,
-			targetClaims: pcmTargetClaims,
+			targetStealsPrevented:
+				pcmTargetClaim.snapshot().counters.targetStealsPrevented,
+			targetClaims: pcmTargetClaim.snapshot().counters.targetClaims,
 			bus1ForwardedFrames,
+			bus1ForwardedVoiceTargetFrames,
+			bus1ForwardedMicTestTargetFrames,
 			bus1DroppedNoTargetFrames,
+			bus1DroppedNoTargetWhileMicTestFrames,
 			bus1DroppedActivityGateFrames,
 			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
 		},
@@ -962,6 +1055,11 @@ function bridgeState(): unknown {
 				// own playback; proof return republishes it. No
 				// verdict yet (share not needed) keeps intent.
 				enabled: (settings?.audioShareEnabled ?? false) && !audioShareProofBlocked(),
+				// Session-boundary init evidence: resets>0 with
+				// enabled=false at app start names the persisted-ON
+				// reset; outputPreservedResets proves the
+				// designation survived it.
+				sessionInit: {...audioShareSessionInitCounters},
 				proofShareable: studioEngine.getSuppressionState()?.audioShareProofShareable ?? null,
 				proofCode: studioEngine.getSuppressionState()?.audioShareProofCode ?? null,
 				proofReason: studioEngine.getSuppressionState()?.audioShareProofReason ?? null,
@@ -1588,11 +1686,16 @@ export function registerStudioIpcHandlers(): void {
 			}
 		}
 		const loaded = loadStudioProfile(dataBase());
-		cachedProfile = loaded.profile;
 		noteLegacyHints(loaded);
+		// Session boundary: first load initializes a persisted
+		// audio-share ON to OFF (output preserved), so the
+		// surface never displays sharing that is not happening.
+		const profile = ensureAudioShareSessionInit(loaded.profile, dataBase());
+		cachedProfile = profile;
+		const result = {...loaded, profile};
 		return pendingLegacyScreenShareAppAudio === undefined
-			? loaded
-			: {...loaded, legacyScreenShareAppAudio: pendingLegacyScreenShareAppAudio};
+			? result
+			: {...result, legacyScreenShareAppAudio: pendingLegacyScreenShareAppAudio};
 	});
 	// One save contract for every surface: {ok, profile, problems,
 	// revision} on success, {ok:false, error, profile, problems,
@@ -1757,6 +1860,10 @@ export function registerStudioIpcHandlers(): void {
 			cachedProfile = saved;
 			studioEngine.configure(saved);
 		}
+		// An in-session save is explicit user state: the
+		// session-boundary audio-share initialization must
+		// never revert it on a later load.
+		audioShareSessionInitialized = true;
 		// Broadcasts bridge state itself; a second broadcast here
 		// only re-stringified the same state.
 		syncAudioShareActivity(saved);
@@ -2515,13 +2622,30 @@ export function registerStudioIpcHandlers(): void {
 		// connection owns inCall, mixer/settings own their UI
 		// visibility, unknown sources are ignored.
 		const report = (raw ?? {}) as ActivityReport;
-		// Only the in-call voice owner claims the PCM target.
-		// Gate-only voice reports (mute/PTT/block, no inCall)
-		// and leave reports (inCall false) must not steal it:
-		// any window running the gate module (settings/DM/
-		// popout) otherwise reroutes Master PCM away from
-		// the bridge window on a mute toggle.
-		registerStudioWindow(event.sender.id, report.source === 'voice' && report.inCall === true);
+		// PCM target claims (voice priority, mic test alone
+		// claims): the in-call voice owner and the live mic
+		// test owner claim BEFORE activity drives the engine,
+		// so first frames are not dropped unclaimed. Gate-only
+		// voice reports (mute/PTT/block, no inCall) never
+		// claim: any window running the gate module
+		// (settings/DM/popout) otherwise reroutes Master PCM
+		// away from the bridge window on a mute toggle. Leave
+		// (inCall false) releases only the voice claim and
+		// restores a still-running mic test; mic-test stop
+		// releases only the mic-test claim.
+		if (report.source === 'voice' && report.inCall === true) {
+			registerStudioWindow(event.sender.id, 'voice');
+		} else if (report.source === 'mic-test' && report.micTestMonitor === true) {
+			registerStudioWindow(event.sender.id, 'mic-test');
+		} else {
+			registerStudioWindow(event.sender.id);
+			if (report.source === 'voice' && report.inCall === false) {
+				releasePcmTargetClaim('voice', event.sender.id);
+			}
+			if (report.source === 'mic-test' && report.micTestMonitor === false) {
+				releasePcmTargetClaim('mic-test', event.sender.id);
+			}
+		}
 		if (typeof report.metersVisible === 'boolean') {
 			const bySource = metersVisibleByWindow.get(event.sender.id) ?? new Map<string, boolean>();
 			bySource.set(report.source ?? 'legacy', report.metersVisible);
