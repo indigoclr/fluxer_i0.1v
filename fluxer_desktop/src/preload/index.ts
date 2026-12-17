@@ -1023,6 +1023,7 @@ contextBridge.exposeInMainWorld('fluxerStudio', {
 	discordDisconnect: () => ipcRenderer.invoke('fluxer-studio:discord-disconnect'),
 	discordLogin: () => ipcRenderer.invoke('fluxer-studio:discord-login'),
 	discordState: () => ipcRenderer.invoke('fluxer-studio:discord-state'),
+	discordDebugState: () => ipcRenderer.invoke('fluxer-studio:discord-debug-state'),
 	discordGuilds: () => ipcRenderer.invoke('fluxer-studio:discord-guilds'),
 	discordChannels: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-channels', guildId),
 	discordMembers: (guildId: string) => ipcRenderer.invoke('fluxer-studio:discord-members', guildId),
