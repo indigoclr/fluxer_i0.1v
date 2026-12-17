@@ -428,4 +428,60 @@ describe('Monitor alone non-claim destination (High1)', () => {
 		expect(hub.destinationFor(1).webContentsId).toBeNull();
 		expect(hub.snapshot().monitorDestinationId).toBeNull();
 	});
+
+	it('denied mic-test occupancy is explicit: named, counted once, forwards nothing, restored on voice release', () => {
+		const hub = new PcmTargetClaim();
+		hub.claim('voice', 99);
+		const denied = hub.claim('mic-test', 20);
+		// The residual: claimed:false used to arrive with
+		// ownerWebContentsId === self and nothing naming the
+		// occupancy the denial had taken.
+		expect(denied).toMatchObject({
+			claimed: false,
+			reason: 'pcm-target-voice-priority',
+			ownerWebContentsId: 20,
+			occupancy: 'claimant-denied-voice-priority',
+			displacedStandbyWebContentsId: null,
+		});
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 99, kind: 'voice'});
+		// Re-assert repeats the named occupancy without
+		// inflating the occupancy count; a second mic-test
+		// window meets the named owner as standby.
+		expect(hub.claim('mic-test', 20)).toMatchObject({occupancy: 'claimant-denied-voice-priority'});
+		expect(hub.claim('mic-test', 21)).toMatchObject({
+			claimed: false,
+			reason: 'pcm-target-same-kind-owner',
+			ownerWebContentsId: 20,
+			occupancy: 'standby',
+		});
+		expect(hub.snapshot().counters).toMatchObject({
+			micTestClaimsDeniedVoicePriority: 1,
+			micTestDeniedClaimantOccupancies: 1,
+		});
+		// Occupancy is deliberate: voice release restores it.
+		hub.release('voice', 99);
+		expect(hub.destinationFor(1)).toEqual({webContentsId: 20, kind: 'mic-test'});
+		expect(hub.claim('mic-test', 20)).toMatchObject({claimed: true, occupancy: 'claimant'});
+	});
+
+	it('standby displacement and forced-displaced drop are named and counted, never vanished', () => {
+		const hub = new PcmTargetClaim();
+		hub.claim('voice', 20);
+		expect(hub.claim('voice', 21)).toMatchObject({occupancy: 'standby', displacedStandbyWebContentsId: null});
+		// Third window: latest standby wins, 21 named + counted.
+		expect(hub.claim('voice', 22)).toMatchObject({
+			claimed: false,
+			occupancy: 'standby',
+			displacedStandbyWebContentsId: 21,
+		});
+		// Repeat standby claim displaces nobody.
+		expect(hub.claim('voice', 22).displacedStandbyWebContentsId).toBeNull();
+		expect(hub.snapshot().counters.standbyDisplacements).toBe(1);
+		// Forced re-election while 22 waits: holder 20 cannot
+		// become standby and drops out, counted.
+		expect(hub.forceClaim('voice', 23)).toBe(true);
+		expect(hub.snapshot().counters.forcedDisplacedDropped).toBe(1);
+		expect(hub.claimantId('voice')).toBe(23);
+		expect(hub.standbyId('voice')).toBe(22);
+	});
 });
