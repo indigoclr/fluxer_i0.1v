@@ -270,6 +270,11 @@ interface EngineStatus {
 	/** Measured 1 Hz capture/engine diagnostics (independent of meters). */
 	latencyDiagnostics?: {
 		tickLateMs: number;
+		tickLateCount?: number;
+		tickLateTotalMs?: number;
+		tickLateLostTicks?: number;
+		editorLoadAttempts?: number;
+		editorLoadAttemptEvictions?: number;
 		captureRingMs: number;
 		captureRingMicMs: number;
 		captureRingInputMs: number;
