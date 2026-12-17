@@ -368,6 +368,18 @@ export interface DiscordBotState {
 	/** Send intent armed (PCM gate open). NOT proof of egress:
 	 * claim "sending" only when sendProof is 'proven'. */
 	readonly sending: boolean;
+	/** User send intent, separate from actual sending:
+	 * terminal failure keeps intent and auto-retries;
+	 * explicit stop/leave/disconnect clears it. */
+	readonly sendingIntent?: boolean;
+	readonly sendRetryAttempts?: number;
+	readonly sendRetryReason?: string | null;
+	/** Capped-backoff not-before for the next send retry
+	 * (epoch ms), null when no retry is waiting. Immediate
+	 * resume / reconnect / intent re-assertion never move
+	 * this earlier; only serving it (or proven egress)
+	 * clears it. */
+	readonly sendRetryNotBeforeMs?: number | null;
 	/** Opus egress proof: 'awaiting-opus' until DAVE transition
 	 * + Opus packets actually dispatched to UDP + Master PCM
 	 * entered the stream; 'failed' is explicit no-send. */
@@ -723,6 +735,12 @@ export interface DiscordBotState {
 	 * speaker timeline (sustained underrun vs one tick PLC). */
 	readonly receiveMaxMissingTicks: number;
 	readonly receiveTickPlcFrames: number;
+	/** Last PLC step before silence tail, declared-loss PLC,
+	 * and tick frames deferred by the catchup cap. Heading
+	 * receivedPlcFrames = tick + declared-loss. */
+	readonly receiveTickPlcTailFrames?: number;
+	readonly receiveDeclaredLossPlcFrames?: number;
+	readonly receiveTickDeferredFrames?: number;
 	readonly receiveUnderrunEpisodes: number;
 	readonly receiveSpeakerSilenceFrames: number;
 	readonly receiveSpeakerTailDrops: number;
@@ -738,6 +756,10 @@ export interface DiscordBotState {
 	readonly receiveArrivalGapExcessOver100Ms: number;
 	readonly receiveArrivalGapExcessOver300Ms: number;
 	readonly receiveArrivalGapExcessMaxMs: number;
+	readonly receiveArrivalGapExcessOver20Ms?: number;
+	readonly receiveArrivalGapExcessOver50Ms?: number;
+	readonly receiveArrivalExcessStreak?: number;
+	readonly receiveArrivalExcessStreakMax?: number;
 	readonly receiveLastPacketPeakDb: number;
 	/** B-4 adaptive jitter: current largest per-SSRC reorder window
 	 * and p95 relative transit delay (ms). Window starts at the
@@ -1588,6 +1610,84 @@ let connection: VoiceConnectionLike | null = null;
 let player: AudioPlayerLike | null = null;
 let pcmPush: ((chunk: Buffer) => void) | null = null;
 let sending = false;
+let sendingIntent = false;
+let sendRetryAttempts = 0;
+let sendRetryReason: string | null = null;
+let sendRetryTimer: ReturnType<typeof setTimeout> | null = null;
+/** Capped-backoff deadline (epoch ms, 0 = none). This is
+ * the single not-before every restart path obeys: resume,
+ * reconnect-ready (via the state sink), gate pause/resume,
+ * intent re-assertion and off/on churn may re-arm the
+ * timer for the REMAINING wait but never start before it,
+ * reset the attempt count, or move it earlier. It survives
+ * explicit stop/leave (timer cancelled, so no retry runs
+ * while intent is ended) so toggling cannot defeat the
+ * backoff; a fresh start after it has been served is
+ * immediate again. Proven egress clears it. */
+let sendRetryNotBeforeMs = 0;
+/** Guard from StudioIpc: gate open AND gate ack proven AND
+ * consumer claim not disqualified. Auto-retry never
+ * releases disqualification. */
+let sendRetryGuard: (() => boolean) | null = null;
+export function setDiscordSendRetryGuard(guard: (() => boolean) | null): void {
+	sendRetryGuard = guard;
+}
+function sendRetryDelayMs(attempts: number): number {
+	return Math.min(30_000, 1_000 * 2 ** Math.min(attempts, 5));
+}
+/** Cancel only the timer; the backoff deadline itself is
+ * retained (see sendRetryNotBeforeMs). */
+function cancelSendRetry(): void {
+	if (sendRetryTimer != null) clearTimeout(sendRetryTimer);
+	sendRetryTimer = null;
+}
+/** Record a terminal failure's backoff deadline BEFORE any
+ * reset/notify, so a state-sink resume re-entering during
+ * resetSending() already sees the not-before and cannot
+ * restart immediately. An already-pending deadline is
+ * kept (earliest wins): repeated terminal events neither
+ * shorten nor postpone the wait. */
+function noteSendRetryBackoff(reason: string): void {
+	if (!sendingIntent) return;
+	sendRetryReason = reason;
+	const nowMs = Date.now();
+	if (sendRetryNotBeforeMs <= nowMs) {
+		sendRetryNotBeforeMs = nowMs + sendRetryDelayMs(sendRetryAttempts);
+	}
+}
+function armSendRetryTimer(): void {
+	if (sendRetryTimer != null || !sendingIntent || sending || sendRetryNotBeforeMs <= 0) return;
+	const delayMs = Math.max(0, sendRetryNotBeforeMs - Date.now());
+	sendRetryTimer = setTimeout(() => {
+		sendRetryTimer = null;
+		if (!sendingIntent || sending) return;
+		// The timer was armed for the remaining wait, so
+		// firing means the backoff was served (no wall-clock
+		// re-check: a clock step must not extend it).
+		sendRetryAttempts += 1;
+		if (sendRetryGuard != null && !sendRetryGuard()) {
+			// Guard-blocked (gate closed / claim disqualified):
+			// count it so backoff grows to the cap instead of
+			// polling every second; disqualification itself is
+			// never released here, explicit recovery only.
+			sendRetryNotBeforeMs = Date.now() + sendRetryDelayMs(sendRetryAttempts);
+			armSendRetryTimer();
+			return;
+		}
+		sendRetryNotBeforeMs = 0;
+		startDiscordSendingInternal();
+	}, delayMs);
+	sendRetryTimer.unref?.();
+}
+function scheduleSendRetry(reason: string): void {
+	if (!sendingIntent || sending) return;
+	noteSendRetryBackoff(reason);
+	armSendRetryTimer();
+}
+function sendRetryWaitError(): string {
+	const seconds = Math.max(1, Math.ceil((sendRetryNotBeforeMs - Date.now()) / 1000));
+	return `Mix送信の再試行待機中です（あと約${seconds}秒で自動再試行します）。`;
+}
 /** Opus egress proof state (see DiscordBotState.sendProof). */
 let sendProof: DiscordBotState['sendProof'] = 'idle';
 let sendProofArmedAtMs = 0;
@@ -1681,8 +1781,13 @@ function stopSendProofTimer(): void {
 function failSendProof(reason: string): void {
 	stopSendProofTimer();
 	voiceError = reason;
+	noteSendRetryBackoff(reason);
 	resetSending();
 	sendProof = 'failed';
+	// Intent survives terminal proof failure: auto-retry
+	// with capped backoff instead of demanding a manual
+	// restart. Claim disqualification is NOT released.
+	scheduleSendRetry(reason);
 	notifyVoiceStateChanged();
 }
 
@@ -1723,11 +1828,15 @@ function pollSendProof(): void {
 		});
 		if (result === 'proven') {
 			sendProof = 'proven';
+			sendRetryAttempts = 0;
+			sendRetryReason = null;
+			sendRetryNotBeforeMs = 0;
+			cancelSendRetry();
 			lastOpusIncreaseAtMs = nowMs;
 			notifyVoiceStateChanged();
 		} else if (result === 'failed') {
 			failSendProof(
-				'Mix送信の送出を確認できませんでした（DAVE遷移後のOpus送出なし）。無送信にしています。再度「Mix送信を開始」してください。',
+				'Mix送信の送出を確認できませんでした（DAVE遷移後のOpus送出なし）。無送信にしています。自動で再試行します。',
 			);
 		}
 		return;
@@ -1738,7 +1847,7 @@ function pollSendProof(): void {
 		nowMs - lastOpusIncreaseAtMs > DISCORD_SEND_PROOF_STALL_MS
 	) {
 		failSendProof(
-			'Mix送信のOpus送出が停止しました。無送信にしています。再度「Mix送信を開始」してください。',
+			'Mix送信のOpus送出が停止しました。無送信にしています。自動で再試行します。',
 		);
 	}
 }
@@ -2170,6 +2279,10 @@ let receivePacketsOver60ms = 0;
 let receivePacketsOtherDuration = 0;
 let receiveMaxMissingTicks = 0;
 let receiveTickPlcFrames = 0;
+let receiveTickPlcTailFrames = 0;
+let receiveDeclaredLossPlcFrames = 0;
+let receiveTickDeferredFrames = 0;
+let receivePrevRetainedDebtFrames = 0;
 let receiveUnderrunEpisodes = 0;
 let receiveSpeakerSilenceFrames = 0;
 let receiveSpeakerTailDrops = 0;
@@ -2179,6 +2292,10 @@ let receiveArrivalGapsOver300Ms = 0;
 let receiveArrivalGapExcessOver100Ms = 0;
 let receiveArrivalGapExcessOver300Ms = 0;
 let receiveArrivalGapExcessMaxMs = 0;
+let receiveArrivalGapExcessOver20Ms = 0;
+let receiveArrivalGapExcessOver50Ms = 0;
+let receiveArrivalExcessStreak = 0;
+let receiveArrivalExcessStreakMax = 0;
 let receiveLastPacketPeakDb = -120;
 /** B-6 per-speaker diagnostics (see state field). Bounded
  * like every per-user map; episode-reset with hop counters. */
@@ -2279,6 +2396,10 @@ export function resetReceiveHopCounters(): void {
 	receivePacketsOtherDuration = 0;
 	receiveMaxMissingTicks = 0;
 	receiveTickPlcFrames = 0;
+	receiveTickPlcTailFrames = 0;
+	receiveDeclaredLossPlcFrames = 0;
+	receiveTickDeferredFrames = 0;
+	receivePrevRetainedDebtFrames = 0;
 	receiveUnderrunEpisodes = 0;
 	receiveSpeakerSilenceFrames = 0;
 	receiveSpeakerTailDrops = 0;
@@ -2288,6 +2409,10 @@ export function resetReceiveHopCounters(): void {
 	receiveArrivalGapExcessOver100Ms = 0;
 	receiveArrivalGapExcessOver300Ms = 0;
 	receiveArrivalGapExcessMaxMs = 0;
+	receiveArrivalGapExcessOver20Ms = 0;
+	receiveArrivalGapExcessOver50Ms = 0;
+	receiveArrivalExcessStreak = 0;
+	receiveArrivalExcessStreakMax = 0;
 	receiveLastPacketPeakDb = -120;
 }
 /** Renderer cumulative counters (pending drops, worklet
@@ -2681,7 +2806,7 @@ export const RECEIVE_QUEUE_CAP_FRAMES = 30; // 600 ms per speaker, drop oldest
  * its own player/server buffers, stays smooth). Repaying the
  * debt as one burst chunk moves the backlog into the playback
  * ring where it belongs and restores its jitter headroom. */
-export const RECEIVE_MAX_CATCHUP_FRAMES = 12; // 240 ms per tick
+export const RECEIVE_MAX_CATCHUP_FRAMES = 4; // 80 ms per tick: main-load bundle cap, debt retained
 /** B6: schedule debt retained across ticks after a stall.
  * Debt past the per-tick catchup cap is NOT forgiven: the next
  * ticks keep emitting catchup bursts until the timeline slots
@@ -2749,6 +2874,8 @@ interface ReceiveSpeaker {
 	 * and that packet's duration, for gap/excess counters. */
 	lastQueuedMonoMs: number | null;
 	lastPacketDurationMs: number;
+	/** Consecutive excess>50ms arrivals for THIS speaker. */
+	arrivalExcessStreak: number;
 }
 /** Standing frames required before a speaker starts playing. */
 export const RECEIVE_ONSET_PREBUFFER_FRAMES = 2;
@@ -2959,7 +3086,9 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			const depth = availableFrames / RECEIVE_FRAME_FRAMES;
 			const consume = Math.min(availableFrames, receiveConsumeFrames(depth, onset.targetDepthFrames));
 			frame = resampleStereoToFrame(speaker.buffer, consume);
-			speaker.buffer = speaker.buffer.slice(consume * 2);
+			// View, not copy: slice copied the whole standing
+			// queue every frame on the main thread.
+			speaker.buffer = speaker.buffer.subarray(consume * 2);
 			// B-6: the PLC source is stored sanitized (pre-gain),
 			// so a NaN/hot frame cannot re-enter via concealment;
 			// counting happens once, at the mix sanitize below.
@@ -2996,7 +3125,11 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			// PLC. Decode inserts no Opus PLC frames, so a gap the
 			// tick already concealed during the reorder wait is
 			// never lengthened a second time at decode.
-			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) { receivedPlcFrames += 1; receiveTickPlcFrames += 1; }
+			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) {
+				receivedPlcFrames += 1;
+				receiveTickPlcFrames += 1;
+				if (speaker.missingTicks === RECEIVE_PLC_FRAMES - 1) receiveTickPlcTailFrames += 1;
+			}
 			// B4: this PLC/silence frame already bridges one
 			// timeline slot; credit it against a later declared
 			// loss so insertion does not double-conceal.
@@ -3069,6 +3202,13 @@ function receiveTick(): void {
 	const framesDue = schedule.framesDue;
 	receiveStallForgivenFrames += schedule.forgivenFrames;
 	if (framesDue > 1) receiveCatchupExtraFrames += framesDue - 1;
+	// Count each deferred frame once: retained debt is a
+	// level repaid over ticks, summing it per tick would
+	// multiply-count the same frames.
+	if (schedule.retainedDebtFrames > receivePrevRetainedDebtFrames) {
+		receiveTickDeferredFrames += schedule.retainedDebtFrames - receivePrevRetainedDebtFrames;
+	}
+	receivePrevRetainedDebtFrames = schedule.retainedDebtFrames;
 	receiveNextTickAtMs += (framesDue + schedule.forgivenFrames) * RECEIVE_TICK_MS;
 	// Retained debt keeps the schedule behind `now`, so the
 	// following ticks keep repaying it in catchup bursts
@@ -3206,7 +3346,7 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			receiveSpeakerEvictions += 1;
 			receiveSpeakers.delete(oldest);
 		}
-		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0, maxPacketFrames: 0, observedExact60msPacket: false, lastQueuedMonoMs: null, lastPacketDurationMs: 0};
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0, maxPacketFrames: 0, observedExact60msPacket: false, lastQueuedMonoMs: null, lastPacketDurationMs: 0, arrivalExcessStreak: 0};
 		receiveSpeakers.set(userId, speaker);
 	} else {
 		// Real decoded audio ends the gap the tick PLC bridged:
@@ -3255,22 +3395,43 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			const excessMs = gapMs - speaker.lastPacketDurationMs;
 			if (gapMs > 100) receiveArrivalGapsOver100Ms += 1;
 			if (gapMs > 300) receiveArrivalGapsOver300Ms += 1;
+			if (excessMs > 20) receiveArrivalGapExcessOver20Ms += 1;
+			if (excessMs > 50) receiveArrivalGapExcessOver50Ms += 1;
 			if (excessMs > 100) receiveArrivalGapExcessOver100Ms += 1;
 			if (excessMs > 300) receiveArrivalGapExcessOver300Ms += 1;
 			if (excessMs > receiveArrivalGapExcessMaxMs) receiveArrivalGapExcessMaxMs = excessMs;
+			// Per-speaker streak: a global counter would let
+			// interleaved speakers reset/extend each other.
+			if (excessMs > 50) {
+				speaker.arrivalExcessStreak += 1;
+				if (speaker.arrivalExcessStreak > receiveArrivalExcessStreakMax) {
+					receiveArrivalExcessStreakMax = speaker.arrivalExcessStreak;
+				}
+			} else {
+				speaker.arrivalExcessStreak = 0;
+			}
+			receiveArrivalExcessStreak = Math.max(
+				0,
+				...[...receiveSpeakers.values()].map((sp) => sp.arrivalExcessStreak),
+			);
 		}
 		speaker.lastQueuedMonoMs = queuedMonoMs;
 		speaker.lastPacketDurationMs = samplesPerChannel / 48;
 	}
-	const joined = new Float32Array(speaker.buffer.length + samples.length);
-	joined.set(speaker.buffer);
-	joined.set(samples, speaker.buffer.length);
 	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
-	if (joined.length > capSamples) {
-		receiveQueueDroppedSamples += joined.length - capSamples;
-		speaker.buffer = joined.slice(joined.length - capSamples);
+	if (speaker.buffer.length === 0 && samples.length <= capSamples) {
+		// No quadratic concat copy on the common empty-queue path.
+		speaker.buffer = samples;
 	} else {
-		speaker.buffer = joined;
+		const joined = new Float32Array(speaker.buffer.length + samples.length);
+		joined.set(speaker.buffer);
+		joined.set(samples, speaker.buffer.length);
+		if (joined.length > capSamples) {
+			receiveQueueDroppedSamples += joined.length - capSamples;
+			speaker.buffer = joined.slice(joined.length - capSamples);
+		} else {
+			speaker.buffer = joined;
+		}
 	}
 	speaker.missingTicks = 0;
 	receiveKeepaliveArmed = true;
@@ -3352,6 +3513,7 @@ export function planReceiveLossConcealment(
 			observedExact60msPacket: false,
 			lastQueuedMonoMs: null,
 			lastPacketDurationMs: 0,
+			arrivalExcessStreak: 0,
 		};
 		receiveSpeakers.set(userId, speaker);
 	}
@@ -3406,6 +3568,7 @@ export function planReceiveLossConcealment(
 		}
 		receiveLossConcealmentFrames += inserted;
 		receivedPlcFrames += inserted;
+		receiveDeclaredLossPlcFrames += inserted;
 		speaker.missingTicks = 0;
 		receiveKeepaliveArmed = true;
 		ensureReceiveTick();
@@ -5922,8 +6085,10 @@ export function flushDiscordShareBacklog(): number {
 		// dropped bytes; stop sending with the reason named
 		// rather than queue Master frames behind a resource
 		// whose state is unknown.
-		voiceError = `Mix送信を停止しました（送信リソース再構築失敗: ${plainDiscordError(error)}）。再度「Mix送信を開始」してください。`;
+		voiceError = `Mix送信を停止しました（送信リソース再構築失敗: ${plainDiscordError(error)}）。自動で再試行します。`;
+		noteSendRetryBackoff(voiceError);
 		resetSending();
+		scheduleSendRetry(voiceError);
 		return 0;
 	}
 }
@@ -6055,6 +6220,10 @@ export function getDiscordBotState(): DiscordBotState {
 		messageContentEnabled: messageContentIntentEnabled,
 		guildMembersEnabled: memberIntentEnabled,
 		sending,
+		sendingIntent,
+		sendRetryAttempts,
+		sendRetryReason,
+		sendRetryNotBeforeMs: sendRetryNotBeforeMs > 0 ? sendRetryNotBeforeMs : null,
 		sendProof,
 		opusPacketsSent: readOpusPacketsSent(),
 		lastOpusSentAtMs,
@@ -6187,6 +6356,9 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveRtpLearnedOtherSpeakers: [...reorderBySsrc.values()].filter((e) => { const v = e.buffer.learnedFrameSamples(); return v != null && v !== 960 && v !== 1920 && v !== 2880; }).length,
 		receiveMaxMissingTicks,
 		receiveTickPlcFrames,
+		receiveTickPlcTailFrames,
+		receiveDeclaredLossPlcFrames,
+		receiveTickDeferredFrames,
 		receiveUnderrunEpisodes,
 		receiveSpeakerSilenceFrames,
 		receiveSpeakerTailDrops,
@@ -6196,6 +6368,10 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveArrivalGapExcessOver100Ms,
 		receiveArrivalGapExcessOver300Ms,
 		receiveArrivalGapExcessMaxMs: Math.round(receiveArrivalGapExcessMaxMs * 10) / 10,
+		receiveArrivalGapExcessOver20Ms,
+		receiveArrivalGapExcessOver50Ms,
+		receiveArrivalExcessStreak,
+		receiveArrivalExcessStreakMax,
 		receiveLastPacketPeakDb: Math.round(receiveLastPacketPeakDb * 10) / 10,
 		receiveAdaptiveWindowMs:
 			reorderBySsrc.size === 0
@@ -7017,7 +7193,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			if (voiceStatus === 'ready') refreshBotVoiceBlockError();
 			// A server mute/deaf landing mid-send/receive stops the
 			// local gate too: state must not keep claiming success.
-			if (sending && discordSendBlockReason() != null) resetSending();
+			if (sending && discordSendBlockReason() != null) { const block = discordSendBlockReason() ?? 'send-blocked'; noteSendRetryBackoff(block); resetSending(); scheduleSendRetry(block); }
 			if (discordReceiveBlockReason() == null && receivingBeforeDeafen && voiceStatus === 'ready') {
 				// Deafen lifted: resume receive automatically if
 				// it was on before deafen (manual toggle not needed).
@@ -7826,7 +8002,9 @@ export async function joinDiscordVoice(
 		player.on?.('error', ((error: Error) => {
 			if (player !== currentPlayer) return;
 			voiceError = plainDiscordError(error);
+			noteSendRetryBackoff(voiceError);
 			resetSending();
+			scheduleSendRetry(voiceError);
 			logger.warn('Discord voice player error', {message: voiceError});
 		}) as never);
 		player.on?.('stateChange', ((_old: {status?: string}, next: {status?: string}) => {
@@ -7834,8 +8012,10 @@ export async function joinDiscordVoice(
 			if (next.status === 'idle' && sending) {
 				// Player stopped under an active send (long stall /
 				// resource end): say so instead of a silent "sending".
-				voiceError = 'Mix送信が停止しました（音声が途切れました）。再度「Mix送信を開始」してください。';
+				voiceError = 'Mix送信が停止しました（音声が途切れました）。自動で再試行します。';
+				noteSendRetryBackoff(voiceError);
 				resetSending();
+				scheduleSendRetry(voiceError);
 				notifyVoiceStateChanged();
 			}
 		}) as never);
@@ -8016,9 +8196,12 @@ export async function joinDiscordVoice(
 				// not flush into the reconnected transport.
 				voiceReconnectPending = true;
 				clearReceiveReorderForReconnect();
-				// Sending stops on disconnect and does not resume by
-				// itself after a reconnect: explicit re-enable only.
+				// Sending stops on disconnect; intent survives and
+				// auto-retries (ready edge also resumes via the
+				// state sink). Leave/destroy timeout clears intent.
+				noteSendRetryBackoff('voice-disconnected');
 				resetSending();
+				scheduleSendRetry('voice-disconnected');
 				// Standard @discordjs/voice recovery: a move/reconnect
 				// re-enters signalling/connecting within seconds; if it
 				// does not, destroy so the next join starts fresh
@@ -8052,6 +8235,10 @@ export async function joinDiscordVoice(
 			} else if (next.status === 'destroyed') {
 				if (connection === current) {
 					voiceReconnectPending = false;
+					// Destroyed is terminal for this episode: no
+					// auto-rejoin, so intent ends here too.
+					sendingIntent = false;
+					cancelSendRetry();
 					resetSending();
 					// The stream is abandoned here: settle any
 					// recorded residual into the counters
@@ -8404,6 +8591,8 @@ export async function joinDiscordVoice(
 
 /** Leave voice (stops sending). Login stays, so listing/actions remain available. */
 export function leaveDiscordVoice(): DiscordBotState {
+	sendingIntent = false;
+	cancelSendRetry();
 	voiceJoinGeneration += 1;
 	voiceReconnectPending = false;
 	// Non-retained VC badges: leaving voice drops any retained
@@ -8468,19 +8657,144 @@ export function leaveDiscordVoice(): DiscordBotState {
 /** Explicit user action: start/stop sending Mix (live-bus) audio to the joined channel. */
 export function setDiscordSending(enabled: unknown): DiscordActionResult<DiscordBotState> {
 	if (enabled !== true) {
-		// Stop always succeeds, whatever state voice is in.
+		// Intent ends: no retry runs while ended (timer
+		// cancelled). The backoff deadline is retained so an
+		// immediate off/on cannot defeat it.
+		sendingIntent = false;
+		cancelSendRetry();
 		resetSending();
 		return {ok: true, data: getDiscordBotState()};
 	}
+	const intentSurvived = sendingIntent;
+	sendingIntent = true;
+	if (sending) return {ok: true, data: getDiscordBotState()};
+	if (sendRetryNotBeforeMs > Date.now()) {
+		// Intent re-assertion (or off/on churn) during the
+		// capped backoff: keep waiting, attempts untouched.
+		armSendRetryTimer();
+		return {ok: false, error: sendRetryWaitError()};
+	}
+	cancelSendRetry();
+	if (sendRetryNotBeforeMs > 0 && intentSurvived) {
+		// Due retry whose timer was cancelled (gate pause):
+		// this start IS the retry attempt, count it so a
+		// failure backs off further instead of restarting
+		// the ladder.
+		sendRetryAttempts += 1;
+	} else if (!intentSurvived) {
+		// Fresh intent after any backoff was served.
+		sendRetryAttempts = 0;
+	}
+	sendRetryNotBeforeMs = 0;
+	return startDiscordSendingInternal();
+}
+
+/** Gate-closed pause: actual sending stops, intent kept.
+ * Only the timer is cancelled; a pending backoff deadline
+ * survives, so gate churn cannot restart sending early.
+ * (Pausing a healthy send has no deadline, so the normal
+ * PTT/mute resume stays immediate.) */
+export function pauseDiscordSendingForGate(): void {
+	cancelSendRetry();
+	resetSending();
+}
+
+/** Gate-ack failure: actual sending stops fail-closed (the
+ * mute/PTT/block gate is unproven, so no Master audio may
+ * egress), but the send intent is NOT erased. Callers are
+ * exactly the two ack-failure edges: an explicit start
+ * attempt while the ack latch is failed (the attempt itself
+ * asserts the intent) and a live send whose latest gate
+ * report failed its ack. Intent ends only on explicit stop
+ * (setDiscordSending(false)), leave, or destroyed — never
+ * on this transient proof failure, which used to route
+ * through setDiscordSending(false) and silently drop the
+ * user's send until they toggled it again by hand.
+ *
+ * Recovery is the ordinary capped-backoff retry: the
+ * not-before deadline is recorded BEFORE resetSending()
+ * (whose notify can re-enter resume via the state sink),
+ * an already-pending deadline is kept (earliest wins, so
+ * repeated ack failures neither shorten nor postpone the
+ * wait), and the retry timer obeys sendRetryNotBeforeMs
+ * like every other restart path. The StudioIpc retry guard
+ * additionally requires the gate ack to be proven again,
+ * so the timer can never restart into an unproven gate;
+ * guard-blocked retries count and back off to the cap.
+ * This never touches consumer-claim disqualification: a
+ * disqualified claim stays refused by the guard until
+ * explicit recovery, exactly as before. */
+export function pauseDiscordSendingForGateAckFailure(): void {
+	const intentSurvived = sendingIntent;
+	sendingIntent = true;
+	if (!intentSurvived && sendRetryNotBeforeMs <= Date.now()) {
+		// Fresh explicit start attempt after any earlier
+		// backoff was served: restart the ladder, mirroring
+		// setDiscordSending(true). A surviving intent or a
+		// pending deadline keeps its attempt count.
+		sendRetryAttempts = 0;
+	}
+	noteSendRetryBackoff('gate-ack-failed');
+	resetSending();
+	scheduleSendRetry('gate-ack-failed');
+}
+
+/** Resume after gate opens when intent survives. The retry
+ * guard (gate + ack proven + claim not disqualified)
+ * applies here too:
+ * resume must never bypass disqualification, and neither
+ * resume nor a reconnect-ready state-sink call may bypass
+ * a pending capped backoff. */
+export function resumeDiscordSendingIfIntent(): void {
+	if (!sendingIntent || sending) return;
+	if (sendRetryNotBeforeMs > Date.now()) {
+		armSendRetryTimer();
+		return;
+	}
+	if (sendRetryGuard != null && !sendRetryGuard()) {
+		if (sendRetryNotBeforeMs > 0) {
+			// Due retry blocked by the guard: count the block
+			// now (same accounting as a timer-fired block)
+			// and back off further; disqualification itself
+			// is never released here.
+			sendRetryAttempts += 1;
+			sendRetryNotBeforeMs = Date.now() + sendRetryDelayMs(sendRetryAttempts);
+			armSendRetryTimer();
+		} else {
+			scheduleSendRetry(sendRetryReason ?? 'guard-blocked');
+		}
+		return;
+	}
+	cancelSendRetry();
+	if (sendRetryNotBeforeMs > 0) {
+		// Due retry whose timer was cancelled (gate pause):
+		// count this attempt like a timer-fired retry.
+		sendRetryAttempts += 1;
+		sendRetryNotBeforeMs = 0;
+	}
+	startDiscordSendingInternal();
+}
+
+function startDiscordSendingInternal(): DiscordActionResult<DiscordBotState> {
+	if (sendRetryNotBeforeMs > Date.now()) {
+		// Defense in depth: no caller (resume, reconnect,
+		// re-assertion, future paths) starts before the
+		// capped-backoff deadline.
+		armSendRetryTimer();
+		return {ok: false, error: sendRetryWaitError()};
+	}
 	if (connection == null || player == null || voiceStatus !== 'ready') {
+		noteSendRetryBackoff('voice-not-ready');
 		resetSending();
+		scheduleSendRetry('voice-not-ready');
 		return {ok: false, error: voiceError ?? 'ボイスチャンネルに参加していません。先に参加してください。'};
 	}
 	const sendBlock = discordSendBlockReason();
 	if (sendBlock != null) {
-		// No false success: Discord would discard this audio.
+		noteSendRetryBackoff(sendBlock);
 		resetSending();
 		voiceError = sendBlock;
+		scheduleSendRetry(sendBlock);
 		return {ok: false, error: sendBlock};
 	}
 	try {
@@ -8501,10 +8815,14 @@ export function setDiscordSending(enabled: unknown): DiscordActionResult<Discord
 		const primeBytes = discordSendPrimeBytes(sendBacklogBytes?.() ?? 0);
 		if (primeBytes > 0) pcmPush?.(Buffer.alloc(primeBytes));
 		sending = true;
+		sendRetryNotBeforeMs = 0;
+		cancelSendRetry();
 		// Intent only: UI claims sending after Opus proof.
 		armSendProof(primeBytes);
 	} catch (error) {
+		noteSendRetryBackoff(plainDiscordError(error));
 		resetSending();
+		scheduleSendRetry(plainDiscordError(error));
 		return {ok: false, error: plainDiscordError(error)};
 	}
 	notifyVoiceStateChanged();
