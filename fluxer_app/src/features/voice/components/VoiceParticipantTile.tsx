@@ -67,8 +67,7 @@ import {
 	noteAudioShareTileRendered,
 } from '@app/features/voice/components/AudioShareArrivalProof';
 import {
-	isAudioShareOnlyPublications,
-	isAudioSharePlaceholderVideoPublication,
+	selectAudioSharePresentation,
 	type AudioSharePublicationLike,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {useVoiceTileGroup} from '@app/features/voice/components/VoiceTileGroupContext';
@@ -385,23 +384,30 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 		isScreenShare,
 	);
 	const hasScreenShareAudio = Boolean(screenShareAudioPublication);
-	// Audio-share card: black placeholder video track (or a
-	// legacy synthesized ref) backed by a live
-	// ScreenShareAudio publication and no live REAL video
-	// share. A real video track ref never reads as audio
+	// Audio-share card: the peer presentation selection (live
+	// black placeholder video, possibly before any share
+	// audio PCM/unmute, or live share audio with no real
+	// video). A real video track ref never reads as audio
 	// share. Buffering/watch-failed surfaces stay suppressed
 	// for it: ~0 fps black is the intended picture.
+	const audioSharePresentation = isScreenShare
+		? selectAudioSharePresentation(
+				Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+			)
+		: null;
 	const isAudioOnlyScreenShare =
-		isScreenShare &&
+		audioSharePresentation != null &&
 		(!isTrackReference(trackRef) ||
-			isAudioSharePlaceholderVideoPublication(trackRef.publication as AudioSharePublicationLike)) &&
-		screenShareAudioPublication != null &&
-		isAudioShareOnlyPublications(
-			Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
-		);
+			audioSharePresentation.video === (trackRef.publication as AudioSharePublicationLike) ||
+			audioSharePresentation.video?.trackSid != null &&
+				audioSharePresentation.video.trackSid ===
+					(trackRef.publication as AudioSharePublicationLike).trackSid);
 	// Arrival proof, hops 3-4: audio-share tile rendered, and
 	// (once watching) the audio track actually subscribed.
-	const audioShareTrackSid = isAudioOnlyScreenShare ? (screenShareAudioPublication?.trackSid ?? null) : null;
+	// Before PCM the placeholder video sid keys the episode.
+	const audioShareTrackSid = isAudioOnlyScreenShare
+		? (screenShareAudioPublication?.trackSid ?? audioSharePresentation?.video?.trackSid ?? null)
+		: null;
 	const isAudioShareSubscribed =
 		isAudioOnlyScreenShare && Boolean(screenShareAudioPublication?.isSubscribed) && hasScreenShareAudioTrack;
 	useEffect(() => {
