@@ -81,10 +81,14 @@ export interface EngineStatusMaterialLike {
  * numbers (levels dB, latencyDiagnostics, dropped frames, ring/
  * worklet measurements). Declared plug-in latency (totalMs,
  * per-slot samples) is material: it changes only on chain edits.
+ * Keys here are JSON structure, never delimiter-joined text: ids,
+ * reasons and messages are free text, and ["a,b"] versus
+ * ["a","b"] collided into one key, suppressing a material fault
+ * change until the volatile cadence happened to apply it.
  */
 export function engineMaterialKey(status: EngineStatusMaterialLike | null | undefined): string {
 	if (status == null) return "null";
-	return [
+	return JSON.stringify([
 		status.running,
 		status.ready,
 		status.version,
@@ -99,27 +103,19 @@ export function engineMaterialKey(status: EngineStatusMaterialLike | null | unde
 		status.silenceWarning?.source,
 		status.silenceWarning?.kind,
 		status.silenceWarning?.message,
-		(status.silenceWarnings ?? [])
-			.map((w) => `${w.source}:${w.silent ? 1 : 0}:${w.kind ?? ""}:${w.message ?? ""}`)
-			.join(","),
-		(status.slotFaults ?? []).map((f) => `${f.slotId}:${f.reason}`).join(","),
-		(status.loadingSlotIds ?? []).join(","),
-		(status.activeSources ?? []).join(","),
+		(status.silenceWarnings ?? []).map((w) => [w.source, w.silent ? 1 : 0, w.kind ?? "", w.message ?? ""]),
+		(status.slotFaults ?? []).map((f) => [f.slotId, f.reason]),
+		status.loadingSlotIds ?? [],
+		status.activeSources ?? [],
 		status.activity?.inCall,
 		status.activity?.liveSharing,
 		status.activity?.discordSending,
-		(status.levels?.sources ?? []).map((s) => `${s.sourceId}:${s.state}`).join(","),
-		(status.levels?.builtinGr ?? []).map((g) => `${g.slotId}:${g.clip ? 1 : 0}:${g.gateOpen ?? ""}`).join(","),
-		(status.levels?.chainSlots ?? [])
-			.map((s) => `${s.slotId}:${s.loaded ? 1 : 0}${s.bypassed ? 1 : 0}${s.failed ? 1 : 0}${s.processed ? 1 : 0}`)
-			.join(","),
+		(status.levels?.sources ?? []).map((s) => [s.sourceId, s.state]),
+		(status.levels?.builtinGr ?? []).map((g) => [g.slotId, g.clip ? 1 : 0, g.gateOpen ?? ""]),
+		(status.levels?.chainSlots ?? []).map((s) => [s.slotId, s.loaded ? 1 : 0, s.bypassed ? 1 : 0, s.failed ? 1 : 0, s.processed ? 1 : 0]),
 		status.latency == null ? "" : Math.round(status.latency.totalMs),
-		(status.latency?.slots ?? [])
-			.map(
-				(s) => `${s.slotId}:${s.latencySamples ?? ""}:${s.failed ? 1 : 0}:${s.bypassed ? 1 : 0}:${s.loading ? 1 : 0}`,
-			)
-			.join(","),
-	].join("|");
+		(status.latency?.slots ?? []).map((s) => [s.slotId, s.latencySamples ?? "", s.failed ? 1 : 0, s.bypassed ? 1 : 0, s.loading ? 1 : 0]),
+	]);
 }
 
 export interface PowerPlanMaterialLike {
@@ -146,19 +142,22 @@ const bucket = (value: number | null | undefined, size: number): string =>
 export function powerMaterialKey(plan: PowerPlanMaterialLike | null | undefined): string {
 	if (plan == null) return "null";
 	const load = plan.load;
-	return [
-		JSON.stringify(plan.quality ?? null),
+	return JSON.stringify([
+		plan.quality ?? null,
 		bucket(load?.cpuPercent, 5),
 		bucket(load?.systemCpuPercent, 5),
 		bucket(load?.appTreeCpuPercent, 5),
 		bucket(load?.memoryPressure01 == null ? null : load.memoryPressure01 * 100, 5),
 		bucket(load?.rssMB, 16),
-	].join("|");
+	]);
 }
 
-/** Volatile diagnostics text refresh: material change, or cadence. */
+/** Volatile diagnostics text refresh: material change, or cadence.
+ * A wall clock that stepped backwards (Date.now) is due at once:
+ * otherwise diagnostics froze until the clock re-passed the old
+ * stamp, which a large NTP/manual step makes hours. */
 export function volatileRefreshDue(lastAppliedMs: number, nowMs: number): boolean {
-	return lastAppliedMs <= 0 || nowMs - lastAppliedMs >= VOLATILE_REFRESH_MS;
+	return lastAppliedMs <= 0 || nowMs < lastAppliedMs || nowMs - lastAppliedMs >= VOLATILE_REFRESH_MS;
 }
 
 export interface MixerLevelsMaterialLike {
@@ -192,23 +191,16 @@ const dbBucket = (value: number | null | undefined): string =>
  */
 export function mixerLevelsMaterialKey(levels: MixerLevelsMaterialLike | null | undefined): string {
 	if (levels == null) return "null";
-	return [
+	return JSON.stringify([
 		dbBucket(levels.voiceDb),
 		dbBucket(levels.liveLeftDb),
 		dbBucket(levels.liveRightDb),
 		dbBucket(levels.masterLeftDb),
 		dbBucket(levels.masterRightDb),
-		(levels.sources ?? [])
-			.map((s) => `${s.sourceId}:${s.state}:${dbBucket(s.leftDb)}/${dbBucket(s.rightDb)}`)
-			.join(","),
-		(levels.buses ?? []).map((b) => `${b.busId}:${dbBucket(b.leftDb)}/${dbBucket(b.rightDb)}`).join(","),
-		(levels.builtinGr ?? [])
-			.map(
-				(g) =>
-					`${g.slotId}:${dbBucket(g.grDb)}:${g.clip ? 1 : 0}:${g.gateOpen ?? ""}:${dbBucket(g.inDb)}/${dbBucket(g.outDb)}`,
-			)
-			.join(","),
-	].join("|");
+		(levels.sources ?? []).map((s) => [s.sourceId, s.state, dbBucket(s.leftDb), dbBucket(s.rightDb)]),
+		(levels.buses ?? []).map((b) => [b.busId, dbBucket(b.leftDb), dbBucket(b.rightDb)]),
+		(levels.builtinGr ?? []).map((g) => [g.slotId, dbBucket(g.grDb), g.clip ? 1 : 0, g.gateOpen ?? "", dbBucket(g.inDb), dbBucket(g.outDb)]),
+	]);
 }
 
 export interface SettingsRenderCounters {
