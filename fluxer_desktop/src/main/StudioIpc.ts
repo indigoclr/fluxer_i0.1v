@@ -63,6 +63,8 @@ import {
 	performDiscordAction,
 	setDiscordReceiving,
 	getDiscordNotifications,
+	markDiscordNotificationsRead,
+	clearDiscordNotificationLedger,
 	loginDiscordBot,
 	pushDiscordPcm,
 	flushDiscordShareBacklog,
@@ -121,6 +123,7 @@ export const STUDIO_IPC_CHANNELS = Object.freeze({
 	discordReceivePlayback: 'fluxer-studio:discord-receive-playback',
 	discordValidate: 'fluxer-studio:discord-validate',
 	discordNotifications: 'fluxer-studio:discord-notifications',
+	discordNotificationsMarkRead: 'fluxer-studio:discord-notifications-mark-read',
 	updateActivity: 'fluxer-studio:update-activity',
 	powerPlan: 'fluxer-studio:power-plan',
 	clearBlacklist: 'fluxer-studio:clear-blacklist',
@@ -702,14 +705,17 @@ const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
  * could pick devtools/auxiliary/stale windows.
  */
 /**
- * PCM target claim owner (PcmTargetClaim): voice (in-call)
- * has priority; mic test claims when no voice claimant holds
- * the target, so mic test alone receives Master OUT instead
- * of dropping every frame (A8/B5 regression: voice-only claim
- * left mic-test-alone unclaimed). Settings/DM/auxiliary and
- * bridgeState registrations never claim (M2/D5/A8/B5: they
- * stole Master + Discord-receive PCM into a window with no
- * bridge/worklet). No title-guess fallback.
+ * PCM target claim owner (PcmTargetClaim), entry matrix
+ * voice > discord > mic-test: voice (in-call) has priority;
+ * discord (join/receiving owner) claims next so Discord-only
+ * receive (bus 252, no Fluxer call) has a destination instead
+ * of dropping every frame, and a mic test or a Fluxer voice
+ * exit restoring a mic test cannot steal bus 252; mic test
+ * claims only when neither holds the target, so mic test
+ * alone receives Master OUT (A8/B5 regression). Settings/DM/
+ * auxiliary and bridgeState registrations never claim
+ * (M2/D5/A8/B5: they stole Master + Discord-receive PCM into
+ * a window with no bridge/worklet). No title-guess fallback.
  */
 const pcmTargetClaim = new PcmTargetClaim();
 /** PCM routing hop evidence: frames forwarded, frames
@@ -732,6 +738,20 @@ let bus1ForwardedMicTestTargetFrames = 0;
 let bus1DroppedNoTargetFrames = 0;
 let bus1DroppedNoTargetWhileMicTestFrames = 0;
 let bus1DroppedActivityGateFrames = 0;
+/** Bus-252 (Discord receive) hop counters, split from bus 1:
+ * sink frames -> forwarded (by claim kind) / dropped
+ * no-target / dropped target-destroyed. Forwarded to a
+ * mic-test target while a discord claimant exists names a
+ * steal; dropped-no-target while receiving names the claim
+ * hop (Discord-only receive had no claimant and dropped
+ * everything). */
+let bus252ForwardedFrames = 0;
+let bus252ForwardedVoiceTargetFrames = 0;
+let bus252ForwardedDiscordTargetFrames = 0;
+let bus252ForwardedMicTestTargetFrames = 0;
+let bus252DroppedNoTargetFrames = 0;
+let bus252DroppedTargetDestroyedFrames = 0;
+let bus1ForwardedDiscordTargetFrames = 0;
 const registeredWindowIds = new Set<number>();
 const metersVisibleByWindow = new Map<number, Map<string, boolean>>();
 
@@ -759,6 +779,12 @@ function registerStudioWindow(
 /** Release a voice / mic-test PCM claim (leave / test stop). */
 function releasePcmTargetClaim(kind: PcmTargetClaimKind, webContentsId: number): void {
 	pcmTargetClaim.release(kind, webContentsId);
+}
+
+/** Global episode end (Discord leave/disconnect/off): release
+ * the kind even from a non-claimant window. */
+function releasePcmTargetClaimKind(kind: PcmTargetClaimKind): void {
+	pcmTargetClaim.releaseKind(kind);
 }
 
 /**
@@ -800,6 +826,19 @@ function pruneRegisteredWindows(): void {
 	}
 }
 
+function notePcmDroppedNoTarget(bus: 1 | 2 | 252, targetDestroyed: boolean): void {
+	pcmDroppedNoTargetFrames += 1;
+	if (bus === 1) {
+		bus1DroppedNoTargetFrames += 1;
+		if (lastActivity.micTestMonitor === true) {
+			bus1DroppedNoTargetWhileMicTestFrames += 1;
+		}
+	} else if (bus === 252) {
+		bus252DroppedNoTargetFrames += 1;
+		if (targetDestroyed) bus252DroppedTargetDestroyedFrames += 1;
+	}
+}
+
 function queuePcmForRenderer(
 	bus: 1 | 2 | 252,
 	channels: number,
@@ -813,13 +852,7 @@ function queuePcmForRenderer(
 		// the other claimant) and drop this frame rather than
 		// retargeting audio to an arbitrary window.
 		pcmTargetClaim.windowDestroyed(targetId);
-		pcmDroppedNoTargetFrames += 1;
-		if (bus === 1) {
-			bus1DroppedNoTargetFrames += 1;
-			if (lastActivity.micTestMonitor === true) {
-				bus1DroppedNoTargetWhileMicTestFrames += 1;
-			}
-		}
+		notePcmDroppedNoTarget(bus, true);
 		return false;
 	}
 	// A8/B5: no title-guess fallback. An unclaimed target drops
@@ -829,13 +862,7 @@ function queuePcmForRenderer(
 	// test alone claims via its activity report, so a drop
 	// here while micTestMonitor is live names the claim hop.
 	if (target == null) {
-		pcmDroppedNoTargetFrames += 1;
-		if (bus === 1) {
-			bus1DroppedNoTargetFrames += 1;
-			if (lastActivity.micTestMonitor === true) {
-				bus1DroppedNoTargetWhileMicTestFrames += 1;
-			}
-		}
+		notePcmDroppedNoTarget(bus, false);
 		return false;
 	}
 	pcmForwardedFrames += 1;
@@ -845,6 +872,17 @@ function queuePcmForRenderer(
 			bus1ForwardedMicTestTargetFrames += 1;
 		} else if (pcmTargetClaim.targetKind === 'voice') {
 			bus1ForwardedVoiceTargetFrames += 1;
+		} else if (pcmTargetClaim.targetKind === 'discord') {
+			bus1ForwardedDiscordTargetFrames += 1;
+		}
+	} else if (bus === 252) {
+		bus252ForwardedFrames += 1;
+		if (pcmTargetClaim.targetKind === 'voice') {
+			bus252ForwardedVoiceTargetFrames += 1;
+		} else if (pcmTargetClaim.targetKind === 'discord') {
+			bus252ForwardedDiscordTargetFrames += 1;
+		} else if (pcmTargetClaim.targetKind === 'mic-test') {
+			bus252ForwardedMicTestTargetFrames += 1;
 		}
 	}
 	target.webContents.send(PCM_FORWARD_CHANNEL, {
@@ -994,6 +1032,13 @@ function bridgeState(): unknown {
 			bus1DroppedNoTargetFrames,
 			bus1DroppedNoTargetWhileMicTestFrames,
 			bus1DroppedActivityGateFrames,
+			bus1ForwardedDiscordTargetFrames,
+			bus252ForwardedFrames,
+			bus252ForwardedVoiceTargetFrames,
+			bus252ForwardedDiscordTargetFrames,
+			bus252ForwardedMicTestTargetFrames,
+			bus252DroppedNoTargetFrames,
+			bus252DroppedTargetDestroyedFrames,
 			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
 		},
 		// Retiring capture evidence at top level (renderer
@@ -1516,6 +1561,7 @@ export function shutdownStudio(): void {
 	flushQueuedDiscordShareBacklog();
 	studioEngine.shutdownNow();
 	disconnectDiscordBot();
+	releasePcmTargetClaimKind('discord');
 }
 
 
@@ -1884,6 +1930,7 @@ export function registerStudioIpcHandlers(): void {
 			discordAutoLoginSuppressed = true;
 			flushQueuedDiscordShareBacklog();
 			disconnectDiscordBot();
+			releasePcmTargetClaimKind('discord');
 			if (lastActivity.discordSending) {
 				applyActivityReport({source: 'discord', discordSending: false}, saved);
 			}
@@ -2445,6 +2492,8 @@ export function registerStudioIpcHandlers(): void {
 			// to encrypted storage, never logged/returned.
 			flushQueuedDiscordShareBacklog();
 			disconnectDiscordBot();
+			clearDiscordNotificationLedger();
+			releasePcmTargetClaimKind('discord');
 			setStudioSecret(dataBase(), tokenName(), raw.trim());
 			discordAutoLoginSuppressed = false;
 			maybeAutoLoginDiscord('token-saved');
@@ -2456,6 +2505,8 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordClearToken, () => {
 		flushQueuedDiscordShareBacklog();
 		disconnectDiscordBot();
+		clearDiscordNotificationLedger();
+		releasePcmTargetClaimKind('discord');
 		discordAutoLoginSuppressed = true;
 		clearStudioSecret(dataBase(), tokenName());
 		return {ok: true};
@@ -2478,6 +2529,7 @@ export function registerStudioIpcHandlers(): void {
 		discordAutoLoginSuppressed = true;
 		flushQueuedDiscordShareBacklog();
 		disconnectDiscordBot();
+		releasePcmTargetClaimKind('discord');
 		if (lastActivity.discordSending) {
 			applyActivityReport({source: 'discord', discordSending: false}, currentProfile());
 		}
@@ -2488,6 +2540,18 @@ export function registerStudioIpcHandlers(): void {
 	// confirms before joining voice and before posting). Failures
 	// return {ok:false,error} and never touch the Fluxer call.
 	const syncDiscordActivity = (): void => {
+		// Async voice end (disconnect/player error/destroyed):
+		// the discord PCM claim ends with the episode, restoring
+		// a remembered mic test. Deafen (receiving off, voice
+		// ready) keeps the claim for auto-resume.
+		const discordStateNow = getDiscordBotState();
+		if (
+			!discordStateNow.receiving &&
+			discordStateNow.voiceStatus !== 'ready' &&
+			discordStateNow.voiceStatus !== 'connecting'
+		) {
+			releasePcmTargetClaimKind('discord');
+		}
 		if (!isDiscordVoiceSendGateOpen() && getDiscordBotState().sending) {
 			// Gate closed (mute/PTT/block): flush the queued
 			// share-containing backlog under its share counter
@@ -2547,7 +2611,42 @@ export function registerStudioIpcHandlers(): void {
 		}
 		return cachedProfile?.discord.notificationsEnabled === false ? [] : getDiscordNotifications();
 	});
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, () => getDiscordBotState());
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordNotificationsMarkRead, (_event, raw: unknown) => {
+		// Read/unread judgment lives in main's persisted ledger;
+		// the renderer reports "this target was opened / already
+		// on screen" and main flips those notices to read so a
+		// later replay (restart, re-login) never re-badges them.
+		if (raw == null || typeof raw !== 'object') return {markedRead: 0};
+		const selector = raw as Record<string, unknown>;
+		const ids = Array.isArray(selector.ids)
+			? selector.ids.filter((id): id is string => typeof id === 'string').slice(0, 100)
+			: undefined;
+		const text = (value: unknown): string | null =>
+			typeof value === 'string' && value.length > 0 && value.length <= 64 ? value : null;
+		return {
+			markedRead: markDiscordNotificationsRead({
+				ids,
+				channelId: text(selector.channelId),
+				authorId: text(selector.authorId),
+				guildId: text(selector.guildId),
+			}),
+		};
+	});
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordState, (event) => {
+		const state = getDiscordBotState();
+		// Self-recovery: receiving/joined with no discord
+		// claimant (owner window destroyed, claim released by
+		// an async path) reclaims from the Discord surface
+		// polling state. Only when unclaimed: a state poll
+		// from another window never steals a held claim.
+		if (
+			(state.receiving || state.voiceStatus === 'ready') &&
+			pcmTargetClaim.claimantId('discord') == null
+		) {
+			registerStudioWindow(event.sender.id, 'discord');
+		}
+		return state;
+	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordGuilds, async () => listDiscordGuilds());
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordChannels, async (_event, guildId: unknown) =>
 		listDiscordChannels(guildId),
@@ -2555,14 +2654,20 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordMembers, async (_event, guildId: unknown) =>
 		listDiscordMembers(guildId),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordJoinVoice, async (_event, guildId: unknown, channelId: unknown) => {
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordJoinVoice, async (event, guildId: unknown, channelId: unknown) => {
+		// Claim before joining: auto-receive starts inside the
+		// join, so bus-252 frames need a destination from the
+		// first keepalive/utterance, not after the IPC reply.
+		registerStudioWindow(event.sender.id, 'discord');
 		const result = await joinDiscordVoice(guildId, channelId);
+		if (!result.ok) releasePcmTargetClaim('discord', event.sender.id);
 		syncDiscordActivity();
 		return result;
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordLeaveVoice, () => {
 		flushQueuedDiscordShareBacklog();
 		const state = leaveDiscordVoice();
+		releasePcmTargetClaimKind('discord');
 		syncDiscordActivity();
 		return {ok: true, data: state};
 	});
@@ -2606,9 +2711,27 @@ export function registerStudioIpcHandlers(): void {
 	ipcMain.handle(STUDIO_IPC_CHANNELS.discordAction, async (_event, action: unknown, payload: unknown) =>
 		performDiscordAction(action, payload),
 	);
-	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetReceiving, (_event, enabled: unknown) =>
-		setDiscordReceiving(enabled),
-	);
+	ipcMain.handle(STUDIO_IPC_CHANNELS.discordSetReceiving, (event, enabled: unknown) => {
+		if (enabled === true) {
+			// Claim before enabling so the silence keepalive and
+			// first utterance have a bus-252 destination. On
+			// failure restore the previous claimant (deafen
+			// auto-resume owner) instead of losing it.
+			const previousDiscordClaimant = pcmTargetClaim.claimantId('discord');
+			registerStudioWindow(event.sender.id, 'discord');
+			const result = setDiscordReceiving(enabled);
+			if (!result.ok) {
+				releasePcmTargetClaim('discord', event.sender.id);
+				if (previousDiscordClaimant != null && previousDiscordClaimant !== event.sender.id) {
+					registerStudioWindow(previousDiscordClaimant, 'discord');
+				}
+			}
+			return result;
+		}
+		const result = setDiscordReceiving(enabled);
+		if (result.ok) releasePcmTargetClaimKind('discord');
+		return result;
+	});
 	// Renderer worklet sink proof for Discord receive playback
 	// (frames accepted + AudioContext state + start failure).
 	// Fire-and-forget, throttled renderer-side; validated in
