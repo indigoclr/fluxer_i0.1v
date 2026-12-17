@@ -2,6 +2,24 @@
 import {describe, expect, it, vi} from 'vitest';
 import {startStudioPcmBridge} from './StudioPcmBridge';
 
+/** waitFor whose timeout failure names the internal publish
+ * state (06 condition): a bare assertion timeout cannot tell
+ * rate-invalid refusal from a dead bridge, so the failure
+ * message carries the full publishCounters snapshot. */
+async function waitForPublish(
+	handle: {publishCounters(): unknown},
+	assertion: () => void,
+	options?: Parameters<typeof vi.waitFor>[1],
+): Promise<void> {
+	try {
+		await vi.waitFor(assertion, options);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
+	}
+}
+
+
 /** A-3 Share-side integration (mirror of
  * StudioMasterContextRegeneration.test.ts): the real bridge
  * (fake participant + fake AudioContext) must regenerate a
@@ -182,7 +200,21 @@ async function startHarness(): Promise<Harness> {
 		},
 	};
 	const loud = new Float32Array(480).fill(0.5);
-	const feed = () => cb?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+	// Catch-up feeder (Windows ~15.6 ms timer resolution
+	// would otherwise deliver ~1/3 rate and the publish
+	// gate rightly refuses rate-invalid): send every
+	// frame due by wall clock.
+	let feedStartMs = 0;
+	let fedFrames = 0;
+	const feed = () => {
+		if (feedStartMs === 0) feedStartMs = Date.now();
+		// At least one per call; extras self-correct via due.
+		const due = Math.max(Math.floor((Date.now() - feedStartMs) / 5) + 1, fedFrames + 1);
+		while (fedFrames < due) {
+			fedFrames += 1;
+			cb?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+		}
+	};
 	const loudCount = (): number =>
 		posts.filter((p) => {
 			const samples =
@@ -206,12 +238,12 @@ async function startHarness(): Promise<Harness> {
 	});
 	const timer = setInterval(feed, 5);
 	feed();
-	await vi.waitFor(() => expect(handle.shareDirectPublished()).toBe(true), {
+	await waitForPublish(handle, () => expect(handle.shareDirectPublished()).toBe(true), {
 		timeout: 5000,
 		interval: 20,
 	});
 	await handle.setShareDirectActive(true);
-	await vi.waitFor(() => expect(handle.publishCounters().shareFeed?.phase).toBe('active'), {
+	await waitForPublish(handle, () => expect(handle.publishCounters().shareFeed?.phase).toBe('active'), {
 		timeout: 5000,
 		interval: 20,
 	});
@@ -246,7 +278,7 @@ describe('A-3 Share context regeneration (integration)', () => {
 			const [masterCtx, shareCtx] = h.contexts;
 			const publishesBefore = h.audioPublishes.length;
 			shareCtx.lose();
-			await vi.waitFor(
+			await waitForPublish(h.handle,
 				() => expect(h.handle.publishCounters().shareContextRegenerations).toBe(1),
 				{timeout: 5000, interval: 20},
 			);
@@ -263,21 +295,21 @@ describe('A-3 Share context regeneration (integration)', () => {
 			// Republish on the fresh context is pre-muted, and
 			// activation intent is restored: the timer recheck
 			// re-proves and loud bus-2 PCM flows again.
-			await vi.waitFor(() => expect(h.audioPublishes.length).toBeGreaterThan(publishesBefore), {
+			await waitForPublish(h.handle, () => expect(h.audioPublishes.length).toBeGreaterThan(publishesBefore), {
 				timeout: 5000,
 				interval: 20,
 			});
 			expect(h.audioPublishes.at(-1)?.isMutedAtPublish).toBe(true);
-			await vi.waitFor(() => expect(h.handle.shareDirectPublished()).toBe(true), {
+			await waitForPublish(h.handle, () => expect(h.handle.shareDirectPublished()).toBe(true), {
 				timeout: 5000,
 				interval: 20,
 			});
-			await vi.waitFor(() => expect(h.handle.publishCounters().shareFeed?.phase).toBe('active'), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().shareFeed?.phase).toBe('active'), {
 				timeout: 5000,
 				interval: 20,
 			});
 			const loudBefore = h.loudPosts();
-			await vi.waitFor(() => expect(h.loudPosts()).toBeGreaterThan(loudBefore), {
+			await waitForPublish(h.handle, () => expect(h.loudPosts()).toBeGreaterThan(loudBefore), {
 				timeout: 5000,
 				interval: 20,
 			});
@@ -293,7 +325,7 @@ describe('A-3 Share context regeneration (integration)', () => {
 			const liveMst = h.audioPublishes.at(-1)?.mst;
 			h.failNextContextConstruction();
 			shareCtx.lose();
-			await vi.waitFor(
+			await waitForPublish(h.handle,
 				() => expect(h.handle.publishCounters().shareContextRegenFailures).toBe(1),
 				{timeout: 5000, interval: 20},
 			);
@@ -308,16 +340,16 @@ describe('A-3 Share context regeneration (integration)', () => {
 			expect(h.handle.shareDirectVideoPublished()).toBe(true);
 			// The health watch retries after the minimum
 			// regeneration spacing (5 s) and now succeeds.
-			await vi.waitFor(
+			await waitForPublish(h.handle,
 				() => expect(h.handle.publishCounters().shareContextRegenerations).toBe(1),
 				{timeout: 10_000, interval: 50},
 			);
-			await vi.waitFor(() => expect(h.handle.shareDirectPublished()).toBe(true), {
+			await waitForPublish(h.handle, () => expect(h.handle.shareDirectPublished()).toBe(true), {
 				timeout: 5000,
 				interval: 20,
 			});
 			// Activation intent survives the failed attempt.
-			await vi.waitFor(() => expect(h.handle.publishCounters().shareFeed?.phase).toBe('active'), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().shareFeed?.phase).toBe('active'), {
 				timeout: 5000,
 				interval: 20,
 			});
