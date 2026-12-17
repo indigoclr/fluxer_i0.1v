@@ -25,6 +25,11 @@ export interface AudioShareArrivalCounters {
 	audioPublished: number;
 	subscribed: number;
 	tileRendered: number;
+	/** OWN publications (sender debug): tile/subscribed are
+	 * remote-only by design, so own hops must never inflate
+	 * video/audioPublished (9/8 with tile 0 misread as peer failure). */
+	ownVideoPublished: number;
+	ownAudioPublished: number;
 }
 
 const counters: AudioShareArrivalCounters = {
@@ -32,12 +37,16 @@ const counters: AudioShareArrivalCounters = {
 	audioPublished: 0,
 	subscribed: 0,
 	tileRendered: 0,
+	ownVideoPublished: 0,
+	ownAudioPublished: 0,
 };
 const countedEpisodes: Record<keyof AudioShareArrivalCounters, Set<string>> = {
 	videoPublished: new Set(),
 	audioPublished: new Set(),
 	subscribed: new Set(),
 	tileRendered: new Set(),
+	ownVideoPublished: new Set(),
+	ownAudioPublished: new Set(),
 };
 
 function episodeKey(identity: string, trackSid: string | null | undefined): string {
@@ -76,6 +85,13 @@ export function noteAudioShareTileRendered(identity: string, trackSid?: string |
 	return note('tileRendered', identity, trackSid);
 }
 
+export function noteAudioShareOwnVideoPublished(identity: string, trackSid?: string | null): boolean {
+	return note('ownVideoPublished', identity, trackSid);
+}
+export function noteAudioShareOwnAudioPublished(identity: string, trackSid?: string | null): boolean {
+	return note('ownAudioPublished', identity, trackSid);
+}
+
 /** Share ended for this participant: clear its episodes so a
  * later share is a new arrival, not a suppressed duplicate. */
 export function noteAudioShareEnded(identity: string): void {
@@ -97,6 +113,8 @@ export function resetAudioShareArrivalProofForTest(): void {
 	counters.audioPublished = 0;
 	counters.subscribed = 0;
 	counters.tileRendered = 0;
+	counters.ownVideoPublished = 0;
+	counters.ownAudioPublished = 0;
 	for (const hop of Object.keys(countedEpisodes) as Array<keyof AudioShareArrivalCounters>) {
 		countedEpisodes[hop].clear();
 	}
