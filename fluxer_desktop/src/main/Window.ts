@@ -687,6 +687,10 @@ function getSharedWebPreferences(
 		preload: getDesktopDistributionPath('preload', 'index.cjs'),
 		enableBlinkFeatures: MEDIA_DEVICE_BLINK_FEATURES,
 		contextIsolation: true,
+		// Voice/Discord-receive PCM feeding runs on the renderer
+		// main thread; background throttling while minimized
+		// starved the worklet ring into underrun crackle.
+		backgroundThrottling: false,
 		nodeIntegration: false,
 		sandbox: false,
 		webSecurity: true,
