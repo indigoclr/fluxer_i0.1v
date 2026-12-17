@@ -1750,6 +1750,45 @@ describe('voice publication self-recovery (no-publication latch)', () => {
 		expect(shouldStudioSelfRecover({hasParticipant: false, masterPublished: false, bridgeWanted: false})).toBe(false);
 		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: null, bridgeWanted: false})).toBe(true);
 		expect(shouldStudioSelfRecover({hasParticipant: true, masterPublished: null, bridgeWanted: true})).toBe(false);
+		// M1 muted existence is not arrival: published but
+		// PCM absent/stale keeps upstream re-drive alive.
+		expect(
+			shouldStudioSelfRecover({
+				hasParticipant: true,
+				masterPublished: true,
+				bridgeWanted: true,
+				publishMaster: true,
+				masterPcmFresh: false,
+			}),
+		).toBe(true);
+		expect(
+			shouldStudioSelfRecover({
+				hasParticipant: true,
+				masterPublished: true,
+				bridgeWanted: false,
+				publishMaster: true,
+				masterPcmFresh: false,
+			}),
+		).toBe(true);
+		// Fresh PCM claimed, or Master not desired: no churn.
+		expect(
+			shouldStudioSelfRecover({
+				hasParticipant: true,
+				masterPublished: true,
+				bridgeWanted: true,
+				publishMaster: true,
+				masterPcmFresh: true,
+			}),
+		).toBe(false);
+		expect(
+			shouldStudioSelfRecover({
+				hasParticipant: true,
+				masterPublished: true,
+				bridgeWanted: true,
+				publishMaster: false,
+				masterPcmFresh: false,
+			}),
+		).toBe(false);
 	});
 
 	it('retries activity ack + refetches getState at 1 s and starts the bridge when activity lands', async () => {
