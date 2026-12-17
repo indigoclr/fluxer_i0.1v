@@ -3,6 +3,7 @@ import {describe, expect, it} from 'vitest';
 import {
 	applyStudioMasterSendActive,
 	isStudioPublicationLiveInParticipant,
+	findStudioPublicationByTrack,
 	evaluateStudioSenderProof,
 	masterSenderProofAdvanced,
 	parseMasterSenderStats,
@@ -483,6 +484,15 @@ describe('isStudioPublicationLiveInParticipant (stale publication verification)'
 	});
 });
 
+describe('findStudioPublicationByTrack (signal-restart adopt)', () => {
+	it('adopts republished publication with same MST, new sid', () => {
+		const mst = {};
+		const adopted = {trackSid: 'TR_new', track: {mediaStreamTrack: mst}};
+		const participant = {trackPublications: new Map([['a', adopted]])};
+		expect(findStudioPublicationByTrack(participant, mst)).toBe(adopted);
+		expect(findStudioPublicationByTrack(participant, {})).toBeNull();
+	});
+});
 describe('shouldBypassStudioPublishGate (sustained refusal, fresh PCM)', () => {
 	const base = {
 		reason: 'pcm-jitter-invalid' as const,
@@ -505,6 +515,25 @@ describe('shouldBypassStudioPublishGate (sustained refusal, fresh PCM)', () => {
 			'context-sample-rate-mismatch',
 		] as const) {
 			expect(shouldBypassStudioPublishGate({...base, reason})).toBe(true);
+		}
+	});
+	it('M1: Master sustained PCM absence publishes muted for existence; share does not', () => {
+		for (const reason of ['pcm-not-proven', 'pcm-stale'] as const) {
+			expect(
+				shouldBypassStudioPublishGate({...base, reason, bus: 1, pcmAgeMs: null}),
+			).toBe(true);
+			expect(
+				shouldBypassStudioPublishGate({...base, reason, bus: 2, pcmAgeMs: null}),
+			).toBe(false);
+			expect(
+				shouldBypassStudioPublishGate({
+					...base,
+					reason,
+					bus: 1,
+					pcmAgeMs: null,
+					refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS - 1,
+				}),
+			).toBe(false);
 		}
 	});
 	it('never bypasses intent, suppression, or absent/stale PCM', () => {
