@@ -1241,9 +1241,18 @@ class Room extends (EventEmitter as new () => TypedEmitter<RoomEventCallbacks>) 
 			shouldTriggerImmediateDeviceChange = this.localParticipant.audioTrackPublications.size === 0;
 			const prevDeviceId = this.getActiveDevice(kind) ?? this.options.audioCaptureDefaults!.deviceId;
 			this.options.audioCaptureDefaults!.deviceId = deviceConstraint;
+			// User-provided tracks are owned by the app, not by a
+			// capture device: the studio Master OUT is a synthetic
+			// (worklet) track published with the Microphone source,
+			// and setDeviceId -> restart -> getUserMedia would
+			// silently replace it with a raw microphone. Exclude
+			// them exactly as selectDefaultDevices/republish do;
+			// the capture-default deviceId above still records the
+			// switch for the next real capture.
 			const tracks = Array.from(this.localParticipant.audioTrackPublications.values()).filter(
-				(track) => track.source === Track.Source.Microphone,
+				(track) => track.source === Track.Source.Microphone && !track.track?.isUserProvided,
 			);
+			if (tracks.length === 0) shouldTriggerImmediateDeviceChange = true;
 			try {
 				success = (await Promise.all(tracks.map((t) => t.audioTrack?.setDeviceId(deviceConstraint)))).every(
 					(val) => val === true,
@@ -1259,8 +1268,9 @@ class Room extends (EventEmitter as new () => TypedEmitter<RoomEventCallbacks>) 
 			const prevDeviceId = this.getActiveDevice(kind) ?? this.options.videoCaptureDefaults!.deviceId;
 			this.options.videoCaptureDefaults!.deviceId = deviceConstraint;
 			const tracks = Array.from(this.localParticipant.videoTrackPublications.values()).filter(
-				(track) => track.source === Track.Source.Camera,
+				(track) => track.source === Track.Source.Camera && !track.track?.isUserProvided,
 			);
+			if (tracks.length === 0) shouldTriggerImmediateDeviceChange = true;
 			try {
 				success = (await Promise.all(tracks.map((t) => t.videoTrack?.setDeviceId(deviceConstraint)))).every(
 					(val) => val === true,
