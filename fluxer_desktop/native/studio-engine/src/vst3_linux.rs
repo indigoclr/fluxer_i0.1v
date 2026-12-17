@@ -46,7 +46,7 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::config::SlotConfig;
-use crate::vst3::LoadedPlugin;
+use crate::vst3::{process_context_at, LoadedPlugin, ProcessContext};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 type Tresult = i32;
@@ -283,6 +283,18 @@ struct ViewRect {
     bottom: i32,
 }
 
+/// Editor window size from a plug-in-reported ViewRect,
+/// clamped to the hosted range. The rect is vendor-controlled:
+/// `right - left` with right=i32::MAX / left=i32::MIN
+/// overflowed i32 (debug panic on the editor thread, wrapped
+/// negative size in release) instead of clamping.
+fn editor_window_size(rect: &ViewRect) -> (u32, u32) {
+    (
+        rect.right.saturating_sub(rect.left).clamp(200, 2400) as u32,
+        rect.bottom.saturating_sub(rect.top).clamp(150, 1600) as u32,
+    )
+}
+
 #[repr(C)]
 struct IPlugViewVTable {
     unknown: FUnknownVTable,
@@ -300,6 +312,559 @@ struct IPlugViewVTable {
     check_size_constraint: unsafe extern "C" fn(*mut c_void, *mut ViewRect) -> Tresult,
 }
 
+// ---------------------------------------------------------------------
+// IPlugFrame + Linux IRunLoop (pluginterfaces/gui/iplugview.h).
+//
+// IPlugFrame is mandatory host surface: without setFrame a plug-in
+// cannot ask the host to resize its editor. On Linux the same
+// object must also answer IRunLoop queries (the SDK: "the host has
+// to provide this interface to the plug-in as there's no global
+// event run loop defined as on other platforms"); JUCE-based
+// editors register timers/file descriptors there and otherwise
+// show a frozen, unresponsive editor. IIDs from the SDK header:
+//   IPlugFrame    367FAF01-AFA94693-8D4DA2A0-ED0882A3
+//   IRunLoop      18C35366-97764F1A-9C5B8385-7A871389
+//   IEventHandler 561E65C9-13A0496F-813A2C35-654D7983 (plug-in side)
+//   ITimerHandler 10BDD94F-41424774-821FAD8F-ECA72CA9 (plug-in side)
+//
+// Threading: registration and servicing happen on the editor
+// thread (attached / timer / fd callbacks all run there, matching
+// the VST3 UI-thread model). resizeView on the editor thread
+// resizes the X window and calls onSize in the same callstack, as
+// the resize protocol requires; from any other thread it only
+// queues the latest size for the editor pump, because Xlib here
+// is not thread-safe (XInitThreads is not called). Handler
+// registration from another thread is still memory-safe (the
+// registry is locked and handlers are reference-counted), it just
+// may wait for the next pump iteration to be serviced.
+// ---------------------------------------------------------------------
+
+fn iid_iplug_frame() -> Tuid {
+    guid_bytes(0x367FAF01, 0xAFA9, 0x4693, [0x8D, 0x4D, 0xA2, 0xA0, 0xED, 0x08, 0x82, 0xA3])
+}
+fn iid_irun_loop() -> Tuid {
+    guid_bytes(0x18C35366, 0x9776, 0x4F1A, [0x9C, 0x5B, 0x83, 0x85, 0x7A, 0x87, 0x13, 0x89])
+}
+
+const K_INVALID_ARGUMENT: Tresult = 2;
+const K_RESULT_FALSE: Tresult = 1;
+/// Registry caps: a plug-in registering unbounded timers/fds
+/// would grow host memory and pump work without limit. Real
+/// editors register a handful; excess registration fails named
+/// (kResultFalse) instead of being silently dropped.
+const RUN_LOOP_MAX_TIMERS: usize = 64;
+const RUN_LOOP_MAX_FDS: usize = 64;
+
+#[repr(C)]
+struct IPlugFrameVTable {
+    unknown: FUnknownVTable,
+    resize_view: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut ViewRect) -> Tresult,
+}
+#[repr(C)]
+struct IRunLoopVTable {
+    unknown: FUnknownVTable,
+    register_event_handler: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> Tresult,
+    unregister_event_handler: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    register_timer: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) -> Tresult,
+    unregister_timer: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+#[repr(C)]
+struct IEventHandlerVTable {
+    unknown: FUnknownVTable,
+    on_fd_is_set: unsafe extern "C" fn(*mut c_void, c_int),
+}
+#[repr(C)]
+struct ITimerHandlerVTable {
+    unknown: FUnknownVTable,
+    on_timer: unsafe extern "C" fn(*mut c_void),
+}
+
+struct TimerEntry {
+    handler: usize,
+    interval: std::time::Duration,
+    next: std::time::Instant,
+}
+struct FdEntry {
+    handler: usize,
+    fd: c_int,
+}
+#[derive(Default)]
+struct RunLoopState {
+    timers: Vec<TimerEntry>,
+    fds: Vec<FdEntry>,
+}
+
+type XResizeWindowFn = unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> c_int;
+type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+#[derive(Clone, Copy)]
+struct FrameWindow {
+    display: usize,
+    window: u64,
+    resize_window: XResizeWindowFn,
+    flush: XFlushFn,
+}
+
+#[repr(C)]
+struct PlugFrame {
+    frame_vtable: *const IPlugFrameVTable,
+    // Second vtable pointer: the IRunLoop interface pointer is
+    // this field's address, the IPlugFrame/FUnknown pointer is
+    // the object base. Both share the one ref_count.
+    runloop_vtable: *const IRunLoopVTable,
+    ref_count: std::sync::atomic::AtomicU32,
+    state: std::sync::Mutex<RunLoopState>,
+    resize_request: std::sync::Mutex<Option<(i32, i32)>>,
+    /// Last size the window/view were actually set to, so the
+    /// post-attached onSize does not revert a resizeView issued
+    /// from inside attached() back to the pre-attach size.
+    current_size: std::sync::Mutex<(i32, i32)>,
+    view: std::sync::atomic::AtomicUsize,
+    editor_thread: std::sync::Mutex<Option<std::thread::ThreadId>>,
+    window: std::sync::Mutex<Option<FrameWindow>>,
+    in_resize: std::sync::atomic::AtomicBool,
+}
+
+fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+unsafe fn frame_base_from_runloop(this: *mut c_void) -> *mut PlugFrame {
+    (this as *mut u8).sub(std::mem::size_of::<*const IPlugFrameVTable>()) as *mut PlugFrame
+}
+
+unsafe fn frame_query_interface(
+    base: *mut PlugFrame,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return K_INVALID_ARGUMENT;
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iplug_frame() {
+        *out = base as *mut c_void;
+    } else if *iid == iid_irun_loop() {
+        *out = &mut (*base).runloop_vtable as *mut _ as *mut c_void;
+    } else {
+        *out = std::ptr::null_mut();
+        return -1; // kNoInterface
+    }
+    frame_add_ref(base as *mut c_void);
+    K_RESULT_OK
+}
+unsafe extern "C" fn frame_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    frame_query_interface(this as *mut PlugFrame, iid, out)
+}
+unsafe extern "C" fn runloop_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    frame_query_interface(frame_base_from_runloop(this), iid, out)
+}
+unsafe extern "C" fn frame_add_ref(this: *mut c_void) -> u32 {
+    let frame = &*(this as *const PlugFrame);
+    frame
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "C" fn runloop_add_ref(this: *mut c_void) -> u32 {
+    frame_add_ref(frame_base_from_runloop(this) as *mut c_void)
+}
+unsafe extern "C" fn frame_release(this: *mut c_void) -> u32 {
+    let frame = &*(this as *const PlugFrame);
+    let previous = frame
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    if previous == 1 {
+        // Last reference: release any handlers the plug-in forgot
+        // to unregister, then destroy. Teardown is idempotent, so
+        // the editor-close path may already have done it.
+        frame_teardown_handlers(this as *mut PlugFrame);
+        drop(Box::from_raw(this as *mut PlugFrame));
+        0
+    } else {
+        previous.saturating_sub(1)
+    }
+}
+unsafe extern "C" fn runloop_release(this: *mut c_void) -> u32 {
+    frame_release(frame_base_from_runloop(this) as *mut c_void)
+}
+
+/// Release every registered handler reference and clear the
+/// registry. Called on editor close (after setFrame(null)) and
+/// again, harmlessly, when the frame itself is destroyed.
+unsafe fn frame_teardown_handlers(frame: *mut PlugFrame) {
+    let (timers, fds) = {
+        let mut state = lock_unpoisoned(&(*frame).state);
+        (
+            std::mem::take(&mut state.timers),
+            std::mem::take(&mut state.fds),
+        )
+    };
+    // Release outside the lock: a handler destructor may call
+    // back into unregister, which must find an empty registry,
+    // not a deadlock.
+    for entry in timers {
+        release(entry.handler as *mut c_void);
+    }
+    for entry in fds {
+        release(entry.handler as *mut c_void);
+    }
+}
+
+unsafe extern "C" fn frame_resize_view(
+    this: *mut c_void,
+    view: *mut c_void,
+    rect: *mut ViewRect,
+) -> Tresult {
+    if rect.is_null() {
+        return K_INVALID_ARGUMENT;
+    }
+    let frame = &*(this as *const PlugFrame);
+    // One clamped size for the window and onSize (vendor rect).
+    let (width, height) =
+        crate::vst3::editor_view_size((*rect).left, (*rect).top, (*rect).right, (*rect).bottom);
+    let on_editor_thread = lock_unpoisoned(&frame.editor_thread)
+        .is_some_and(|thread| thread == std::thread::current().id());
+    let window = *lock_unpoisoned(&frame.window);
+    // A plug-in that answers onSize with another resizeView must
+    // not recurse unboundedly on this stack; the nested request
+    // queues for the pump instead (latest intent wins).
+    let already_resizing = frame
+        .in_resize
+        .swap(true, std::sync::atomic::Ordering::SeqCst);
+    if !on_editor_thread || window.is_none() || already_resizing {
+        if !already_resizing {
+            frame
+                .in_resize
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        *lock_unpoisoned(&frame.resize_request) = Some((width, height));
+        return K_RESULT_OK;
+    }
+    let window = window.expect("checked above");
+    *lock_unpoisoned(&frame.resize_request) = None;
+    *lock_unpoisoned(&frame.current_size) = (width, height);
+    (window.resize_window)(window.display as *mut c_void, window.window, width as u32, height as u32);
+    (window.flush)(window.display as *mut c_void);
+    // onSize in the same callstack, per the resize protocol.
+    let target = if view.is_null() {
+        frame.view.load(std::sync::atomic::Ordering::SeqCst) as *mut c_void
+    } else {
+        view
+    };
+    if !target.is_null() {
+        let view_vtable = &**(target as *const *const IPlugViewVTable);
+        let mut size = ViewRect { left: 0, top: 0, right: width, bottom: height };
+        let _ = (view_vtable.on_size)(target, &mut size);
+    }
+    frame
+        .in_resize
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    K_RESULT_OK
+}
+
+unsafe extern "C" fn runloop_register_event_handler(
+    this: *mut c_void,
+    handler: *mut c_void,
+    fd: c_int,
+) -> Tresult {
+    if handler.is_null() || fd < 0 {
+        return K_INVALID_ARGUMENT;
+    }
+    let frame = &*frame_base_from_runloop(this);
+    // Take the registry's reference before locking so vendor
+    // addRef code never runs under our lock; hand it back if the
+    // registration turns out to be a duplicate or over the cap.
+    let handler_vtable = &**(handler as *const *const FUnknownVTable);
+    (handler_vtable.add_ref)(handler);
+    let mut state = lock_unpoisoned(&frame.state);
+    if state
+        .fds
+        .iter()
+        .any(|entry| entry.handler == handler as usize && entry.fd == fd)
+    {
+        drop(state);
+        release(handler);
+        return K_RESULT_OK;
+    }
+    if state.fds.len() >= RUN_LOOP_MAX_FDS {
+        drop(state);
+        release(handler);
+        return K_RESULT_FALSE;
+    }
+    state.fds.push(FdEntry { handler: handler as usize, fd });
+    K_RESULT_OK
+}
+unsafe extern "C" fn runloop_unregister_event_handler(
+    this: *mut c_void,
+    handler: *mut c_void,
+) -> Tresult {
+    if handler.is_null() {
+        return K_INVALID_ARGUMENT;
+    }
+    let frame = &*frame_base_from_runloop(this);
+    let removed: Vec<FdEntry> = {
+        let mut state = lock_unpoisoned(&frame.state);
+        let mut removed = Vec::new();
+        state.fds.retain(|entry| {
+            if entry.handler == handler as usize {
+                removed.push(FdEntry { handler: entry.handler, fd: entry.fd });
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    };
+    if removed.is_empty() {
+        return K_RESULT_FALSE;
+    }
+    for entry in removed {
+        release(entry.handler as *mut c_void);
+    }
+    K_RESULT_OK
+}
+unsafe extern "C" fn runloop_register_timer(
+    this: *mut c_void,
+    handler: *mut c_void,
+    milliseconds: u64,
+) -> Tresult {
+    if handler.is_null() {
+        return K_INVALID_ARGUMENT;
+    }
+    let frame = &*frame_base_from_runloop(this);
+    // 0 ms would spin the pump; an absurd interval is clamped to
+    // an hour rather than overflowing Instant arithmetic.
+    let interval = std::time::Duration::from_millis(milliseconds.clamp(1, 3_600_000));
+    let handler_vtable = &**(handler as *const *const FUnknownVTable);
+    (handler_vtable.add_ref)(handler);
+    let mut state = lock_unpoisoned(&frame.state);
+    if let Some(entry) = state
+        .timers
+        .iter_mut()
+        .find(|entry| entry.handler == handler as usize)
+    {
+        // Re-registration updates the interval in place; the
+        // registry keeps its original single reference.
+        entry.interval = interval;
+        entry.next = std::time::Instant::now() + interval;
+        drop(state);
+        release(handler);
+        return K_RESULT_OK;
+    }
+    if state.timers.len() >= RUN_LOOP_MAX_TIMERS {
+        drop(state);
+        release(handler);
+        return K_RESULT_FALSE;
+    }
+    state.timers.push(TimerEntry {
+        handler: handler as usize,
+        interval,
+        next: std::time::Instant::now() + interval,
+    });
+    K_RESULT_OK
+}
+unsafe extern "C" fn runloop_unregister_timer(
+    this: *mut c_void,
+    handler: *mut c_void,
+) -> Tresult {
+    if handler.is_null() {
+        return K_INVALID_ARGUMENT;
+    }
+    let frame = &*frame_base_from_runloop(this);
+    let removed = {
+        let mut state = lock_unpoisoned(&frame.state);
+        let before = state.timers.len();
+        state.timers.retain(|entry| entry.handler != handler as usize);
+        before - state.timers.len()
+    };
+    if removed == 0 {
+        return K_RESULT_FALSE;
+    }
+    for _ in 0..removed {
+        release(handler);
+    }
+    K_RESULT_OK
+}
+
+static PLUG_FRAME_VTABLE: IPlugFrameVTable = IPlugFrameVTable {
+    unknown: FUnknownVTable {
+        query_interface: frame_qi,
+        add_ref: frame_add_ref,
+        release: frame_release,
+    },
+    resize_view: frame_resize_view,
+};
+static RUN_LOOP_VTABLE: IRunLoopVTable = IRunLoopVTable {
+    unknown: FUnknownVTable {
+        query_interface: runloop_qi,
+        add_ref: runloop_add_ref,
+        release: runloop_release,
+    },
+    register_event_handler: runloop_register_event_handler,
+    unregister_event_handler: runloop_unregister_event_handler,
+    register_timer: runloop_register_timer,
+    unregister_timer: runloop_unregister_timer,
+};
+
+fn plug_frame(view: *mut c_void) -> *mut c_void {
+    Box::into_raw(Box::new(PlugFrame {
+        frame_vtable: &PLUG_FRAME_VTABLE,
+        runloop_vtable: &RUN_LOOP_VTABLE,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
+        state: std::sync::Mutex::new(RunLoopState::default()),
+        resize_request: std::sync::Mutex::new(None),
+        current_size: std::sync::Mutex::new((0, 0)),
+        view: std::sync::atomic::AtomicUsize::new(view as usize),
+        editor_thread: std::sync::Mutex::new(None),
+        window: std::sync::Mutex::new(None),
+        in_resize: std::sync::atomic::AtomicBool::new(false),
+    })) as *mut c_void
+}
+
+/// Bind the frame to the editor window. Called on the editor
+/// thread before setFrame/attached so a resizeView issued from
+/// inside attached() already resizes the real window.
+unsafe fn frame_set_window(
+    frame: *mut c_void,
+    display: *mut c_void,
+    window: u64,
+    resize_window: XResizeWindowFn,
+    flush: XFlushFn,
+    width: i32,
+    height: i32,
+) {
+    let frame = &*(frame as *const PlugFrame);
+    *lock_unpoisoned(&frame.current_size) = (width, height);
+    *lock_unpoisoned(&frame.editor_thread) = Some(std::thread::current().id());
+    *lock_unpoisoned(&frame.window) = Some(FrameWindow {
+        display: display as usize,
+        window,
+        resize_window,
+        flush,
+    });
+}
+
+/// Unbind before the window is destroyed: a resizeView racing
+/// teardown then only queues a request nobody applies, instead
+/// of calling Xlib on a dead Display/window.
+unsafe fn frame_clear_window(frame: *mut c_void) {
+    let frame = &*(frame as *const PlugFrame);
+    *lock_unpoisoned(&frame.window) = None;
+    *lock_unpoisoned(&frame.resize_request) = None;
+}
+
+unsafe fn frame_take_resize_request(frame: *mut c_void) -> Option<(i32, i32)> {
+    let frame = &*(frame as *const PlugFrame);
+    let request = lock_unpoisoned(&frame.resize_request).take();
+    if let Some(size) = request {
+        *lock_unpoisoned(&frame.current_size) = size;
+    }
+    request
+}
+
+unsafe fn frame_current_size(frame: *mut c_void) -> (i32, i32) {
+    let frame = &*(frame as *const PlugFrame);
+    *lock_unpoisoned(&frame.current_size)
+}
+
+unsafe fn frame_note_configure(frame: *mut c_void, width: i32, height: i32) {
+    let frame = &*(frame as *const PlugFrame);
+    *lock_unpoisoned(&frame.current_size) = (width, height);
+}
+
+/// How long the editor pump may sleep before the next timer is
+/// due (its usual 10 ms X poll, shortened for timers, never a
+/// busy spin).
+unsafe fn frame_pump_sleep(frame: *mut c_void) -> std::time::Duration {
+    let frame = &*(frame as *const PlugFrame);
+    let state = lock_unpoisoned(&frame.state);
+    let now = std::time::Instant::now();
+    let mut sleep = std::time::Duration::from_millis(10);
+    for entry in &state.timers {
+        sleep = sleep.min(entry.next.saturating_duration_since(now));
+    }
+    sleep.max(std::time::Duration::from_millis(1))
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
+}
+const POLLIN: i16 = 0x1;
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
+
+/// Service due timers and readable fds once. Editor thread only.
+/// Callbacks may register/unregister (including themselves) and
+/// call resizeView: the registry lock is never held across a
+/// callback, and each snapshot handler is reference-counted for
+/// the duration of its call.
+unsafe fn frame_service_run_loop(frame: *mut c_void) {
+    let frame_ref = &*(frame as *const PlugFrame);
+    let now = std::time::Instant::now();
+    let due_timers: Vec<usize> = {
+        let mut state = lock_unpoisoned(&frame_ref.state);
+        let mut due = Vec::new();
+        for entry in &mut state.timers {
+            if entry.next <= now {
+                due.push(entry.handler);
+                // Skip missed beats instead of bursting catch-up
+                // callbacks after a stall.
+                let missed = (now.duration_since(entry.next).as_millis() as u64
+                    / entry.interval.as_millis().max(1) as u64)
+                    .min(1_000_000);
+                entry.next += entry.interval * (missed as u32).saturating_add(1);
+                if entry.next <= now {
+                    entry.next = now + entry.interval;
+                }
+            }
+        }
+        due
+    };
+    for handler in due_timers {
+        let handler = handler as *mut c_void;
+        let vtable = &**(handler as *const *const ITimerHandlerVTable);
+        (vtable.unknown.add_ref)(handler);
+        (vtable.on_timer)(handler);
+        release(handler);
+    }
+    let fd_entries: Vec<(usize, c_int)> = {
+        let state = lock_unpoisoned(&frame_ref.state);
+        state.fds.iter().map(|entry| (entry.handler, entry.fd)).collect()
+    };
+    if fd_entries.is_empty() {
+        return;
+    }
+    let mut poll_fds: Vec<PollFd> = fd_entries
+        .iter()
+        .map(|&(_, fd)| PollFd { fd, events: POLLIN, revents: 0 })
+        .collect();
+    let ready = poll(poll_fds.as_mut_ptr(), poll_fds.len() as u64, 0);
+    if ready <= 0 {
+        return;
+    }
+    for (index, poll_fd) in poll_fds.iter().enumerate() {
+        if poll_fd.revents & (POLLIN | POLLHUP | POLLERR) == 0 {
+            continue;
+        }
+        let (handler, fd) = fd_entries[index];
+        let handler = handler as *mut c_void;
+        let vtable = &**(handler as *const *const IEventHandlerVTable);
+        (vtable.unknown.add_ref)(handler);
+        (vtable.on_fd_is_set)(handler, fd);
+        release(handler);
+    }
+}
+
 // Memory IBStream for state restore (mirrors vst3_windows.rs).
 #[repr(C)]
 struct IBStreamVTable {
@@ -315,10 +880,15 @@ struct MemoryStream {
     vtable: *const IBStreamVTable,
     data: Vec<u8>,
     position: usize,
-    ref_count: u32,
+    // Atomic like the other host objects: a plug-in may retain
+    // the stream and addRef/release it from its own threads.
+    ref_count: std::sync::atomic::AtomicU32,
 }
 
 unsafe extern "C" fn stream_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
     let iid = &*iid;
     if *iid == iid_funknown() || *iid == iid_ibstream() {
         *out = this;
@@ -330,14 +900,16 @@ unsafe extern "C" fn stream_qi(this: *mut c_void, iid: *const Tuid, out: *mut *m
     }
 }
 unsafe extern "C" fn stream_add_ref(this: *mut c_void) -> u32 {
-    let stream = &mut *(this as *mut MemoryStream);
-    stream.ref_count += 1;
-    stream.ref_count
+    (*(this as *const MemoryStream))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
 }
 unsafe extern "C" fn stream_release(this: *mut c_void) -> u32 {
-    let stream = &mut *(this as *mut MemoryStream);
-    stream.ref_count = stream.ref_count.saturating_sub(1);
-    let count = stream.ref_count;
+    let count = (*(this as *const MemoryStream))
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+        - 1;
     if count == 0 {
         drop(Box::from_raw(this as *mut MemoryStream));
     }
@@ -440,7 +1012,7 @@ fn memory_stream(data: Vec<u8>) -> *mut c_void {
         vtable: &STREAM_VTABLE,
         data,
         position: 0,
-        ref_count: 1,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
     })) as *mut c_void
 }
 
@@ -463,13 +1035,19 @@ struct IComponentHandlerVTable {
 #[repr(C)]
 struct ComponentHandler {
     vtable: *const IComponentHandlerVTable,
-    ref_count: u32,
+    // Atomic: the controller may query/addRef/release the
+    // handler from its UI thread while the host releases its
+    // own reference at teardown.
+    ref_count: std::sync::atomic::AtomicU32,
     restart_flags: std::sync::Arc<std::sync::atomic::AtomicI32>,
     param_edits: std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>,
     state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 unsafe extern "C" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *mut c_void) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
     let iid = &*iid;
     if *iid == iid_funknown() || *iid == iid_icomponent_handler() {
         *out = this;
@@ -481,14 +1059,16 @@ unsafe extern "C" fn handler_qi(this: *mut c_void, iid: *const Tuid, out: *mut *
     }
 }
 unsafe extern "C" fn handler_add_ref(this: *mut c_void) -> u32 {
-    let handler = &mut *(this as *mut ComponentHandler);
-    handler.ref_count += 1;
-    handler.ref_count
+    (*(this as *const ComponentHandler))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
 }
 unsafe extern "C" fn handler_release(this: *mut c_void) -> u32 {
-    let handler = &mut *(this as *mut ComponentHandler);
-    handler.ref_count = handler.ref_count.saturating_sub(1);
-    let count = handler.ref_count;
+    let count = (*(this as *const ComponentHandler))
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+        - 1;
     if count == 0 {
         drop(Box::from_raw(this as *mut ComponentHandler));
     }
@@ -547,12 +1127,671 @@ fn component_handler(
 ) -> *mut c_void {
     Box::into_raw(Box::new(ComponentHandler {
         vtable: &HANDLER_VTABLE,
-        ref_count: 1,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
         restart_flags,
         param_edits,
         state_dirty,
     })) as *mut c_void
 }
+
+// ---------------------------------------------------------------------------
+// Host application objects (mirrors vst3_windows.rs deep-hosting
+// rules): a real IHostApplication whose createInstance vends
+// IMessage / IAttributeList, plus IPlugInterfaceSupport. Passing a
+// null host context to IComponent/IEditController::initialize (the
+// old Linux behaviour) silently breaks separated
+// processor/controller communication: plug-ins allocate their
+// IConnectionPoint messages through the host, so with no host the
+// editor can never talk to its processor. The only platform
+// difference from Windows is the C calling convention. Refcounts
+// are atomic here (host objects are touched from both the audio
+// and editor threads); the ABI is unchanged.
+// ---------------------------------------------------------------------------
+
+// Deep-hosting IIDs (SDK 3.8 interface inventory, verified
+// 2026-12-14; same values as vst3_windows.rs).
+fn iid_iplugin_factory3() -> Tuid { guid_bytes(0x4555A2AB, 0xC123, 0x4E57, [0x9B, 0x12, 0x29, 0x10, 0x36, 0x87, 0x89, 0x31]) }
+fn iid_ihost_application() -> Tuid { guid_bytes(0x58E595CC, 0xDB2D, 0x4969, [0x8B, 0x6A, 0xAF, 0x8C, 0x36, 0xA6, 0x64, 0xE5]) }
+fn iid_imessage() -> Tuid { guid_bytes(0x936F033B, 0xC6C0, 0x47DB, [0xBB, 0x08, 0x82, 0xF8, 0x13, 0xC1, 0xE6, 0x13]) }
+fn iid_iattribute_list() -> Tuid { guid_bytes(0x1E5F0AEB, 0xCC7F, 0x4533, [0xA2, 0x54, 0x40, 0x11, 0x38, 0xAD, 0x5E, 0xE4]) }
+fn iid_iconnection_point() -> Tuid { guid_bytes(0x70A4156F, 0x6E6E, 0x4026, [0x98, 0x91, 0x48, 0xBF, 0xAA, 0x60, 0xD8, 0xD1]) }
+fn iid_iplug_interface_support() -> Tuid { guid_bytes(0x4FB58B9E, 0x9EAA, 0x4E0F, [0xAB, 0x36, 0x1C, 0x1C, 0xCC, 0xB5, 0x6F, 0xEA]) }
+
+#[repr(C)]
+struct IHostApplicationVTable {
+    unknown: FUnknownVTable,
+    get_name: unsafe extern "C" fn(*mut c_void, *mut u16) -> Tresult,
+    create_instance:
+        unsafe extern "C" fn(*mut c_void, *const Tuid, *const Tuid, *mut *mut c_void) -> Tresult,
+}
+#[repr(C)]
+struct IPlugInterfaceSupportVTable {
+    unknown: FUnknownVTable,
+    is_plug_interface_supported: unsafe extern "C" fn(*mut c_void, *const Tuid) -> Tresult,
+}
+#[repr(C)]
+struct HostApplication {
+    vtable: *const IHostApplicationVTable,
+    support_vtable: *const IPlugInterfaceSupportVTable,
+    ref_count: std::sync::atomic::AtomicU32,
+}
+
+unsafe extern "C" fn host_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_ihost_application() {
+        *out = this;
+        host_add_ref(this);
+        K_RESULT_OK
+    } else if *iid == iid_iplug_interface_support() {
+        // Support sub-object: second vtable field of HostApplication.
+        *out = (this as *mut u8)
+            .add(std::mem::offset_of!(HostApplication, support_vtable))
+            as *mut c_void;
+        host_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1 // kNoInterface
+    }
+}
+unsafe extern "C" fn host_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const HostApplication))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "C" fn host_release(this: *mut c_void) -> u32 {
+    let count = (*(this as *const HostApplication))
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+        - 1;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut HostApplication));
+    }
+    count
+}
+// Support sub-object thunks: adjust back to the HostApplication base.
+unsafe extern "C" fn support_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    host_qi(
+        (this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable))
+            as *mut c_void,
+        iid,
+        out,
+    )
+}
+unsafe extern "C" fn support_add_ref(this: *mut c_void) -> u32 {
+    host_add_ref(
+        (this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable))
+            as *mut c_void,
+    )
+}
+unsafe extern "C" fn support_release(this: *mut c_void) -> u32 {
+    host_release(
+        (this as *mut u8).sub(std::mem::offset_of!(HostApplication, support_vtable))
+            as *mut c_void,
+    )
+}
+unsafe extern "C" fn host_get_name(_this: *mut c_void, name: *mut u16) -> Tresult {
+    if name.is_null() {
+        return 2; // kInvalidArgument
+    }
+    for (index, unit) in "Fluxer Studio".encode_utf16().chain(std::iter::once(0)).enumerate() {
+        *name.add(index) = unit;
+    }
+    K_RESULT_OK
+}
+unsafe extern "C" fn host_create_instance(
+    _this: *mut c_void,
+    cid: *const Tuid,
+    iid: *const Tuid,
+    obj: *mut *mut c_void,
+) -> Tresult {
+    if cid.is_null() || iid.is_null() || obj.is_null() {
+        return 2; // kInvalidArgument
+    }
+    let (cid, iid) = (&*cid, &*iid);
+    *obj = std::ptr::null_mut();
+    if *cid == iid_imessage() && (*iid == iid_imessage() || *iid == iid_funknown()) {
+        *obj = host_message();
+        return K_RESULT_OK;
+    }
+    if *cid == iid_iattribute_list()
+        && (*iid == iid_iattribute_list() || *iid == iid_funknown())
+    {
+        *obj = host_attribute_list();
+        return K_RESULT_OK;
+    }
+    -1 // kNoInterface: unknown class or mismatched interface
+}
+unsafe extern "C" fn support_is_supported(_this: *mut c_void, iid: *const Tuid) -> Tresult {
+    if iid.is_null() {
+        return 1; // kResultFalse
+    }
+    let iid = &*iid;
+    // Only what this host context can actually hand out via QI or
+    // createInstance; claiming more makes plug-ins take paths that
+    // then fail.
+    let supported = [
+        iid_ihost_application(),
+        iid_iplug_interface_support(),
+        iid_imessage(),
+        iid_iattribute_list(),
+    ];
+    if supported.contains(iid) { K_RESULT_OK } else { 1 } // kResultFalse
+}
+static HOST_VTABLE: IHostApplicationVTable = IHostApplicationVTable {
+    unknown: FUnknownVTable {
+        query_interface: host_qi,
+        add_ref: host_add_ref,
+        release: host_release,
+    },
+    get_name: host_get_name,
+    create_instance: host_create_instance,
+};
+static SUPPORT_VTABLE: IPlugInterfaceSupportVTable = IPlugInterfaceSupportVTable {
+    unknown: FUnknownVTable {
+        query_interface: support_qi,
+        add_ref: support_add_ref,
+        release: support_release,
+    },
+    is_plug_interface_supported: support_is_supported,
+};
+fn host_application() -> *mut c_void {
+    Box::into_raw(Box::new(HostApplication {
+        vtable: &HOST_VTABLE,
+        support_vtable: &SUPPORT_VTABLE,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
+    })) as *mut c_void
+}
+
+/// Call a component/controller `initialize` with the host context.
+/// The host must never be null: a null context is exactly the old
+/// Linux bug this port fixes, so it is asserted in debug builds
+/// and covered by mock tests.
+unsafe fn initialize_with_host(
+    initialize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    object: *mut c_void,
+    host: *mut c_void,
+) -> Tresult {
+    debug_assert!(!host.is_null(), "initialize host context must not be null");
+    initialize(object, host)
+}
+
+// IAttributeList: typed key/value store carried by IMessage.
+enum AttrValue {
+    Int(i64),
+    Float(f64),
+    Text(Vec<u16>),
+    Binary(Vec<u8>),
+}
+#[repr(C)]
+struct IAttributeListVTable {
+    unknown: FUnknownVTable,
+    set_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> Tresult,
+    get_int: unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64) -> Tresult,
+    set_float: unsafe extern "C" fn(*mut c_void, *const c_char, f64) -> Tresult,
+    get_float: unsafe extern "C" fn(*mut c_void, *const c_char, *mut f64) -> Tresult,
+    set_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const u16) -> Tresult,
+    get_string: unsafe extern "C" fn(*mut c_void, *const c_char, *mut u16, u32) -> Tresult,
+    set_binary: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, u32) -> Tresult,
+    get_binary:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut *const c_void, *mut u32) -> Tresult,
+}
+#[repr(C)]
+struct HostAttributeList {
+    vtable: *const IAttributeListVTable,
+    ref_count: std::sync::atomic::AtomicU32,
+    values: std::collections::HashMap<String, AttrValue>,
+}
+
+/// Attribute entries one list may hold. The list is
+/// plug-in-driven (IMessage attributes): without a cap a
+/// buggy/hostile plug-in inserts keys (or one huge binary)
+/// until the engine OOMs. Replacing an existing key always
+/// works; a new key past the cap fails explicitly.
+const ATTR_MAX_ENTRIES: usize = 4096;
+
+impl HostAttributeList {
+    fn insert(&mut self, id: String, value: AttrValue) -> Tresult {
+        if !self.values.contains_key(&id) && self.values.len() >= ATTR_MAX_ENTRIES {
+            return 1; // kResultFalse
+        }
+        self.values.insert(id, value);
+        K_RESULT_OK
+    }
+}
+unsafe fn attr_id(id: *const c_char) -> Option<String> {
+    if id.is_null() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut cursor = id;
+    while *cursor != 0 && bytes.len() < 256 {
+        bytes.push(*cursor as u8);
+        cursor = cursor.add(1);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+unsafe extern "C" fn attr_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_iattribute_list() {
+        *out = this;
+        attr_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1 // kNoInterface
+    }
+}
+unsafe extern "C" fn attr_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const HostAttributeList))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "C" fn attr_release(this: *mut c_void) -> u32 {
+    let count = (*(this as *const HostAttributeList))
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+        - 1;
+    if count == 0 {
+        drop(Box::from_raw(this as *mut HostAttributeList));
+    }
+    count
+}
+unsafe extern "C" fn attr_set_int(this: *mut c_void, id: *const c_char, value: i64) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    (*(this as *mut HostAttributeList)).insert(id, AttrValue::Int(value))
+}
+unsafe extern "C" fn attr_get_int(
+    this: *mut c_void,
+    id: *const c_char,
+    value: *mut i64,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Int(found)) => {
+            if !value.is_null() {
+                *value = *found;
+            }
+            K_RESULT_OK
+        }
+        _ => 1, // kResultFalse: missing or wrong type
+    }
+}
+unsafe extern "C" fn attr_set_float(
+    this: *mut c_void,
+    id: *const c_char,
+    value: f64,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    (*(this as *mut HostAttributeList)).insert(id, AttrValue::Float(value))
+}
+unsafe extern "C" fn attr_get_float(
+    this: *mut c_void,
+    id: *const c_char,
+    value: *mut f64,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Float(found)) => {
+            if !value.is_null() {
+                *value = *found;
+            }
+            K_RESULT_OK
+        }
+        _ => 1,
+    }
+}
+unsafe extern "C" fn attr_set_string(
+    this: *mut c_void,
+    id: *const c_char,
+    value: *const u16,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    if value.is_null() {
+        return 2;
+    }
+    let mut text = Vec::new();
+    let mut cursor = value;
+    while *cursor != 0 && text.len() < 8192 {
+        text.push(*cursor);
+        cursor = cursor.add(1);
+    }
+    (*(this as *mut HostAttributeList)).insert(id, AttrValue::Text(text))
+}
+unsafe extern "C" fn attr_get_string(
+    this: *mut c_void,
+    id: *const c_char,
+    value: *mut u16,
+    size: u32,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Text(found)) => {
+            if value.is_null() || size < 2 {
+                return 2;
+            }
+            // size is in bytes (SDK HostAttributeList semantics).
+            let capacity = (size / 2) as usize;
+            let take = found.len().min(capacity.saturating_sub(1));
+            std::ptr::copy_nonoverlapping(found.as_ptr(), value, take);
+            *value.add(take) = 0;
+            K_RESULT_OK
+        }
+        _ => 1,
+    }
+}
+unsafe extern "C" fn attr_set_binary(
+    this: *mut c_void,
+    id: *const c_char,
+    data: *const c_void,
+    size: u32,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    if data.is_null() && size > 0 {
+        return 2;
+    }
+    // Reject before copying: an unbounded binary attribute is
+    // a plug-in-driven allocation of up to 4 GiB. The state
+    // ceiling is the engine's existing bound for plug-in
+    // blobs; message attributes are far smaller in practice.
+    if size as usize > crate::vst3::MAX_PLUGIN_STATE_BYTES {
+        return 1; // kResultFalse
+    }
+    let bytes = if size == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(data as *const u8, size as usize).to_vec()
+    };
+    (*(this as *mut HostAttributeList)).insert(id, AttrValue::Binary(bytes))
+}
+unsafe extern "C" fn attr_get_binary(
+    this: *mut c_void,
+    id: *const c_char,
+    data: *mut *const c_void,
+    size: *mut u32,
+) -> Tresult {
+    let Some(id) = attr_id(id) else { return 2 };
+    match (*(this as *const HostAttributeList)).values.get(&id) {
+        Some(AttrValue::Binary(found)) => {
+            if !data.is_null() {
+                *data = found.as_ptr() as *const c_void;
+            }
+            if !size.is_null() {
+                *size = found.len() as u32;
+            }
+            K_RESULT_OK
+        }
+        _ => 1,
+    }
+}
+static ATTR_VTABLE: IAttributeListVTable = IAttributeListVTable {
+    unknown: FUnknownVTable {
+        query_interface: attr_qi,
+        add_ref: attr_add_ref,
+        release: attr_release,
+    },
+    set_int: attr_set_int,
+    get_int: attr_get_int,
+    set_float: attr_set_float,
+    get_float: attr_get_float,
+    set_string: attr_set_string,
+    get_string: attr_get_string,
+    set_binary: attr_set_binary,
+    get_binary: attr_get_binary,
+};
+fn host_attribute_list() -> *mut c_void {
+    Box::into_raw(Box::new(HostAttributeList {
+        vtable: &ATTR_VTABLE,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
+        values: std::collections::HashMap::new(),
+    })) as *mut c_void
+}
+
+// IMessage: ID string + lazily created attribute list.
+#[repr(C)]
+struct IMessageVTable {
+    unknown: FUnknownVTable,
+    get_message_id: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    set_message_id: unsafe extern "C" fn(*mut c_void, *const c_char),
+    get_attributes: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+}
+#[repr(C)]
+struct HostMessage {
+    vtable: *const IMessageVTable,
+    ref_count: std::sync::atomic::AtomicU32,
+    message_id: Vec<u8>, // NUL-terminated
+    attributes: *mut c_void,
+}
+unsafe extern "C" fn message_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_imessage() {
+        *out = this;
+        message_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1 // kNoInterface
+    }
+}
+unsafe extern "C" fn message_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const HostMessage))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "C" fn message_release(this: *mut c_void) -> u32 {
+    let message = &mut *(this as *mut HostMessage);
+    let count = message
+        .ref_count
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+        - 1;
+    if count == 0 {
+        if !message.attributes.is_null() {
+            release(message.attributes);
+        }
+        drop(Box::from_raw(this as *mut HostMessage));
+    }
+    count
+}
+unsafe extern "C" fn message_get_id(this: *mut c_void) -> *const c_char {
+    (*(this as *const HostMessage)).message_id.as_ptr() as *const c_char
+}
+unsafe extern "C" fn message_set_id(this: *mut c_void, id: *const c_char) {
+    let message = &mut *(this as *mut HostMessage);
+    message.message_id = match attr_id(id) {
+        Some(text) => {
+            let mut bytes = text.into_bytes();
+            bytes.push(0);
+            bytes
+        }
+        None => vec![0],
+    };
+}
+unsafe extern "C" fn message_get_attributes(this: *mut c_void) -> *mut c_void {
+    let message = &mut *(this as *mut HostMessage);
+    if message.attributes.is_null() {
+        message.attributes = host_attribute_list();
+    }
+    message.attributes
+}
+static MESSAGE_VTABLE: IMessageVTable = IMessageVTable {
+    unknown: FUnknownVTable {
+        query_interface: message_qi,
+        add_ref: message_add_ref,
+        release: message_release,
+    },
+    get_message_id: message_get_id,
+    set_message_id: message_set_id,
+    get_attributes: message_get_attributes,
+};
+fn host_message() -> *mut c_void {
+    Box::into_raw(Box::new(HostMessage {
+        vtable: &MESSAGE_VTABLE,
+        ref_count: std::sync::atomic::AtomicU32::new(1),
+        message_id: vec![0],
+        attributes: std::ptr::null_mut(),
+    })) as *mut c_void
+}
+
+// IConnectionPoint vtable (plug-in side; the host connects the
+// separated processor/controller halves through it).
+#[repr(C)]
+struct IConnectionPointVTable {
+    unknown: FUnknownVTable,
+    connect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    disconnect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+    notify: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+// IPluginFactory3: setHostContext must run before class
+// enumeration (shell modules append controller classes
+// afterwards; indices shift). Only the vtable layout is needed:
+// getClassInfo2/getClassInfoUnicode are never called here.
+#[repr(C)]
+struct IPluginFactory2VTable {
+    factory: IPluginFactoryVTable,
+    get_class_info2: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+}
+#[repr(C)]
+struct IPluginFactory3VTable {
+    factory2: IPluginFactory2VTable,
+    get_class_info_unicode: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    set_host_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+// ---------------------------------------------------------------------
+// Empty IEventList for ProcessData; the ProcessContext itself
+// is built by the shared crate::vst3::process_context_at.
+// Passing null event lists / a null process context is legal on
+// paper, but real plug-ins dereference them:
+// tempo-synced effects (delays, LFOs, gates) read
+// processContext->tempo / projectTimeMusic every block and
+// return failure (or crash) when it is null, and event-aware
+// plug-ins call inputEvents->getEventCount() unconditionally.
+// This host sends no MIDI/note events, so both lists are empty;
+// output events a plug-in adds are accepted and discarded.
+//
+// Unlike the Windows host's heap objects, these live embedded in
+// LinuxPlugin and are reset, never reallocated, per block (same
+// pooling discipline as ParameterChanges below): addRef/release
+// never free them, so a plug-in that over-releases cannot cause
+// a use-after-free on the next block.
+// ---------------------------------------------------------------------
+
+fn iid_ievent_list() -> Tuid {
+    // IEventList: 3A2C4214-346E-4527-B752-6E2FB0E73F5B
+    guid_bytes(0x3A2C4214, 0x346E, 0x4527, [0xB7, 0x52, 0x6E, 0x2F, 0xB0, 0xE7, 0x3F, 0x5B])
+}
+
+#[repr(C)]
+struct IEventListVTable {
+    unknown: FUnknownVTable,
+    get_event_count: unsafe extern "C" fn(*mut c_void) -> i32,
+    get_event: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> Tresult,
+    add_event: unsafe extern "C" fn(*mut c_void, *mut c_void) -> Tresult,
+}
+
+#[repr(C)]
+struct EmptyEventList {
+    vtable: *const IEventListVTable,
+    ref_count: std::sync::atomic::AtomicU32,
+}
+
+impl EmptyEventList {
+    fn new() -> Self {
+        EmptyEventList {
+            vtable: &EVENTS_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+        }
+    }
+    fn reset(&mut self) {
+        self.ref_count
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn as_ptr(&mut self) -> *mut c_void {
+        self as *mut EmptyEventList as *mut c_void
+    }
+}
+
+unsafe extern "C" fn events_qi(
+    this: *mut c_void,
+    iid: *const Tuid,
+    out: *mut *mut c_void,
+) -> Tresult {
+    if iid.is_null() || out.is_null() {
+        return 2; // kInvalidArgument
+    }
+    let iid = &*iid;
+    if *iid == iid_funknown() || *iid == iid_ievent_list() {
+        *out = this;
+        events_add_ref(this);
+        K_RESULT_OK
+    } else {
+        *out = std::ptr::null_mut();
+        -1 // kNoInterface
+    }
+}
+unsafe extern "C" fn events_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const EmptyEventList))
+        .ref_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1
+}
+unsafe extern "C" fn events_release(this: *mut c_void) -> u32 {
+    // Host-owned and reused next block: never frees.
+    pooled_release(&(*(this as *const EmptyEventList)).ref_count)
+}
+unsafe extern "C" fn events_count(_this: *mut c_void) -> i32 {
+    0
+}
+unsafe extern "C" fn events_get(
+    _this: *mut c_void,
+    _index: i32,
+    _event: *mut c_void,
+) -> Tresult {
+    1 // kResultFalse: the list is always empty
+}
+unsafe extern "C" fn events_add(_this: *mut c_void, _event: *mut c_void) -> Tresult {
+    // Accepted and discarded: this host routes no output events.
+    K_RESULT_OK
+}
+static EVENTS_VTABLE: IEventListVTable = IEventListVTable {
+    unknown: FUnknownVTable {
+        query_interface: events_qi,
+        add_ref: events_add_ref,
+        release: events_release,
+    },
+    get_event_count: events_count,
+    get_event: events_get,
+    add_event: events_add,
+};
 
 // ---------------------------------------------------------------------
 // IParameterChanges / IParamValueQueue, reusable across blocks.
@@ -572,6 +1811,14 @@ fn component_handler(
 
 const PARAM_CHANGES_PREALLOC: usize = 256;
 const PARAM_POINTS_INLINE: usize = 4;
+/// Points one queue may hold in a block. The host adds one
+/// point per queued edit; the output queue is plug-in-driven,
+/// and a buggy/hostile plug-in calling addPoint in a loop
+/// otherwise grows the overflow Vec without bound on the
+/// audio thread (allocation + OOM inside process()). A block
+/// is 240 frames, so 4096 points per parameter is far past
+/// any sample-accurate automation density.
+const PARAM_POINTS_CAP: usize = 4096;
 
 #[repr(C)]
 struct IParamValueQueueVTable {
@@ -620,7 +1867,12 @@ impl ParamValueQueue {
             self.overflow.get(index - PARAM_POINTS_INLINE).copied()
         }
     }
-    fn add_point(&mut self, offset: i32, value: f64) -> i32 {
+    /// Index of the added point, or None past PARAM_POINTS_CAP
+    /// (the queue is unchanged then; see the cap's note).
+    fn add_point(&mut self, offset: i32, value: f64) -> Option<i32> {
+        if self.point_count >= PARAM_POINTS_CAP {
+            return None;
+        }
         let index = self.point_count;
         if index < PARAM_POINTS_INLINE {
             self.points[index] = (offset, value);
@@ -628,7 +1880,7 @@ impl ParamValueQueue {
             self.overflow.push((offset, value));
         }
         self.point_count += 1;
-        index as i32
+        Some(index as i32)
     }
 }
 
@@ -704,11 +1956,17 @@ unsafe extern "C" fn queue_add_point(
     value: f64,
     index: *mut i32,
 ) -> Tresult {
-    let added = (*(this as *mut ParamValueQueue)).add_point(offset, value);
-    if !index.is_null() {
-        *index = added;
+    match (*(this as *mut ParamValueQueue)).add_point(offset, value) {
+        Some(added) => {
+            if !index.is_null() {
+                *index = added;
+            }
+            K_RESULT_OK
+        }
+        // Past the cap: explicit failure, queue unchanged, so
+        // the plug-in cannot grow host memory from process().
+        None => 1, // kResultFalse
     }
-    K_RESULT_OK
 }
 static QUEUE_VTABLE: IParamValueQueueVTable = IParamValueQueueVTable {
     unknown: FUnknownVTable {
@@ -948,6 +2206,14 @@ type ModuleExitFn = unsafe extern "C" fn() -> bool;
 struct Factory {
     handle: *mut c_void,
     factory: *mut c_void,
+    /// IHostApplication handed to setHostContext and to
+    /// component/controller initialize. Owned here until a
+    /// successful load transfers it to EditorShared (which
+    /// releases it after the factory, before ModuleExit).
+    host: *mut c_void,
+    /// setHostContext outcome, reported in scan/load events
+    /// (mirrors the Windows hostContext diagnostic).
+    host_context: String,
     module_exit: Option<ModuleExitFn>,
 }
 
@@ -958,6 +2224,7 @@ impl Factory {
     fn unload(self) {
         unsafe {
             release(self.factory);
+            release(self.host);
             if let Some(module_exit) = self.module_exit {
                 let _ = module_exit();
             }
@@ -1019,13 +2286,30 @@ fn load_factory(path: &str) -> Result<Factory, String> {
         // Verify it really is an IPluginFactory (mirrors Windows:
         // if queryInterface fails, keep the raw pointer rather than
         // failing the slot outright).
-        match query_interface(factory, &factory_iid()) {
+        let factory = match query_interface(factory, &factory_iid()) {
             Some(queried) => {
                 release(factory);
-                Ok(Factory { handle, factory: queried, module_exit })
+                queried
             }
-            None => Ok(Factory { handle, factory, module_exit }),
-        }
+            None => factory,
+        };
+        // Host context BEFORE any class enumeration/resolution:
+        // shell modules append edit-controller classes after
+        // setHostContext and every index shifts, so resolving by
+        // a pre-context index loads the wrong plug-in (mirrors
+        // vst3_windows.rs).
+        let host = host_application();
+        let host_context = if let Some(factory3) =
+            query_interface(factory, &iid_iplugin_factory3())
+        {
+            let vtable = &**(factory3 as *const *const IPluginFactory3VTable);
+            let result = (vtable.set_host_context)(factory3, host);
+            release(factory3);
+            format!("IPluginFactory3::setHostContext result={result}")
+        } else {
+            "IPluginFactory3 unavailable; setHostContext not called".to_string()
+        };
+        Ok(Factory { handle, factory, host, host_context, module_exit })
     }
 }
 
@@ -1068,8 +2352,10 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
             })
         })
         .collect();
+    let host_context = factory.host_context.clone();
     factory.unload();
     Ok(serde_json::json!({
+        "hostContext": host_context,
         "path": path,
         "moduleName": module_name,
         "isWaveShell": is_waveshell,
@@ -1083,8 +2369,21 @@ pub fn scan_plugin(path: &str) -> Result<serde_json::Value, String> {
 /// editor creation or plugin GUI code).
 pub struct EditorShared {
     factory: *mut c_void,
+    /// IHostApplication for controller initialize; owned here
+    /// for the plug-in's whole life, released in Drop after the
+    /// factory (mirrors vst3_windows.rs).
+    host: *mut c_void,
     component: *mut c_void,
     controller: *mut c_void,
+    /// IConnectionPoint halves of a separated
+    /// processor/controller, connected in ensure_controller and
+    /// disconnected in Drop before either half terminates.
+    component_connection: *mut c_void,
+    controller_connection: *mut c_void,
+    /// Controller is a separate object from the component
+    /// (its initialize/terminate are its own; a combined
+    /// controller terminates once, with the component).
+    controller_separated: bool,
     view: *mut c_void,
     editor_window: Option<u64>,
     handler: *mut c_void,
@@ -1145,6 +2444,14 @@ pub struct LinuxPlugin {
     /// Reusable ProcessData parameter-change objects.
     input_changes: ParameterChanges,
     output_changes: ParameterChanges,
+    /// Empty ProcessData event lists (never null; see
+    /// EmptyEventList above).
+    input_events: EmptyEventList,
+    output_events: EmptyEventList,
+    /// Samples processed since load, reported as the
+    /// ProcessContext project time so tempo-synced plug-ins
+    /// see time advancing instead of a frozen/null transport.
+    process_samples: i64,
     state_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     state_capture_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     name: String,
@@ -1266,7 +2573,11 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             message.to_string()
         };
         let component_vtable = &**(component as *const *const IComponentVTable);
-        if (component_vtable.initialize)(component, std::ptr::null_mut()) != K_RESULT_OK {
+        // Same host context as setHostContext/controller, never
+        // null (mirrors vst3_windows.rs).
+        if initialize_with_host(component_vtable.initialize, component, factory.host)
+            != K_RESULT_OK
+        {
             return Err(fail(
                 component,
                 std::ptr::null_mut(),
@@ -1430,7 +2741,7 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             "classId": class_id, "path": slot.path,
             "inputBuses": input_buses, "outputBuses": output_buses,
             "inChannels": in_channels, "outChannels": out_channels,
-            "latencySamples": latency_samples,
+            "latencySamples": latency_samples, "hostContext": factory.host_context,
         }));
 
         let restart_flags = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
@@ -1448,8 +2759,12 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             processor,
             editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
                 factory: factory.factory,
+                host: factory.host,
                 component,
                 controller: std::ptr::null_mut(),
+                component_connection: std::ptr::null_mut(),
+                controller_connection: std::ptr::null_mut(),
+                controller_separated: false,
                 view: std::ptr::null_mut(),
                 editor_window: None,
                 handler,
@@ -1471,6 +2786,9 @@ pub fn load_plugin(slot: &SlotConfig) -> Result<LoadedPlugin, String> {
             drained_edits: Vec::with_capacity(PARAM_CHANGES_PREALLOC),
             input_changes: ParameterChanges::new(),
             output_changes: ParameterChanges::new(),
+            input_events: EmptyEventList::new(),
+            output_events: EmptyEventList::new(),
+            process_samples: 0,
             state_dirty,
             state_capture_requested: std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -1514,8 +2832,12 @@ impl LinuxPlugin {
             processor: std::ptr::null_mut(),
             editor: std::sync::Arc::new(std::sync::Mutex::new(EditorShared {
                 factory: std::ptr::null_mut(),
+                host: std::ptr::null_mut(),
                 component: std::ptr::null_mut(),
                 controller: std::ptr::null_mut(),
+                component_connection: std::ptr::null_mut(),
+                controller_connection: std::ptr::null_mut(),
+                controller_separated: false,
                 view: std::ptr::null_mut(),
                 editor_window: None,
                 handler: std::ptr::null_mut(),
@@ -1537,6 +2859,9 @@ impl LinuxPlugin {
             drained_edits: Vec::with_capacity(PARAM_CHANGES_PREALLOC),
             input_changes: ParameterChanges::new(),
             output_changes: ParameterChanges::new(),
+            input_events: EmptyEventList::new(),
+            output_events: EmptyEventList::new(),
+            process_samples: 0,
             state_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state_capture_requested: std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -1771,27 +3096,30 @@ impl LinuxPlugin {
                     channel_buffers: self.out_channel_ptrs[bus_index].as_mut_ptr(),
                 };
             }
+            // Never-null ProcessData pointers (mirrors Windows):
+            // a 0-input-bus generator plug-in still gets a
+            // non-null inputs array pointer, and the event lists
+            // / process context are real objects tempo- and
+            // event-aware plug-ins may dereference. Time advances
+            // by this block whether or not process() succeeds:
+            // the samples' worth of transport time has passed.
+            self.input_events.reset();
+            self.output_events.reset();
+            let mut context = process_context_at(self.process_samples);
+            self.process_samples = self.process_samples.saturating_add(frames as i64);
             let mut data = ProcessData {
                 process_mode: 0,
                 symbolic_sample_size: 0,
                 num_samples: frames as i32,
                 num_inputs: self.input_buses.max(0),
                 num_outputs: self.output_buses.max(0),
-                inputs: if self.in_buses.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.in_buses.as_mut_ptr()
-                },
-                outputs: if self.out_buses.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.out_buses.as_mut_ptr()
-                },
+                inputs: self.in_buses.as_mut_ptr(),
+                outputs: self.out_buses.as_mut_ptr(),
                 input_parameter_changes: self.input_changes.as_ptr(),
                 output_parameter_changes: self.output_changes.as_ptr(),
-                input_events: std::ptr::null_mut(),
-                output_events: std::ptr::null_mut(),
-                process_context: std::ptr::null_mut(),
+                input_events: self.input_events.as_ptr(),
+                output_events: self.output_events.as_ptr(),
+                process_context: &mut context as *mut ProcessContext as *mut c_void,
             };
             let vtable = &**(self.processor as *const *const IAudioProcessorVTable);
             if (vtable.process)(self.processor, &mut data) != K_RESULT_OK {
@@ -2027,6 +3355,39 @@ impl LinuxPlugin {
     }
 }
 
+/// Disconnect the separated halves' IConnectionPoints (both
+/// ways) and release them. Runs in Drop before either half
+/// terminates; a no-op when never connected or already
+/// disconnected (mirrors vst3_windows.rs teardown).
+fn disconnect_connection_points(shared: &mut EditorShared) {
+    unsafe {
+        if !shared.component_connection.is_null()
+            && !shared.controller_connection.is_null()
+        {
+            let component_vtable =
+                &**(shared.component_connection as *const *const IConnectionPointVTable);
+            let controller_vtable =
+                &**(shared.controller_connection as *const *const IConnectionPointVTable);
+            let _ = (component_vtable.disconnect)(
+                shared.component_connection,
+                shared.controller_connection,
+            );
+            let _ = (controller_vtable.disconnect)(
+                shared.controller_connection,
+                shared.component_connection,
+            );
+        }
+        if !shared.component_connection.is_null() {
+            release(shared.component_connection);
+            shared.component_connection = std::ptr::null_mut();
+        }
+        if !shared.controller_connection.is_null() {
+            release(shared.controller_connection);
+            shared.controller_connection = std::ptr::null_mut();
+        }
+    }
+}
+
 /// Ensure the edit controller exists, is initialized, has the
 /// component handler registered, and has received the component
 /// state (setComponentState) so its UI shows current values
@@ -2036,12 +3397,14 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         return Ok(shared.controller);
     }
     unsafe {
-        // Single-component plugins expose the controller directly.
+        // Combined vs separated is an FUnknown query, never a cast.
+        let mut separated = false;
         let controller = if let Some(controller) =
             query_interface(shared.component, &iid_iedit_controller())
         {
             controller
         } else {
+            separated = true;
             let component_vtable = &**(shared.component as *const *const IComponentVTable);
             let mut controller_cid: Tuid = [0; 16];
             let cid_result =
@@ -2064,7 +3427,9 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
                 return Err(format!("createInstance(IEditController) failed ({result})"));
             }
             let controller_vtable = &**(controller as *const *const IEditControllerVTable);
-            let initialize_result = (controller_vtable.initialize)(controller, std::ptr::null_mut());
+            // Same host context as factory/component, never null.
+            let initialize_result =
+                initialize_with_host(controller_vtable.initialize, controller, shared.host);
             if initialize_result != K_RESULT_OK {
                 release(controller);
                 return Err(format!(
@@ -2073,6 +3438,33 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
             }
             controller
         };
+        // Connect separated halves through IConnectionPoint both
+        // ways; without this the editor can never talk to its
+        // processor (preset banks, meters, handshakes), and the
+        // messages it sends are allocated through the host
+        // context above. Disconnect happens in Drop, before
+        // either half terminates (mirrors vst3_windows.rs).
+        if separated {
+            let component_cp = query_interface(shared.component, &iid_iconnection_point());
+            let controller_cp = query_interface(controller, &iid_iconnection_point());
+            if let (Some(component_cp), Some(controller_cp)) = (component_cp, controller_cp) {
+                let component_vtable =
+                    &**(component_cp as *const *const IConnectionPointVTable);
+                let controller_vtable_cp =
+                    &**(controller_cp as *const *const IConnectionPointVTable);
+                let _ = (component_vtable.connect)(component_cp, controller_cp);
+                let _ = (controller_vtable_cp.connect)(controller_cp, component_cp);
+                shared.component_connection = component_cp;
+                shared.controller_connection = controller_cp;
+            } else {
+                if let Some(cp) = component_cp {
+                    release(cp);
+                }
+                if let Some(cp) = controller_cp {
+                    release(cp);
+                }
+            }
+        }
         let controller_vtable = &**(controller as *const *const IEditControllerVTable);
         // Handler first: state sync must not trigger edit callbacks
         // into a handler that is not registered yet.
@@ -2125,6 +3517,7 @@ fn ensure_controller(shared: &mut EditorShared) -> Result<*mut c_void, String> {
         }
         release(state_stream);
         shared.controller = controller;
+        shared.controller_separated = separated;
         Ok(controller)
     }
 }
@@ -2152,6 +3545,7 @@ struct X11 {
         u64,
     ) -> u64,
     map_window: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    resize_window: XResizeWindowFn,
     store_name: unsafe extern "C" fn(*mut c_void, u64, *const c_char) -> c_int,
     select_input: unsafe extern "C" fn(*mut c_void, u64, i64) -> c_int,
     flush: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -2246,6 +3640,7 @@ impl X11 {
                 default_root_window: symbol!("XDefaultRootWindow"),
                 create_simple_window: symbol!("XCreateSimpleWindow"),
                 map_window: symbol!("XMapWindow"),
+                resize_window: symbol!("XResizeWindow"),
                 store_name: symbol!("XStoreName"),
                 select_input: symbol!("XSelectInput"),
                 flush: symbol!("XFlush"),
@@ -2620,8 +4015,7 @@ fn editor_thread_main(
             }
             let mut rect = ViewRect { left: 0, top: 0, right: 800, bottom: 600 };
             let _ = (view_vtable.get_size)(view, &mut rect);
-            let width = (rect.right - rect.left).clamp(200, 2400) as u32;
-            let height = (rect.bottom - rect.top).clamp(150, 1600) as u32;
+            let (width, height) = editor_window_size(&rect);
             let root = (x11.default_root_window)(x11.display);
             // Remembered position, clamped back into the root
             // window so a stale coordinate (monitor unplugged)
@@ -2852,8 +4246,13 @@ impl Drop for LinuxPlugin {
         if !self.component.is_null() {
             capture_plugin_state(&self.editor);
         }
+        let mut host: *mut c_void = std::ptr::null_mut();
         unsafe {
             if let Ok(mut guard) = self.editor.lock() {
+                // Halves disconnect before either terminates.
+                disconnect_connection_points(&mut guard);
+                host = guard.host;
+                guard.host = std::ptr::null_mut();
                 if !guard.view.is_null() {
                     let view_vtable = &**(guard.view as *const *const IPlugViewVTable);
                     let _ = (view_vtable.removed)(guard.view);
@@ -2867,7 +4266,11 @@ impl Drop for LinuxPlugin {
                         guard.controller,
                         std::ptr::null_mut(),
                     );
-                    let _ = (controller_vtable.terminate)(guard.controller);
+                    // Combined controller == component: terminate
+                    // once, with the component below.
+                    if guard.controller_separated {
+                        let _ = (controller_vtable.terminate)(guard.controller);
+                    }
                     release(guard.controller);
                     guard.controller = std::ptr::null_mut();
                 }
@@ -2890,6 +4293,10 @@ impl Drop for LinuxPlugin {
             if !self.factory.is_null() {
                 release(self.factory);
             }
+            // Host outlives factory/component/controller (they
+            // may hold it from initialize/setHostContext) and is
+            // released before the module unloads.
+            release(host);
             if let Some(module_exit) = self.module_exit {
                 let _ = module_exit();
             }
@@ -2915,6 +4322,23 @@ mod tests {
     /// Parameter edits the mock processor received through
     /// ProcessData.inputParameterChanges, in delivery order.
     static MOCK_PARAM_EDITS: std::sync::Mutex<Vec<(u32, f64)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// ProcessData transport/event shape the mock received, one
+    /// entry per process() call, read exactly as a tempo-synced
+    /// plug-in would (deref processContext, call the event
+    /// lists). Null pointers are recorded, never dereferenced,
+    /// so a regression fails the assertion instead of crashing
+    /// the test binary the way it crashes a real plug-in.
+    #[derive(Clone, Debug)]
+    struct CapturedProcessData {
+        inputs_null: bool,
+        outputs_null: bool,
+        num_inputs: i32,
+        input_event_count: Option<i32>,
+        output_event_count: Option<i32>,
+        context: Option<(u32, f64, i64, f64, f64, f64, i32, i32)>,
+    }
+    static MOCK_PROCESS_DATA: std::sync::Mutex<Vec<CapturedProcessData>> =
         std::sync::Mutex::new(Vec::new());
 
     #[repr(C)]
@@ -2961,6 +4385,42 @@ mod tests {
                     received.push((id, value));
                 }
             }
+        }
+        {
+            let event_count = |list: *mut c_void| -> Option<i32> {
+                if list.is_null() {
+                    None
+                } else {
+                    let vtable = &**(list as *const *const IEventListVTable);
+                    Some((vtable.get_event_count)(list))
+                }
+            };
+            let context = if data.process_context.is_null() {
+                None
+            } else {
+                let context = &*(data.process_context as *const ProcessContext);
+                Some((
+                    context.state,
+                    context.sample_rate,
+                    context.project_time_samples,
+                    context.project_time_music,
+                    context.bar_position_music,
+                    context.tempo,
+                    context.time_sig_numerator,
+                    context.time_sig_denominator,
+                ))
+            };
+            MOCK_PROCESS_DATA
+                .lock()
+                .expect("mock process data lock")
+                .push(CapturedProcessData {
+                    inputs_null: data.inputs.is_null(),
+                    outputs_null: data.outputs.is_null(),
+                    num_inputs: data.num_inputs,
+                    input_event_count: event_count(data.input_events),
+                    output_event_count: event_count(data.output_events),
+                    context,
+                });
         }
         let main = &mut *data.outputs;
         let left = *main.channel_buffers;
@@ -3069,6 +4529,116 @@ mod tests {
     /// EDITOR_OPEN_TIMEOUT_SECS answers immediately with the
     /// named editor-open-timeout failure instead of silently
     /// claiming success.
+    /// Tempo-synced plug-ins dereference processContext and
+    /// call the event lists every block; null there (the old
+    /// Linux behaviour) fails or crashes them while the same
+    /// plug-in works on Windows. A 0-input-bus generator must
+    /// also get a non-null inputs pointer.
+    #[test]
+    fn process_data_never_carries_null_events_context_or_bus_arrays() {
+        let _mock = MOCK_LOCK.lock().expect("mock lock");
+        MOCK_PROCESS_DATA.lock().expect("mock data lock").clear();
+        MOCK_PROCESS_MODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut plugin = LinuxPlugin::dummy_for_test();
+        plugin.processor = Box::into_raw(Box::new(MockProcessor {
+            vtable: &MOCK_VTABLE,
+        })) as *mut c_void;
+        plugin.in_left = vec![0.0; MAX_BLOCK];
+        plugin.in_right = vec![0.0; MAX_BLOCK];
+        plugin.out_left = vec![0.0; MAX_BLOCK];
+        plugin.out_right = vec![0.0; MAX_BLOCK];
+        plugin.silence = vec![0.0; MAX_BLOCK];
+        plugin.aux_out = vec![0.0; MAX_BLOCK];
+        // Generator shape: no input buses at all.
+        plugin.input_buses = 0;
+        plugin.in_bus_channels = Vec::new();
+        plugin.in_channels = 0;
+        plugin.rebuild_bus_buffers();
+        // Start 5 quarter notes in (bar 2) so bar flooring is
+        // observable, then process two 240-frame blocks.
+        plugin.process_samples = 5 * 24_000;
+        for _ in 0..2 {
+            let mut block = vec![0.25f32; 480];
+            assert!(plugin.process(&mut block));
+        }
+        let captured = MOCK_PROCESS_DATA.lock().expect("mock data lock").clone();
+        assert_eq!(captured.len(), 2, "one capture per block: {captured:?}");
+        for (index, entry) in captured.iter().enumerate() {
+            assert!(!entry.inputs_null, "inputs null with 0 buses: {entry:?}");
+            assert!(!entry.outputs_null, "outputs null: {entry:?}");
+            assert_eq!(entry.num_inputs, 0);
+            assert_eq!(entry.input_event_count, Some(0), "input events: {entry:?}");
+            assert_eq!(entry.output_event_count, Some(0), "output events: {entry:?}");
+            let (state, sample_rate, samples, music, bar, tempo, sig_num, sig_den) =
+                entry.context.expect("processContext must not be null");
+            // kPlaying | kProjectTimeMusicValid | kTempoValid
+            // | kBarPositionValid | kTimeSigValid
+            assert_eq!(state, (1 << 1) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13));
+            assert_eq!(sample_rate, 48_000.0);
+            assert_eq!(samples, 120_000 + index as i64 * 240);
+            assert!((music - samples as f64 / 24_000.0).abs() < 1e-12);
+            assert_eq!(bar, 4.0, "bar position floored to the 4/4 bar");
+            assert_eq!(tempo, 120.0);
+            assert_eq!((sig_num, sig_den), (4, 4));
+        }
+    }
+
+    #[test]
+    fn empty_event_list_vtable_contract() {
+        let mut list = EmptyEventList::new();
+        let ptr = list.as_ptr();
+        unsafe {
+            let vtable = &**(ptr as *const *const IEventListVTable);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (vtable.unknown.query_interface)(ptr, &iid_ievent_list(), &mut out),
+                K_RESULT_OK
+            );
+            assert_eq!(out, ptr);
+            assert_eq!((vtable.unknown.release)(ptr), 1);
+            // Unknown interface: kNoInterface and a null out.
+            assert_eq!(
+                (vtable.unknown.query_interface)(ptr, &iid_icomponent(), &mut out),
+                -1
+            );
+            assert!(out.is_null());
+            // Null arguments are rejected, not dereferenced.
+            assert_eq!(
+                (vtable.unknown.query_interface)(ptr, std::ptr::null(), &mut out),
+                2
+            );
+            assert_eq!((vtable.get_event_count)(ptr), 0);
+            assert_eq!((vtable.get_event)(ptr, 0, std::ptr::null_mut()), 1);
+            // Output events are accepted and discarded.
+            assert_eq!((vtable.add_event)(ptr, std::ptr::null_mut()), K_RESULT_OK);
+            assert_eq!((vtable.get_event_count)(ptr), 0);
+            // Over-release floors at 1: the embedded object is
+            // reused next block and must never be freed.
+            assert_eq!((vtable.unknown.release)(ptr), 1);
+            assert_eq!((vtable.unknown.release)(ptr), 1);
+        }
+        list.reset();
+        assert_eq!(
+            list.ref_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn process_context_transport_math() {
+        let start = process_context_at(0);
+        assert_eq!(start.project_time_music, 0.0);
+        assert_eq!(start.bar_position_music, 0.0);
+        // One bar at 120 BPM / 48 kHz is 96_000 samples.
+        let bar_two = process_context_at(96_000);
+        assert_eq!(bar_two.project_time_music, 4.0);
+        assert_eq!(bar_two.bar_position_music, 4.0);
+        assert_eq!(bar_two.continous_time_samples, 96_000.0);
+        let mid_bar = process_context_at(96_000 + 12_000);
+        assert_eq!(mid_bar.project_time_music, 4.5);
+        assert_eq!(mid_bar.bar_position_music, 4.0);
+    }
+
     #[test]
     fn hung_editor_creation_never_blocks_audio_loop_calls() {
         let mut plugin = LinuxPlugin::dummy_for_test();
@@ -3544,6 +5114,758 @@ mod tests {
         }
     }
 
+    // -- IHostApplication / IConnectionPoint mocks ------------------
+    // A separated processor/controller pair as a real plug-in
+    // presents it: the component does not expose IEditController,
+    // the factory creates the controller, and both halves expose
+    // IConnectionPoint. The controller's initialize acts like a
+    // real plug-in: it QIs the host context for IHostApplication,
+    // reads getName, allocates an IMessage through createInstance
+    // and round-trips an attribute, and probes an unknown cid.
+    #[derive(Default)]
+    struct HostMockRecord {
+        component_initialize_host: usize,
+        controller_initialize_host: usize,
+        host_name: String,
+        message_roundtrip: i64,
+        unknown_cid_result: i32,
+        connects: Vec<(usize, usize)>,
+        disconnects: Vec<(usize, usize)>,
+    }
+    static HOST_MOCK: std::sync::Mutex<HostMockRecord> =
+        std::sync::Mutex::new(HostMockRecord {
+            component_initialize_host: 0,
+            controller_initialize_host: 0,
+            host_name: String::new(),
+            message_roundtrip: 0,
+            unknown_cid_result: 0,
+            connects: Vec::new(),
+            disconnects: Vec::new(),
+        });
+
+    #[repr(C)]
+    struct MockConnectionPoint {
+        vtable: *const IConnectionPointVTable,
+        ref_count: std::sync::atomic::AtomicU32,
+    }
+    unsafe extern "C" fn mock_cp_qi(
+        this: *mut c_void,
+        iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        let iid = &*iid;
+        if *iid == iid_funknown() || *iid == iid_iconnection_point() {
+            *out = this;
+            mock_cp_add_ref(this);
+            K_RESULT_OK
+        } else {
+            *out = std::ptr::null_mut();
+            -1
+        }
+    }
+    unsafe extern "C" fn mock_cp_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockConnectionPoint))
+            .ref_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    unsafe extern "C" fn mock_cp_release(this: *mut c_void) -> u32 {
+        let count = (*(this as *const MockConnectionPoint))
+            .ref_count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            - 1;
+        if count == 0 {
+            drop(Box::from_raw(this as *mut MockConnectionPoint));
+        }
+        count
+    }
+    unsafe extern "C" fn mock_cp_connect(this: *mut c_void, other: *mut c_void) -> Tresult {
+        HOST_MOCK
+            .lock()
+            .expect("host mock lock")
+            .connects
+            .push((this as usize, other as usize));
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_cp_disconnect(this: *mut c_void, other: *mut c_void) -> Tresult {
+        HOST_MOCK
+            .lock()
+            .expect("host mock lock")
+            .disconnects
+            .push((this as usize, other as usize));
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_cp_notify(_this: *mut c_void, _message: *mut c_void) -> Tresult {
+        K_RESULT_OK
+    }
+    static MOCK_CP_VTABLE: IConnectionPointVTable = IConnectionPointVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_cp_qi,
+            add_ref: mock_cp_add_ref,
+            release: mock_cp_release,
+        },
+        connect: mock_cp_connect,
+        disconnect: mock_cp_disconnect,
+        notify: mock_cp_notify,
+    };
+    fn mock_connection_point() -> *mut c_void {
+        Box::into_raw(Box::new(MockConnectionPoint {
+            vtable: &MOCK_CP_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+        })) as *mut c_void
+    }
+
+    #[repr(C)]
+    struct MockComponent {
+        vtable: *const IComponentVTable,
+        ref_count: std::sync::atomic::AtomicU32,
+        connection: *mut c_void,
+    }
+    unsafe extern "C" fn mock_component_qi(
+        this: *mut c_void,
+        iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        let iid = &*iid;
+        if *iid == iid_funknown() || *iid == iid_icomponent() {
+            *out = this;
+            mock_component_add_ref(this);
+            K_RESULT_OK
+        } else if *iid == iid_iconnection_point() {
+            let connection = (*(this as *const MockComponent)).connection;
+            *out = connection;
+            mock_cp_add_ref(connection);
+            K_RESULT_OK
+        } else {
+            // No IEditController: separated controller.
+            *out = std::ptr::null_mut();
+            -1
+        }
+    }
+    unsafe extern "C" fn mock_component_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockComponent))
+            .ref_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    unsafe extern "C" fn mock_component_release(this: *mut c_void) -> u32 {
+        let count = (*(this as *const MockComponent))
+            .ref_count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            - 1;
+        if count == 0 {
+            drop(Box::from_raw(this as *mut MockComponent));
+        }
+        count
+    }
+    unsafe extern "C" fn mock_component_initialize(
+        _this: *mut c_void,
+        host: *mut c_void,
+    ) -> Tresult {
+        HOST_MOCK.lock().expect("host mock lock").component_initialize_host = host as usize;
+        if host.is_null() { 1 } else { K_RESULT_OK }
+    }
+    unsafe extern "C" fn mock_component_terminate(_this: *mut c_void) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_get_controller_class_id(
+        _this: *mut c_void,
+        cid: *mut Tuid,
+    ) -> Tresult {
+        *cid = [7; 16];
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_bus_count(_t: *mut c_void, _a: i32, _b: i32) -> i32 {
+        1
+    }
+    unsafe extern "C" fn mock_bus_info(
+        _t: *mut c_void,
+        _a: i32,
+        _b: i32,
+        _c: i32,
+        _d: *mut c_void,
+    ) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_routing(
+        _t: *mut c_void,
+        _a: *mut c_void,
+        _b: *mut c_void,
+    ) -> Tresult {
+        1
+    }
+    unsafe extern "C" fn mock_activate_bus(
+        _t: *mut c_void,
+        _a: i32,
+        _b: i32,
+        _c: i32,
+        _d: u8,
+    ) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_state(_t: *mut c_void, _s: *mut c_void) -> Tresult {
+        K_RESULT_OK
+    }
+    static MOCK_COMPONENT_VTABLE: IComponentVTable = IComponentVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_component_qi,
+            add_ref: mock_component_add_ref,
+            release: mock_component_release,
+        },
+        initialize: mock_component_initialize,
+        terminate: mock_component_terminate,
+        get_controller_class_id: mock_get_controller_class_id,
+        set_io_mode: mock_i32,
+        get_bus_count: mock_bus_count,
+        get_bus_info: mock_bus_info,
+        get_routing_info: mock_routing,
+        activate_bus: mock_activate_bus,
+        set_active: mock_u8,
+        set_state: mock_state,
+        get_state: mock_state,
+    };
+
+    #[repr(C)]
+    struct MockController {
+        vtable: *const IEditControllerVTable,
+        ref_count: std::sync::atomic::AtomicU32,
+        connection: *mut c_void,
+    }
+    unsafe extern "C" fn mock_controller_qi(
+        this: *mut c_void,
+        iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        let iid = &*iid;
+        if *iid == iid_funknown() || *iid == iid_iedit_controller() {
+            *out = this;
+            mock_controller_add_ref(this);
+            K_RESULT_OK
+        } else if *iid == iid_iconnection_point() {
+            let connection = (*(this as *const MockController)).connection;
+            *out = connection;
+            mock_cp_add_ref(connection);
+            K_RESULT_OK
+        } else {
+            *out = std::ptr::null_mut();
+            -1
+        }
+    }
+    unsafe extern "C" fn mock_controller_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockController))
+            .ref_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    unsafe extern "C" fn mock_controller_release(this: *mut c_void) -> u32 {
+        let count = (*(this as *const MockController))
+            .ref_count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            - 1;
+        if count == 0 {
+            drop(Box::from_raw(this as *mut MockController));
+        }
+        count
+    }
+    unsafe extern "C" fn mock_controller_initialize(
+        _this: *mut c_void,
+        host: *mut c_void,
+    ) -> Tresult {
+        HOST_MOCK.lock().expect("host mock lock").controller_initialize_host = host as usize;
+        if host.is_null() {
+            return 1; // a real separated controller cannot work hostless
+        }
+        // Act like a real plug-in using its host context.
+        let Some(host_iface) = query_interface(host, &iid_ihost_application()) else {
+            return 1;
+        };
+        let host_vtable = &**(host_iface as *const *const IHostApplicationVTable);
+        let mut name = [0u16; 128];
+        if (host_vtable.get_name)(host_iface, name.as_mut_ptr()) == K_RESULT_OK {
+            let len = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+            HOST_MOCK.lock().expect("host mock lock").host_name =
+                String::from_utf16_lossy(&name[..len]);
+        }
+        let mut message: *mut c_void = std::ptr::null_mut();
+        let result = (host_vtable.create_instance)(
+            host_iface,
+            &iid_imessage(),
+            &iid_imessage(),
+            &mut message,
+        );
+        if result != K_RESULT_OK || message.is_null() {
+            release(host_iface);
+            return 1;
+        }
+        let message_vtable = &**(message as *const *const IMessageVTable);
+        (message_vtable.set_message_id)(message, b"MockMessage\0".as_ptr() as *const c_char);
+        let attributes = (message_vtable.get_attributes)(message);
+        let attr_vtable = &**(attributes as *const *const IAttributeListVTable);
+        (attr_vtable.set_int)(attributes, b"answer\0".as_ptr() as *const c_char, 42);
+        let mut answer: i64 = 0;
+        (attr_vtable.get_int)(attributes, b"answer\0".as_ptr() as *const c_char, &mut answer);
+        HOST_MOCK.lock().expect("host mock lock").message_roundtrip = answer;
+        release(message);
+        // Unknown class id must be an error, never a bogus object.
+        let mut bogus: *mut c_void = std::ptr::null_mut();
+        let unknown = (host_vtable.create_instance)(
+            host_iface,
+            &[9; 16],
+            &iid_imessage(),
+            &mut bogus,
+        );
+        HOST_MOCK.lock().expect("host mock lock").unknown_cid_result = unknown;
+        assert!(bogus.is_null(), "unknown cid must not vend an object");
+        release(host_iface);
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_param_count(_t: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn mock_param_info(_t: *mut c_void, _a: i32, _b: *mut c_void) -> Tresult {
+        1
+    }
+    unsafe extern "C" fn mock_param_string(
+        _t: *mut c_void,
+        _a: u32,
+        _b: f64,
+        _c: *mut u16,
+    ) -> Tresult {
+        1
+    }
+    unsafe extern "C" fn mock_param_value(
+        _t: *mut c_void,
+        _a: u32,
+        _b: *mut u16,
+        _c: *mut f64,
+    ) -> Tresult {
+        1
+    }
+    unsafe extern "C" fn mock_param_convert(_t: *mut c_void, _a: u32, value: f64) -> f64 {
+        value
+    }
+    unsafe extern "C" fn mock_param_normalized(_t: *mut c_void, _a: u32) -> f64 {
+        0.0
+    }
+    unsafe extern "C" fn mock_set_param(_t: *mut c_void, _a: u32, _b: f64) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_set_handler(_t: *mut c_void, _a: *mut c_void) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_create_view(
+        _t: *mut c_void,
+        _a: *const c_char,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    static MOCK_CONTROLLER_VTABLE: IEditControllerVTable = IEditControllerVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_controller_qi,
+            add_ref: mock_controller_add_ref,
+            release: mock_controller_release,
+        },
+        initialize: mock_controller_initialize,
+        terminate: mock_component_terminate,
+        set_component_state: mock_state,
+        set_state: mock_state,
+        get_state: mock_state,
+        get_parameter_count: mock_param_count,
+        get_parameter_info: mock_param_info,
+        get_param_string_by_value: mock_param_string,
+        get_param_value_by_string: mock_param_value,
+        normalized_param_to_plain: mock_param_convert,
+        plain_param_to_normalized: mock_param_convert,
+        get_param_normalized: mock_param_normalized,
+        set_param_normalized: mock_set_param,
+        set_component_handler: mock_set_handler,
+        create_view: mock_create_view,
+    };
+
+    #[repr(C)]
+    struct MockFactory {
+        vtable: *const IPluginFactoryVTable,
+        ref_count: std::sync::atomic::AtomicU32,
+        controller: *mut c_void,
+    }
+    unsafe extern "C" fn mock_factory_qi(
+        this: *mut c_void,
+        iid: *const Tuid,
+        out: *mut *mut c_void,
+    ) -> Tresult {
+        let iid = &*iid;
+        if *iid == iid_funknown() || *iid == factory_iid() {
+            *out = this;
+            mock_factory_add_ref(this);
+            K_RESULT_OK
+        } else {
+            *out = std::ptr::null_mut();
+            -1
+        }
+    }
+    unsafe extern "C" fn mock_factory_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockFactory))
+            .ref_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+    unsafe extern "C" fn mock_factory_release(this: *mut c_void) -> u32 {
+        let count = (*(this as *const MockFactory))
+            .ref_count
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            - 1;
+        if count == 0 {
+            drop(Box::from_raw(this as *mut MockFactory));
+        }
+        count
+    }
+    unsafe extern "C" fn mock_factory_info(_t: *mut c_void, _a: *mut c_void) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_factory_count(_t: *mut c_void) -> i32 {
+        1
+    }
+    unsafe extern "C" fn mock_factory_class_info(
+        _t: *mut c_void,
+        _a: i32,
+        _b: *mut PClassInfo,
+    ) -> Tresult {
+        K_RESULT_OK
+    }
+    unsafe extern "C" fn mock_factory_create(
+        this: *mut c_void,
+        _cid: *const Tuid,
+        iid: *const Tuid,
+        obj: *mut *mut c_void,
+    ) -> Tresult {
+        if *iid != iid_iedit_controller() {
+            *obj = std::ptr::null_mut();
+            return -1;
+        }
+        // Ownership of the mock's single reference transfers.
+        *obj = (*(this as *const MockFactory)).controller;
+        K_RESULT_OK
+    }
+    static MOCK_FACTORY_VTABLE: IPluginFactoryVTable = IPluginFactoryVTable {
+        unknown: FUnknownVTable {
+            query_interface: mock_factory_qi,
+            add_ref: mock_factory_add_ref,
+            release: mock_factory_release,
+        },
+        get_factory_info: mock_factory_info,
+        count_classes: mock_factory_count,
+        get_class_info: mock_factory_class_info,
+        create_instance: mock_factory_create,
+    };
+
+    /// IHostApplication contract: getName, QI (incl. the
+    /// IPlugInterfaceSupport sub-object), createInstance vending
+    /// usable IMessage/IAttributeList objects, and an error (with
+    /// a null out-pointer) for unknown/mismatched class ids.
+    #[test]
+    fn host_application_create_instance_contract() {
+        let host = host_application();
+        assert!(!host.is_null());
+        unsafe {
+            let vtable = &**(host as *const *const IHostApplicationVTable);
+            let mut name = [0u16; 128];
+            assert_eq!((vtable.get_name)(host, name.as_mut_ptr()), K_RESULT_OK);
+            let len = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+            assert_eq!(String::from_utf16_lossy(&name[..len]), "Fluxer Studio");
+            assert_eq!((vtable.get_name)(host, std::ptr::null_mut()), 2);
+
+            // QI: host itself, support sub-object, unknown.
+            let queried = query_interface(host, &iid_ihost_application()).expect("host QI");
+            assert_eq!(queried, host);
+            release(queried);
+            let support =
+                query_interface(host, &iid_iplug_interface_support()).expect("support QI");
+            assert_ne!(support, host, "support is a sub-object");
+            let support_vtable = &**(support as *const *const IPlugInterfaceSupportVTable);
+            for supported in [
+                iid_ihost_application(),
+                iid_iplug_interface_support(),
+                iid_imessage(),
+                iid_iattribute_list(),
+            ] {
+                assert_eq!(
+                    (support_vtable.is_plug_interface_supported)(support, &supported),
+                    K_RESULT_OK
+                );
+            }
+            assert_eq!(
+                (support_vtable.is_plug_interface_supported)(support, &[3; 16]),
+                1,
+                "unsupported interface must not be claimed"
+            );
+            // QI back from the sub-object reaches the host base.
+            let back = query_interface(support, &iid_ihost_application()).expect("support->host");
+            assert_eq!(back, host);
+            release(back);
+            release(support);
+            assert!(query_interface(host, &[3; 16]).is_none());
+
+            // createInstance(IMessage): id + attribute round-trips.
+            let mut message: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (vtable.create_instance)(host, &iid_imessage(), &iid_imessage(), &mut message),
+                K_RESULT_OK
+            );
+            assert!(!message.is_null());
+            let message_vtable = &**(message as *const *const IMessageVTable);
+            (message_vtable.set_message_id)(
+                message,
+                b"PresetData\0".as_ptr() as *const c_char,
+            );
+            assert_eq!(
+                CStr::from_ptr((message_vtable.get_message_id)(message))
+                    .to_string_lossy(),
+                "PresetData"
+            );
+            let attributes = (message_vtable.get_attributes)(message);
+            assert!(!attributes.is_null());
+            assert_eq!(
+                (message_vtable.get_attributes)(message),
+                attributes,
+                "attribute list is created once and kept"
+            );
+            let attr = &**(attributes as *const *const IAttributeListVTable);
+            assert_eq!(
+                (attr.set_int)(attributes, b"i\0".as_ptr() as *const c_char, -5),
+                K_RESULT_OK
+            );
+            let mut int_value: i64 = 0;
+            assert_eq!(
+                (attr.get_int)(attributes, b"i\0".as_ptr() as *const c_char, &mut int_value),
+                K_RESULT_OK
+            );
+            assert_eq!(int_value, -5);
+            assert_eq!(
+                (attr.set_float)(attributes, b"f\0".as_ptr() as *const c_char, 0.25),
+                K_RESULT_OK
+            );
+            let mut float_value: f64 = 0.0;
+            assert_eq!(
+                (attr.get_float)(attributes, b"f\0".as_ptr() as *const c_char, &mut float_value),
+                K_RESULT_OK
+            );
+            assert_eq!(float_value, 0.25);
+            let text: Vec<u16> = "hello".encode_utf16().chain(std::iter::once(0)).collect();
+            assert_eq!(
+                (attr.set_string)(attributes, b"s\0".as_ptr() as *const c_char, text.as_ptr()),
+                K_RESULT_OK
+            );
+            let mut text_out = [0u16; 32];
+            assert_eq!(
+                (attr.get_string)(
+                    attributes,
+                    b"s\0".as_ptr() as *const c_char,
+                    text_out.as_mut_ptr(),
+                    (text_out.len() * 2) as u32,
+                ),
+                K_RESULT_OK
+            );
+            assert_eq!(&text_out[..6], &text[..]);
+            let blob = [1u8, 2, 3, 4];
+            assert_eq!(
+                (attr.set_binary)(
+                    attributes,
+                    b"b\0".as_ptr() as *const c_char,
+                    blob.as_ptr() as *const c_void,
+                    blob.len() as u32,
+                ),
+                K_RESULT_OK
+            );
+            let (mut blob_ptr, mut blob_size) = (std::ptr::null::<c_void>(), 0u32);
+            assert_eq!(
+                (attr.get_binary)(
+                    attributes,
+                    b"b\0".as_ptr() as *const c_char,
+                    &mut blob_ptr,
+                    &mut blob_size,
+                ),
+                K_RESULT_OK
+            );
+            assert_eq!(blob_size, 4);
+            assert_eq!(std::slice::from_raw_parts(blob_ptr as *const u8, 4), &blob);
+            // Missing key and wrong type are kResultFalse, not OK.
+            assert_eq!(
+                (attr.get_int)(attributes, b"missing\0".as_ptr() as *const c_char, &mut int_value),
+                1
+            );
+            assert_eq!(
+                (attr.get_float)(attributes, b"i\0".as_ptr() as *const c_char, &mut float_value),
+                1
+            );
+            release(message);
+
+            // createInstance(IAttributeList) via FUnknown iid.
+            let mut list: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (vtable.create_instance)(
+                    host,
+                    &iid_iattribute_list(),
+                    &iid_funknown(),
+                    &mut list,
+                ),
+                K_RESULT_OK
+            );
+            assert!(!list.is_null());
+            let list_vtable = &**(list as *const *const IAttributeListVTable);
+            assert_eq!(
+                (list_vtable.set_int)(list, b"x\0".as_ptr() as *const c_char, 9),
+                K_RESULT_OK
+            );
+            let mut list_value: i64 = 0;
+            assert_eq!(
+                (list_vtable.get_int)(list, b"x\0".as_ptr() as *const c_char, &mut list_value),
+                K_RESULT_OK
+            );
+            assert_eq!(list_value, 9);
+            release(list);
+
+            // Unknown cid / mismatched iid: error, out cleared.
+            let sentinel = 1usize as *mut c_void;
+            let mut obj = sentinel;
+            assert_eq!(
+                (vtable.create_instance)(host, &[9; 16], &iid_imessage(), &mut obj),
+                -1,
+                "unknown cid must return an error"
+            );
+            assert!(obj.is_null(), "unknown cid must clear the out-pointer");
+            obj = sentinel;
+            assert_eq!(
+                (vtable.create_instance)(
+                    host,
+                    &iid_imessage(),
+                    &iid_iattribute_list(),
+                    &mut obj,
+                ),
+                -1,
+                "mismatched iid must return an error"
+            );
+            assert!(obj.is_null());
+            assert_eq!(
+                (vtable.create_instance)(
+                    host,
+                    std::ptr::null(),
+                    &iid_imessage(),
+                    &mut obj,
+                ),
+                2
+            );
+
+            assert_eq!(host_release(host), 0, "balanced refcounts free the host");
+        }
+    }
+
+    /// Separated controller end-to-end (mock): component and
+    /// controller initialize both receive the non-null host, the
+    /// controller uses it (getName/createInstance), and the
+    /// halves are connected through IConnectionPoint both ways,
+    /// then disconnected both ways exactly once.
+    #[test]
+    fn separated_controller_gets_host_and_connection_points() {
+        *HOST_MOCK.lock().expect("host mock lock") = HostMockRecord::default();
+        let component_cp = mock_connection_point();
+        let controller_cp = mock_connection_point();
+        let component = Box::into_raw(Box::new(MockComponent {
+            vtable: &MOCK_COMPONENT_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            connection: component_cp,
+        })) as *mut c_void;
+        let controller = Box::into_raw(Box::new(MockController {
+            vtable: &MOCK_CONTROLLER_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            connection: controller_cp,
+        })) as *mut c_void;
+        let factory = Box::into_raw(Box::new(MockFactory {
+            vtable: &MOCK_FACTORY_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            controller,
+        })) as *mut c_void;
+        let host = host_application();
+        let handler = component_handler(
+            std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let mut shared = EditorShared {
+            factory,
+            host,
+            component,
+            controller: std::ptr::null_mut(),
+            component_connection: std::ptr::null_mut(),
+            controller_connection: std::ptr::null_mut(),
+            controller_separated: false,
+            view: std::ptr::null_mut(),
+            editor_window: None,
+            handler,
+            name: "mock".into(),
+            slot_id: "mock".into(),
+            controller_state: Vec::new(),
+            editor_open: false,
+        };
+        unsafe {
+            // The exact helper load_plugin uses for the component.
+            let component_vtable = &**(component as *const *const IComponentVTable);
+            assert_eq!(
+                initialize_with_host(component_vtable.initialize, component, host),
+                K_RESULT_OK
+            );
+        }
+        let ensured = ensure_controller(&mut shared).expect("mock controller ensures");
+        assert_eq!(ensured, controller);
+        {
+            let record = HOST_MOCK.lock().expect("host mock lock");
+            assert_eq!(record.component_initialize_host, host as usize);
+            assert_ne!(record.component_initialize_host, 0, "component host was null");
+            assert_eq!(record.controller_initialize_host, host as usize);
+            assert_ne!(record.controller_initialize_host, 0, "controller host was null");
+            assert_eq!(record.host_name, "Fluxer Studio");
+            assert_eq!(record.message_roundtrip, 42);
+            assert_eq!(record.unknown_cid_result, -1);
+            assert_eq!(
+                record.connects,
+                vec![
+                    (component_cp as usize, controller_cp as usize),
+                    (controller_cp as usize, component_cp as usize),
+                ],
+                "halves must connect both ways"
+            );
+        }
+        assert!(shared.controller_separated);
+        assert_eq!(shared.component_connection, component_cp);
+        assert_eq!(shared.controller_connection, controller_cp);
+
+        disconnect_connection_points(&mut shared);
+        disconnect_connection_points(&mut shared); // idempotent
+        {
+            let record = HOST_MOCK.lock().expect("host mock lock");
+            assert_eq!(
+                record.disconnects,
+                vec![
+                    (component_cp as usize, controller_cp as usize),
+                    (controller_cp as usize, component_cp as usize),
+                ],
+                "halves must disconnect both ways exactly once"
+            );
+        }
+        assert!(shared.component_connection.is_null());
+        assert!(shared.controller_connection.is_null());
+
+        unsafe {
+            release(shared.controller);
+            release(component);
+            release(factory);
+            release(handler);
+            // Mock-owned CP references (shared refs already released).
+            release(component_cp);
+            release(controller_cp);
+            assert_eq!(host_release(host), 0);
+        }
+    }
+
     #[test]
     fn memory_stream_seek_saturates_and_stays_inside_the_state_cap() {
         let stream = memory_stream(b"abcd".to_vec());
@@ -3578,4 +5900,93 @@ mod tests {
             stream_release(stream);
         }
     }
+    #[test]
+    fn plugin_driven_host_objects_are_bounded_and_refcounted() {
+        // ParamValueQueue: addPoint past the cap fails and the
+        // queue does not grow (plug-in-driven allocation on the
+        // audio thread otherwise).
+        let mut queue = ParamValueQueue::new(7);
+        for index in 0..PARAM_POINTS_CAP {
+            assert_eq!(queue.add_point(0, 0.5), Some(index as i32));
+        }
+        assert_eq!(queue.add_point(0, 0.5), None);
+        assert_eq!(queue.point_count, PARAM_POINTS_CAP);
+        unsafe {
+            let queue_ptr = &mut queue as *mut ParamValueQueue as *mut c_void;
+            let mut index = -1i32;
+            assert_eq!(queue_add_point(queue_ptr, 0, 0.5, &mut index), 1);
+            assert_eq!(index, -1, "index untouched on cap failure");
+        }
+
+        // Attribute list: oversize binary rejected before any
+        // copy; entry cap rejects new keys but allows replacing.
+        let list = host_attribute_list();
+        unsafe {
+            let byte = 0u8;
+            let id = std::ffi::CString::new("blob").unwrap();
+            assert_eq!(
+                attr_set_binary(
+                    list,
+                    id.as_ptr(),
+                    &byte as *const u8 as *const c_void,
+                    (crate::vst3::MAX_PLUGIN_STATE_BYTES + 1) as u32,
+                ),
+                1
+            );
+            let mut data: *const c_void = std::ptr::null();
+            let mut size = 0u32;
+            assert_eq!(attr_get_binary(list, id.as_ptr(), &mut data, &mut size), 1);
+            for n in 0..ATTR_MAX_ENTRIES {
+                let key = std::ffi::CString::new(format!("k{n}")).unwrap();
+                assert_eq!(attr_set_int(list, key.as_ptr(), n as i64), K_RESULT_OK);
+            }
+            let extra = std::ffi::CString::new("extra").unwrap();
+            assert_eq!(attr_set_int(list, extra.as_ptr(), 1), 1);
+            let first = std::ffi::CString::new("k0").unwrap();
+            assert_eq!(attr_set_int(list, first.as_ptr(), 42), K_RESULT_OK);
+            let mut value = 0i64;
+            assert_eq!(attr_get_int(list, first.as_ptr(), &mut value), K_RESULT_OK);
+            assert_eq!(value, 42);
+            release(list);
+        }
+
+        // Vendor ViewRect extremes clamp instead of overflowing.
+        assert_eq!(
+            editor_window_size(&ViewRect {
+                left: i32::MIN,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            }),
+            (2400, 1600)
+        );
+        assert_eq!(
+            editor_window_size(&ViewRect { left: 100, top: 50, right: 50, bottom: 50 }),
+            (200, 150)
+        );
+        assert_eq!(
+            editor_window_size(&ViewRect { left: 0, top: 0, right: 800, bottom: 600 }),
+            (800, 600)
+        );
+
+        // Stream/handler QI null guards and atomic refcounts.
+        let stream = memory_stream(Vec::new());
+        let handler = component_handler(
+            std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        unsafe {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(stream_qi(stream, std::ptr::null(), &mut out), 2);
+            assert_eq!(handler_qi(handler, std::ptr::null(), &mut out), 2);
+            assert_eq!(stream_add_ref(stream), 2);
+            assert_eq!(stream_release(stream), 1);
+            assert_eq!(handler_add_ref(handler), 2);
+            assert_eq!(handler_release(handler), 1);
+            assert_eq!(stream_release(stream), 0);
+            assert_eq!(handler_release(handler), 0);
+        }
+    }
+
 }
