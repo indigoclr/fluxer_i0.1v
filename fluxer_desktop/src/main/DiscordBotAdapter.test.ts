@@ -53,6 +53,11 @@ import {
 	evaluateDiscordSendProof,
 	discordJoinRemainingMs,
 	leaveDiscordVoice,
+	setDiscordSending,
+	pauseDiscordSendingForGate,
+	pauseDiscordSendingForGateAckFailure,
+	resumeDiscordSendingIfIntent,
+	setDiscordSendRetryGuard,
 	DISCORD_INTENT_STAGES,
 	DISCORD_SEND_BACKLOG_CAP_BYTES,
 	DISCORD_SEND_FRAME_BYTES,
@@ -551,7 +556,7 @@ describe('Discord voice buffering', () => {
 		expect(receiveCatchupFrames(0)).toBe(1);
 		expect(receiveCatchupFrames(19)).toBe(1);
 		expect(receiveCatchupFrames(20)).toBe(2);
-		expect(receiveCatchupFrames(160)).toBe(9);
+		expect(receiveCatchupFrames(160)).toBe(RECEIVE_MAX_CATCHUP_FRAMES); // bundle cap, debt retained
 		expect(receiveCatchupFrames(60_000)).toBe(RECEIVE_MAX_CATCHUP_FRAMES);
 		expect(receiveCatchupFrames(Number.NaN)).toBe(1);
 
@@ -577,18 +582,22 @@ describe('Discord voice buffering', () => {
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(1);
 		const chunk = out[0]!;
-		expect(chunk.length).toBe(9 * 960 * 2);
-		for (let i = 0; i < 9; i++) {
+		// Bundle cap: 4 frames now, retained debt repaid over
+		// following ticks (main-load throttle, no discard).
+		expect(chunk.length).toBe(4 * 960 * 2);
+		for (let i = 0; i < 4; i++) {
 			expect(chunk[i * 960 * 2]).toBeCloseTo((i + 1) / 100, 6);
 		}
-		// Next tick is back on schedule: exactly one frame (the
-		// tenth queued frame), no lingering debt burst.
+		nowMs += 20;
+		vi.advanceTimersByTime(20);
+		expect(out).toHaveLength(2);
+		expect(out[1]!.length).toBe(4 * 960 * 2);
+		expect(out[1]![0]).toBeCloseTo(0.05, 6);
 		nowMs += 20;
 		vi.advanceTimersByTime(20);
 		dateSpy.mockRestore();
-		expect(out).toHaveLength(2);
-		expect(out[1]!.length).toBe(960 * 2);
-		expect(out[1]![0]).toBeCloseTo(0.1, 6);
+		expect(out).toHaveLength(3);
+		expect(out[2]![0]).toBeCloseTo(0.09, 6);
 	});
 	it('intent stages try both privileged, each alone, then base', () => {
 		expect(DISCORD_INTENT_STAGES.map((stage) => [stage.messageContent, stage.guildMembers])).toEqual([
@@ -2584,11 +2593,11 @@ describe('audit B receive structural fixes', () => {
 
 	it('B6: stall schedule retains debt, forgives only past the bound, counted', () => {
 		expect(receiveStallSchedule(0)).toEqual({framesDue: 1, retainedDebtFrames: 0, forgivenFrames: 0});
-		expect(receiveStallSchedule(160)).toEqual({framesDue: 9, retainedDebtFrames: 0, forgivenFrames: 0});
-		// 1 s stall: 51 slots due, 12 now, 39 retained, none forgiven.
-		expect(receiveStallSchedule(1000)).toEqual({framesDue: 12, retainedDebtFrames: 39, forgivenFrames: 0});
+		expect(receiveStallSchedule(160)).toEqual({framesDue: 4, retainedDebtFrames: 5, forgivenFrames: 0});
+		// 1 s stall: 51 slots due, 4 now (bundle cap), 47 retained.
+		expect(receiveStallSchedule(1000)).toEqual({framesDue: 4, retainedDebtFrames: 47, forgivenFrames: 0});
 		const huge = receiveStallSchedule(60_000);
-		expect(huge.framesDue).toBe(12);
+		expect(huge.framesDue).toBe(4);
 		expect(huge.retainedDebtFrames).toBe(RECEIVE_MAX_STALL_DEBT_FRAMES);
 		expect(huge.framesDue + huge.retainedDebtFrames + huge.forgivenFrames).toBe(3001);
 	});
@@ -2607,18 +2616,21 @@ describe('audit B receive structural fixes', () => {
 		nowMs += 1000; // main stall: tick due at +20 fires at +1000
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(1);
-		expect(out[0]!.length).toBe(12 * 960 * 2); // per-tick cap
+		expect(out[0]!.length).toBe(4 * 960 * 2); // per-tick bundle cap
 		// Next tick is still repaying retained debt (old code
 		// reset the schedule and emitted a single frame).
 		nowMs += 20;
 		vi.advanceTimersByTime(20);
 		expect(out).toHaveLength(2);
-		expect(out[1]!.length).toBe(12 * 960 * 2);
-		expect(out[1]![0]).toBeCloseTo(0.13, 6); // sequential, no discard
+		expect(out[1]!.length).toBe(4 * 960 * 2);
+		expect(out[1]![0]).toBeCloseTo(0.05, 6); // sequential, no discard
 		expect(getDiscordBotState().receiveStallForgivenFrames)
 			.toBe(before.receiveStallForgivenFrames);
 		expect(getDiscordBotState().receiveCatchupExtraFrames)
 			.toBeGreaterThan(before.receiveCatchupExtraFrames);
+		// Deferred frames counted once, not per repayment tick.
+		expect(getDiscordBotState().receiveTickDeferredFrames)
+			.toBeLessThanOrEqual((before.receiveTickDeferredFrames ?? 0) + 47);
 		dateSpy.mockRestore();
 	});
 
@@ -3077,5 +3089,268 @@ describe('DAVE decrypt fix fail-closed', () => {
 		expect(installDaveDecryptFix(null)).toBe(false);
 		expect(installDaveDecryptFix({})).toBe(false);
 		expect(installDaveDecryptFix({DAVESession: {prototype: {}}})).toBe(false);
+	});
+});
+
+describe('Discord send intent auto-retry (audit high-8)', () => {
+	it('terminal failure keeps intent, guard blocks with backoff, explicit stop clears', () => {
+		vi.useFakeTimers();
+		try {
+			// Serve any backoff deadline retained from a prior
+			// fake-clock test (deadline survives stop by design;
+			// fake-clock reinstall would otherwise revive it).
+			const retained = getDiscordBotState().sendRetryNotBeforeMs;
+			if (retained != null) vi.setSystemTime(retained + 60_000);
+			let guardOpen = false;
+			setDiscordSendRetryGuard(() => guardOpen);
+			// Not joined: start fails terminally but intent survives.
+			const result = setDiscordSending(true);
+			expect(result.ok).toBe(false);
+			let state = getDiscordBotState();
+			expect(state.sending).toBe(false);
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryReason).toBe('voice-not-ready');
+			// Guard closed (e.g. claim disqualified): retry is
+			// blocked and counted, backoff grows, intent kept.
+			vi.advanceTimersByTime(1_000);
+			state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(1);
+			vi.advanceTimersByTime(1_000);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(1);
+			vi.advanceTimersByTime(1_000);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(2);
+			// Gate pause keeps intent; resume re-attempts (still
+			// not joined, so it fails and reschedules).
+			pauseDiscordSendingForGate();
+			expect(getDiscordBotState().sendingIntent).toBe(true);
+			guardOpen = true;
+			resumeDiscordSendingIfIntent();
+			expect(getDiscordBotState().sendingIntent).toBe(true);
+			// Explicit stop clears intent and cancels retry.
+			setDiscordSending(false);
+			state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(false);
+			const attempts = state.sendRetryAttempts;
+			vi.advanceTimersByTime(120_000);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(attempts);
+			// Leave also clears a re-armed intent.
+			setDiscordSending(true);
+			expect(getDiscordBotState().sendingIntent).toBe(true);
+			leaveDiscordVoice();
+			expect(getDiscordBotState().sendingIntent).toBe(false);
+		} finally {
+			setDiscordSendRetryGuard(null);
+			setDiscordSending(false);
+			// Expire the retained backoff deadline: it survives
+			// stop/leave by design and must not leak into the
+			// next fake-clock test.
+			vi.advanceTimersByTime(120_000);
+			vi.useRealTimers();
+		}
+	});
+	it('immediate resume/re-assert/pause-resume cannot bypass the backoff deadline', () => {
+		vi.useFakeTimers();
+		try {
+			const retained = getDiscordBotState().sendRetryNotBeforeMs;
+			if (retained != null) vi.setSystemTime(retained + 60_000);
+			setDiscordSendRetryGuard(() => true);
+			// Terminal failure (not joined): intent kept, 1 s backoff.
+			expect(setDiscordSending(true).ok).toBe(false);
+			let state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(0);
+			const notBefore = state.sendRetryNotBeforeMs;
+			expect(notBefore).not.toBeNull();
+			// Every immediate-restart path before the deadline:
+			// resume (gate open / reconnect-ready sink), intent
+			// re-assertion, gate pause+resume. None may retry,
+			// reset attempts, or move the deadline.
+			resumeDiscordSendingIfIntent();
+			const reassert = setDiscordSending(true);
+			expect(reassert.ok).toBe(false);
+			if (!reassert.ok) expect(reassert.error).toContain('再試行待機中');
+			pauseDiscordSendingForGate();
+			resumeDiscordSendingIfIntent();
+			vi.advanceTimersByTime(999);
+			resumeDiscordSendingIfIntent();
+			expect(setDiscordSending(true).ok).toBe(false);
+			state = getDiscordBotState();
+			expect(state.sending).toBe(false);
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(0);
+			expect(state.sendRetryNotBeforeMs).toBe(notBefore);
+			// Deadline served: the retry runs (fails again, not
+			// joined), counts one attempt, backs off to 2 s.
+			// (+2 ms: fake-timer clock and Date.now can skew 1 ms.)
+			vi.advanceTimersByTime(2);
+			state = getDiscordBotState();
+			expect(state.sendRetryAttempts).toBe(1);
+			expect(state.sendRetryReason).toBe('voice-not-ready');
+			expect(state.sendRetryNotBeforeMs).toBeGreaterThanOrEqual((notBefore ?? 0) + 2_000);
+			expect(state.sendRetryNotBeforeMs).toBeLessThanOrEqual((notBefore ?? 0) + 2_002);
+			// Pause cancels only the timer; resuming after the
+			// deadline is the due retry and counts as an attempt.
+			pauseDiscordSendingForGate();
+			vi.advanceTimersByTime(2_002);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(1);
+			resumeDiscordSendingIfIntent();
+			state = getDiscordBotState();
+			expect(state.sendRetryAttempts).toBe(2);
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryNotBeforeMs).toBeGreaterThanOrEqual((notBefore ?? 0) + 2_000 + 4_000);
+			expect(state.sendRetryNotBeforeMs).toBeLessThanOrEqual((notBefore ?? 0) + 2_004 + 4_000);
+		} finally {
+			setDiscordSendRetryGuard(null);
+			setDiscordSending(false);
+			vi.advanceTimersByTime(120_000);
+			vi.useRealTimers();
+		}
+	});
+	it('intent end stops retries; off/on churn still serves the backoff', () => {
+		vi.useFakeTimers();
+		try {
+			const retained = getDiscordBotState().sendRetryNotBeforeMs;
+			if (retained != null) vi.setSystemTime(retained + 60_000);
+			setDiscordSendRetryGuard(() => true);
+			expect(setDiscordSending(true).ok).toBe(false);
+			const notBefore = getDiscordBotState().sendRetryNotBeforeMs;
+			expect(notBefore).not.toBeNull();
+			// Explicit stop ends intent: no retry at/after deadline.
+			setDiscordSending(false);
+			expect(getDiscordBotState().sendingIntent).toBe(false);
+			vi.advanceTimersByTime(500);
+			// Off/on before the deadline cannot defeat it.
+			const restart = setDiscordSending(true);
+			expect(restart.ok).toBe(false);
+			let state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(0);
+			expect(state.sendRetryNotBeforeMs).toBe(notBefore);
+			// Ending intent again before the deadline: the
+			// deadline passing retries nothing.
+			setDiscordSending(false);
+			vi.advanceTimersByTime(120_000);
+			state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(false);
+			expect(state.sendRetryAttempts).toBe(0);
+			// Fresh intent after the backoff was served starts
+			// immediately (and fails terminally again here).
+			expect(setDiscordSending(true).ok).toBe(false);
+			state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryReason).toBe('voice-not-ready');
+			expect(state.sendRetryAttempts).toBe(0);
+		} finally {
+			setDiscordSendRetryGuard(null);
+			setDiscordSending(false);
+			vi.advanceTimersByTime(120_000);
+			vi.useRealTimers();
+		}
+	});
+	it('gate-ack failure keeps intent, retries capped-backoff only after ack proven', () => {
+		vi.useFakeTimers();
+		try {
+			const retained = getDiscordBotState().sendRetryNotBeforeMs;
+			if (retained != null) vi.setSystemTime(retained + 60_000);
+			// StudioIpc guard shape: gate open + ack proven +
+			// claim not disqualified. Here the ack latch is
+			// the failing term; a disqualified claim blocks
+			// identically and is never released by retry.
+			let ackProven = false;
+			setDiscordSendRetryGuard(() => ackProven);
+			setDiscordSending(false);
+			expect(getDiscordBotState().sendingIntent).toBe(false);
+			// Explicit start attempt while the ack latch is
+			// failed: sending stays fail-closed, but the
+			// intent is recorded instead of erased.
+			pauseDiscordSendingForGateAckFailure();
+			let state = getDiscordBotState();
+			expect(state.sending).toBe(false);
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryReason).toBe('gate-ack-failed');
+			expect(state.sendRetryAttempts).toBe(0);
+			const notBefore = state.sendRetryNotBeforeMs;
+			expect(notBefore).not.toBeNull();
+			// Repeated ack failure, resume and re-assertion
+			// before the deadline move nothing: earliest
+			// deadline wins, attempts untouched.
+			pauseDiscordSendingForGateAckFailure();
+			resumeDiscordSendingIfIntent();
+			expect(setDiscordSending(true).ok).toBe(false);
+			vi.advanceTimersByTime(999);
+			state = getDiscordBotState();
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(0);
+			expect(state.sendRetryNotBeforeMs).toBe(notBefore);
+			// Deadline served but ack still unproven: the
+			// guard blocks the restart, counts it, and the
+			// backoff grows (1s -> 2s -> 4s) with intent kept.
+			vi.advanceTimersByTime(2);
+			state = getDiscordBotState();
+			expect(state.sending).toBe(false);
+			expect(state.sendingIntent).toBe(true);
+			expect(state.sendRetryAttempts).toBe(1);
+			expect(state.sendRetryReason).toBe('gate-ack-failed');
+			vi.advanceTimersByTime(2_000);
+			state = getDiscordBotState();
+			expect(state.sendRetryAttempts).toBe(2);
+			expect(state.sendingIntent).toBe(true);
+			// Ack proven again: no restart before the served
+			// deadline, then the retry runs (fails here only
+			// because not joined) and reschedules capped.
+			ackProven = true;
+			vi.advanceTimersByTime(3_900);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(2);
+			vi.advanceTimersByTime(200);
+			state = getDiscordBotState();
+			expect(state.sendRetryAttempts).toBe(3);
+			expect(state.sendRetryReason).toBe('voice-not-ready');
+			expect(state.sendingIntent).toBe(true);
+			// Only explicit stop ends the intent; no retry
+			// runs afterwards however long the clock runs.
+			setDiscordSending(false);
+			expect(getDiscordBotState().sendingIntent).toBe(false);
+			vi.advanceTimersByTime(120_000);
+			expect(getDiscordBotState().sendRetryAttempts).toBe(3);
+			// Leave likewise ends a re-armed intent.
+			pauseDiscordSendingForGateAckFailure();
+			expect(getDiscordBotState().sendingIntent).toBe(true);
+			leaveDiscordVoice();
+			expect(getDiscordBotState().sendingIntent).toBe(false);
+		} finally {
+			setDiscordSendRetryGuard(null);
+			setDiscordSending(false);
+			vi.advanceTimersByTime(120_000);
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe('Discord PLC separation counters (audit mid-13)', () => {
+	it('tick PLC, tail, and declared-loss PLC sum to the heading', () => {
+		vi.useFakeTimers();
+		try {
+			setDiscordReceiving(false);
+			resetReceiveHopCounters();
+			setDiscordReceivePcmSink(() => {});
+			const frame = new Float32Array(960 * 2).fill(0.25);
+			queueReceivedPcm('user-plc-tail', frame);
+			queueReceivedPcm('user-plc-tail', frame);
+			vi.advanceTimersByTime(20 * 5); // 2 real + 3 tick PLC
+			let state = getDiscordBotState();
+			expect(state.receiveTickPlcFrames).toBe(3);
+			expect(state.receiveTickPlcTailFrames).toBe(1);
+			expect(state.receiveDeclaredLossPlcFrames).toBe(0);
+			expect(state.receivedPlcFrames).toBe(3);
+			expect(queueReceiveLossConcealment('user-plc-declared', 2)).toBe(2);
+			state = getDiscordBotState();
+			expect(state.receiveDeclaredLossPlcFrames).toBe(2);
+			expect(state.receivedPlcFrames)
+				.toBe(state.receiveTickPlcFrames + (state.receiveDeclaredLossPlcFrames ?? 0));
+		} finally {
+			setDiscordReceiving(false);
+			vi.useRealTimers();
+		}
 	});
 });
