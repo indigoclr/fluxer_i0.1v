@@ -3,6 +3,15 @@ import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {describe, expect, it} from 'vitest';
 
+// Line-ending simulation must be idempotent (06 re-audit of
+// d4d28bb4): a bare replace(/\n/g, '\r\n') applied to sources
+// that are ALREADY a Windows CRLF checkout builds \r\r\n, so
+// the CRLF negative fixture itself failed on Windows while
+// passing on Linux. Always normalize to LF first, so applying
+// the simulation to LF or CRLF sources yields the same text.
+const toLf = (text: string): string => text.replace(/\r\n/g, '\n');
+const toCrlf = (text: string): string => toLf(text).replace(/\n/g, '\r\n');
+
 /**
  * The aggregation population is fixed in the scan script;
  * this gate fails when a candidate is a leak or unclassified
@@ -301,11 +310,56 @@ describe('active-surface counter aggregation scan', () => {
 		for (const word of ['masterPublishes', 'consumerAcceptedFrames', 'bus1ForwardedFrames', 'audioShareMainWanted', 'targetClaims', 'proof', 'wanted', 'shareable', 'total', 'latency', 'hop']) {
 			expect(harvested.vocabulary).toContain(word);
 		}
-		const pinned = readFileSync(
-			new URL('./active-surface-vocabulary.generated.mjs', import.meta.url),
-			'utf8',
+		const pinned = toLf(
+			readFileSync(new URL('./active-surface-vocabulary.generated.mjs', import.meta.url), 'utf8'),
 		);
 		expect(pinned).toBe(harvest.renderGenerated(harvested));
+		// Windows CRLF checkout (.89 build failure): harvesting
+		// CRLF sources must produce the identical pin, hash
+		// included. Simulate BOTH checkouts from whatever this
+		// host delivered, and the exact d4d28bb4 failure mode —
+		// the CRLF simulation applied to sources that are already
+		// CRLF — which must not build \r\r\n (idempotent).
+		const read = (path: string) => readFileSync(new URL(path, root), 'utf8');
+		expect(toCrlf(toCrlf('a\nb\r\nc\n'))).toBe('a\r\nb\r\nc\r\n');
+		expect(toCrlf(toCrlf('a\nb\r\nc\n'))).not.toContain('\r\r');
+		for (const simulate of [
+			(text: string) => toLf(text),
+			(text: string) => toCrlf(text),
+			(text: string) => toCrlf(toCrlf(text)),
+		]) {
+			const simulated = harvest.harvestVocabulary((path: string) => simulate(read(path)));
+			expect(simulated).toEqual(harvested);
+			expect(harvest.renderGenerated(simulated)).toBe(pinned);
+		}
+	});
+
+	it('classification is CRLF-invariant (Windows checkout, .89)', async () => {
+		const scan = await import('./active-surface-counter-scan.mjs');
+		// The exact .89 flip: end-anchored rule, \r made it 未分類.
+		// Identifier-return sink is end-anchored too.
+		const mixer = 'fluxer_app/src/features/voice/components/mixer/StudioMixerPanel.tsx';
+		const popout = 'fluxer_app/src/features/voice/components/VoiceDetailsPopout.tsx';
+		const cases: Array<[string, string, string]> = [
+			[mixer, '\t\tcounters: {', '非表示'],
+			[popout, 'return currentPingMs;', '未分類'],
+			[popout, '<div>{memberCount}</div>', '状態のみ'],
+			[popout, '<div>{currentPingMs}</div>', '未分類'],
+		];
+		for (const [file, line, cls] of cases) {
+			// LF line, CRLF line as delivered unsplit, and the
+			// scan main()'s own split of LF / CRLF / already-CRLF
+			// file content (idempotent simulation, d4d28bb4
+			// re-audit) must all classify identically.
+			expect(scan.classifyCandidate(file, line)?.cls, line).toBe(cls);
+			expect(scan.classifyCandidate(file, `${line}\r`)?.cls, line).toBe(cls);
+			const content = `const before = 1;\n${line}\nconst after = 2;\n`;
+			for (const simulated of [toLf(content), toCrlf(content), toCrlf(toCrlf(content))]) {
+				expect(simulated).not.toContain('\r\r');
+				const lines = simulated.split(/\r?\n/);
+				expect(scan.classifyCandidate(file, lines[1] ?? '')?.cls, line).toBe(cls);
+			}
+		}
 	});
 
 	it('exemption tokens match on the front identifier boundary too (bypass b)', async () => {
