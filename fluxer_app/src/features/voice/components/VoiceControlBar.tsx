@@ -65,6 +65,11 @@ import {
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {
+	formatRegionCropDiagnostics,
+	getRegionCropDiagnostics,
+	regionCropBlackBadgeText,
+} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
+import {
 	openVoiceVideoSettings,
 	VoiceInputSettingsMenu,
 	VoiceMoreOptionsMenu,
@@ -271,6 +276,52 @@ const VoiceInputLevelReasonChip: React.FC<{suppressed: boolean}> = ({suppressed}
 				data-flx="voice.voice-control-bar.input-level-reason"
 			>
 				{label}
+			</span>
+		</Tooltip>
+	);
+};
+
+/**
+ * Region-share black frame on the sender's always-visible
+ * control bar (the mixer may be closed): receivers see black
+ * while the share stays up, so the sender gets a named chip
+ * once black is sustained. Isolated component: its 500 ms
+ * poll re-renders only itself, and only when the state-only
+ * badge text changes — volatile per-frame counters stay out
+ * of state/material keys (title snapshot aside; live counters
+ * are in 設定＞スタジオ＞音声ブリッジ診断).
+ */
+const RegionCropBlackChip: React.FC = () => {
+	const [badge, setBadge] = useState<{text: string; title: string} | null>(null);
+	useEffect(() => {
+		const check = (): void => {
+			let diagnostics = null;
+			try {
+				diagnostics = getRegionCropDiagnostics();
+			} catch {
+				diagnostics = null;
+			}
+			const text = regionCropBlackBadgeText(diagnostics);
+			setBadge((prev) => {
+				if (text == null) return prev == null ? prev : null;
+				if (prev?.text === text) return prev;
+				return {text, title: formatRegionCropDiagnostics(diagnostics)};
+			});
+		};
+		check();
+		const timer = window.setInterval(check, 500);
+		return () => window.clearInterval(timer);
+	}, []);
+	if (badge == null) return null;
+	return (
+		<Tooltip text={`${badge.text}: 相手には黒画面が届いています（${badge.title}）`} data-flx="voice.voice-control-bar.region-crop-black.tooltip">
+			<span
+				className={clsx(styles.button, styles.bypassButton, styles.buttonUnmuted)}
+				role="status"
+				aria-label={`${badge.text}。相手には黒画面が届いています`}
+				data-flx="voice.voice-control-bar.region-crop-black"
+			>
+				黒画面
 			</span>
 		</Tooltip>
 	);
@@ -1087,6 +1138,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 			/>
 			{unavailableControl}
 			{shareFailedControl}
+			<RegionCropBlackChip data-flx="voice.voice-control-bar.region-crop-black-chip" />
 			{stageChannel && (
 				<StageRoleControls
 					channel={stageChannel}
