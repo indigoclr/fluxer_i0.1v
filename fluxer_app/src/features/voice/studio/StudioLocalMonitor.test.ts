@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
 	appendPendingFrame,
 	discordReceiveReportDue,
@@ -9,6 +9,7 @@ import {
 	isMicTestMonitorActive,
 	localPlaybackGain,
 	setMicTestMonitorActive,
+	setStudioMonitorWanted,
 	accumulateDiscordReceiveWorkletStats,
 	discordReceiveWorkletOverflowFrameCount,
 	discordReceiveWorkletTrimmedFrameCount,
@@ -186,5 +187,23 @@ describe('Discord receive worklet stats forwarding to main', () => {
 		expect(discordReceiveWorkletOverflowFrameCount()).toBe(before.overflow + 7);
 		expect(discordReceiveWorkletTrimmedFrameCount()).toBe(before.trimmed + 11);
 		expect(discordReceiveWorkletNonFiniteSampleCount()).toBe(before.nonFinite + 3);
+	});
+});
+
+describe('monitor watchdog lifetime', () => {
+	it('turning Monitor off clears the 250 ms watchdog; on re-arms it', () => {
+		vi.useFakeTimers();
+		try {
+			setStudioMonitorWanted(true);
+			expect(vi.getTimerCount()).toBe(1);
+			setStudioMonitorWanted(false);
+			expect(vi.getTimerCount()).toBe(0);
+			setStudioMonitorWanted(true);
+			expect(vi.getTimerCount()).toBe(1);
+			setStudioMonitorWanted(false);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
