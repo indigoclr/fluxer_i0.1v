@@ -1155,14 +1155,21 @@ export function studioSuppressionVerdictState(
 		proof.screenShareDirect === false &&
 		proof.audioShareDirectLive === false &&
 		proof.audioShareSuppressed === false;
+	// A proven verdict also needs MEASURED in-force evidence:
+	// a legacy tuple with the exclusion lists unreported
+	// (absent) is unproven, never proven on the word alone
+	// (06 audit 2026-12-18: it read 抑止中 with no evidence).
+	const inForceMeasured = proof.audioShareSuppressed === true || ids.length > 0;
 	const evidenceConsistent =
 		reported === 'signal-proven'
-			? !(proof.suppressedSourceIds != null && ids.length === 0) &&
+			? inForceMeasured &&
+				!(proof.suppressedSourceIds != null && ids.length === 0) &&
 				!(routes != null && routes <= 0) &&
 				!(episodePeak != null && episodePeak <= -70) &&
 				!directKnownAbsent
 			: reported === 'structural'
-				? !directKnownAbsent &&
+				? inForceMeasured &&
+					!directKnownAbsent &&
 					!(
 						proof.suppressedSourceIds != null &&
 						ids.length === 0 &&
@@ -1189,6 +1196,33 @@ export function studioSuppressionVerdictState(
 		};
 	}
 	return {verdict: reported as string, unproven: reported === 'unproven', expired, ageUnmeasured};
+}
+
+/**
+ * Whether the normal-UI 抑止中 chip may show (04 ruling
+ * 2026-12-18): only a suppression whose verdict is proven
+ * against its own evidence AND in force. The old chip also
+ * fired on the unproven branch and on any non-'none' verdict
+ * word, so an unproven/stale/contradictory tuple read
+ * 抑止中 — a false claim. Unproven suppression is a warning
+ * badge reason instead, never this chip; 'none' and an
+ * absent report show nothing.
+ */
+export function studioSuppressionChipVisible(
+	proof: StudioAudioShareProofState | null | undefined,
+	snapshotAgeMs = 0,
+): boolean {
+	if (proof == null) return false;
+	const {verdict, unproven} = studioSuppressionVerdictState(proof, snapshotAgeMs);
+	if (unproven) return false;
+	if (verdict !== 'signal-proven' && verdict !== 'structural') return false;
+	// In force must be measured, never inferred from absence:
+	// a legacy tuple whose exclusion lists are unreported
+	// (absent, not measured-empty) beside a proven verdict
+	// used to read 抑止中 on no in-force evidence at all
+	// (06 audit 2026-12-18). Absent evidence shows nothing;
+	// unproven suppression is the warning badge's reason.
+	return proof.audioShareSuppressed === true || (proof.suppressedSourceIds?.length ?? 0) > 0;
 }
 
 /**
@@ -1255,13 +1289,13 @@ export function studioAudioShareProofWarning(
 			notEvaluatedPendingExpired(notEvaluatedPending) &&
 			notEvaluatedPending?.wantedState === 'wanted'
 		) {
-			return `分離証明未証明: 未評価が期限満了（proof-not-evaluated-timeout）・エンジン状態未取得（proof-report-missing）${notEvaluatedPendingText('not-evaluated-expired', notEvaluatedPending)}`;
+			return '分離証明未証明: 未評価が期限満了（proof-not-evaluated-timeout）・エンジン状態未取得（proof-report-missing）';
 		}
 		return null;
 	}
 	const verdict = studioAudioShareProofVerdict(proof, snapshotAgeMs, notEvaluatedPending?.ageMs, notEvaluatedPending?.expired === true);
 	if (verdict === 'stale') {
-		return `分離証明未証明: 報告が古い（proof-report-stale）（${formatStudioAudioShareProof(proof, snapshotAgeMs, notEvaluatedPending)}）`;
+		return '分離証明未証明: 報告が古い（proof-report-stale）';
 	}
 	if (verdict === 'not-evaluated-expired') {
 		if (
@@ -1270,7 +1304,7 @@ export function studioAudioShareProofWarning(
 		) {
 			return null;
 		}
-		return `分離証明未証明: 未評価が期限満了（proof-not-evaluated-timeout）（${formatStudioAudioShareProof(proof, snapshotAgeMs, notEvaluatedPending)}）`;
+		return '分離証明未証明: 未評価が期限満了（proof-not-evaluated-timeout）';
 	}
 	if (verdict === 'unknown') {
 		if (studioAudioShareWantedState(proof) !== 'wanted') return null;
@@ -1278,7 +1312,7 @@ export function studioAudioShareProofWarning(
 		// tuple): named unproven, never silent. The
 		// tracker deadline above bounds how long this
 		// pending state may last before the timeout name.
-		return `分離証明未証明: 判定報告が不完全（proof-report-incomplete）（${formatStudioAudioShareProof(proof, snapshotAgeMs, notEvaluatedPending)}）`;
+		return '分離証明未証明: 判定報告が不完全（proof-report-incomplete）';
 	}
 	if (verdict !== 'blocked') return null;
 	const reason =
@@ -1287,77 +1321,93 @@ export function studioAudioShareProofWarning(
 			: typeof proof.audioShareProofCode === 'string'
 				? proof.audioShareProofCode
 				: '理由不明';
-	return `音声共有停止: ${reason}（${formatStudioAudioShareProof(proof, snapshotAgeMs, notEvaluatedPending)}）`;
+	return `音声共有停止: ${reason}`;
 }
 
 /**
- * Whether the mixer header shows the proof chip: while a share
- * is wanted (normal operation must be able to confirm 証明済み,
- * not only failures), or once any proof evidence exists.
- * Normal proven state shows the chip only, never a warning.
+ * Structured 音声デバッグ section for the aggregated proof
+ * labels (2026-12-18 aggregation): verdicts/codes/counters/
+ * ages only, so the popup sanitizer renders the judgment
+ * verbatim instead of collapsing preformatted Japanese lines
+ * (chip/proof/suppression) to `other`. Free-text proof
+ * reason and source ids never enter: the blocked code names
+ * the stop, suppressed/retiring sources ride as counts.
+ * Absent counters stay undefined (dropped, never a
+ * fabricated 0); unmeasured ages stay null.
  */
-export function studioAudioShareProofChipVisible(
+export function studioAudioShareProofDebugSection(
 	proof: StudioAudioShareProofState | null | undefined,
 	snapshotAgeMs = 0,
 	notEvaluatedPending?: StudioAudioShareNotEvaluatedPending | null,
-): boolean {
-	if (proof == null) {
-		return (
-			notEvaluatedPendingExpired(notEvaluatedPending) &&
-			notEvaluatedPending?.wantedState === 'wanted'
-		);
-	}
-	if (studioAudioShareWantedState(proof) === 'wanted') return true;
-	const verdict = studioAudioShareProofVerdict(proof, snapshotAgeMs, notEvaluatedPending?.ageMs, notEvaluatedPending?.expired === true);
-	// Measured idle with a stale report shows no chip: the
-	// share stopped being wanted, so its old verdict aging
-	// out is not a state the mixer must surface.
-	if (verdict === 'stale' && studioAudioShareWantedState(proof) === 'idle') return false;
-	if (verdict === 'proven' || verdict === 'blocked' || verdict === 'stale') return true;
-	if (
-		verdict === 'not-evaluated-expired' &&
-		notEvaluatedPending?.wantedState === 'wanted'
-	) {
-		return true;
-	}
-	return (
-		(proof.audioShareProofEvaluations ?? 0) > 0 ||
-		(proof.audioShareProofDiscardedEvents ?? 0) > 0
-	);
-}
-
-export function studioAudioShareProofChipText(
-	proof: StudioAudioShareProofState | null | undefined,
-	snapshotAgeMs = 0,
-	notEvaluatedPending?: StudioAudioShareNotEvaluatedPending | null,
-): string {
-	if (proof == null) {
-		return notEvaluatedPendingExpired(notEvaluatedPending)
-			? '分離証明 未評価（期限満了）・不明（未取得）'
-			: '分離証明 不明（未取得）';
-	}
-	const verdict = studioAudioShareProofVerdict(proof, snapshotAgeMs, notEvaluatedPending?.ageMs, notEvaluatedPending?.expired === true);
-	const pendingAgeMs = notEvaluatedPending?.ageMs;
-	const base =
-		verdict === 'proven'
-			? '分離証明 証明済み'
-			: verdict === 'blocked'
-				? '分離証明 停止'
-				: verdict === 'not-evaluated-expired'
-					? '分離証明 未評価（期限満了）'
-					: verdict === 'not-evaluated'
-						? pendingAgeMs != null && Number.isFinite(pendingAgeMs)
-							? `分離証明 未評価・継続${Math.round(pendingAgeMs)}ms`
-							: '分離証明 未評価'
-						: verdict === 'stale'
-							? '分離証明 古い報告（期限切れ）'
-							: '分離証明 不明';
-	// Generation on the chip face: counters must be readable
-	// in normal operation, not only in a hover title.
-	const generation = proof.audioShareProofGeneration;
-	return generation != null && Number.isInteger(generation) && generation >= 0
-		? `${base}・世代${generation}`
-		: base;
+): Record<string, unknown> {
+	const suppression = studioSuppressionVerdictState(proof, snapshotAgeMs);
+	const roundAge = (ageMs: number | null): number | null =>
+		ageMs == null ? null : Number.isFinite(ageMs) ? Math.round(ageMs) : Number.POSITIVE_INFINITY;
+	return {
+		proofVerdict: studioAudioShareProofVerdict(
+			proof,
+			snapshotAgeMs,
+			notEvaluatedPending?.ageMs,
+			notEvaluatedPending?.expired === true,
+		),
+		proofCode: proof?.audioShareProofCode ?? null,
+		proofShareable: proof?.audioShareProofShareable ?? null,
+		wantedState:
+			proof == null ? (notEvaluatedPending?.wantedState ?? 'unknown') : studioAudioShareWantedState(proof),
+		proofEvaluations: proof?.audioShareProofEvaluations,
+		proofBlockedEvents: proof?.audioShareProofBlockedEvents,
+		proofResumedEvents: proof?.audioShareProofResumedEvents,
+		proofAgeMs: roundAge(studioAudioShareProofAgeMs(proof, snapshotAgeMs)),
+		reportAgeMs: roundAge(studioSuppressionReportAgeMs(proof, snapshotAgeMs)),
+		proofStaleEvents: proof?.audioShareProofStaleEvents,
+		spawnAttempts: proof?.audioShareSpawnAttempts,
+		spawnFailures: proof?.audioShareSpawnFailures,
+		proofGeneration: proof?.audioShareProofGeneration,
+		proofDiscardedEvents: proof?.audioShareProofDiscardedEvents,
+		engineGeneration: proof?.engineGeneration,
+		captureLive: proof?.audioShareCaptureLive ?? null,
+		captureStopping: proof?.audioShareCaptureStopping ?? null,
+		proofStopEvents: proof?.audioShareProofStopEvents,
+		proofEpisode: proof?.audioShareProofEpisode,
+		directPcmDroppedEvents: proof?.shareDirectPcmDroppedEvents,
+		discordSharePcmDroppedEvents: proof?.discordSharePcmDroppedEvents,
+		notEvaluatedAgeMs: roundAge(notEvaluatedPending?.ageMs ?? null),
+		notEvaluatedDeadlineMs: notEvaluatedPending?.deadlineMs,
+		notEvaluatedExpired: notEvaluatedPending?.expired ?? null,
+		notEvaluatedEpisodes: notEvaluatedPending?.episodes,
+		notEvaluatedExpiries: notEvaluatedPending?.expiries,
+		suppressionVerdict: proof?.suppressionVerdict ?? null,
+		suppressionUnproven: suppression.unproven,
+		suppressionReportExpired: suppression.expired,
+		suppressionAgeUnmeasured: suppression.ageUnmeasured,
+		suppressionReason: proof?.suppressionReason ?? null,
+		screenShareDirect: proof?.screenShareDirect ?? null,
+		audioShareDirectLive: proof?.audioShareDirectLive ?? null,
+		audioShareSuppressed: proof?.audioShareSuppressed ?? null,
+		suppressedCount: proof?.suppressedSourceIds?.length ?? null,
+		suppressedRoutes: proof?.suppressedRoutes,
+		suppressedPeakDb: proof?.suppressedPeakDb ?? null,
+		suppressedEpisodePeakDb: proof?.suppressedEpisodePeakDb ?? null,
+		suppressionGeneration: proof?.suppressionGeneration,
+		suppressionReportSeq: proof?.suppressionReportSeq,
+		suppressionStartedEvents: proof?.suppressionStartedEvents,
+		suppressionReleasedEvents: proof?.suppressionReleasedEvents,
+		suppressionUnprovenEvents: proof?.suppressionUnprovenEvents,
+		overlapExcluded: proof?.overlapExcluded ?? null,
+		overlapExcludedStartedEvents: proof?.overlapExcludedStartedEvents,
+		overlapExcludedReleasedEvents: proof?.overlapExcludedReleasedEvents,
+		retiringCount: proof?.retiringCaptureCount,
+		retiringReapedEvents: proof?.retiringCaptureReapedEvents,
+		retiringPendingMs: proof?.retiringCapturePendingMs ?? null,
+		retiringNoSendCount: proof?.retiringNoSendSources?.length ?? null,
+		retiringEpisodeEvents: proof?.retiringEpisodeEvents,
+		retiringExpiryEvents: proof?.retiringExpiryEvents,
+		retiringRecoveryEvents: proof?.retiringRecoveryEvents,
+		retiringDiscardedEvents: proof?.retiringDiscardedEvents,
+		suppressionStaleReportsDiscarded: proof?.suppressionStaleReportsDiscarded,
+		suppressionIncompleteReportsDiscarded: proof?.suppressionIncompleteReportsDiscarded ?? null,
+		snapshotAgeMs: Number.isFinite(snapshotAgeMs) ? Math.round(snapshotAgeMs) : null,
+	};
 }
 
 /**
