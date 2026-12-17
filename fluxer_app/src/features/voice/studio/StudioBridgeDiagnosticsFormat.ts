@@ -90,6 +90,29 @@ export interface StudioAudioShareProofState {
 	 * stop joins completed, proof episode. Absent = unknown,
 	 * never "stopped". */
 	readonly audioShareCaptureLive?: boolean;
+	readonly audioShareSeparationProven?: boolean | null;
+	readonly audioShareCaptureEstablished?: boolean | null;
+	readonly audioShareCaptureActivity?: string | null;
+	readonly identityRefusals?: number | null;
+	readonly identityRefusalNotSelected?: number | null;
+	readonly identityRefusalExited?: number | null;
+	readonly identityRefusalPidReused?: number | null;
+	readonly identityRefusalOwnTree?: number | null;
+	readonly identityRefusalUnverified?: number | null;
+	readonly identityRefusalNameMismatch?: number | null;
+	readonly identityRefusalNameMissing?: number | null;
+	readonly identityRefusalOther?: number | null;
+	readonly identityRefusalLastKind?: string | null;
+	readonly identityRefusalLastErrorCode?: string | null;
+	readonly hopPeaks?: Record<string, {
+		readonly peakDb: number;
+		readonly recentPeakDb: number;
+		readonly audibleFrames: number;
+		readonly recentAudibleFrames: number;
+		readonly frames: number;
+		readonly peakBuckets: ReadonlyArray<number>;
+	}> | null;
+	readonly pcmWriterDroppedBlocks?: number | null;
 	readonly audioShareCaptureStopping?: boolean;
 	readonly audioShareProofStopEvents?: number;
 	readonly audioShareProofEpisode?: number;
@@ -1007,6 +1030,30 @@ function stagnationText(value: number | null | undefined): string {
  * 不明, distinct from a measured 0; a null/invalid age is
  * 未測定, distinct from a fresh 0 ms.
  */
+function hopPeaksText(
+	hopPeaks: StudioAudioShareProofState['hopPeaks'],
+): string {
+	if (hopPeaks == null) return '・ホップpeak不明';
+	const labels: Record<string, string> = {
+		fixedCapture: '固定捕捉',
+		additionalCapture: '追加捕捉',
+		bus1: 'Bus1',
+		masterBus: 'Masterバス',
+		engineBus1: 'エンジンbus1送出',
+	};
+	return (
+		'・ホップpeak ' +
+		Object.entries(labels)
+			.map(([key, label]) => {
+				const hop = hopPeaks[key];
+				return hop == null
+					? `${label}不明`
+					: `${label} ${hop.peakDb.toFixed(1)}dB/直近${hop.recentPeakDb.toFixed(1)}dB・有音${hop.audibleFrames}/直近${hop.recentAudibleFrames}・bucket[${hop.peakBuckets.join(',')}]`;
+			})
+			.join('・')
+	);
+}
+
 export function formatStudioAudioShareProof(
 	proof: StudioAudioShareProofState | null | undefined,
 	snapshotAgeMs = 0,
@@ -1064,6 +1111,10 @@ export function formatStudioAudioShareProof(
 		`・証明喪失停止${counterText(proof.audioShareProofStopEvents)}回` +
 		`・証明世代${counterText(proof.audioShareProofEpisode)}` +
 		`・直接PCM破棄${counterText(proof.shareDirectPcmDroppedEvents)}・Discord共有PCM破棄${counterText(proof.discordSharePcmDroppedEvents)}` +
+		`・分離証明${proof.audioShareSeparationProven == null ? '不明' : proof.audioShareSeparationProven ? '成立' : '不成立'}・捕捉成立${proof.audioShareCaptureEstablished == null ? '不明' : proof.audioShareCaptureEstablished ? '成立' : '不成立'}（${proof.audioShareCaptureActivity ?? '不明'}）` +
+		`・identity拒否${counterText(proof.identityRefusals ?? undefined)}（未選択${counterText(proof.identityRefusalNotSelected ?? undefined)}/終了${counterText(proof.identityRefusalExited ?? undefined)}/PID再利用${counterText(proof.identityRefusalPidReused ?? undefined)}/自ツリー${counterText(proof.identityRefusalOwnTree ?? undefined)}/未検証${counterText(proof.identityRefusalUnverified ?? undefined)}/名前不一致${counterText(proof.identityRefusalNameMismatch ?? undefined)}/名前欠落${counterText(proof.identityRefusalNameMissing ?? undefined)}/他${counterText(proof.identityRefusalOther ?? undefined)}・直近${proof.identityRefusalLastKind ?? 'なし'} ${proof.identityRefusalLastErrorCode ?? ''}）` +
+		hopPeaksText(proof.hopPeaks) +
+		`・PCM writer破棄${counterText(proof.pcmWriterDroppedBlocks ?? undefined)}` +
 		notEvaluatedPendingText(verdict, notEvaluatedPending)
 	);
 }
@@ -1525,7 +1576,20 @@ function activationText(
 	counters: StudioMasterActivationCounters | undefined,
 ): string {
 	return counters != null
-		? `${label} 試行${counterText(counters.attempts)}・証明${counterText(counters.proofs)}・失敗${counterText(counters.failures)}・中断${counterText(counters.aborts)}` +
+		? `${label} 試行${counterText(counters.attempts)}=証明${counterText(counters.proofs)}+試行内失敗${counterText(counters.failures)}+中断${counterText(counters.aborts)}+進行中${counterText(counters.inProgress)}` +
+				`・試行外失敗${counterText(counters.outsideFailures)}・試行外中断${counterText(counters.outsideAborts)}` +
+				(counters.failuresByReason != null && Object.keys(counters.failuresByReason).length > 0
+					? `・失敗内訳[${Object.entries(counters.failuresByReason).map(([k, v]) => `${k}:${v}`).join(',')}]`
+					: '') +
+				(counters.outsideFailuresByReason != null && Object.keys(counters.outsideFailuresByReason).length > 0
+					? `・試行外内訳[${Object.entries(counters.outsideFailuresByReason).map(([k, v]) => `${k}:${v}`).join(',')}]`
+					: '') +
+				(counters.abortsByReason != null && Object.keys(counters.abortsByReason).length > 0
+					? `・中断内訳[${Object.entries(counters.abortsByReason).map(([k, v]) => `${k}:${v}`).join(',')}]`
+					: '') +
+				(counters.outsideAbortsByReason != null && Object.keys(counters.outsideAbortsByReason).length > 0
+					? `・試行外中断内訳[${Object.entries(counters.outsideAbortsByReason).map(([k, v]) => `${k}:${v}`).join(',')}]`
+					: '') +
 				`・probe timeout${counterText(counters.probeTimeouts)}・reject${counterText(counters.probeFailures)}` +
 				(counters.lastProbeFailureReason ? `（${counters.lastProbeFailureReason}）` : '')
 		: `${label} 不明`;
@@ -1551,6 +1615,15 @@ function pcmEvidenceText(
 		readonly pcmFrames?: number;
 		readonly pcmSilentFrames?: number;
 		readonly pcmNonSilentFrames?: number;
+		readonly pcmAudibleFrames?: number;
+		readonly pcmPeak?: number;
+		readonly pcmRecentPeak?: number;
+		readonly pcmPeakBuckets?: ReadonlyArray<number>;
+		readonly fedAudibleFrames?: number;
+		readonly fedPeak?: number;
+		readonly fedPeakBuckets?: ReadonlyArray<number>;
+		readonly workletDrawnAudibleFrames?: number | null;
+		readonly workletDrawnPeak?: number | null;
 		readonly pcmNonFiniteSamples?: number;
 		readonly pcmRateHz?: number | null;
 		readonly pcmRateValid?: boolean | null;
@@ -1581,10 +1654,10 @@ function pcmEvidenceText(
 	senderLocalEgressPacketsSent: number | null | undefined,
 ): string {
 	return (
-		`${label}PCM フレーム${counterText(state.pcmFrames)}・無音${counterText(state.pcmSilentFrames)}・有音${counterText(state.pcmNonSilentFrames)}・非有限${counterText(state.pcmNonFiniteSamples)}` +
+		`${label}PCM フレーム${counterText(state.pcmFrames)}・無音${counterText(state.pcmSilentFrames)}・非無音${counterText(state.pcmNonSilentFrames)}・有音${counterText(state.pcmAudibleFrames)}・peak${state.pcmPeak == null ? '不明' : state.pcmPeak.toFixed(4)}・直近peak${state.pcmRecentPeak == null ? '不明' : state.pcmRecentPeak.toFixed(4)}・peakバケット[${state.pcmPeakBuckets?.join('/') ?? '不明'}]・fed有音${counterText(state.fedAudibleFrames)}・fedPeak${state.fedPeak == null ? '不明' : state.fedPeak.toFixed(4)}・fedバケット[${state.fedPeakBuckets?.join('/') ?? '不明'}]・非有限${counterText(state.pcmNonFiniteSamples)}` +
 		`・rate ${rateText(state.pcmRateHz)}（${validText(state.pcmRateValid)}）・context ${rateText(state.contextSampleRate)}` +
 		`・jitter ${validText(state.pcmJitterValid)}・不正gap${counterText(state.pcmInvalidJitterGaps)}・50ms超gap${counterText(state.pcmGapsOver50Ms)}・最大gap${msText(state.pcmMaxGapMs)}・直近gap${msText(state.pcmLastGapMs)}` +
-		`・worklet process${counterText(state.workletProcessFrames ?? undefined)}・drawn${counterText(state.workletDrawnFrames ?? undefined)}・drawn有音${counterText(state.workletDrawnNonSilentFrames ?? undefined)}・rendered${counterText(state.workletRenderedFrames ?? undefined)}・rendered有音${counterText(state.workletRenderedAudibleFrames ?? undefined)}・renderedPeak${state.workletRenderedPeak == null ? '不明' : state.workletRenderedPeak.toFixed(3)}・underrun${counterText(state.workletUnderrunFrames ?? undefined)}` +
+		`・worklet process${counterText(state.workletProcessFrames ?? undefined)}・drawn${counterText(state.workletDrawnFrames ?? undefined)}・drawn非無音${counterText(state.workletDrawnNonSilentFrames ?? undefined)}・drawn有音${counterText(state.workletDrawnAudibleFrames ?? undefined)}・drawnPeak${state.workletDrawnPeak == null ? '不明' : state.workletDrawnPeak.toFixed(4)}・rendered${counterText(state.workletRenderedFrames ?? undefined)}・rendered有音${counterText(state.workletRenderedAudibleFrames ?? undefined)}・renderedPeak${state.workletRenderedPeak == null ? '不明' : state.workletRenderedPeak.toFixed(3)}・underrun${counterText(state.workletUnderrunFrames ?? undefined)}` +
 		`・destination ${state.destinationTrackMuted == null ? '不明' : state.destinationTrackMuted ? 'muted' : 'live'}・contextClock ${state.contextCurrentTimeSec == null ? '不明' : `${state.contextCurrentTimeSec.toFixed(2)}s`}` +
 		`・sender local-egress bytes${counterText(senderLocalEgressBytesSent ?? undefined)}・packets${counterText(senderLocalEgressPacketsSent ?? undefined)}（SFU受信確認ではない）` +
 		(state.publishMaxBitrateBps === undefined
@@ -1623,6 +1696,9 @@ function gateAckText(
 		`gate ack ${state.failed ? '失敗（無送信）' : '正常'}・owner失敗${state.ownerFailed ? 'あり' : 'なし'}・transport未証明${state.transportUnproven ? 'あり' : 'なし'}` +
 		`・最終ack ${ackAge}・lastError ${state.lastError ?? 'なし'}` +
 		`・desired mute${state.desired.voiceSendMuted ? '閉' : '開'}/PTT${state.desired.pushToTalkGated ? '閉' : '開'}/block${state.desired.masterSendBlocked ? '閉' : '開'}/再生経路${state.desired.playbackRoute}` +
+		(state.acked == null
+			? '・acked なし'
+			: `・acked mute${state.acked.voiceSendMuted ? '閉' : '開'}/PTT${state.acked.pushToTalkGated ? '閉' : '開'}/block${state.acked.masterSendBlocked ? '閉' : '開'}`) +
 		`・renderer 試行${counterText(c.attempts)}・成功${counterText(c.successes)}・失敗${counterText(c.failures)}・回復${counterText(c.recoveries)}・部分報告${counterText(c.partialReports)}・採用field${counterText(c.adoptedFields)}・explicit不明報告${counterText(c.unknownExplicitReports)}・PTT不明報告${counterText(c.unknownPushToTalkReports)}・採用開PTT期限満了${counterText(c.adoptedOpenPushToTalkExpirations)}・合流報告${counterText(c.coalescedReports)}・期限満了${counterText(c.deadlineExpirations)}・gate遷移${counterText(c.gateTransitions)}（閉${counterText(c.gateCloses)}/開${counterText(c.gateOpens)}）` +
 		(o == null
 			? '・owner 不明'
