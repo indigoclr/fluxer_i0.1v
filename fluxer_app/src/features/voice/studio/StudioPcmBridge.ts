@@ -365,15 +365,17 @@ export interface StudioBridgeHandle {
 	updateSettings(settings: StudioBridgeSettings): Promise<void>;
 	/**
 	 * Activate/deactivate the direct-share track, same
-	 * contract as setSendActive: activation first proves
-	 * bus-2 PCM fresh and publishes (muted), then enables +
-	 * unmutes and publishes the black placeholder video
-	 * (unless a real video share already occupies the
-	 * ScreenShare source); the lifecycle claims sharing only
-	 * after sender+content proof. Placeholder publish
-	 * failure rejects activation (audio peers cannot present
-	 * is not sharing). Deactivation disables now and
-	 * withdraws the placeholder with the share.
+	 * contract as setSendActive: the black placeholder video
+	 * already presents from designation (bridge start/flip,
+	 * before PCM); activation proves bus-2 PCM fresh,
+	 * publishes (muted), then enables + unmutes (unless a
+	 * real video share already occupies the ScreenShare
+	 * source, which suppresses the placeholder); the
+	 * lifecycle claims sharing only after sender+content
+	 * proof. Placeholder publish failure rejects activation
+	 * (audio peers cannot present is not sharing).
+	 * Deactivation disables the audio now; the placeholder
+	 * withdraws only when the share itself is unwanted.
 	 */
 	setShareDirectActive(active: boolean): Promise<void>;
 	/** Actual publication presence (desired != published:
@@ -382,7 +384,8 @@ export interface StudioBridgeHandle {
 	shareDirectPublished(): boolean;
 	/** Black placeholder video actually published + live in
 	 * the participant (sender-side videoPublished proof).
-	 * False while a real video share wins or share inactive. */
+	 * True from designation, before PCM/audio activation;
+	 * false while a real video share wins or share unwanted. */
 	shareDirectVideoPublished(): boolean;
 	/** Per-bus PCM content/rate/jitter counters (proof). */
 	masterContentCounters(): StudioPcmContentCounters;
@@ -425,6 +428,12 @@ export interface StudioBridgePublishCounters {
 	 * occupied the ScreenShare source, so the placeholder
 	 * correctly stayed unpublished (priority). */
 	readonly shareVideoSuppressedByRealShare?: number;
+	/** Placeholder publishes that landed BEFORE the share
+	 * audio was active/unmuted (card-first evidence: peers
+	 * see the black screen-share card even with PCM absent).
+	 * Zero while shareVideoPublishes>0 names the old
+	 * placeholder-after-unmute ordering. */
+	readonly shareVideoPublishesBeforeAudioActive?: number;
 	/** Publish attempts refused by the PCM/context gate. */
 	readonly gateRefusals: number;
 	readonly publishFailures: number;
@@ -671,6 +680,24 @@ export function studioActivationBlockedByAbsentPcm(
 ): boolean {
 	if (pcmAgeMs != null && pcmAgeMs <= STUDIO_PCM_FRESH_MS) return false;
 	return reason === 'pcm-not-proven' || reason === 'pcm-stale' || reason === 'pcm-proof-stale';
+}
+
+/**
+ * Placeholder (black ScreenShare video) wanted: the share is
+ * designated+enabled and not suppressed by a real screen
+ * share's direct audio. Deliberately NOT gated on PCM,
+ * audio publication, unmute or activation: publishing the
+ * placeholder only after audio unmute meant no PCM => no
+ * placeholder => peers never judged a screen share at all.
+ * The card/black picture presents first; the audio track
+ * stays muted until its own PCM/sender proof. Pure.
+ */
+export function studioPlaceholderWanted(input: {
+	readonly stopped: boolean;
+	readonly desired: boolean;
+	readonly suppressed: boolean;
+}): boolean {
+	return !input.stopped && input.desired && !input.suppressed;
 }
 
 export type StudioActiveDesiredRecheckAction = 'none' | 'activate' | 'deactivate' | 'restart-bus';
@@ -1416,6 +1443,7 @@ export async function startStudioPcmBridge(
 		shareVideoUnpublishes: 0,
 		shareVideoPublishFailures: 0,
 		shareVideoSuppressedByRealShare: 0,
+		shareVideoPublishesBeforeAudioActive: 0,
 		gateRefusals: 0,
 		publishFailures: 0,
 		publishTimeouts: 0,
@@ -1606,14 +1634,19 @@ export async function startStudioPcmBridge(
 
 	/**
 	 * Black placeholder ScreenShare video beside the share
-	 * audio. Published only on share activation (never for a
-	 * muted/unproven share: no silent black tile), withdrawn
-	 * with the share on deactivation/flip/suppression/stop,
-	 * and withdrawn before a real share publishes its own
+	 * audio. Published as soon as the share is designated+
+	 * enabled (bridge start / settings flip / retry timer),
+	 * BEFORE PCM proof and audio unmute, so peers judge a
+	 * screen share and show the card/black picture even
+	 * while the audio is still muted or unpublished; the
+	 * audio claim itself stays PCM/sender-proof gated.
+	 * Withdrawn on share disable/flip/suppression/stop (not
+	 * on a PCM-failure deactivation while still wanted), and
+	 * withdrawn before a real share publishes its own
 	 * ScreenShare track (one publication per source; real
 	 * video has priority and the placeholder republishes
-	 * from the PCM-frame reconcile once the real share ends
-	 * and the audio share is still active).
+	 * from the reconcile once the real share ends and the
+	 * audio share is still wanted).
 	 */
 	const placeholder = {
 		created: null as AudioSharePlaceholderVideo | null,
@@ -1646,14 +1679,11 @@ export async function startStudioPcmBridge(
 	}
 
 	function placeholderWanted(): boolean {
-		return (
-			!stopped &&
-			shareState.desired &&
-			!shareState.suppressed &&
-			shareState.activeDesired &&
-			shareState.publication != null &&
-			shareState.publication.isMuted !== true
-		);
+		return studioPlaceholderWanted({
+			stopped,
+			desired: shareState.desired,
+			suppressed: shareState.suppressed,
+		});
 	}
 
 	function placeholderPublished(): boolean {
@@ -1765,6 +1795,15 @@ export async function startStudioPcmBridge(
 				placeholder.publication = publication;
 				placeholder.publishedName = publishName;
 				publishCounters.shareVideoPublishes += 1;
+				if (
+					!shareState.activeDesired ||
+					shareState.publication == null ||
+					shareState.publication.isMuted === true
+				) {
+					// Card-first publish: placeholder landed
+					// before the audio was active/unmuted.
+					publishCounters.shareVideoPublishesBeforeAudioActive += 1;
+				}
 				placeholder.suppressedCounted = false;
 				created.requestFrame();
 				if (generation !== placeholder.generation || !placeholderWanted() || realScreenShareVideoPresent()) {
@@ -1820,16 +1859,18 @@ export async function startStudioPcmBridge(
 	}
 
 	/**
-	 * Placeholder reconcile, driven by bus-2 PCM frames
-	 * (throttled): republishes after a real share ends,
-	 * withdraws if a real share somehow published beside it
-	 * or the share stopped being wanted, and retries a
-	 * failed publish after its backoff. Activation itself
-	 * awaits ensurePlaceholderPublished directly.
+	 * Placeholder reconcile, driven by the retry timer, bus-2
+	 * PCM frames, bridge start and settings flips (throttled
+	 * unless forced): publishes before PCM/unmute,
+	 * republishes after a real share ends, withdraws if a
+	 * real share somehow published beside it or the share
+	 * stopped being wanted, and retries a failed publish
+	 * after its backoff. Activation itself awaits
+	 * ensurePlaceholderPublished directly.
 	 */
-	function reconcilePlaceholder(): void {
+	function reconcilePlaceholder(force = false): void {
 		const nowMs = Date.now();
-		if (nowMs - placeholder.lastReconcileAtMs < 250) return;
+		if (!force && nowMs - placeholder.lastReconcileAtMs < 250) return;
 		placeholder.lastReconcileAtMs = nowMs;
 		if (placeholder.publication != null && (!placeholderWanted() || realScreenShareVideoPresent())) {
 			void withdrawPlaceholder().catch((error: unknown) => {
@@ -2305,7 +2346,10 @@ export async function startStudioPcmBridge(
 		// Immediate flag: deactivation silences now, even while
 		// an earlier unmute/publish is still in flight.
 		if (state.created != null) state.created.track.enabled = active;
-		if (state.bus === 2 && !active && placeholder.created != null) {
+		if (state.bus === 2 && !active && !placeholderWanted() && placeholder.created != null) {
+			// Deactivation while the share is still wanted
+			// (PCM failure) keeps the card/black placeholder
+			// presenting; only an unwanted share disables it.
 			placeholder.created.track.enabled = false;
 		}
 		const run = async (): Promise<void> => {
@@ -2361,9 +2405,13 @@ export async function startStudioPcmBridge(
 					}
 				}
 			} else if (state.bus === 2 && !active) {
-				// Withdraw the placeholder with the share even
-				// when the audio publication is already gone.
-				await withdrawPlaceholder();
+				// Withdraw the placeholder only when the share
+				// itself is no longer wanted (disabled/
+				// suppressed/stopped, incl. when the audio
+				// publication is already gone). A PCM-failure
+				// deactivation keeps the card presenting while
+				// the audio re-proves.
+				if (!placeholderWanted()) await withdrawPlaceholder();
 				if (state.created != null && state.publication != null) {
 					await withStudioPublishTimeout(
 						applyStudioMasterSendActive(
@@ -2702,6 +2750,7 @@ export async function startStudioPcmBridge(
 					placeholderMissing:
 						state.bus === 2 &&
 						placeholderWanted() &&
+						!realScreenShareVideoPresent() &&
 						!placeholderPublished() &&
 						placeholder.publishInFlight == null,
 					consecutiveActivationFailures: state.activationFailuresConsecutive,
@@ -2739,6 +2788,10 @@ export async function startStudioPcmBridge(
 		// with PCM absent unpublished and its gate episode
 		// unstarted. Gate/bypass rules still apply; this
 		// publishes muted only until activation proof.
+		// The placeholder goes first, before any PCM gate:
+		// peers see the screen-share card/black picture even
+		// if bus-2 PCM never arrives.
+		reconcilePlaceholder(true);
 		for (const state of [masterState, shareState]) {
 			if (!state.desired || state.suppressed) continue;
 			publishCounters.bridgeStartPublishKicks += 1;
@@ -2936,6 +2989,10 @@ export async function startStudioPcmBridge(
 					(result): result is PromiseRejectedResult => result.status === 'rejected',
 				);
 				if (flipFailure != null) throw flipFailure.reason;
+				// Placeholder first on a flip-on, before the
+				// PCM-gated audio publish attempt: the card
+				// presents even while bus-2 PCM is absent.
+				reconcilePlaceholder(true);
 				// Flip-on publishes only through the PCM gate on
 				// current-episode proof; until frames + a measured
 				// window land after the flip, PCM frames retry.
@@ -2949,7 +3006,7 @@ export async function startStudioPcmBridge(
 					(result): result is PromiseRejectedResult => result.status === 'rejected',
 				);
 				if (publishFailure != null) throw publishFailure.reason;
-				reconcilePlaceholder();
+				reconcilePlaceholder(true);
 			};
 			const result = updateQueue.enqueue(run);
 			publishCounters.flipCoalesced = updateQueue.coalesced;
