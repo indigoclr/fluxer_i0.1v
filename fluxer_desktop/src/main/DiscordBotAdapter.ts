@@ -660,6 +660,85 @@ export interface DiscordBotState {
 	 * gap (variable Opus frame duration), distinct from lost packets. */
 	readonly receiveDtxGapFrames: number;
 	readonly receiveDeclaredLostFrames: number;
+	/** .88 crackle evidence split. Decoded packet DURATION was
+	 * unrecorded, so 1675 packets could not be told from 20 ms
+	 * speech; timeline arithmetic (10830 emitted frames,
+	 * declaredLost 414 = 138 lost packets x 3) is CONSISTENT
+	 * WITH 60 ms packets playing through a buffer sized for
+	 * 20 ms, but that arithmetic is indirect inference, not
+	 * proof: no packet length was observed. The 60 ms claim
+	 * stands only when these counters observe it in a later
+	 * copy — exact decoded-length buckets (a 10 ms packet is
+	 * under-20, never rounded into the 20 ms bucket), the
+	 * per-speaker ROUNDED maximum decoded length aggregated
+	 * over current speakers (sizing evidence only: a 50 ms
+	 * packet rounds to 3 frames, so rounded-3 is NOT direct
+	 * 60 ms evidence — the exact buckets / exact-60 speaker
+	 * count below are), and the RTP timestamp-step
+	 * length learned per SSRC (unlearned = the 20 ms default,
+	 * counted separately, never read as measured 20 ms).
+	 * Tick-vs-inserted PLC, underrun EPISODES (a pause tail
+	 * is one episode, not 6 losses), the longest starved
+	 * run, retention silence, onset silence and decoded-
+	 * decoded-packet queue gaps ride beside them. Those gaps
+	 * alone do NOT decide sender DTX chopping vs our
+	 * starvation: they are post-decode queue times aggregated
+	 * over speakers, and a pause, DTX, loss, reorder wait or
+	 * local stall all widen them. The excess counters below
+	 * only normalize out the preceding packet's duration;
+	 * cause still needs the DTX/lost/PLC/underrun counters
+	 * beside them in the same copy. receivePeakDb is the episode MAX; the last packet
+	 * (often a silence frame, -120) is separate. */
+	readonly receiveDecodedFrames20ms: number;
+	readonly receivePacketsUnder20ms: number;
+	readonly receivePackets20ms: number;
+	readonly receivePackets40ms: number;
+	readonly receivePackets60ms: number;
+	readonly receivePacketsOver60ms: number;
+	readonly receivePacketsOtherDuration: number;
+	/** Current speakers by ROUNDED maximum decoded packet
+	 * length, in 20 ms frames (monotonic per timeline, capped
+	 * at 6; 0 = timeline exists but nothing decoded yet, e.g.
+	 * concealment-only). Rounded-3 includes 50-69 ms packets
+	 * and must never be read as observed 60 ms; use
+	 * receiveSpeakersExact60msObserved / receivePackets60ms
+	 * for the exact-length evidence. */
+	readonly receiveSpeakersRoundedMax0Frames: number;
+	readonly receiveSpeakersRoundedMax1Frame: number;
+	readonly receiveSpeakersRoundedMax2Frames: number;
+	readonly receiveSpeakersRoundedMax3Frames: number;
+	readonly receiveSpeakersRoundedMaxOtherFrames: number;
+	/** Current speakers observed decoding at least one packet
+	 * of EXACTLY 2880 samples/channel (60 ms). */
+	readonly receiveSpeakersExact60msObserved: number;
+	/** Current SSRCs by RTP timestamp-step length actually
+	 * learned from contiguous packets; unlearned SSRCs still
+	 * carry the 20 ms default and prove nothing. */
+	readonly receiveRtpUnlearnedSpeakers: number;
+	readonly receiveRtpLearned20msSpeakers: number;
+	readonly receiveRtpLearned40msSpeakers: number;
+	readonly receiveRtpLearned60msSpeakers: number;
+	readonly receiveRtpLearnedOtherSpeakers: number;
+	/** Longest consecutive starved ticks on one started
+	 * speaker timeline (sustained underrun vs one tick PLC). */
+	readonly receiveMaxMissingTicks: number;
+	readonly receiveTickPlcFrames: number;
+	readonly receiveUnderrunEpisodes: number;
+	readonly receiveSpeakerSilenceFrames: number;
+	readonly receiveSpeakerTailDrops: number;
+	readonly receiveOnsetSilenceFrames: number;
+	/** Post-decode queue gaps per speaker (monotonic clock,
+	 * aggregated over speakers; first packet per timeline has
+	 * no gap). Raw gap includes the preceding packet's own
+	 * duration, so a steady 60 ms sender gaps ~60 ms. Excess
+	 * = gap minus preceding packet duration: the part not
+	 * explained by packet cadence. Neither names a cause. */
+	readonly receiveArrivalGapsOver100Ms: number;
+	readonly receiveArrivalGapsOver300Ms: number;
+	readonly receiveArrivalGapExcessOver100Ms: number;
+	readonly receiveArrivalGapExcessOver300Ms: number;
+	readonly receiveArrivalGapExcessMaxMs: number;
+	readonly receiveLastPacketPeakDb: number;
 	/** B-4 adaptive jitter: current largest per-SSRC reorder window
 	 * and p95 relative transit delay (ms). Window starts at the
 	 * 80 ms default and adapts 30..200 ms from the measured
@@ -713,6 +792,15 @@ export interface DiscordBotState {
 				readonly underrunFrames: number;
 				readonly nonFiniteSamples: number;
 				readonly clippedSamples: number;
+				/** Packet-length evidence for this speaker: decoded
+				 * packets seen, EXACT 60 ms ones (the direct
+				 * evidence), and the ROUNDED maximum decoded
+				 * length in 20 ms frames (sizing only; rounded-3
+				 * may be a 50 ms packet; 0 = nothing decoded yet
+				 * this episode). */
+				readonly decodedPackets: number;
+				readonly decodedPackets60ms: number;
+				readonly roundedMaxPacketFrames: number;
 			}
 		>
 	>;
@@ -2073,6 +2161,25 @@ let receiveOpusPlcFallbackFrames = 0;
  * library drops them; counting them is the evidence channel
  * if Discord ever starts sending receiver feedback to Bots. */
 let receiveRtcpPackets = 0;
+let receiveDecodedFrames20ms = 0;
+let receivePacketsUnder20ms = 0;
+let receivePackets20ms = 0;
+let receivePackets40ms = 0;
+let receivePackets60ms = 0;
+let receivePacketsOver60ms = 0;
+let receivePacketsOtherDuration = 0;
+let receiveMaxMissingTicks = 0;
+let receiveTickPlcFrames = 0;
+let receiveUnderrunEpisodes = 0;
+let receiveSpeakerSilenceFrames = 0;
+let receiveSpeakerTailDrops = 0;
+let receiveOnsetSilenceFrames = 0;
+let receiveArrivalGapsOver100Ms = 0;
+let receiveArrivalGapsOver300Ms = 0;
+let receiveArrivalGapExcessOver100Ms = 0;
+let receiveArrivalGapExcessOver300Ms = 0;
+let receiveArrivalGapExcessMaxMs = 0;
+let receiveLastPacketPeakDb = -120;
 /** B-6 per-speaker diagnostics (see state field). Bounded
  * like every per-user map; episode-reset with hop counters. */
 interface ReceiveSpeakerDiagnostics {
@@ -2080,13 +2187,16 @@ interface ReceiveSpeakerDiagnostics {
 	underrunFrames: number;
 	nonFiniteSamples: number;
 	clippedSamples: number;
+	decodedPackets: number;
+	decodedPackets60ms: number;
+	roundedMaxPacketFrames: number;
 }
 const receiveSpeakerDiagnostics = new Map<string, ReceiveSpeakerDiagnostics>();
 function speakerDiagnostics(userId: string): ReceiveSpeakerDiagnostics {
 	let entry = receiveSpeakerDiagnostics.get(userId);
 	if (entry == null) {
 		pruneBoundedMap(receiveSpeakerDiagnostics, RECEIVE_USER_MAP_CAP);
-		entry = {peak: 0, underrunFrames: 0, nonFiniteSamples: 0, clippedSamples: 0};
+		entry = {peak: 0, underrunFrames: 0, nonFiniteSamples: 0, clippedSamples: 0, decodedPackets: 0, decodedPackets60ms: 0, roundedMaxPacketFrames: 0};
 		receiveSpeakerDiagnostics.set(userId, entry);
 	}
 	return entry;
@@ -2160,6 +2270,25 @@ export function resetReceiveHopCounters(): void {
 	receiveSpeakerDiagnostics.clear();
 	receiveUdpSsrcSet.clear();
 	receivePeakDb = -120;
+	receiveDecodedFrames20ms = 0;
+	receivePacketsUnder20ms = 0;
+	receivePackets20ms = 0;
+	receivePackets40ms = 0;
+	receivePackets60ms = 0;
+	receivePacketsOver60ms = 0;
+	receivePacketsOtherDuration = 0;
+	receiveMaxMissingTicks = 0;
+	receiveTickPlcFrames = 0;
+	receiveUnderrunEpisodes = 0;
+	receiveSpeakerSilenceFrames = 0;
+	receiveSpeakerTailDrops = 0;
+	receiveOnsetSilenceFrames = 0;
+	receiveArrivalGapsOver100Ms = 0;
+	receiveArrivalGapsOver300Ms = 0;
+	receiveArrivalGapExcessOver100Ms = 0;
+	receiveArrivalGapExcessOver300Ms = 0;
+	receiveArrivalGapExcessMaxMs = 0;
+	receiveLastPacketPeakDb = -120;
 }
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
@@ -2562,12 +2691,23 @@ export const RECEIVE_MAX_CATCHUP_FRAMES = 12; // 240 ms per tick
  * counted in receiveStallForgivenFrames. */
 export const RECEIVE_MAX_STALL_DEBT_FRAMES = 50; // 1 s of timeline slots
 /** PLC: a missing frame repeats the last frame decaying; after
- * this many concealed frames the timeline continues as explicit
- * silence, then the speaker is dropped. The sink therefore always
+ * this many concealed frames the timeline continues as retained
+ * explicit silence (retention bound below). The sink therefore always
  * receives a continuous 20 ms timeline for short gaps instead of
  * a compressed hole that underruns/reprebuffers the worklet. */
 export const RECEIVE_PLC_FRAMES = 3;
-export const RECEIVE_SILENCE_FRAMES = 2;
+/** Missing ticks a started speaker timeline is RETAINED as
+ * explicit silence before dropping (500 ms). The old drop
+ * after 3 PLC + 2 silence (100 ms) fired inside the reorder
+ * window itself (30..200 ms wait + one packet interval,
+ * inferred up to 60 ms for some speakers, not yet observed):
+ * concealed credit died with the speaker, so declared loss
+ * was concealed a second time in full, and every pause over
+ * 100 ms re-ran onset prebuffer. Retention emits the same
+ * silence keepalive would, but keeps credit/started/lastFrame.
+ * This retention bound is the loss-ceiling tail named in
+ * DISCORD_RECEIVE_LOSS_CEILING (retainedSilenceTicks). */
+export const RECEIVE_SPEAKER_RETENTION_TICKS = 25;
 /** Drift servo target standing depth (frames) per speaker. */
 export const RECEIVE_TARGET_DEPTH_FRAMES = 2;
 
@@ -2594,11 +2734,47 @@ interface ReceiveSpeaker {
 	 * never saw (standing depth absorbed the wait) is not
 	 * compressed. Capped at the reorder release size. */
 	concealedCreditFrames: number;
+	/** Largest decoded packet observed for this speaker as a
+	 * ROUNDED 20 ms frame count (0 = nothing decoded yet;
+	 * receivePacketFrames rounds and caps at 6, so 3 may be
+	 * a 50 ms packet — sizing input, never 60 ms evidence).
+	 * Onset depth, onset wait and servo target scale with it:
+	 * a 2-frame prebuffer is satisfied by ONE 3-frame packet,
+	 * so standing headroom was zero and the servo (target 2)
+	 * time-compressed away any depth PLC had built. */
+	maxPacketFrames: number;
+	/** At least one packet of exactly 2880 samples/channel. */
+	observedExact60msPacket: boolean;
+	/** Monotonic queue time of the previous decoded packet
+	 * and that packet's duration, for gap/excess counters. */
+	lastQueuedMonoMs: number | null;
+	lastPacketDurationMs: number;
 }
 /** Standing frames required before a speaker starts playing. */
 export const RECEIVE_ONSET_PREBUFFER_FRAMES = 2;
 /** Onset latency bound: a lone short utterance still plays. */
 export const RECEIVE_ONSET_MAX_WAIT_MS = 40;
+
+/** Packet-duration-aware jitter sizing, keyed to the rounded
+ * maximum decoded length above. A 1-frame speaker keeps the
+ * old numbers exactly; a speaker observed decoding 3-frame
+ * packets prebuffers two packets (6 frames, reached when the
+ * second packet lands), waits at most two packet intervals,
+ * and the drift servo targets 5 standing frames instead of
+ * draining to 2. The sizing input is a rounded frame count
+ * for jitter policy only; the exact-length counters, not
+ * this rounding, are the packet-duration evidence. */
+export function receivePacketFrames(samplesPerChannel: number): number {
+	if (!Number.isFinite(samplesPerChannel) || samplesPerChannel <= 0) return 1;
+	return Math.min(6, Math.max(1, Math.round(samplesPerChannel / RECEIVE_FRAME_FRAMES)));
+}
+export function receiveOnsetPlan(packetFrames: number): {
+	prebufferFrames: number; maxWaitMs: number; targetDepthFrames: number;
+} {
+	const pf = Math.min(6, Math.max(1, Math.floor(packetFrames) || 1));
+	if (pf <= 1) return {prebufferFrames: RECEIVE_ONSET_PREBUFFER_FRAMES, maxWaitMs: RECEIVE_ONSET_MAX_WAIT_MS, targetDepthFrames: RECEIVE_TARGET_DEPTH_FRAMES};
+	return {prebufferFrames: 2 * pf, maxWaitMs: pf * 40, targetDepthFrames: 2 * pf - 1};
+}
 const receiveSpeakers = new Map<string, ReceiveSpeaker>();
 let receiveTickTimer: ReturnType<typeof setInterval> | null = null;
 /** Wall-clock time the next receive tick is due (schedule debt). */
@@ -2639,12 +2815,12 @@ export function receiveStallSchedule(lateMs: number): {
  * queues slightly less (stretch, max -2.5%), so clock drift is
  * absorbed inaudibly instead of by frame drops/repeats.
  */
-export function receiveConsumeFrames(depthFrames: number): number {
+export function receiveConsumeFrames(depthFrames: number, targetDepthFrames: number = RECEIVE_TARGET_DEPTH_FRAMES): number {
 	// Deadband around the target: normal 20 ms jitter oscillates
 	// depth 1-3 and must play bit-exact; only sustained drift
 	// beyond the band is servoed, gradually.
-	if (depthFrames > RECEIVE_TARGET_DEPTH_FRAMES + 1) {
-		const adjust = Math.min(48, Math.round((depthFrames - RECEIVE_TARGET_DEPTH_FRAMES - 1) * 12));
+	if (depthFrames > targetDepthFrames + 1) {
+		const adjust = Math.min(48, Math.round((depthFrames - targetDepthFrames - 1) * 12));
 		return RECEIVE_FRAME_FRAMES + adjust;
 	}
 	if (depthFrames < 1) {
@@ -2676,16 +2852,34 @@ export function resampleStereoToFrame(input: Float32Array, inputFrames: number):
 	return out;
 }
 
-/** One PLC frame: last real frame decaying (0.7^n) with a fade to
- * zero across the frame, so concealment never clicks or drones. */
+/** One speculative tick-PLC frame: the last real frame repeated
+ * under ONE continuous decay across all PLC steps, head
+ * crossfaded from the previous end sample, final step faded
+ * to zero. The old frame faded to zero EVERY frame then the
+ * next step restarted at lastFrame[0]*0.49 — a click train
+ * at 50 Hz on every pause tail (.88: ~2750 tick PLC frames).
+ * Declared loss still uses libopus PLC at decode; this only
+ * bridges a tick whose packet may yet arrive, so decoder
+ * state must not advance here. */
 export function plcFrame(lastFrame: Float32Array | null, step: number): Float32Array {
 	const out = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
 	if (lastFrame == null || step >= RECEIVE_PLC_FRAMES) return out;
-	const decay = Math.pow(0.7, step + 1);
+	const crossfade = 240; // 5 ms
 	for (let frame = 0; frame < RECEIVE_FRAME_FRAMES; frame++) {
-		const gain = decay * (1 - frame / RECEIVE_FRAME_FRAMES);
-		out[frame * 2] = (lastFrame[frame * 2] ?? 0) * gain;
-		out[frame * 2 + 1] = (lastFrame[frame * 2 + 1] ?? 0) * gain;
+		const t = (step * RECEIVE_FRAME_FRAMES + frame) / RECEIVE_FRAME_FRAMES;
+		let gain = Math.pow(0.55, t);
+		if (step === RECEIVE_PLC_FRAMES - 1) gain *= 1 - frame / RECEIVE_FRAME_FRAMES;
+		for (let ch = 0; ch < 2; ch++) {
+			const repeated = (lastFrame[frame * 2 + ch] ?? 0) * gain;
+			if (frame < crossfade) {
+				const prevEnd = (lastFrame[(RECEIVE_FRAME_FRAMES - 1) * 2 + ch] ?? 0) *
+					Math.pow(0.55, step);
+				const a = frame / crossfade;
+				out[frame * 2 + ch] = prevEnd * (1 - a) + repeated * a;
+			} else {
+				out[frame * 2 + ch] = repeated;
+			}
+		}
 	}
 	return out;
 }
@@ -2744,11 +2938,13 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 	let anyReal = false;
 	for (const [userId, speaker] of receiveSpeakers) {
 		const availableFrames = Math.floor(speaker.buffer.length / 2);
+		const onset = receiveOnsetPlan(speaker.maxPacketFrames);
 		if (
 			!speaker.started &&
-			availableFrames < RECEIVE_ONSET_PREBUFFER_FRAMES * RECEIVE_FRAME_FRAMES &&
-			nowMs - speaker.firstQueuedAtMs < RECEIVE_ONSET_MAX_WAIT_MS
+			availableFrames < onset.prebufferFrames * RECEIVE_FRAME_FRAMES &&
+			nowMs - speaker.firstQueuedAtMs < onset.maxWaitMs
 		) {
+			receiveOnsetSilenceFrames += 1;
 			// Prebuffering: contribute silence this tick (not a
 			// real/proof frame) while standing depth builds.
 			any = true;
@@ -2756,11 +2952,12 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 		}
 		speaker.started = true;
 		let frame: Float32Array;
+		let speakerReal = true;
 		if (availableFrames >= RECEIVE_FRAME_FRAMES / 2) {
 			// Real audio: consume per drift servo (stretch a short
 			// remainder up to a full frame instead of holing).
 			const depth = availableFrames / RECEIVE_FRAME_FRAMES;
-			const consume = Math.min(availableFrames, receiveConsumeFrames(depth));
+			const consume = Math.min(availableFrames, receiveConsumeFrames(depth, onset.targetDepthFrames));
 			frame = resampleStereoToFrame(speaker.buffer, consume);
 			speaker.buffer = speaker.buffer.slice(consume * 2);
 			// B-6: the PLC source is stored sanitized (pre-gain),
@@ -2772,7 +2969,16 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			// B-6 per-speaker underrun: a started timeline whose
 			// queue is empty/short at the tick. Onset prebuffer
 			// above is not an underrun (timeline not started).
-			speakerDiagnostics(userId).underrunFrames += 1;
+			// Underrun = starved ticks that still expected audio
+			// (the PLC span); retained silence after it is a pause,
+			// counted separately, never as more underruns.
+			if (speaker.missingTicks === 0) receiveUnderrunEpisodes += 1;
+			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) {
+				speakerDiagnostics(userId).underrunFrames += 1;
+			} else {
+				receiveSpeakerSilenceFrames += 1;
+				speakerReal = false;
+			}
 			// Missing/short: keep the 20 ms timeline with PLC then
 			// explicit silence; drop the speaker only after the
 			// silence tail so a resumed packet lands on-timeline.
@@ -2790,19 +2996,21 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			// PLC. Decode inserts no Opus PLC frames, so a gap the
 			// tick already concealed during the reorder wait is
 			// never lengthened a second time at decode.
-			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) receivedPlcFrames += 1;
+			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) { receivedPlcFrames += 1; receiveTickPlcFrames += 1; }
 			// B4: this PLC/silence frame already bridges one
 			// timeline slot; credit it against a later declared
 			// loss so insertion does not double-conceal.
 			speaker.concealedCreditFrames = Math.min(25, speaker.concealedCreditFrames + 1);
 			speaker.missingTicks += 1;
-			if (speaker.missingTicks > RECEIVE_PLC_FRAMES + RECEIVE_SILENCE_FRAMES) {
+			if (speaker.missingTicks > receiveMaxMissingTicks) receiveMaxMissingTicks = speaker.missingTicks;
+			if (speaker.missingTicks > RECEIVE_SPEAKER_RETENTION_TICKS) {
+				receiveSpeakerTailDrops += 1;
 				receiveSpeakers.delete(userId);
 				continue;
 			}
 		}
 		any = true;
-		anyReal = true;
+		if (speakerReal) anyReal = true;
 		// B-6 mandatory: per-user volume gain, non-finite
 		// zeroing and [-1, 1] clip all happen per speaker
 		// BEFORE the mix sum (PLC frames included: lastFrame
@@ -2998,7 +3206,7 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			receiveSpeakerEvictions += 1;
 			receiveSpeakers.delete(oldest);
 		}
-		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0};
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0, maxPacketFrames: 0, observedExact60msPacket: false, lastQueuedMonoMs: null, lastPacketDurationMs: 0};
 		receiveSpeakers.set(userId, speaker);
 	} else {
 		// Real decoded audio ends the gap the tick PLC bridged:
@@ -3011,6 +3219,48 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 		// LRU touch: actively speaking users are evicted last.
 		receiveSpeakers.delete(userId);
 		receiveSpeakers.set(userId, speaker);
+	}
+	{
+		const samplesPerChannel = Math.floor(samples.length / 2);
+		const pf = receivePacketFrames(samplesPerChannel);
+		if (pf > speaker.maxPacketFrames) speaker.maxPacketFrames = pf;
+		receiveDecodedFrames20ms += samplesPerChannel / RECEIVE_FRAME_FRAMES;
+		// Exact decoded-length buckets: the evidence channel
+		// for the inferred 60 ms claim. Never bucket by the
+		// rounded sizing value — that counted a 10 ms packet
+		// as 20 ms and would manufacture the very duration
+		// distribution under test.
+		if (samplesPerChannel < RECEIVE_FRAME_FRAMES) receivePacketsUnder20ms += 1;
+		else if (samplesPerChannel === RECEIVE_FRAME_FRAMES) receivePackets20ms += 1;
+		else if (samplesPerChannel === RECEIVE_FRAME_FRAMES * 2) receivePackets40ms += 1;
+		else if (samplesPerChannel === RECEIVE_FRAME_FRAMES * 3) receivePackets60ms += 1;
+		else if (samplesPerChannel > RECEIVE_FRAME_FRAMES * 3) receivePacketsOver60ms += 1;
+		else receivePacketsOtherDuration += 1;
+		const diag = speakerDiagnostics(userId);
+		diag.decodedPackets += 1;
+		if (samplesPerChannel === RECEIVE_FRAME_FRAMES * 3) {
+			diag.decodedPackets60ms += 1;
+			speaker.observedExact60msPacket = true;
+		}
+		if (pf > diag.roundedMaxPacketFrames) diag.roundedMaxPacketFrames = pf;
+		// Monotonic, not wall clock: a clock step must not
+		// manufacture or erase a queue gap. Excess subtracts
+		// the PRECEDING packet's duration (cadence), so a
+		// 160 ms gap after a 60 ms packet (100 ms excess) is
+		// distinguishable from one after a 20 ms packet
+		// (140 ms excess); cause remains unnamed either way.
+		const queuedMonoMs = performance.now();
+		if (speaker.lastQueuedMonoMs != null) {
+			const gapMs = queuedMonoMs - speaker.lastQueuedMonoMs;
+			const excessMs = gapMs - speaker.lastPacketDurationMs;
+			if (gapMs > 100) receiveArrivalGapsOver100Ms += 1;
+			if (gapMs > 300) receiveArrivalGapsOver300Ms += 1;
+			if (excessMs > 100) receiveArrivalGapExcessOver100Ms += 1;
+			if (excessMs > 300) receiveArrivalGapExcessOver300Ms += 1;
+			if (excessMs > receiveArrivalGapExcessMaxMs) receiveArrivalGapExcessMaxMs = excessMs;
+		}
+		speaker.lastQueuedMonoMs = queuedMonoMs;
+		speaker.lastPacketDurationMs = samplesPerChannel / 48;
 	}
 	const joined = new Float32Array(speaker.buffer.length + samples.length);
 	joined.set(speaker.buffer);
@@ -3098,6 +3348,10 @@ export function planReceiveLossConcealment(
 			started: true,
 			firstQueuedAtMs: Date.now(),
 			concealedCreditFrames: 0,
+			maxPacketFrames: 0,
+			observedExact60msPacket: false,
+			lastQueuedMonoMs: null,
+			lastPacketDurationMs: 0,
 		};
 		receiveSpeakers.set(userId, speaker);
 	}
@@ -3594,8 +3848,13 @@ export const RECEIVE_JITTER_SAMPLE_CAP = 250;
  * exactly (never compressed, never double-concealed); the
  * per-speaker queue holds at most 30 frames (600 ms,
  * drop-oldest, counted); a starved timeline plays at most
- * 3 PLC decay frames + 2 silence frames, then the speaker
- * is dropped. Loss past this ceiling is silence, counted —
+ * 3 PLC decay frames, then retained explicit silence, and
+ * the speaker is dropped only after
+ * RECEIVE_SPEAKER_RETENTION_TICKS starved ticks (the old
+ * 3 PLC + 2 silence drop contradicted retention and is not
+ * the contract). maxLostFramesPerPacket is a concealment
+ * CAP (the 60 ms Opus maximum), not an observed packet
+ * length. Loss past this ceiling is silence, counted —
  * never recovered audio, and never claimed as such. */
 export const DISCORD_RECEIVE_NACK_AVAILABLE = false;
 export const DISCORD_RECEIVE_LOSS_CEILING = {
@@ -3605,7 +3864,7 @@ export const DISCORD_RECEIVE_LOSS_CEILING = {
 	maxLostFramesPerPacket: 3,
 	queueCapFrames: RECEIVE_QUEUE_CAP_FRAMES,
 	plcDecayFrames: RECEIVE_PLC_FRAMES,
-	silenceTailFrames: RECEIVE_SILENCE_FRAMES,
+	retainedSilenceTicks: RECEIVE_SPEAKER_RETENTION_TICKS,
 } as const;
 
 /** Whether a UDP datagram is RTCP-shaped (v2, PT 200-207).
@@ -3666,6 +3925,16 @@ export class RtpReorderBuffer {
 	private lastReleasedSeq: number | null = null;
 	private lastReleasedTimestamp: number | null = null;
 	private frameSamples = 960;
+	/** True only after a contiguous timestamp step was actually
+	 * observed; before that frameSamples is the 20 ms default
+	 * and must not be read as a measured packet length. */
+	private frameSamplesLearned = false;
+
+	/** Learned timestamp-step length in samples, or null while
+	 * only the 20 ms default exists (unlearned). */
+	learnedFrameSamples(): number | null {
+		return this.frameSamplesLearned ? this.frameSamples : null;
+	}
 	/** B-2/B-4: timestamp anchor + rolling transit delays
 	 * (arrival - timestamp/48, anchor-relative). RTP timestamp
 	 * origins are random per SSRC and Discord sends the Bot no
@@ -3762,6 +4031,8 @@ export class RtpReorderBuffer {
 	private clearTimeline(): void {
 		this.lastReleasedSeq = null;
 		this.lastReleasedTimestamp = null;
+		this.frameSamples = 960;
+		this.frameSamplesLearned = false;
 		this.anchorTimestamp = null;
 		this.transitsMs = [];
 	}
@@ -3784,6 +4055,7 @@ export class RtpReorderBuffer {
 			const delta = rtpTimestampDiff(timestamp, this.lastReleasedTimestamp);
 			if (delta >= 120 && delta <= 2880) {
 				this.frameSamples = delta;
+				this.frameSamplesLearned = true;
 			} else if (delta - this.frameSamples >= 960) {
 				release.dtxGapFrames += Math.round((delta - this.frameSamples) / 960);
 			}
@@ -5895,6 +6167,36 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveContractCounterFailures,
 		receiveDtxGapFrames,
 		receiveDeclaredLostFrames,
+		receiveDecodedFrames20ms,
+		receivePacketsUnder20ms,
+		receivePackets20ms,
+		receivePackets40ms,
+		receivePackets60ms,
+		receivePacketsOver60ms,
+		receivePacketsOtherDuration,
+		receiveSpeakersRoundedMax0Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 0).length,
+		receiveSpeakersRoundedMax1Frame: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 1).length,
+		receiveSpeakersRoundedMax2Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 2).length,
+		receiveSpeakersRoundedMax3Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 3).length,
+		receiveSpeakersRoundedMaxOtherFrames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames > 3).length,
+		receiveSpeakersExact60msObserved: [...receiveSpeakers.values()].filter((s) => s.observedExact60msPacket).length,
+		receiveRtpUnlearnedSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() == null).length,
+		receiveRtpLearned20msSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() === 960).length,
+		receiveRtpLearned40msSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() === 1920).length,
+		receiveRtpLearned60msSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() === 2880).length,
+		receiveRtpLearnedOtherSpeakers: [...reorderBySsrc.values()].filter((e) => { const v = e.buffer.learnedFrameSamples(); return v != null && v !== 960 && v !== 1920 && v !== 2880; }).length,
+		receiveMaxMissingTicks,
+		receiveTickPlcFrames,
+		receiveUnderrunEpisodes,
+		receiveSpeakerSilenceFrames,
+		receiveSpeakerTailDrops,
+		receiveOnsetSilenceFrames,
+		receiveArrivalGapsOver100Ms,
+		receiveArrivalGapsOver300Ms,
+		receiveArrivalGapExcessOver100Ms,
+		receiveArrivalGapExcessOver300Ms,
+		receiveArrivalGapExcessMaxMs: Math.round(receiveArrivalGapExcessMaxMs * 10) / 10,
+		receiveLastPacketPeakDb: Math.round(receiveLastPacketPeakDb * 10) / 10,
 		receiveAdaptiveWindowMs:
 			reorderBySsrc.size === 0
 				? RECEIVE_REORDER_WINDOW_MS
@@ -5920,6 +6222,9 @@ export function getDiscordBotState(): DiscordBotState {
 					underrunFrames: d.underrunFrames,
 					nonFiniteSamples: d.nonFiniteSamples,
 					clippedSamples: d.clippedSamples,
+					decodedPackets: d.decodedPackets,
+					decodedPackets60ms: d.decodedPackets60ms,
+					roundedMaxPacketFrames: d.roundedMaxPacketFrames,
 				},
 			]),
 		),
@@ -7926,7 +8231,11 @@ export async function joinDiscordVoice(
 						for (let i = 0; i < samples.length; i++) {
 							samples[i] = pcm.readInt16LE(i * 2) / 32768;
 						}
-						receivePeakDb = pcmPeakDb(samples);
+						receiveLastPacketPeakDb = pcmPeakDb(samples);
+					// Episode max, not last packet: Discord ends an
+					// utterance with silence frames, so last-packet
+					// read -120 dB beside a 0 dB speaker peak (.88).
+					if (receiveLastPacketPeakDb > receivePeakDb) receivePeakDb = receiveLastPacketPeakDb;
 						queueReceivedPcm(userId, samples);
 					} catch {
 						// One bad packet must not drop receive; count it
@@ -8121,8 +8430,13 @@ export function leaveDiscordVoice(): DiscordBotState {
 	voiceStatus = 'idle';
 	receiving = false;
 	receivingBeforeDeafen = false;
-	resetReceivePlaybackProof();
-	receivedPcmBytes = 0;
+	// Evidence retention: do NOT reset playback proof here.
+	// Hop counters already survive leave, so resetting only
+	// sink/decoded bytes made every post-leave debug copy name
+	// mainSinkFrames as the first zero of an episode that had
+	// in fact forwarded 10431 bus-252 frames (.88). Proof
+	// reads 'idle' while not receiving, and join / receiving
+	// enable reset BOTH scopes together before any new packet.
 	botSelfMute = false;
 	botSelfDeaf = false;
 	botServerMute = false;
