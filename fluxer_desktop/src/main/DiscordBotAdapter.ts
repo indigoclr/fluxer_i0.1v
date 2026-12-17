@@ -491,6 +491,15 @@ export interface DiscordBotState {
 	readonly receiveSpeakingStarts: number;
 	readonly receiveSubscriptions: number;
 	readonly receiveReorderResyncs: number;
+	/** Buffered reorder packets dropped by SSRC-cap eviction
+	 * or teardown, and library-handler exceptions during
+	 * release delivery (D1/D2: named, never silent; a deliver
+	 * exception never re-pushes the current packet). */
+	readonly receiveReorderDroppedPackets: number;
+	readonly receiveDeliverErrors: number;
+	/** Distinct RTP SSRCs seen by reorder wrapper; growth
+	 * with speakingStarts=0 names SSRC->user mapping absence. */
+	readonly receiveUdpSsrcs: number;
 	/** First broken arrival hop, or 'proven' once the renderer
 	 * sink accepted frames. See evaluateDiscordReceiveArrival. */
 	readonly receiveArrivalStage: DiscordReceiveArrivalStage;
@@ -1515,6 +1524,9 @@ let receiveUdpReleasedPackets = 0;
 let receiveSpeakingStarts = 0;
 let receiveSubscriptions = 0;
 let receiveReorderResyncs = 0;
+let receiveReorderDroppedPackets = 0;
+let receiveDeliverErrors = 0;
+const receiveUdpSsrcSet = new Set<number>();
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
  * after a proof reset is baseline only, like sink frames. */
@@ -1526,6 +1538,8 @@ const receiveRendererCounterBaselines: Record<string, number | null> = {
 let receivePeakDb = -120;
 let botSelfMute = false;
 let botSelfDeaf = false;
+let botVoiceStateFromGateway = false;
+let receivingBeforeDeafen = false;
 let botServerMute = false;
 let botServerDeaf = false;
 let lastSpeakerId: string | null = null;
@@ -1935,7 +1949,10 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 		}
 	}
 	if (!any) return null;
-	for (let i = 0; i < mix.length; i++) mix[i] = Math.max(-1, Math.min(1, mix[i] ?? 0));
+	// Soft-knee limiter: below 0.8 unchanged (single-speaker
+	// level/volume proof exact), above compresses toward 1.0
+	// instead of hard-clipping multi-speaker sums into crackle.
+	for (let i = 0; i < mix.length; i++) { const v = mix[i] ?? 0; const a = Math.abs(v); mix[i] = a <= 0.8 ? v : Math.sign(v) * (0.8 + 0.2 * Math.tanh((a - 0.8) / 0.2)); }
 	return {frame: mix, real: anyReal};
 }
 
@@ -2341,6 +2358,10 @@ export class RtpReorderBuffer {
 	private gapSinceMs: number | null = null;
 	private lastPushAtMs: number | null = null;
 
+	get bufferedCount(): number {
+		return this.buffered.size;
+	}
+
 	get hasGap(): boolean {
 		return this.gapSinceMs != null && this.buffered.size > 0;
 	}
@@ -2480,6 +2501,7 @@ const lastReceiveResubscribeAtMs = new Map<string, number>();
 function clearReceiveReorder(): void {
 	for (const entry of reorderBySsrc.values()) {
 		if (entry.timer != null) clearTimeout(entry.timer);
+		receiveReorderDroppedPackets += entry.buffer.bufferedCount;
 	}
 	reorderBySsrc.clear();
 	lastReceiveDataAtMs.clear();
@@ -2496,7 +2518,7 @@ function clearReceiveReorder(): void {
  * wrapper failure falls back to the original handler untouched —
  * receive must never break because of this layer.
  */
-function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
+export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return;
 	const original = receiver.onUdpMessage.bind(receiver);
 	const deliver = (_ssrc: number, release: RtpRelease): void => {
@@ -2510,7 +2532,18 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 		// while the reorder window ran, and bridges any remainder
 		// if the queue empties. Inserting Opus PLC here too
 		// lengthened the same gap twice.
-		for (const packet of release.packets) original(packet);
+		for (const packet of release.packets) {
+			try {
+				original(packet);
+			} catch {
+				// D2: a library-handler exception must never
+				// re-push the current packet (double delivery /
+				// out-of-order decode). Count it by name and
+				// stop this release; later packets continue.
+				receiveDeliverErrors += 1;
+				break;
+			}
+		}
 	};
 	// Flush timer with re-arm: after a flush, a remaining gap
 	// (second missing sequence behind the released run) gets a
@@ -2529,6 +2562,7 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 			} catch {
 				// Flush failure must not break the connection;
 				// buffered packets release on later arrivals.
+				receiveDeliverErrors += 1;
 			}
 			armFlush(entry, ssrc);
 		}, delayMs);
@@ -2540,11 +2574,16 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 			// RTP v2, Opus payload type 120, 12-byte header — the
 			// only packets the library itself would accept.
 			if (msg.length < 12 || (msg[0]! >> 6) !== 2 || (msg[1]! & 0x7f) !== 120) {
-				original(msg);
+				try {
+					original(msg);
+				} catch {
+					receiveDeliverErrors += 1;
+				}
 				return;
 			}
 			const seq = msg.readUInt16BE(2);
 			const ssrc = msg.readUInt32BE(8);
+			if (receiveUdpSsrcSet.size < 512) receiveUdpSsrcSet.add(ssrc);
 			let entry = reorderBySsrc.get(ssrc);
 			if (entry == null) {
 				// Bounded by SSRC churn: evict the oldest entry
@@ -2553,16 +2592,32 @@ function installReceiveReorder(receiver: VoiceReceiverLike | undefined): void {
 					const oldest = reorderBySsrc.keys().next().value as number;
 					const evicted = reorderBySsrc.get(oldest);
 					if (evicted?.timer != null) clearTimeout(evicted.timer);
+					receiveReorderDroppedPackets += evicted?.buffer.bufferedCount ?? 0;
 					reorderBySsrc.delete(oldest);
 				}
 				entry = {buffer: new RtpReorderBuffer(), timer: null};
 				reorderBySsrc.set(ssrc, entry);
 			}
 			const current = entry;
-			deliver(ssrc, current.buffer.push(seq, msg, Date.now()));
-			armFlush(current, ssrc);
+			const release = current.buffer.push(seq, msg, Date.now());
+			// Deliver outside the fallback catch: if delivery
+			// throws, original(msg) here would re-push a packet
+			// the buffer may already have released (D2).
+			try {
+				deliver(ssrc, release);
+				armFlush(current, ssrc);
+			} catch {
+				receiveDeliverErrors += 1;
+			}
+			return;
 		} catch {
-			original(msg);
+			// Parse/push failure before any release: fall back
+			// to the library handler untouched, exactly once.
+			try {
+				original(msg);
+			} catch {
+				receiveDeliverErrors += 1;
+			}
 		}
 	};
 }
@@ -3444,6 +3499,9 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveSpeakingStarts,
 		receiveSubscriptions,
 		receiveReorderResyncs,
+		receiveReorderDroppedPackets,
+		receiveDeliverErrors,
+		receiveUdpSsrcs: receiveUdpSsrcSet.size,
 		receiveArrivalStage: evaluateDiscordReceiveArrival({
 			receiving,
 			deafened: discordBotDeafened(),
@@ -3907,6 +3965,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 		// can work at all; track it (and surface the block reason)
 		// instead of silently sending into a server mute.
 		if (active.user?.id != null && (newState.id === active.user.id || newState.member?.user?.id === active.user.id)) {
+			botVoiceStateFromGateway = true;
 			botSelfMute = newState.selfMute ?? false;
 			botSelfDeaf = newState.selfDeaf ?? false;
 			botServerMute = newState.serverMute ?? false;
@@ -3915,7 +3974,14 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			// A server mute/deaf landing mid-send/receive stops the
 			// local gate too: state must not keep claiming success.
 			if (sending && discordSendBlockReason() != null) resetSending();
+			if (discordReceiveBlockReason() == null && receivingBeforeDeafen && voiceStatus === 'ready') {
+				// Deafen lifted: resume receive automatically if
+				// it was on before deafen (manual toggle not needed).
+				receivingBeforeDeafen = false;
+				setDiscordReceiving(true);
+			}
 			if (discordReceiveBlockReason() != null) {
+				if (receiving) receivingBeforeDeafen = true;
 				// Deafen silences receive playback even when the
 				// receive toggle was already off but PCM is still
 				// queued: drop streams/queue, not just the flag.
@@ -4765,6 +4831,9 @@ export async function joinDiscordVoice(
 		receiveSpeakingStarts = 0;
 		receiveSubscriptions = 0;
 		receiveReorderResyncs = 0;
+		receiveReorderDroppedPackets = 0;
+		receiveDeliverErrors = 0;
+		receiveUdpSsrcSet.clear();
 		receivePeakDb = -120;
 		// Opus decoder for receive playback (direct dependency,
 		// shipped in the portable build). Missing decoder degrades
@@ -4810,6 +4879,10 @@ export async function joinDiscordVoice(
 			if (connection !== current) return;
 			daveTransitionId = typeof transitionId === 'number' ? transitionId : daveTransitionId;
 			daveTransitionedAtMs = Date.now();
+			// Old-epoch packets held by reorder must not be
+			// delivered under the new DAVE epoch: one transport
+			// decrypt failure destroys the subscription stream.
+			clearReceiveReorder();
 			// Packets/PCM from before this transition do not
 			// prove egress under the new DAVE epoch: re-baseline
 			// an awaiting proof.
@@ -5063,10 +5136,15 @@ export async function joinDiscordVoice(
 		voiceGuildId = guildId;
 		voiceChannelId = channelId;
 		lastError = null;
-		botSelfMute = guild.members.me?.voice?.selfMute ?? false;
-		botSelfDeaf = guild.members.me?.voice?.selfDeaf ?? false;
-		botServerMute = guild.members.me?.voice?.serverMute ?? false;
-		botServerDeaf = guild.members.me?.voice?.serverDeaf ?? false;
+		// Gateway voiceStateUpdate is authoritative; a stale
+		// member cache must not overwrite it and block the
+		// auto-receive below with a phantom deafen.
+		if (!botVoiceStateFromGateway) {
+			botSelfMute = guild.members.me?.voice?.selfMute ?? false;
+			botSelfDeaf = guild.members.me?.voice?.selfDeaf ?? false;
+			botServerMute = guild.members.me?.voice?.serverMute ?? false;
+			botServerDeaf = guild.members.me?.voice?.serverDeaf ?? false;
+		}
 		botCanSpeak = channelPerms == null || channelPerms.has('Speak') || channelPerms.has('Administrator');
 		refreshBotVoiceBlockError();
 		// Joining a voice channel means hearing it: receiving
