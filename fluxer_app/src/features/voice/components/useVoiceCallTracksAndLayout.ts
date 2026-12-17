@@ -362,17 +362,19 @@ export function useVoiceCallTracksAndLayout({channel, expandedUserIds}: UseVoice
 			const presentation = audioSharePresentationForTrackRef(trackRef);
 			if (!presentation) continue;
 			current.add(trackRef.participant.identity);
-			const audioCounted = noteAudioShareAudioPublished(
-				trackRef.participant.identity,
-				presentation.audio.trackSid,
-			);
+			// Pre-PCM presentation: video counts now, audio
+			// counts only once it is actually live (unmuted).
+			const audioCounted =
+				presentation.audioLive &&
+				noteAudioShareAudioPublished(trackRef.participant.identity, presentation.audio?.trackSid);
 			const videoCounted =
 				presentation.video != null &&
 				noteAudioShareVideoPublished(trackRef.participant.identity, presentation.video.trackSid);
 			if (audioCounted || videoCounted) {
 				logger.info('Audio-share publications observed', {
 					participantIdentity: trackRef.participant.identity,
-					audioTrackSid: presentation.audio.trackSid ?? null,
+					audioTrackSid: presentation.audio?.trackSid ?? null,
+					audioLive: presentation.audioLive,
 					videoTrackSid: presentation.video?.trackSid ?? null,
 					arrival: getAudioShareArrivalCounters(),
 				});
