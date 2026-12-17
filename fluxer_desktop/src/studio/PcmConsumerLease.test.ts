@@ -436,11 +436,11 @@ describe('H-6/H-7 chain diagnostics', () => {
 
 	it('wiring: truthful preload ack, claim in replies, one debug body, forwarded after send', () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8');
-		const preload = readFileSync(join(here, '../preload/index.ts'), 'utf8');
+		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8').replace(/\r\n/g, '\n');
+		const preload = readFileSync(join(here, '../preload/index.ts'), 'utf8').replace(/\r\n/g, '\n');
 		// Outcome classification lives in the identity-bound
 		// registry the preload dispatches through.
-		const ackRegistry = readFileSync(join(here, 'PcmSubscriberAck.ts'), 'utf8');
+		const ackRegistry = readFileSync(join(here, 'PcmSubscriberAck.ts'), 'utf8').replace(/\r\n/g, '\n');
 		expect(preload).toContain('studioPcmSubscribers.dispatch(frame)');
 		expect(ackRegistry).toContain("'noSubscriber'");
 		expect(ackRegistry).toContain("'allExceptions'");
@@ -902,7 +902,7 @@ describe('C-2 explicit operation binding: new episode -> re-election -> proof th
 
 	it('StudioIpc wiring: explicit operations bound, probe silent + unforwarded, clearScreen forgets lanes', () => {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8');
+		const ipc = readFileSync(join(here, '../main/StudioIpc.ts'), 'utf8').replace(/\r\n/g, '\n');
 		// Explicit only from the operations themselves.
 		expect(ipc).toContain("{explicitOperation: 'discord-join'}");
 		expect(ipc).toContain("{explicitOperation: 'discord-receiving-on'}");
