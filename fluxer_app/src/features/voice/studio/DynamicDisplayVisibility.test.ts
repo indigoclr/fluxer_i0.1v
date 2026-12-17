@@ -129,4 +129,25 @@ describe('createDynamicDisplayRef (late-appearing root)', () => {
 		intersectionCallbacks[intersectionCallbacks.length - 1]?.([{isIntersecting: true}]);
 		expect(seen3).toEqual([true, false, true]);
 	});
+
+	it('uses the newest record when one callback queues several', () => {
+		const {intersectionCallbacks} = stubDom('visible');
+		const seen: Array<boolean> = [];
+		const ref = createDynamicDisplayRef((visible) => seen.push(visible));
+		ref(fakeElement());
+		expect(seen).toEqual([true]);
+		// Scrolled out and back within one frame: the callback
+		// carries [out, in]; reading entries[0] latched false
+		// (meters dead) until the next intersection change.
+		intersectionCallbacks[intersectionCallbacks.length - 1]?.([
+			{isIntersecting: false},
+			{isIntersecting: true},
+		]);
+		expect(seen).toEqual([true]);
+		intersectionCallbacks[intersectionCallbacks.length - 1]?.([
+			{isIntersecting: true},
+			{isIntersecting: false},
+		]);
+		expect(seen).toEqual([true, false]);
+	});
 });
