@@ -13,6 +13,11 @@ import {vst3BlacklistKey} from '@electron/studio/Vst3Host';
 import {lowSpecHooks, type MachineSpec, type QualityTier} from '@electron/studio/QualityTier';
 import {builtinPluginDisplayName} from '@fluxer/desktop_ipc/src/DesktopLabels';
 import {app} from 'electron';
+import {
+	StudioEngineStdinWriter,
+	type StudioEngineStdinCounters,
+	type StudioEngineStdinKind,
+} from '@electron/main/StudioEngineStdin';
 
 const logger = createChildLogger('StudioEngine');
 
@@ -100,6 +105,17 @@ export interface StudioEngineLevels {
 /** Measured 1 Hz latency diagnostics from the native engine. */
 export interface StudioEngineLatencyDiagnostics {
 	readonly tickLateMs: number;
+	/** Cumulative late-tick loss since engine start (tickLateMs
+	 * above stays the per-second maximum): resynced late ticks,
+	 * their total lateness, and whole 5 ms ticks contained in it.
+	 * Absent on old engines; never a window value. */
+	readonly tickLateCount?: number;
+	readonly tickLateTotalMs?: number;
+	readonly tickLateLostTicks?: number;
+	/** Bounded editor load-attempt latch: current size (not
+	 * cumulative) and cumulative evictions since engine start. */
+	readonly editorLoadAttempts?: number;
+	readonly editorLoadAttemptEvictions?: number;
 	readonly captureRingMs: number;
 	readonly captureRingMicMs: number;
 	readonly captureRingInputMs: number;
@@ -616,6 +632,23 @@ export interface StudioEngineStatus {
 	readonly restartBudgetRetries: number;
 	/** PCM frames dropped because a sequence gap was observed. */
 	readonly droppedPcmFrames: number;
+	/** Bus-253 (Discord Master-only) frames dropped in main's
+	 * parser (empty, non-stereo, duplicate/out-of-order seq):
+	 * the one live bus whose parser drops were silent. */
+	readonly discordMasterPcmDroppedFrames: number;
+	/** Corrupt FXP header events (channels/frames out of range)
+	 * that forced a 1-byte resync; renderer malformedPcmFrames
+	 * counts IPC frame shape and can never see these. */
+	readonly pcmCorruptHeaderResyncs: number;
+	/** Bytes discarded while resyncing (garbage before a magic,
+	 * no-magic chunks beyond a partial-magic tail, corrupt skip). */
+	readonly pcmResyncDiscardedBytes: number;
+	/** Well-framed frames on unknown/retired buses, ignored. */
+	readonly pcmUnknownBusFrames: number;
+	/** PCM consumer callbacks that threw (frame consumed, seq
+	 * already advanced, parser continued). Discord's deferred
+	 * handler runs later and has its own StudioIpc counter. */
+	readonly pcmCallbackExceptions: number;
 	readonly activity: ActivityState;
 	readonly monitorMode: boolean;
 	/** True while activity demands the engine (call/live/Discord/UI). */
@@ -631,6 +664,11 @@ export interface StudioEngineStatus {
 	readonly engineGeneration: number;
 	readonly spawnFailures: number;
 	readonly spawnRetries: number;
+	/** stdin backpressure hop: coalesced/dropped commands and
+	 * the pending tail while the engine stops reading (see
+	 * StudioEngineStdin). Cumulative across generations;
+	 * pendingNow/blockedNow are current. */
+	readonly stdinBackpressure: StudioEngineStdinCounters;
 }
 
 export interface StudioEngineCallbacks {
@@ -688,6 +726,12 @@ const PCM_BUS_SHARE_DIRECT = 2;
 const PCM_BUS_DISCORD = 253;
 /** Discord mix containing direct-share audio (proof-gated). */
 const PCM_BUS_DISCORD_WITH_SHARE = 252;
+/** FXP samples are f32 LE. On a little-endian host an aligned
+ * payload copies as one Float32Array slice instead of a
+ * readFloatLE call per sample (480 per 5 ms stereo frame, the
+ * parser's measured hot spot); anything else keeps the exact
+ * per-sample decode. */
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const MAX_PCM_CHANNELS = 8;
 const MAX_PCM_FRAMES_PER_PACKET = 48000; // 1 s at 48 kHz; anything larger is corruption
 const MAX_RESTARTS = 5;
@@ -2474,6 +2518,31 @@ export function parseEngineEvent(line: string): StudioEngineEvent | null {
 				captureRingMicMs: num(raw.captureRingMicMs),
 				captureRingInputMs: num(raw.captureRingInputMs),
 				engineProcessMsMax: num(raw.engineProcessMsMax),
+				// Cumulative-since-engine-start counters preserve
+				// absence (old engine = unknown, never fabricated 0);
+				// fractional / negative / non-finite counts are
+				// malformed and dropped, total ms may be fractional.
+				...(parseSuppressionCount(raw.tickLateCount) != null
+					? {tickLateCount: parseSuppressionCount(raw.tickLateCount) as number}
+					: {}),
+				...(typeof raw.tickLateTotalMs === 'number' &&
+				Number.isFinite(raw.tickLateTotalMs) &&
+				raw.tickLateTotalMs >= 0
+					? {tickLateTotalMs: raw.tickLateTotalMs}
+					: {}),
+				...(parseSuppressionCount(raw.tickLateLostTicks) != null
+					? {tickLateLostTicks: parseSuppressionCount(raw.tickLateLostTicks) as number}
+					: {}),
+				...(parseSuppressionCount(raw.editorLoadAttempts) != null
+					? {editorLoadAttempts: parseSuppressionCount(raw.editorLoadAttempts) as number}
+					: {}),
+				...(parseSuppressionCount(raw.editorLoadAttemptEvictions) != null
+					? {
+							editorLoadAttemptEvictions: parseSuppressionCount(
+								raw.editorLoadAttemptEvictions,
+							) as number,
+						}
+					: {}),
 				...(typeof raw.fixedCaptureFrames === 'number' &&
 				Number.isFinite(raw.fixedCaptureFrames)
 					? {fixedCaptureFrames: raw.fixedCaptureFrames}
@@ -2843,6 +2912,9 @@ export const CRASH_ISOLATION_REASON =
 export class StudioEngine {
 	private readonly callbacks: StudioEngineCallbacks;
 	private child: ChildProcessWithoutNullStreams | null = null;
+	/** Bounded stdin writer (latest-only coalescing + drain);
+	 * attached per child, counters cumulative. */
+	private readonly stdinWriter = new StudioEngineStdinWriter();
 	private binaryPath: string | null = null;
 	private ready = false;
 	private version: string | null = null;
@@ -2932,6 +3004,12 @@ export class StudioEngine {
 	 * Master drops were silent, so engine-emitted vs
 	 * renderer-received could not be reconciled. */
 	private masterPcmDroppedFrames = 0;
+	/** Bus-253 counterpart of masterPcmDroppedFrames. */
+	private discordMasterPcmDroppedFrames = 0;
+	private pcmCorruptHeaderResyncs = 0;
+	private pcmResyncDiscardedBytes = 0;
+	private pcmUnknownBusFrames = 0;
+	private pcmCallbackExceptions = 0;
 
 	private profile: StudioProfile | null = null;
 	private activity: ActivityState = IDLE_ACTIVITY;
@@ -3314,6 +3392,36 @@ export class StudioEngine {
 		return this.masterPcmDroppedFrames;
 	}
 
+	/** Bus-253 parser drops (hop evidence, like bus 1). */
+	public getDiscordMasterPcmDroppedFrames(): number {
+		return this.discordMasterPcmDroppedFrames;
+	}
+
+	/** Parser corruption/consumer counters (hop evidence for
+	 * pcmRouting; same values status reports). */
+	public getPcmParserCounters(): {
+		pcmCorruptHeaderResyncs: number;
+		pcmResyncDiscardedBytes: number;
+		pcmUnknownBusFrames: number;
+		pcmCallbackExceptions: number;
+	} {
+		return {
+			pcmCorruptHeaderResyncs: this.pcmCorruptHeaderResyncs,
+			pcmResyncDiscardedBytes: this.pcmResyncDiscardedBytes,
+			pcmUnknownBusFrames: this.pcmUnknownBusFrames,
+			pcmCallbackExceptions: this.pcmCallbackExceptions,
+		};
+	}
+
+	/** Count one parser drop under its bus's named counter;
+	 * every live bus has one, so no drop is silent. */
+	private countPcmParserDrop(bus: number): void {
+		if (bus === PCM_BUS_MASTER) this.masterPcmDroppedFrames += 1;
+		else if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
+		else if (bus === PCM_BUS_DISCORD_WITH_SHARE) this.discordSharePcmDroppedEvents += 1;
+		else if (bus === PCM_BUS_DISCORD) this.discordMasterPcmDroppedFrames += 1;
+	}
+
 	public getStatus(): StudioEngineStatus {
 		const binaryPath = this.child != null ? this.binaryPath : locateStudioEngineBinary();
 		return {
@@ -3340,6 +3448,8 @@ export class StudioEngine {
 			restartCount: this.restartCount,
 			restartBudgetRetries: this.restartBudgetRetries,
 			droppedPcmFrames: this.droppedPcmFrames,
+			discordMasterPcmDroppedFrames: this.discordMasterPcmDroppedFrames,
+			...this.getPcmParserCounters(),
 			activity: this.activity,
 			monitorMode: this.activity.studioUiVisible && !this.activity.inCall && !this.activity.liveSharing && !this.activity.discordSending,
 			desiredRunning: this.desiredRunning,
@@ -3348,6 +3458,7 @@ export class StudioEngine {
 			engineGeneration: this.engineGeneration,
 			spawnFailures: this.gateAckCounters.spawnFailures,
 			spawnRetries: this.gateAckCounters.spawnRetries,
+			stdinBackpressure: this.stdinWriter.snapshot(),
 			stopReason:
 				this.child != null
 					? null
@@ -3583,7 +3694,7 @@ export class StudioEngine {
 		// The open set is cleared by the editor-closed event, so a
 		// plugin that ignores the close keeps holding the engine
 		// exactly as long as its window is actually open.
-		this.send({type: 'close-editor', slotId});
+		this.send({type: 'close-editor', slotId}, 'editor', slotId);
 		return {ok: true, error: null};
 	}
 
@@ -3594,7 +3705,7 @@ export class StudioEngine {
 			slotId,
 			alwaysOnTop: this.profile?.settings.pluginEditorAlwaysOnTop === true,
 			...(position != null ? {x: position.x, y: position.y} : {}),
-		});
+		}, 'editor', slotId);
 		// Arm from the request as a backstop (a wedged engine
 		// that never starts creation still faults by deadline),
 		// unless the slot is already known to be loading: the
@@ -3671,10 +3782,10 @@ export class StudioEngine {
 	}
 	/** Apply always-on-top to all open popups immediately. */
 	public setEditorAlwaysOnTop(alwaysOnTop: boolean): void {
-		this.send({type: 'editor-always-on-top', alwaysOnTop});
+		this.send({type: 'editor-always-on-top', alwaysOnTop}, 'editor-always-on-top');
 	}
 	public ping(): void {
-		this.send({type: 'ping'});
+		this.send({type: 'ping'}, 'ping');
 	}
 
 	/** Immediate stop (app quit / explicit teardown). No restart, no blacklist. */
@@ -3711,24 +3822,21 @@ export class StudioEngine {
 		this.restartTimer = null;
 	}
 
-	private send(command: Record<string, unknown>): boolean {
-		return this.sendRaw(JSON.stringify(command));
+	private send(command: Record<string, unknown>, kind: StudioEngineStdinKind, editorSlotId?: string): boolean {
+		return this.sendRaw(JSON.stringify(command), kind, editorSlotId);
 	}
 
-	/** Write an already-serialized command line (configure/activity
-	 * dedupe on the JSON, so serializing twice was pure waste). */
-	private sendRaw(json: string): boolean {
+	/** Offer an already-serialized command line (configure/activity
+	 * dedupe on the JSON, so serializing twice was pure waste) to
+	 * the bounded stdin writer: written now, or held as the latest
+	 * pending intent while the engine is not reading. True means
+	 * written-or-held, so dedupe state may be recorded; a rejected
+	 * command stays retryable. See StudioEngineStdin for the
+	 * per-kind coalescing and flush-order contract. */
+	private sendRaw(json: string, kind: StudioEngineStdinKind, editorSlotId?: string): boolean {
 		const child = this.child;
 		if (child == null || child.stdin.destroyed || !child.stdin.writable) return false;
-		try {
-			child.stdin.write(`${json}\n`);
-			return true;
-		} catch (error) {
-			logger.warn('Failed to write studio engine command', {
-				message: error instanceof Error ? error.message : String(error),
-			});
-			return false;
-		}
+		return this.stdinWriter.offer(kind, json, editorSlotId);
 	}
 
 	private sendConfigure(): void {
@@ -3786,10 +3894,12 @@ export class StudioEngine {
 			configureSequence: this.configureSequence,
 			profile: profileForEngine,
 		});
-		// Only remember it once actually written: a failed write
-		// (engine dying) must not dedupe the retry on the next
-		// process/report.
-		if (this.sendRaw(json)) {
+		// Only remember it once written-or-held by the stdin
+		// writer: a rejected command (engine dying/gone) must not
+		// dedupe the retry on the next process/report. A held
+		// configure is the latest intent and flushes on drain;
+		// exit resets this dedupe before the respawn re-send.
+		if (this.sendRaw(json, 'configure')) {
 			this.lastConfigureJson = json;
 			this.lastConfigureFingerprint = fingerprint;
 			this.lastConfigureProfile = this.profile;
@@ -3798,8 +3908,14 @@ export class StudioEngine {
 		}
 	}
 
-	/** Effective Master gate right now (same OR as
-	 * sendActivity), noted into the PCM gate epoch. */
+	/** Effective Master gate right now, noted into the PCM
+	 * gate epoch. Same OR as sendActivity PLUS the
+	 * provisional gate-ack lift: the lift unblocks the wire
+	 * only to obtain proof and every snapshot still reports
+	 * failed, so frames parsed during it must stamp closed
+	 * in the latched epoch. Stamping them open fed unproven
+	 * samples and spent the epoch change before the ack,
+	 * leaving no ring flush when proof actually landed. */
 	private noteMasterGateEpoch(): {gateEpoch: number; gateOpen: boolean} {
 		return this.masterGateEpochTracker.note({
 			voiceSendMuted: this.activity.voiceSendMuted === true,
@@ -3807,7 +3923,8 @@ export class StudioEngine {
 			masterSendBlocked:
 				this.activity.masterSendBlocked === true ||
 				this.fixedInputError != null ||
-				this.gateAckFailed,
+				this.gateAckFailed ||
+				this.gateAckProvisionalLift,
 		});
 	}
 
@@ -3846,7 +3963,7 @@ export class StudioEngine {
 			screenSeq: this.screenReportSeq,
 			...effective,
 		});
-		if (this.sendRaw(json)) {
+		if (this.sendRaw(json, 'activity')) {
 			this.lastActivityJson = baseJson;
 			this.lastSentGateSeq = gateSeq;
 		}
@@ -5322,6 +5439,26 @@ export class StudioEngine {
 		child.stdout.on('data', (chunk: Buffer) => this.handlePcmChunk(chunk, child));
 		child.stderr.on('data', (chunk: Buffer) => this.handleStderrChunk(chunk, child));
 		child.stdin.on('error', () => undefined); // EPIPE on engine death is expected
+		// Bounded stdin for THIS generation: write() returning
+		// false means Node accepted the line and the engine is
+		// behind; the writer then holds only the latest intent
+		// per kind until 'drain'. A stale child's drain can never
+		// flush the new generation's tail.
+		this.stdinWriter.attach({
+			write: (line) => {
+				try {
+					return child.stdin.write(line) ? 'written' : 'backpressured';
+				} catch (error) {
+					logger.warn('Failed to write studio engine command', {
+						message: error instanceof Error ? error.message : String(error),
+					});
+					return 'failed';
+				}
+			},
+		});
+		child.stdin.on('drain', () => {
+			if (this.child === child) this.stdinWriter.drain();
+		});
 		child.on('error', (error) => {
 			// Spawn failure (ENOENT/EACCES/wrong arch) before
 			// ready: no plug-in ran, so no crash strike may be
@@ -5335,8 +5472,9 @@ export class StudioEngine {
 		// but no 'exit'; without this the dead child blocks respawn.
 		child.on('close', (code, signal) => this.handleExit(child, code, signal));
 		logger.info('Studio engine spawned', {binaryPath, pid: child.pid});
-		// stdin is an ordered pipe: configure/activity land before any
-		// later command even if the engine is still starting up.
+		// stdin order is owned by the writer: configure/activity land
+		// before any editor even if the engine is still starting up
+		// or the configure itself backpressures the pipe.
 		this.sendConfigure();
 		this.sendActivity();
 		// Replay editor opens that were queued while the previous
@@ -5414,7 +5552,7 @@ export class StudioEngine {
 		// keep forwarding, and a late suppression report
 		// resurrect the bridge enable from a dying process.
 		this.discardEngineProof('engine stopping');
-		this.send({type: 'shutdown'});
+		this.send({type: 'shutdown'}, 'shutdown');
 		if (this.killTimer != null) clearTimeout(this.killTimer);
 		this.killTimer = setTimeout(() => {
 			this.killTimer = null;
@@ -5506,6 +5644,10 @@ export class StudioEngine {
 	private handleExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: string | null): void {
 		if (this.child !== child) return;
 		this.child = null;
+		// Pending stdin dies with its generation (counted); the
+		// next process gets the latest profile/activity/editor
+		// opens re-sent from owner state below, dedupe reset.
+		this.stdinWriter.detach();
 		// Partial PCM frame / stderr line from the dead process
 		// must not be completed by the next process's bytes.
 		this.pcmBuffer = Buffer.alloc(0);
@@ -5944,6 +6086,34 @@ export class StudioEngine {
 					captureRingMicMs: event.captureRingMicMs,
 					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
+					// Cumulative counters obey the same acceptance as
+					// capture counters: a discarded report must not
+					// move them backwards or make them vanish.
+					...(reportAccepted && event.tickLateCount != null
+						? {tickLateCount: event.tickLateCount}
+						: prevDiag?.tickLateCount != null
+							? {tickLateCount: prevDiag.tickLateCount}
+							: {}),
+					...(reportAccepted && event.tickLateTotalMs != null
+						? {tickLateTotalMs: event.tickLateTotalMs}
+						: prevDiag?.tickLateTotalMs != null
+							? {tickLateTotalMs: prevDiag.tickLateTotalMs}
+							: {}),
+					...(reportAccepted && event.tickLateLostTicks != null
+						? {tickLateLostTicks: event.tickLateLostTicks}
+						: prevDiag?.tickLateLostTicks != null
+							? {tickLateLostTicks: prevDiag.tickLateLostTicks}
+							: {}),
+					...(reportAccepted && event.editorLoadAttempts != null
+						? {editorLoadAttempts: event.editorLoadAttempts}
+						: prevDiag?.editorLoadAttempts != null
+							? {editorLoadAttempts: prevDiag.editorLoadAttempts}
+							: {}),
+					...(reportAccepted && event.editorLoadAttemptEvictions != null
+						? {editorLoadAttemptEvictions: event.editorLoadAttemptEvictions}
+						: prevDiag?.editorLoadAttemptEvictions != null
+							? {editorLoadAttemptEvictions: prevDiag.editorLoadAttemptEvictions}
+							: {}),
 					...(reportAccepted && event.fixedCaptureFrames != null
 						? {fixedCaptureFrames: event.fixedCaptureFrames}
 						: prevDiag?.fixedCaptureFrames != null
@@ -6452,16 +6622,34 @@ export class StudioEngine {
 		}
 		this.pcmBuffer = this.pcmBuffer.length === 0 ? chunk : Buffer.concat([this.pcmBuffer, chunk]);
 		for (;;) {
-			const magicAt2 = this.pcmBuffer.indexOf(PCM_MAGIC);
-			const magicAt1 = this.pcmBuffer.indexOf(PCM_MAGIC_LEGACY);
-			const magicAt =
-				magicAt2 < 0 ? magicAt1 : magicAt1 < 0 ? magicAt2 : Math.min(magicAt1, magicAt2);
+			// Steady state is magic-at-0. Searching both magics
+			// per packet scanned the whole remaining chunk for
+			// the absent legacy magic every frame (quadratic in
+			// a coalesced pipe chunk); only a buffer that does
+			// not start with a magic pays the resync search.
+			const head = this.pcmBuffer;
+			const magicAtHead =
+				head.length >= 4 &&
+				head[0] === 0x46 && head[1] === 0x58 && head[2] === 0x50 &&
+				(head[3] === 0x32 || head[3] === 0x31);
+			const magicAt2 = magicAtHead ? 0 : this.pcmBuffer.indexOf(PCM_MAGIC);
+			const magicAt1 = magicAtHead ? 0 : this.pcmBuffer.indexOf(PCM_MAGIC_LEGACY);
+			const magicAt = magicAtHead
+				? 0
+				: magicAt2 < 0 ? magicAt1 : magicAt1 < 0 ? magicAt2 : Math.min(magicAt1, magicAt2);
 			if (magicAt < 0) {
-				// Keep a possible partial magic at the tail.
-				this.pcmBuffer = this.pcmBuffer.subarray(Math.max(0, this.pcmBuffer.length - (PCM_MAGIC.length - 1)));
+				// Keep a possible partial magic at the tail; the
+				// rest is discarded corruption, counted once here
+				// (a retained tail counts only if it later falls out).
+				const kept = Math.min(PCM_MAGIC.length - 1, this.pcmBuffer.length);
+				this.pcmResyncDiscardedBytes += this.pcmBuffer.length - kept;
+				this.pcmBuffer = this.pcmBuffer.subarray(this.pcmBuffer.length - kept);
 				return;
 			}
-			if (magicAt > 0) this.pcmBuffer = this.pcmBuffer.subarray(magicAt);
+			if (magicAt > 0) {
+				this.pcmResyncDiscardedBytes += magicAt;
+				this.pcmBuffer = this.pcmBuffer.subarray(magicAt);
+			}
 			const stamped = this.pcmBuffer.subarray(0, 4).equals(PCM_MAGIC);
 			const headerBytes = stamped ? PCM_HEADER_BYTES : PCM_HEADER_BYTES_LEGACY;
 			if (this.pcmBuffer.length < headerBytes) return;
@@ -6471,16 +6659,27 @@ export class StudioEngine {
 			const seq = this.pcmBuffer.readUInt32LE(8);
 			const proofEpisode = stamped ? this.pcmBuffer.readUInt32LE(12) : null;
 			if (channels === 0 || channels > MAX_PCM_CHANNELS || frames > MAX_PCM_FRAMES_PER_PACKET) {
-				// Corrupt header: skip one byte and resync on the next magic.
+				// Corrupt header: skip one byte and resync on the
+				// next magic, counted (was silent, so a corrupt
+				// stream looked like plain PCM absence).
+				this.pcmCorruptHeaderResyncs += 1;
+				this.pcmResyncDiscardedBytes += 1;
 				this.pcmBuffer = this.pcmBuffer.subarray(1);
 				continue;
 			}
 			const sampleBytes = frames * channels * 4;
 			if (this.pcmBuffer.length < headerBytes + sampleBytes) return;
-			const samples = new Float32Array(frames * channels);
-			for (let i = 0; i < samples.length; i++) {
-				samples[i] = this.pcmBuffer.readFloatLE(headerBytes + i * 4);
-			}
+			const payloadOffset = this.pcmBuffer.byteOffset + headerBytes;
+			const samples =
+				HOST_LITTLE_ENDIAN && payloadOffset % 4 === 0
+					? new Float32Array(this.pcmBuffer.buffer, payloadOffset, frames * channels).slice()
+					: (() => {
+							const decoded = new Float32Array(frames * channels);
+							for (let i = 0; i < decoded.length; i++) {
+								decoded[i] = this.pcmBuffer.readFloatLE(headerBytes + i * 4);
+							}
+							return decoded;
+						})();
 			this.pcmBuffer = this.pcmBuffer.subarray(headerBytes + sampleBytes);
 			const knownBus =
 				bus === PCM_BUS_MASTER ||
@@ -6494,21 +6693,14 @@ export class StudioEngine {
 				// mask a wedged Master path as a live engine. An
 				// empty share-containing frame is still a dropped
 				// share frame and counts as one.
-				if (frames === 0 && bus === PCM_BUS_MASTER) {
-					this.masterPcmDroppedFrames += 1;
-				} else if (frames === 0 && bus === PCM_BUS_SHARE_DIRECT) {
-					this.shareDirectPcmDroppedEvents += 1;
-				} else if (frames === 0 && bus === PCM_BUS_DISCORD_WITH_SHARE) {
-					this.discordSharePcmDroppedEvents += 1;
-				}
+				if (!knownBus) this.pcmUnknownBusFrames += 1;
+				else if (frames === 0) this.countPcmParserDrop(bus);
 				continue;
 			}
 			if (channels !== 2) {
-				// Every live bus is stereo. A non-stereo share frame
+				// Every live bus is stereo. A non-stereo frame
 				// is dropped+counted, never forwarded mis-shaped.
-				if (bus === PCM_BUS_MASTER) this.masterPcmDroppedFrames += 1;
-				else if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
-				else if (bus === PCM_BUS_DISCORD_WITH_SHARE) this.discordSharePcmDroppedEvents += 1;
+				this.countPcmParserDrop(bus);
 				continue;
 			}
 			// 252/253 are one Discord stream whose bus id marks
@@ -6522,15 +6714,10 @@ export class StudioEngine {
 				// and sequence wrap does not wedge the tracker.
 				const diff = ((seq - lastSeq + 0x80000000) >>> 0) - 0x80000000;
 				if (diff <= 0) {
-					// Duplicate/out-of-order share frames drop
-					// counted, like every other share drop: an
-					// uncounted replay hole understated the
-					// stop evidence.
-					if (bus === PCM_BUS_MASTER) this.masterPcmDroppedFrames += 1;
-					else if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
-					else if (bus === PCM_BUS_DISCORD_WITH_SHARE) {
-						this.discordSharePcmDroppedEvents += 1;
-					}
+					// Duplicate/out-of-order frames drop counted
+					// on every bus: an uncounted replay hole
+					// understated the stop evidence.
+					this.countPcmParserDrop(bus);
 					continue;
 				}
 				if (diff > 1) this.droppedPcmFrames += diff - 1;
@@ -6587,7 +6774,11 @@ export class StudioEngine {
 					}
 				}
 			} catch (error) {
+				// Frame is consumed (seq advanced); count it so
+				// consumer faults are hop evidence, not only a log.
+				this.pcmCallbackExceptions += 1;
 				logger.warn('Studio engine PCM callback failed', {
+					bus,
 					message: error instanceof Error ? error.message : String(error),
 				});
 			}
