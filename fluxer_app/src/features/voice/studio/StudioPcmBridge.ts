@@ -46,6 +46,7 @@ import {
 	evaluateStudioMasterContextHealth,
 	STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
 	StudioMasterFeedGate,
+	type StudioMasterContextHealth,
 	type StudioMasterFeedCounters,
 } from '@app/features/voice/studio/StudioMasterSendIntegrity';
 import {LocalAudioTrack, type LocalParticipant, type LocalTrackPublication} from 'livekit-client';
@@ -556,6 +557,14 @@ export interface StudioBridgePublishCounters {
 	readonly masterContextStateChanges?: number;
 	readonly masterDeviceChanges?: number;
 	readonly masterContextLastRegenReason?: string | null;
+	/** Dedicated share (bus 2) AudioContext recovery
+	 * evidence, mirroring Master: a suspended/wrong-rate/
+	 * clock-frozen share context otherwise refuses the
+	 * publish gate (context-not-running) forever, the
+	 * bypass publishes muted, and activation never claims. */
+	readonly shareContextRegenerations?: number;
+	readonly shareContextRegenFailures?: number;
+	readonly shareContextLastRegenReason?: string | null;
 }
 
 /**
@@ -697,6 +706,62 @@ export const STUDIO_ACTIVATION_RESTART_AFTER_FAILURES = 3;
 export const STUDIO_ACTIVATION_RETRY_MS = 1_000;
 /** Minimum spacing between internal bus restarts. */
 export const STUDIO_ACTIVATION_RESTART_MIN_INTERVAL_MS = 5_000;
+
+export type StudioShareContextRecoveryAction =
+	| 'none'
+	| 'resume'
+	| 'regenerate'
+	| 'no-send-rate'
+	| 'wait-min-interval';
+
+export interface StudioShareContextRecoveryDecision {
+	readonly action: StudioShareContextRecoveryAction;
+	/** Underlying health verdict (the regeneration reason
+	 * when action is 'regenerate' / 'wait-min-interval'). */
+	readonly reason: StudioMasterContextHealth;
+}
+
+/**
+ * Share-bus (bus 2) AudioContext recovery decision: the
+ * same health verdicts and bounds as Master (closed,
+ * interrupted/suspended past the resume grace after
+ * having run, running with a frozen clock, one
+ * wrong-sample-rate regeneration then explicit no-send,
+ * never-ran suspended stays with gesture resume), plus
+ * the same minimum regeneration spacing. Pure, exported
+ * for tests; the bridge owns the unpublish-first
+ * regeneration itself and never touches the Master bus.
+ */
+export function evaluateStudioShareContextRecovery(input: {
+	readonly state: string;
+	readonly sampleRate: number;
+	readonly everRan: boolean;
+	readonly nonRunningForMs: number;
+	readonly clockStalledForMs: number;
+	readonly rateRegenerations: number;
+	readonly nowMs: number;
+	readonly lastRegenAtMs: number;
+}): StudioShareContextRecoveryDecision {
+	const reason = evaluateStudioMasterContextHealth({
+		state: input.state,
+		sampleRate: input.sampleRate,
+		requiredSampleRate: STUDIO_PCM_SAMPLE_RATE,
+		everRan: input.everRan,
+		nonRunningForMs: input.nonRunningForMs,
+		clockStalledForMs: input.clockStalledForMs,
+		rateRegenerations: input.rateRegenerations,
+	});
+	if (reason === 'ok') return {action: 'none', reason};
+	if (reason === 'resume') return {action: 'resume', reason};
+	if (reason === 'no-send-rate') return {action: 'no-send-rate', reason};
+	if (
+		input.lastRegenAtMs > 0 &&
+		input.nowMs - input.lastRegenAtMs < STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS
+	) {
+		return {action: 'wait-min-interval', reason};
+	}
+	return {action: 'regenerate', reason};
+}
 
 /**
  * Activation must not unmute an M1 muted-existence track
@@ -1599,15 +1664,15 @@ export async function startStudioPcmBridge(
 ): Promise<StudioBridgeHandle> {
 	const globalPcm = (window as unknown as {fluxerStudioPcm?: StudioPcmGlobal}).fluxerStudioPcm;
 	if (globalPcm == null) throw new Error('studio PCM bridge unavailable (not desktop)');
-	// Master owns a dedicated AudioContext: it was a single
-	// point of failure shared with the share bus, so a dead/
-	// interrupted/clock-frozen context could neither be
-	// regenerated without dropping the share nor healed by
-	// resume() retries. Master recovery (below) regenerates
-	// this context + its worklet track and republishes muted;
-	// the share bus and its clock are untouched.
+	// Each bus owns a dedicated AudioContext: a single
+	// shared context was a point of failure neither bus
+	// could regenerate without dropping the other. Master
+	// recovery (below) regenerates its context + worklet
+	// track and republishes muted, leaving the share bus
+	// and its clock untouched; share recovery mirrors it
+	// for bus 2 and never touches Master.
 	let masterContext = new AudioContext({sampleRate: STUDIO_PCM_SAMPLE_RATE, latencyHint: 'interactive'});
-	const shareContext = new AudioContext({sampleRate: STUDIO_PCM_SAMPLE_RATE, latencyHint: 'interactive'});
+	let shareContext = new AudioContext({sampleRate: STUDIO_PCM_SAMPLE_RATE, latencyHint: 'interactive'});
 	const contextForBus = (bus: number): AudioContext => (bus === 1 ? masterContext : shareContext);
 	/** Master publish-ring feed gate (pre-mute drop, muted/
 	 * gate-closed silence, stamp/epoch validation). */
@@ -1689,6 +1754,9 @@ export async function startStudioPcmBridge(
 		masterContextStateChanges: 0,
 		masterDeviceChanges: 0,
 		masterContextLastRegenReason: null as string | null,
+		shareContextRegenerations: 0,
+		shareContextRegenFailures: 0,
+		shareContextLastRegenReason: null as string | null,
 	};
 
 	/**
@@ -2233,6 +2301,7 @@ export async function startStudioPcmBridge(
 	function ensurePublished(
 		state: BusState,
 		fromRestart = false,
+		fromShareContextRegen = false,
 	): Promise<LocalTrackPublication | null> {
 		if (stopped) return Promise.resolve(state.publication);
 		// Never publish beside a retiring track: chain after
@@ -2245,10 +2314,20 @@ export async function startStudioPcmBridge(
 			// No track may be minted on the retiring context.
 			return masterContextRegenInFlight.then(() => ensurePublished(state));
 		}
+		if (!fromShareContextRegen && state.bus === 2 && shareContextRegenInFlight != null) {
+			// Same for the share bus, including an activation
+			// bus-restart's republish (fromRestart): minting on
+			// the retiring share context would leave a muted
+			// publication whose clock never renders. Only the
+			// regeneration's own republish proceeds, and
+			// fromRestart survives the chain so a restart
+			// waiting here cannot chain on itself.
+			return shareContextRegenInFlight.then(() => ensurePublished(state, fromRestart));
+		}
 		if (state.unpublishInFlight != null) {
 			return state.unpublishInFlight
 				.catch(() => undefined)
-				.then(() => ensurePublished(state, fromRestart));
+				.then(() => ensurePublished(state, fromRestart, fromShareContextRegen));
 		}
 		if (state.publication != null) {
 			// Verify, never trust: a publication the participant
@@ -2798,6 +2877,205 @@ export async function startStudioPcmBridge(
 		return masterContextRegenInFlight;
 	}
 
+	/**
+	 * Dedicated share (bus 2) AudioContext recovery,
+	 * mirroring Master: the share context used to be const
+	 * with resume() retries only, so a closed / wrong-rate /
+	 * suspended-after-running / clock-frozen share context
+	 * refused the publish gate (context-not-running /
+	 * context-sample-rate-mismatch) forever — the bypass
+	 * published muted, activation never claimed, and no hop
+	 * could heal it. Regeneration unpublishes the old share
+	 * first (which also withdraws the placeholder), swaps
+	 * context + worklet track, republishes muted through
+	 * ensurePublished, reconciles the placeholder back, and
+	 * restores activation intent for the timer recheck to
+	 * re-prove. Bounded exactly like Master: resume grace,
+	 * one wrong-rate attempt then explicit no-send, minimum
+	 * regeneration spacing. The Master bus is never touched.
+	 */
+	let shareContextEverRan = false;
+	let shareContextNonRunningSinceMs = 0;
+	let shareClockLastTimeSec = 0;
+	let shareClockLastAdvanceAtMs = Date.now();
+	let shareContextRegenInFlight: Promise<void> | null = null;
+	let shareContextLastRegenAtMs = 0;
+	let shareContextRateRegenerations = 0;
+	let shareDeviceChangeHandler: (() => void) | null = null;
+
+	function resetShareContextHealth(): void {
+		shareContextEverRan = shareContext.state === 'running';
+		shareContextNonRunningSinceMs = shareContextEverRan ? 0 : Date.now();
+		shareClockLastTimeSec = shareContext.currentTime;
+		shareClockLastAdvanceAtMs = Date.now();
+	}
+
+	function attachShareContextStateListener(ctx: AudioContext): void {
+		try {
+			ctx.addEventListener('statechange', () => {
+				if (ctx !== shareContext || stopped) return;
+				checkShareContextHealth();
+			});
+		} catch {
+			// Timer clock watch still owns recovery.
+		}
+	}
+
+	function attachShareContextMonitoring(): void {
+		resetShareContextHealth();
+		attachShareContextStateListener(shareContext);
+		try {
+			shareDeviceChangeHandler = () => {
+				if (stopped) return;
+				// Default-device loss can interrupt or freeze
+				// the share destination clock too; check (and
+				// resume within grace) instead of blind
+				// regeneration.
+				checkShareContextHealth();
+			};
+			navigator.mediaDevices?.addEventListener('devicechange', shareDeviceChangeHandler);
+		} catch {
+			shareDeviceChangeHandler = null;
+		}
+	}
+
+	function detachShareContextMonitoring(): void {
+		try {
+			if (shareDeviceChangeHandler != null) {
+				navigator.mediaDevices?.removeEventListener('devicechange', shareDeviceChangeHandler);
+			}
+		} catch {
+			// Non-DOM host.
+		}
+		shareDeviceChangeHandler = null;
+	}
+
+	function checkShareContextHealth(): void {
+		if (stopped || shareContextRegenInFlight != null) return;
+		const ctx = shareContext;
+		const nowMs = Date.now();
+		if (ctx.state === 'running') {
+			shareContextEverRan = true;
+			if (shareContextNonRunningSinceMs > 0) {
+				// Just resumed: the clock legitimately stood
+				// still while suspended; stall timing restarts.
+				shareClockLastTimeSec = ctx.currentTime;
+				shareClockLastAdvanceAtMs = nowMs;
+			}
+			shareContextNonRunningSinceMs = 0;
+			if (ctx.currentTime > shareClockLastTimeSec) {
+				shareClockLastTimeSec = ctx.currentTime;
+				shareClockLastAdvanceAtMs = nowMs;
+			}
+		} else if (shareContextNonRunningSinceMs === 0) {
+			shareContextNonRunningSinceMs = nowMs;
+		}
+		const decision = evaluateStudioShareContextRecovery({
+			state: ctx.state,
+			sampleRate: ctx.sampleRate,
+			everRan: shareContextEverRan,
+			nonRunningForMs:
+				shareContextNonRunningSinceMs > 0 ? nowMs - shareContextNonRunningSinceMs : 0,
+			clockStalledForMs: ctx.state === 'running' ? nowMs - shareClockLastAdvanceAtMs : 0,
+			rateRegenerations: shareContextRateRegenerations,
+			nowMs,
+			lastRegenAtMs: shareContextLastRegenAtMs,
+		});
+		if (decision.action === 'none' || decision.action === 'wait-min-interval') return;
+		if (decision.action === 'resume') {
+			publishCounters.contextResumeAttempts += 1;
+			void ctx.resume().catch(() => undefined);
+			return;
+		}
+		if (decision.action === 'no-send-rate') {
+			publishCounters.lastPublishFailureReason = 'Direct share-context-sample-rate-mismatch';
+			return;
+		}
+		void regenerateShareContext(decision.reason);
+	}
+
+	function regenerateShareContext(reason: string): Promise<void> {
+		if (shareContextRegenInFlight != null) return shareContextRegenInFlight;
+		shareContextLastRegenAtMs = Date.now();
+		if (reason === 'regenerate-rate') shareContextRateRegenerations += 1;
+		publishCounters.shareContextLastRegenReason = reason;
+		console.warn(
+			`[studio] Direct share AudioContext ${reason}; regenerating context + track, muted republish`,
+		);
+		const wantedActive = shareState.activeDesired;
+		const intentVersion = shareState.activeIntentVersion;
+		const gateRefusedSinceMs = shareState.gateRefusedSinceMs;
+		const run = (async (): Promise<void> => {
+			try {
+				// Unpublish the old share first (placeholder
+				// withdraws with it): a replacement must never
+				// double-publish beside a live old track, and
+				// no track may be minted on the retiring
+				// context (ensurePublished chains on this
+				// regeneration for bus 2).
+				await unpublishState(shareState);
+			} catch (error) {
+				// Old publication may still be live: never
+				// double-publish beside it. The health watch
+				// retries after the regen spacing; the timer
+				// placeholder reconcile re-presents the card
+				// meanwhile if the share is still wanted.
+				publishCounters.shareContextRegenFailures += 1;
+				console.warn('[studio] Direct share context regen unpublish failed; explicit no-share', error);
+				return;
+			}
+			if (stopped) return;
+			const old = shareContext;
+			shareContext = new AudioContext({
+				sampleRate: STUDIO_PCM_SAMPLE_RATE,
+				latencyHint: 'interactive',
+			});
+			resetShareContextHealth();
+			attachShareContextStateListener(shareContext);
+			void old.close().catch(() => undefined);
+			publishCounters.shareContextRegenerations += 1;
+			if (shareContext.state !== 'running' && shareContext.state !== 'closed') {
+				await withStudioPublishTimeout(
+					shareContext.resume(),
+					STUDIO_WORKLET_READY_TIMEOUT_MS,
+					'Direct share context-regen-resume',
+				).catch(() => undefined);
+			}
+			if (stopped) {
+				// Stop raced the swap: cleanup may already
+				// have closed the retiring context only.
+				void shareContext.close().catch(() => undefined);
+				return;
+			}
+			if (gateRefusedSinceMs > 0) shareState.gateRefusedSinceMs = gateRefusedSinceMs;
+			if (shareState.desired && !shareState.suppressed) {
+				// Muted republish on the fresh context +
+				// worklet track; the publish gate re-proves
+				// on current-episode PCM, so a refusal here
+				// is retried by PCM frames / the timer, never
+				// claimed.
+				await ensurePublished(shareState, true, true).catch((error: unknown) => {
+					console.warn('[studio] Direct share context regen republish failed; explicit no-share', error);
+				});
+			}
+			// Card-first again: the placeholder withdrawn by
+			// the unpublish re-presents even while the audio
+			// is still re-proving PCM / muted.
+			reconcilePlaceholder(true);
+			if (wantedActive && shareState.activeIntentVersion === intentVersion && !stopped) {
+				// Timer recheck reactivates on the fresh
+				// track; sender+content proof re-earns the
+				// claim (worklet counters reset re-baselines).
+				shareState.activeDesired = true;
+				shareState.nextActivationRetryAtMs = 0;
+			}
+		})();
+		shareContextRegenInFlight = run.finally(() => {
+			shareContextRegenInFlight = null;
+		});
+		return shareContextRegenInFlight;
+	}
+
 	function setActive(state: BusState, active: boolean): Promise<void> {
 		if (stopped) {
 			return active
@@ -3089,6 +3367,7 @@ export async function startStudioPcmBridge(
 			}
 		}
 		detachMasterContextMonitoring();
+		detachShareContextMonitoring();
 		for (const ctx of [masterContext, shareContext]) {
 			await withStudioPublishTimeout(ctx.close(), STUDIO_UNPUBLISH_TIMEOUT_MS, 'context-close').catch(
 				() => undefined,
@@ -3110,6 +3389,7 @@ export async function startStudioPcmBridge(
 			}
 		}
 		attachMasterContextMonitoring();
+		attachShareContextMonitoring();
 		const contextProof = evaluateStudioAudioContextProof({
 			state: masterContext.state,
 			sampleRate: masterContext.sampleRate,
@@ -3243,13 +3523,11 @@ export async function startStudioPcmBridge(
 		publishRetryTimer = setInterval(() => {
 			if (stopped) return;
 			reconcilePlaceholder();
-			if (shareContext.state !== 'running' && shareContext.state !== 'closed') {
-				publishCounters.contextResumeAttempts += 1;
-				void shareContext.resume().catch(() => undefined);
-			}
-			// Master clock health: resume within grace, then
+			// Per-bus clock health: resume within grace, then
 			// regenerate a dead/interrupted/frozen context
 			// instead of retrying resume() for the whole call.
+			// Share mirrors Master; neither touches the other.
+			checkShareContextHealth();
 			checkMasterContextHealth();
 			for (const state of [masterState, shareState]) {
 				if (!state.desired || state.suppressed || state.publishInFlight != null) continue;
