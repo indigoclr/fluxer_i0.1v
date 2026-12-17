@@ -585,6 +585,36 @@ let reconcilePendingResolve: (() => void) | null = null;
 let latestState: StudioBridgeState | null = null;
 
 /**
+ * Voice-channel audio bitrate cap (bps) for the current call,
+ * resolved by the connection/media adapters from the channel
+ * + guild features (the same cap the standard mic obeys).
+ * A-7: the studio publish plan degrades RED -> bitrate ->
+ * stereo against this cap instead of publishing 320 kbps +
+ * RED + DTX-off into a 64-384 kbps channel. Null = no channel
+ * known yet (share-only/pre-join): desired plan stands.
+ * Part of the bridge key: a cap change republishes under the
+ * new plan rather than silently keeping the old wire rate.
+ */
+let channelBitrateCapBps: number | null = null;
+
+function withChannelCap(settings: StudioBridgeSettings): StudioBridgeSettings {
+	return {...settings, channelBitrateCapBps};
+}
+
+export function getStudioChannelBitrateCapBps(): number | null {
+	return channelBitrateCapBps;
+}
+
+/** Channel cap changed (join / channel bitrate edit): re-drive
+ * reconcile so the bridge restarts under the new publish plan. */
+export function notifyStudioChannelBitrateCap(capBps: number | null): void {
+	const next = typeof capBps === 'number' && Number.isFinite(capBps) && capBps > 0 ? Math.round(capBps) : null;
+	if (next === channelBitrateCapBps) return;
+	channelBitrateCapBps = next;
+	if (participant != null && latestState != null) void reconcile(latestState);
+}
+
+/**
  * Reconcile-chain evidence counters. `coalesced` counts
  * state pushes that replaced an already-pending reconcile
  * instead of queueing behind it; `listenerTimeouts` counts
@@ -733,6 +763,17 @@ export interface StudioVoiceSendState {
 	readonly senderLocalEgressBytesSent?: number | null;
 	readonly senderLocalEgressPacketsSent?: number | null;
 	readonly senderProofAtMs?: number | null;
+	/** A-7: measured wire bitrate + negotiated RED + publish
+	 * plan cap/degradation at last sender proof (real values,
+	 * not the configured 320 kbps). */
+	readonly senderMeasuredBitrateBps?: number | null;
+	readonly senderRedNegotiated?: boolean | null;
+	readonly senderNegotiatedMimeType?: string | null;
+	readonly publishChannelCapBps?: number | null;
+	readonly publishMaxBitrateBps?: number | null;
+	readonly publishRed?: boolean | null;
+	readonly publishForceStereo?: boolean | null;
+	readonly publishDegraded?: ReadonlyArray<string> | null;
 	readonly activationCounters?: StudioMasterActivationCounters;
 	/** Master PCM content evidence at last publish. */
 	readonly pcmFrames?: number;
@@ -1900,6 +1941,14 @@ function refreshVoiceSendCounters(): void {
 		senderLocalEgressBytesSent: lastSenderProof?.localEgressBytesSent ?? voiceSendState.senderLocalEgressBytesSent ?? null,
 		senderLocalEgressPacketsSent: lastSenderProof?.localEgressPacketsSent ?? voiceSendState.senderLocalEgressPacketsSent ?? null,
 		senderProofAtMs: lastSenderProof?.atMs ?? voiceSendState.senderProofAtMs ?? null,
+		senderMeasuredBitrateBps: lastSenderProof?.measuredBitrateBps ?? voiceSendState.senderMeasuredBitrateBps ?? null,
+		senderRedNegotiated: lastSenderProof?.redNegotiated ?? voiceSendState.senderRedNegotiated ?? null,
+		senderNegotiatedMimeType: lastSenderProof?.negotiatedMimeType ?? voiceSendState.senderNegotiatedMimeType ?? null,
+		publishChannelCapBps: lastSenderProof?.publishPlan?.channelCapBps ?? channelBitrateCapBps,
+		publishMaxBitrateBps: lastSenderProof?.publishPlan?.maxBitrateBps ?? voiceSendState.publishMaxBitrateBps ?? null,
+		publishRed: lastSenderProof?.publishPlan?.red ?? voiceSendState.publishRed ?? null,
+		publishForceStereo: lastSenderProof?.publishPlan?.forceStereo ?? voiceSendState.publishForceStereo ?? null,
+		publishDegraded: lastSenderProof?.publishPlan?.degraded ?? voiceSendState.publishDegraded ?? null,
 	};
 }
 
@@ -3331,6 +3380,7 @@ export function studioBridgeKey(settings: StudioBridgeSettings): string {
 		return JSON.stringify({
 			audioBitrateKbps: settings.audioBitrateKbps ?? null,
 			musicPreset: settings.musicPreset ?? null,
+			channelBitrateCapBps: settings.channelBitrateCapBps ?? null,
 		});
 	} catch {
 		return '';
@@ -3338,7 +3388,7 @@ export function studioBridgeKey(settings: StudioBridgeSettings): string {
 }
 
 function bridgeKey(state: StudioBridgeState): string {
-	return studioBridgeKey(state.settings);
+	return studioBridgeKey(withChannelCap(state.settings));
 }
 
 /** Schedule one retry of the latest desired state (start or stop
@@ -3625,7 +3675,7 @@ async function reconcileNow(episode: number): Promise<void> {
 	// rewrite: rewriting masterRouted flipped the bridge key
 	// and restarted/dropped Master on every sync flip. The
 	// track stays published muted; activation is blocked.
-	const effectiveSettings: StudioBridgeSettings = state.settings;
+	const effectiveSettings: StudioBridgeSettings = withChannelCap(state.settings);
 	const key = bridgeKey({...state, settings: effectiveSettings});
 	// Forced-restart escalation: consume the flag here so the
 	// same-key handle is stopped and a fresh bridge started
@@ -3654,7 +3704,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		if (typeof current.updateSettings === 'function') {
 			try {
 				await withStudioBridgeTimeout(
-					current.updateSettings(state.settings),
+					current.updateSettings(effectiveSettings),
 					STUDIO_BRIDGE_UPDATE_SETTINGS_TIMEOUT_MS,
 					'update-settings',
 				);
@@ -3825,7 +3875,7 @@ async function reconcileNow(episode: number): Promise<void> {
 		// flip-on activates through proof without a restart.
 		if (latestState != null && typeof started.updateSettings === 'function') {
 			await withStudioBridgeTimeout(
-				started.updateSettings(latestState.settings),
+				started.updateSettings(withChannelCap(latestState.settings)),
 				STUDIO_BRIDGE_SEND_ACTIVE_TIMEOUT_MS,
 				'update-settings',
 			).catch((error: unknown) => {
@@ -4128,7 +4178,16 @@ function reconcile(state: StudioBridgeState | null): Promise<void> {
 	return firstWaiter;
 }
 
-export function notifyStudioRoomConnected(localParticipant: LocalParticipant): void {
+export function notifyStudioRoomConnected(
+	localParticipant: LocalParticipant,
+	channelCapBps?: number | null,
+): void {
+	if (channelCapBps !== undefined) {
+		channelBitrateCapBps =
+			typeof channelCapBps === 'number' && Number.isFinite(channelCapBps) && channelCapBps > 0
+				? Math.round(channelCapBps)
+				: null;
+	}
 	hopCounters.joinAttempts += 1;
 	ensureSelfRecoveryTimer();
 	consecutiveUnpublishedTicks = 0;
@@ -4239,6 +4298,7 @@ export function notifyStudioRoomDisconnected(): void {
 	}
 	activationEpoch += 1;
 	participant = null;
+	channelBitrateCapBps = null;
 	shareWantedSinceMs = 0;
 	shareBaselineProof = null;
 	shareLastProof = null;
