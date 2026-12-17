@@ -3,7 +3,11 @@
 import {describe, expect, it} from 'vitest';
 import {
 	evaluateStudioMasterContextHealth,
+	studioContextHealthyProven,
 	StudioMasterFeedGate,
+	StudioShareFeedGate,
+	STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY,
+	STUDIO_MASTER_STAMP_REBASELINE_FRAMES,
 	type StudioMasterPcmStamp,
 } from './StudioMasterSendIntegrity';
 import {studioRingWorkletSource} from './StudioWorkletSource';
@@ -215,5 +219,146 @@ describe('evaluateStudioMasterContextHealth (A-3)', () => {
 		expect(
 			evaluateStudioMasterContextHealth({...base, sampleRate: 44100, rateRegenerations: 1}),
 		).toBe('no-send-rate');
+	});
+});
+
+describe('stamp finite resolution (H-5)', () => {
+	const st = (seq: number, over: Record<string, unknown> = {}) =>
+		({seq, engineGeneration: 1, gateEpoch: 5, gateOpen: true, ...over}) as never;
+	it('sustained stale epoch re-baselines with forced flush; a short tail does not', () => {
+		const gate = new StudioMasterFeedGate(); gate.noteActive();
+		expect(gate.decide(st(100)).action).toBe('feed');
+		for (let i = 0; i < 10; i++) expect(gate.decide(st(101 + i, {gateEpoch: 1})).valid).toBe(false);
+		expect(gate.counters().epochRebaselines).toBe(0);
+		let last = gate.decide(st(111, {gateEpoch: 1}));
+		for (let i = 11; i < STUDIO_MASTER_STAMP_REBASELINE_FRAMES; i++) last = gate.decide(st(101 + i, {gateEpoch: 1}));
+		expect(last).toMatchObject({valid: true, action: 'feed', flushGateEpoch: 1, flushForce: true});
+		expect(gate.counters()).toMatchObject({epochRebaselines: 1, gateEpoch: 1});
+		expect(gate.decide(st(400, {gateEpoch: 1})).action).toBe('feed');
+	});
+	it('regressed advancing seq re-baselines; replayed duplicate never does', () => {
+		const gate = new StudioMasterFeedGate(); gate.noteActive();
+		gate.decide(st(100000));
+		let last = gate.decide(st(1));
+		for (let i = 2; i <= STUDIO_MASTER_STAMP_REBASELINE_FRAMES; i++) last = gate.decide(st(i));
+		expect(last.valid).toBe(true);
+		expect(gate.counters().seqRebaselines).toBe(1);
+		const dup = new StudioMasterFeedGate(); dup.noteActive();
+		dup.decide(st(50));
+		for (let i = 0; i < STUDIO_MASTER_STAMP_REBASELINE_FRAMES * 2; i++) expect(dup.decide(st(50)).valid).toBe(false);
+		expect(dup.counters().seqRebaselines).toBe(0);
+	});
+	it('unstamped stays fail-closed with a named failure, cleared by a valid frame; reasons separated', () => {
+		const gate = new StudioMasterFeedGate(); gate.noteActive();
+		for (let i = 0; i < STUDIO_MASTER_STAMP_REBASELINE_FRAMES; i++) {
+			expect(gate.decide({})).toMatchObject({valid: false, reason: 'unstamped'});
+		}
+		expect(gate.counters()).toMatchObject({stampFailureReason: 'unstamped', stampFailureEpisodes: 1, fedFrames: 0});
+		expect(gate.decide(st(1, {gateOpen: false}))).toMatchObject({action: 'silence', reason: 'gate-closed'});
+		expect(gate.counters().stampFailureReason).toBeNull();
+	});
+	it('generation change adopts a lower epoch (forced flush)', () => {
+		const gate = new StudioMasterFeedGate(); gate.noteActive();
+		gate.decide(st(100));
+		expect(gate.decide(st(1, {engineGeneration: 2, gateEpoch: 1}))).toMatchObject({valid: true, flushForce: true});
+	});
+});
+
+describe('audit mediums: A-5 generation regression / A-3 finite regeneration', () => {
+	const st = (seq: number, generation: number) =>
+		({seq, engineGeneration: generation, gateEpoch: 5, gateOpen: true}) as never;
+	it('regressed generation is dropped, not adopted; advancing streak re-baselines finite', () => {
+		const gate = new StudioMasterFeedGate();
+		gate.noteActive();
+		expect(gate.decide(st(100, 3)).action).toBe('feed');
+		// Stale-child tail at a lower generation: never sounds,
+		// and the current stream still feeds after it.
+		for (let i = 0; i < 10; i++) {
+			expect(gate.decide(st(200 + i, 2))).toMatchObject({action: 'drop', valid: false, reason: 'generation-regression'});
+		}
+		expect(gate.decide(st(101, 3)).action).toBe('feed');
+		expect(gate.counters()).toMatchObject({generationRegressionFrames: 10, generationRebaselines: 0, engineGeneration: 3});
+		// Sustained advancing regressed stream = main restarted:
+		// finite re-baseline with flush, then it feeds.
+		let last = gate.decide(st(300, 1));
+		for (let i = 1; i < STUDIO_MASTER_STAMP_REBASELINE_FRAMES; i++) last = gate.decide(st(300 + i, 1));
+		expect(last.action).toBe('feed');
+		expect(last.flushForce).toBe(true);
+		expect(gate.counters()).toMatchObject({generationRebaselines: 1, engineGeneration: 1});
+	});
+	it('regeneration without a healthy observation is finite, then named no-send', () => {
+		const base = {
+			state: 'closed', sampleRate: 48000, requiredSampleRate: 48000,
+			everRan: true, nonRunningForMs: 0, clockStalledForMs: 0, rateRegenerations: 0,
+		};
+		expect(evaluateStudioMasterContextHealth({...base, regenerationsSinceHealthy: STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY - 1})).toBe('regenerate-closed');
+		expect(evaluateStudioMasterContextHealth({...base, regenerationsSinceHealthy: STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY})).toBe('no-send-regeneration-exhausted');
+		expect(evaluateStudioMasterContextHealth({...base, state: 'running', regenerationsSinceHealthy: 99})).toBe('ok');
+	});
+});
+
+describe('StudioShareFeedGate + shipped worklet (bus-2 muted publish)', () => {
+	it('publish-window PCM is not injected: closed drops, muted silence, active feeds', () => {
+		const gate = new StudioShareFeedGate();
+		const {processor, posted} = createMasterRing();
+		const driveShare = (samples: Float32Array = LOUD): void => {
+			const decision = gate.decide();
+			if (decision.action === 'drop') return;
+			processor.port.onmessage?.({
+				data: decision.action === 'feed' ? samples : new Float32Array(samples.length),
+			});
+		};
+		// Publish window (pre-mute, no confirmed mute yet):
+		// loud bus-2 PCM must not enter the ring at all.
+		for (let i = 0; i < 40; i++) driveShare();
+		expect(processor.available).toBe(0);
+		expect(renderPeak(processor, 4800)).toBe(0);
+		expect(gate.counters()).toMatchObject({phase: 'closed', droppedClosedFrames: 40, fedFrames: 0});
+		// Muted confirmed, not yet active: ring clock moves
+		// on silence, rendered energy stays exactly zero.
+		gate.noteMutedConfirmed();
+		for (let i = 0; i < 80; i++) driveShare();
+		expect(renderPeak(processor, 9600)).toBe(0);
+		expect(posted.at(-1)).toMatchObject({renderedAudibleFrames: 0, renderedPeak: 0});
+		expect(gate.counters().silenceSubstitutedFrames).toBe(80);
+		// Verified unmute + placeholder presented: feeds.
+		gate.noteActive();
+		for (let i = 0; i < 80; i++) driveShare();
+		expect(renderPeak(processor, 9600)).toBeGreaterThan(0.5);
+		expect(gate.counters().fedFrames).toBe(80);
+		// Deactivation/proof-block closes + flushes: the
+		// standing tail is gone and new PCM drops again.
+		for (let i = 0; i < 40; i++) driveShare();
+		gate.close();
+		processor.port.onmessage?.({data: {type: 'studio-flush', force: true}});
+		for (let i = 0; i < 40; i++) driveShare();
+		expect(processor.available).toBe(0);
+		expect(renderPeak(processor, 4800)).toBe(0);
+		expect(gate.counters().droppedClosedFrames).toBe(80);
+	});
+});
+
+describe('A-3/A-4 bypass closures', () => {
+	it('same-epoch gateOpen flip flushes both ways, counted', () => {
+		const gate = new StudioMasterFeedGate();
+		gate.noteActive();
+		const f = (seq: number, gateOpen: boolean) => gate.decide({seq, engineGeneration: 1, gateEpoch: 5, gateOpen});
+		expect(f(1, true).flushGateEpoch).toBeNull();
+		const muted = f(2, false);
+		expect(muted.action).toBe('silence');
+		expect(muted.flushGateEpoch).toBe(5);
+		expect(f(3, false).flushGateEpoch).toBeNull();
+		expect(f(4, true).flushGateEpoch).toBe(5);
+		expect(gate.counters().gateOpenTransitionsWithoutEpoch).toBe(2);
+		expect(gate.counters().flushRequests).toBe(2);
+	});
+	it('regenerated context is healthy only after sustained clock advance', () => {
+		// Instant post-regen 'ok' (advance 0) and a 1 s run then
+		// freeze must not reset the finite regeneration cap.
+		expect(studioContextHealthyProven({state: 'running', clockAdvanceSec: 0, clockStalledForMs: 0})).toBe(false);
+		expect(studioContextHealthyProven({state: 'running', clockAdvanceSec: 1, clockStalledForMs: 0})).toBe(false);
+		expect(studioContextHealthyProven({state: 'running', clockAdvanceSec: 30, clockStalledForMs: 5000})).toBe(false);
+		expect(studioContextHealthyProven({state: 'suspended', clockAdvanceSec: 30, clockStalledForMs: 0})).toBe(false);
+		expect(studioContextHealthyProven({state: 'running', clockAdvanceSec: 10, clockStalledForMs: 0})).toBe(true);
 	});
 });
