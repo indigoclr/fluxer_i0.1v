@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
 	capBitrateBps,
 	capCaptureDimensions,
@@ -56,5 +56,38 @@ describe('LowSpecCaps', () => {
 		expect(parseLowSpecHooks(null)).toBeNull();
 		expect(parseLowSpecHooks({effectiveTier: 'low', videoHeight: 720})?.videoHeight).toBe(720);
 		expect(parseLowSpecHooks({videoHeight: 720})).toBeNull();
+	});
+});
+
+describe('LowSpecCaps bridge race', () => {
+	it('a late getState snapshot never rewinds a pushed state', async () => {
+		vi.resetModules();
+		let push: ((state: unknown) => void) | null = null;
+		let resolveSnapshot: ((state: unknown) => void) | null = null;
+		vi.stubGlobal('window', {
+			fluxerStudioPcm: {
+				onState: (callback: (state: unknown) => void) => {
+					push = callback;
+					return () => undefined;
+				},
+				getState: () => new Promise((resolve) => (resolveSnapshot = resolve)),
+			},
+		});
+		try {
+			const fresh = await import('./LowSpecCaps');
+			expect(fresh.getLowSpecHooks()).toBeNull();
+			// Auto-degradation pushed while the snapshot is in flight.
+			push?.({settings: {lowSpec: {effectiveTier: 'minimum', videoHeight: 480}}});
+			expect(fresh.getLowSpecHooks()?.videoHeight).toBe(480);
+			// The older snapshot lands late and must not rewind it.
+			resolveSnapshot?.({settings: {lowSpec: {effectiveTier: 'high', videoHeight: 1080}}});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(fresh.getLowSpecHooks()?.effectiveTier).toBe('minimum');
+			expect(fresh.getLowSpecHooks()?.videoHeight).toBe(480);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.resetModules();
+		}
 	});
 });
