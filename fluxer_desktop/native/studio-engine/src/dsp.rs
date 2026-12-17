@@ -2087,15 +2087,6 @@ pub fn clipped(interleaved: &[f32]) -> bool {
     interleaved.iter().any(|s| s.abs() >= 1.0)
 }
 
-/// Final output ceiling: hard clamp to +-1.0 so summed buses never
-/// emit over-0dBFS samples to the encoder. Clip is reported from the
-/// pre-clamp signal; gain staging remains the user's faders/preamps.
-pub fn clamp_output(block: &mut [f32]) {
-    for sample in block.iter_mut() {
-        *sample = sanitize(*sample).clamp(-1.0, 1.0);
-    }
-}
-
 /// Master final ceiling, -1 dBFS sample peak. This is NOT a
 /// true-peak limiter (TP was removed by spec and must not be
 /// reintroduced under another name): it bounds the sample
@@ -2149,6 +2140,21 @@ pub fn apply_master_final_ceiling(block: &mut [f32]) -> f32 {
         };
     }
     pre_peak
+}
+
+/// Direct-share (bus 2) final ceiling (04 ruling): same
+/// -1 dBFS sample-peak tanh soft knee as Master (Master
+/// behaviour itself unchanged), replacing the +-1.0 hard
+/// clamp that handed the encoder 0 dBFS corners. Returns
+/// (pre-ceiling peak, samples over the ceiling) so the
+/// caller counts engagement; below the knee transparent.
+pub fn apply_share_final_ceiling(block: &mut [f32]) -> (f32, u64) {
+    let ceiling = master_final_ceiling();
+    let over = block
+        .iter()
+        .filter(|s| s.is_finite() && s.abs() > ceiling)
+        .count() as u64;
+    (apply_master_final_ceiling(block), over)
 }
 
 /// Sum `src` into `dst` and bound the result with the Master
@@ -4504,6 +4510,22 @@ mod tests {
         let mut hostile = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.1];
         apply_master_final_ceiling(&mut hostile);
         assert!(hostile.iter().all(|s| s.is_finite() && s.abs() <= ceiling));
+    }
+
+    #[test]
+    fn share_final_ceiling_bounds_counts_and_stays_transparent() {
+        let ceiling = master_final_ceiling();
+        let mut block = vec![1.0f32, -1.0, 0.95, 0.5, -0.75, f32::NAN];
+        let (pre, over) = apply_share_final_ceiling(&mut block);
+        assert_eq!(pre, 1.0);
+        assert_eq!(over, 3, "samples over -1 dBFS counted");
+        assert!(block.iter().all(|s| s.is_finite() && s.abs() <= ceiling));
+        assert!(block[0] > block[2] && block[2] > MASTER_FINAL_CEILING_KNEE, "tanh, no plateau: {block:?}");
+        assert_eq!(&block[3..5], &[0.5, -0.75]);
+        assert_eq!(block[5], 0.0);
+        let mut quiet = vec![0.5f32, -0.5];
+        assert_eq!(apply_share_final_ceiling(&mut quiet).1, 0);
+        assert_eq!(quiet, vec![0.5, -0.5]);
     }
 
     #[test]
