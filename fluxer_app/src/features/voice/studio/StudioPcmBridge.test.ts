@@ -10,6 +10,9 @@ import {
 	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
 	shouldBypassStudioPublishGate,
+	studioActivationBlockedByAbsentPcm,
+	studioActiveDesiredRecheck,
+	STUDIO_ACTIVATION_RESTART_AFTER_FAILURES,
 	STUDIO_PUBLISH_GATE_BYPASS_MS,
 	studioShareDesignationKey,
 	StudioCoalescedTransitionQueue,
@@ -536,6 +539,48 @@ describe('shouldBypassStudioPublishGate (sustained refusal, fresh PCM)', () => {
 			).toBe(false);
 		}
 	});
+	it('M1 gate order: proof-stale with PCM absent/stale bypasses for Master only', () => {
+		// evaluateStudioPublishGate returns pcm-proof-stale
+		// before pcm-not-proven/pcm-stale for the whole
+		// pre-PCM episode; that arm must reach M1.
+		for (const pcmAgeMs of [null, 10_000]) {
+			expect(
+				shouldBypassStudioPublishGate({...base, reason: 'pcm-proof-stale', bus: 1, pcmAgeMs}),
+			).toBe(true);
+			expect(
+				shouldBypassStudioPublishGate({...base, reason: 'pcm-proof-stale', bus: 2, pcmAgeMs}),
+			).toBe(false);
+		}
+		// Intent/suppression still never bypass, even for M1.
+		expect(
+			shouldBypassStudioPublishGate({
+				...base,
+				reason: 'pcm-proof-stale',
+				bus: 1,
+				pcmAgeMs: null,
+				desired: false,
+			}),
+		).toBe(false);
+		expect(
+			shouldBypassStudioPublishGate({
+				...base,
+				reason: 'pcm-proof-stale',
+				bus: 1,
+				pcmAgeMs: null,
+				suppressed: true,
+			}),
+		).toBe(false);
+		// Sustained interval still required.
+		expect(
+			shouldBypassStudioPublishGate({
+				...base,
+				reason: 'pcm-proof-stale',
+				bus: 1,
+				pcmAgeMs: null,
+				refusedForMs: STUDIO_PUBLISH_GATE_BYPASS_MS - 1,
+			}),
+		).toBe(false);
+	});
 	it('never bypasses intent, suppression, or absent/stale PCM', () => {
 		expect(shouldBypassStudioPublishGate({...base, desired: false})).toBe(false);
 		expect(shouldBypassStudioPublishGate({...base, suppressed: true})).toBe(false);
@@ -544,5 +589,65 @@ describe('shouldBypassStudioPublishGate (sustained refusal, fresh PCM)', () => {
 		for (const reason of ['not-desired', 'suppressed', 'pcm-not-proven', 'pcm-stale'] as const) {
 			expect(shouldBypassStudioPublishGate({...base, reason})).toBe(false);
 		}
+	});
+});
+
+describe('studioActivationBlockedByAbsentPcm (M1 existence is not activation)', () => {
+	it('blocks unmute only while PCM absent/stale, not on fresh-PCM refusals', () => {
+		for (const reason of ['pcm-not-proven', 'pcm-stale', 'pcm-proof-stale'] as const) {
+			expect(studioActivationBlockedByAbsentPcm(reason, null)).toBe(true);
+			expect(studioActivationBlockedByAbsentPcm(reason, 10_000)).toBe(true);
+			expect(studioActivationBlockedByAbsentPcm(reason, 5)).toBe(false);
+		}
+		expect(studioActivationBlockedByAbsentPcm('pcm-jitter-invalid', null)).toBe(false);
+		expect(studioActivationBlockedByAbsentPcm('publish-allowed', null)).toBe(false);
+	});
+});
+
+describe('studioActiveDesiredRecheck (desired-vs-actual drift)', () => {
+	const live = {
+		activeDesired: true,
+		desired: true,
+		suppressed: false,
+		publicationPresent: true,
+		publicationMuted: false,
+		trackEnabled: true,
+		consecutiveActivationFailures: 0,
+	};
+	it('matched desired/actual needs no correction', () => {
+		expect(studioActiveDesiredRecheck(live)).toBe('none');
+		expect(
+			studioActiveDesiredRecheck({...live, activeDesired: false, publicationMuted: true, trackEnabled: false}),
+		).toBe('none');
+		expect(
+			studioActiveDesiredRecheck({...live, activeDesired: false, publicationPresent: false, publicationMuted: null, trackEnabled: null}),
+		).toBe('none');
+	});
+	it('desired-active drift reactivates: missing/muted/disabled/placeholder', () => {
+		expect(studioActiveDesiredRecheck({...live, publicationPresent: false, publicationMuted: null})).toBe('activate');
+		expect(studioActiveDesiredRecheck({...live, publicationMuted: true})).toBe('activate');
+		expect(studioActiveDesiredRecheck({...live, trackEnabled: false})).toBe('activate');
+		expect(studioActiveDesiredRecheck({...live, placeholderMissing: true})).toBe('activate');
+	});
+	it('constant activation failure escalates to bus restart, not another same unmute', () => {
+		expect(
+			studioActiveDesiredRecheck({
+				...live,
+				publicationMuted: true,
+				consecutiveActivationFailures: STUDIO_ACTIVATION_RESTART_AFTER_FAILURES,
+			}),
+		).toBe('restart-bus');
+		expect(
+			studioActiveDesiredRecheck({
+				...live,
+				publicationMuted: true,
+				consecutiveActivationFailures: STUDIO_ACTIVATION_RESTART_AFTER_FAILURES - 1,
+			}),
+		).toBe('activate');
+	});
+	it('live track behind deactivation/suppression is deactivated', () => {
+		expect(studioActiveDesiredRecheck({...live, activeDesired: false})).toBe('deactivate');
+		expect(studioActiveDesiredRecheck({...live, suppressed: true})).toBe('deactivate');
+		expect(studioActiveDesiredRecheck({...live, desired: false, publicationMuted: true})).toBe('deactivate');
 	});
 });
