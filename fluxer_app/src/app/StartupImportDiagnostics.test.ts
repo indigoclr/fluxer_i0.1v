@@ -147,7 +147,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 	// module to evaluate. Macro, type-only and other
 	// compile-time-only imports must never become diagnostic
 	// steps; this check keeps them out mechanically.
-	const indexSource = readFileSync(new URL('../index.tsx', import.meta.url), 'utf8');
+	const indexSource = readFileSync(new URL('../index.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 	const stepSpecifiers = [...indexSource.matchAll(/import\(\/\* webpackMode: "eager" \*\/ '([^']+)'\)/g)].map(
 		(match) => match[1],
 	);
@@ -173,7 +173,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		// compile every function in the chunk before evaluation;
 		// the other two merely permit cache generation. Removing
 		// the preamble is the structural fix; this check keeps it out.
-		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(rspackSource).not.toContain('allFunctionsCalledOnLoad');
 	});
 
@@ -189,7 +189,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		const windowSource = readFileSync(
 			new URL('../../../fluxer_desktop/src/main/Window.ts', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(windowSource).not.toContain("'bypassHeatCheck'");
 	});
 
@@ -203,7 +203,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 		const protocolSource = readFileSync(
 			new URL('../../../fluxer_desktop/src/main/LocalAppProtocol.ts', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(protocolSource).not.toContain('codeCache: true');
 	});
 
@@ -216,7 +216,7 @@ describe('startup diagnostic step list (index.tsx)', () => {
 
 describe('RestTransport structural fix (2026.1216.68/.69)', () => {
 	it('removes diagnostic chunk splits and Init modules', () => {
-		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8');
+		const rspackSource = readFileSync(new URL('../../rspack.config.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(rspackSource).not.toContain('restTransportBisect');
 		expect(rspackSource).not.toContain('restTransportInitBisect');
 		expect(rspackSource).not.toContain('restTransportInitMsgBisect');
@@ -228,7 +228,7 @@ describe('RestTransport structural fix (2026.1216.68/.69)', () => {
 		const source = readFileSync(
 			new URL('../features/platform/transport/RestTransport.ts', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(source).not.toContain('[startup-stage] rest-transport-');
 		expect(source).not.toMatch(/^export const log = new Logger/m);
 		// .69: arm64 rejected because the msg macro import was not
