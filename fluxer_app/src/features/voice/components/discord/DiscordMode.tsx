@@ -35,9 +35,11 @@ import {useRovingFocusList} from '@app/features/app/hooks/useRovingFocusList';
 import {SafeMarkdown} from '@app/features/messaging/components/markdown';
 import {MarkdownContext} from '@app/features/messaging/components/markdown/renderers/RendererTypes';
 import markupStyles from '@app/features/theme/styles/Markup.module.css';
+import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import {TooltipWithKeybind} from '@app/features/ui/keybind_hint/KeybindHint';
 import {Tooltip} from '@app/features/ui/tooltip/Tooltip';
 import styles from '@app/features/voice/components/discord/DiscordMode.module.css';
+import {recordDiscordHoverPrefetchFailure} from '@app/features/voice/components/discord/DiscordRendererDiagnostics';
 import {discordChannelKindLabel, groupDiscordChannels, groupUnreadCount, isDiscordForumLike} from '@app/features/voice/components/discord/DiscordChannelGroups';
 import {
 	applyDiscordNotificationUnread, canDeleteDiscordMessage, clearDiscordDmUnreadThrough,
@@ -286,11 +288,6 @@ interface DiscordBotStateInfo {
 	botServerMute?: boolean;
 	botServerDeaf?: boolean;
 	error: string | null;
-}
-/** Compact per-code counter text: '50007×2・none×1' or 'なし'. */
-function formatDmResolveByCode(byCode: Record<string, number> | undefined): string {
-	const entries = Object.entries(byCode ?? {});
-	return entries.length === 0 ? 'なし' : entries.map(([code, count]) => `${code}×${count}`).join('・');
 }
 interface DiscordGuildInfo {
 	id: string;
@@ -938,8 +935,7 @@ const inflight=new Map<string,Promise<unknown>>();
 // Hover/focus channel prefetch failures ({ok:false} or reject):
 // warming stays best-effort and the click path still loads and
 // surfaces its own error, but the discard is counted and shown
-// in the diagnostics line instead of vanishing.
-let hoverPrefetchFailureCount=0;
+// in the 音声デバッグ popup instead of vanishing.
 function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>{if(inflight.get(key)===pr)inflight.delete(key);});inflight.set(key,pr);return pr;}
 function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
 	// Fail closed: unknown capability (overview not loaded yet, or id
@@ -1502,13 +1498,13 @@ function DiscordModeScreen() {
 		// handler would double-count its failure.
 		if (inflight.has(`channels:${guildId}`)) return;
 		void dedupe(`channels:${guildId}`, () => api.discordChannels(guildId)).then((next) => {
-			if (!next.ok) { hoverPrefetchFailureCount += 1; return; }
+			if (!next.ok) { recordDiscordHoverPrefetchFailure(); return; }
 			const current = getGuildCache(guildId);
 			setGuildCache(guildId, {
 				channels: next.data ?? [], channelsWarning: next.warning ?? null, members: current?.members ?? [],
 				overview: current?.overview ?? null, channelsAt: Date.now(), metaAt: current?.metaAt ?? 0,
 			});
-		}).catch(() => { hoverPrefetchFailureCount += 1; });
+		}).catch(() => { recordDiscordHoverPrefetchFailure(); });
 	}, [api]);
 
 	// Member sync: gateway events invalidate the main-process cache;
@@ -3469,9 +3465,7 @@ function DiscordModeScreen() {
 
 						<details className={styles.details} open={persistedDetailsOpen('dm') || activeDm !== ''} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
 							<summary className={styles.cardTitle}>DM</summary>
-						<p className={styles.note} role="status" data-flx="discord.mode.dm-resolve-counters">
-							宛先解決: 試行{bot?.dmResolveAttempts ?? 0}／成功{bot?.dmResolveSuccesses ?? 0}／失敗{bot?.dmResolveFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveFailuresByCode)}）／探査失敗{bot?.dmResolveProbeFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveProbeFailuresByCode)}）{bot?.dmResolveLastFailureStage ? `／最終失敗: ${bot.dmResolveLastFailureStage}${bot.dmResolveLastFailureCode != null ? `（${bot.dmResolveLastFailureCode}）` : ''}` : ''}／履歴劣化 {bot?.historyDegradedMessages ?? 0}件（{formatDmResolveByCode(bot?.historyDegradedFieldsByField)}）／全体レート制限 {bot?.historyGlobalRateLimitEvents ?? 0}回（残り{Math.ceil((bot?.globalRateLimitRemainingMs ?? 0) / 1000)}秒／送信遮断{bot?.globalRateLimitBlockedSends ?? 0}件）／先読み（main）待機{bot?.prefetchQueuedCount ?? 0}・破棄{bot?.prefetchDiscardedCount ?? 0}・失敗{bot?.prefetchFailureCount ?? 0}／先読み（画面）失敗{hoverPrefetchFailureCount}／履歴失敗保持行{bot?.historyFailureRowsRetained ?? 0}（破棄{bot?.historyFailureRowsEvicted ?? 0}・429全体統合{bot?.historyRateLimitRowsCollapsed ?? 0}）／SWR背景更新失敗{bot?.swrBackgroundRefreshFailures ?? 0}
-						</p>
+						{/* DM/history/prefetch counters are internal debug: consolidated in the 音声デバッグ popup (discordDebugState + renderer counters), not rendered here. */}
 							{activeDm || selMember ? (
 								<div className={styles.dmRecipient} data-flx="discord.mode.dm-recipient">
 									<Avatar url={dmMember?.avatarUrl} name={memberName} large />
@@ -3700,6 +3694,10 @@ function DiscordModeScreen() {
 				<span className={styles.status} role="status" data-flx="discord.mode.status">
 					{loggedIn ? `● ${botName}` : '○ 未ログイン'}
 				</span>
+				{/* 音声デバッグ entry inside Discord mode too
+				    (developer mode not required, no personal
+				    data; the modal stacks above this screen). */}
+				<AudioDebugMenuSection inline data-flx="discord.mode.audio-debug" />
 			</header>
 			{view === 'settings' ? settingsScreen : (
 			<div className={styles.layout} data-flx="discord.mode.layout">
