@@ -713,6 +713,10 @@ export interface StudioMasterActivationCounters {
 	 * counted and named, never silently read as no-proof. */
 	readonly probeFailures: number;
 	readonly lastProbeFailureReason: string | null;
+	/** Proof baselines discarded and re-taken after a sender/
+	 * worklet counter reset or stale stats report: recovery
+	 * evidence, distinct from a stall failure. */
+	readonly proofRebaselines?: number;
 }
 
 export interface StudioVoiceSendState {
@@ -722,11 +726,12 @@ export interface StudioVoiceSendState {
 	 * never published. Diagnostics show its age so a frozen
 	 * claim cannot pose as current. */
 	readonly publishedAtMs?: number | null;
-	/** LiveKit sender proof counters at last proof (Master
-	 * claim requires these to have increased; 0/unreadable is
-	 * never claimed as sending). Diagnostics only. */
-	readonly senderBytesSent?: number | null;
-	readonly senderPacketsSent?: number | null;
+	/** LiveKit sender LOCAL-egress counters at last proof
+	 * (Master claim requires these to have increased with
+	 * every content hop; local egress is not an SFU ack and
+	 * 0/unreadable is never claimed as sending). */
+	readonly senderLocalEgressBytesSent?: number | null;
+	readonly senderLocalEgressPacketsSent?: number | null;
 	readonly senderProofAtMs?: number | null;
 	readonly activationCounters?: StudioMasterActivationCounters;
 	/** Master PCM content evidence at last publish. */
@@ -736,8 +741,18 @@ export interface StudioVoiceSendState {
 	readonly pcmNonSilentFrames?: number;
 	readonly workletDrawnFrames?: number | null;
 	readonly workletDrawnNonSilentFrames?: number | null;
+	/** Rendered-output hop: frames written to the worklet
+	 * output, audible rendered frames, rendered peak. */
+	readonly workletRenderedFrames?: number | null;
+	readonly workletRenderedAudibleFrames?: number | null;
+	readonly workletRenderedPeak?: number | null;
 	readonly workletUnderrunFrames?: number | null;
 	readonly workletProcessFrames?: number | null;
+	/** Destination track muted + context render clock at
+	 * last proof (rendered frames reach the sender only
+	 * while both are live/advancing). */
+	readonly destinationTrackMuted?: boolean | null;
+	readonly contextCurrentTimeSec?: number | null;
 	readonly pcmNonFiniteSamples?: number;
 	/** Jitter/rate evidence, refreshed on the watchdog tick
 	 * while claimed (not only at publish transitions), so
@@ -770,6 +785,7 @@ const activationCounters = {
 	probeTimeouts: 0,
 	probeFailures: 0,
 	lastProbeFailureReason: null as string | null,
+	proofRebaselines: 0,
 };
 
 export function getStudioMasterActivationCounters(): StudioMasterActivationCounters {
@@ -1029,8 +1045,8 @@ export interface StudioShareDirectState {
 	/** When this snapshot was published/refreshed; null =
 	 * never published (see StudioVoiceSendState). */
 	readonly publishedAtMs?: number | null;
-	readonly senderBytesSent: number | null;
-	readonly senderPacketsSent: number | null;
+	readonly senderLocalEgressBytesSent: number | null;
+	readonly senderLocalEgressPacketsSent: number | null;
 	readonly proofAtMs: number | null;
 	readonly pcmFrames: number;
 	/** Activation evidence counters (attempts/proofs/
@@ -1051,8 +1067,13 @@ export interface StudioShareDirectState {
 	readonly pcmLastGapMs?: number;
 	readonly workletDrawnFrames?: number | null;
 	readonly workletDrawnNonSilentFrames?: number | null;
+	readonly workletRenderedFrames?: number | null;
+	readonly workletRenderedAudibleFrames?: number | null;
+	readonly workletRenderedPeak?: number | null;
 	readonly workletUnderrunFrames?: number | null;
 	readonly workletProcessFrames?: number | null;
+	readonly destinationTrackMuted?: boolean | null;
+	readonly contextCurrentTimeSec?: number | null;
 	/** Reconcile stagnation + publish deadline evidence,
 	 * same counters as the Master voice-send state. */
 	readonly reconcileCounters?: StudioBridgeReconcileCounters;
@@ -1146,7 +1167,12 @@ export function evaluateStudioShareDirectProof(input: StudioShareDirectProofInpu
 		return {
 			mode: 'failed',
 			reason:
-				specific != null && specific !== 'sender-counters-stalled' && specific !== 'sender-baseline-missing'
+				specific != null &&
+				specific !== 'sender-counters-stalled' &&
+				specific !== 'sender-counters-reset' &&
+				specific !== 'worklet-counters-reset' &&
+				specific !== 'sender-stats-stale' &&
+				specific !== 'sender-baseline-missing'
 					? `share-${specific}`
 					: 'share-sender-unproven',
 		};
@@ -1166,13 +1192,14 @@ const shareActivationCounters = {
 	probeTimeouts: 0,
 	probeFailures: 0,
 	lastProbeFailureReason: null as string | null,
+	proofRebaselines: 0,
 };
 let shareDirectState: StudioShareDirectState = {
 	mode: 'inactive',
 	reason: 'not-wanted',
 	publishedAtMs: null,
-	senderBytesSent: null,
-	senderPacketsSent: null,
+	senderLocalEgressBytesSent: null,
+	senderLocalEgressPacketsSent: null,
 	proofAtMs: null,
 	pcmFrames: 0,
 	activationCounters: {...shareActivationCounters},
@@ -1215,7 +1242,7 @@ function setShareDirectState(nextIn: StudioShareDirectState): void {
 	if (
 		shareDirectState.mode === next.mode &&
 		shareDirectState.reason === next.reason &&
-		shareDirectState.senderBytesSent === next.senderBytesSent &&
+		shareDirectState.senderLocalEgressBytesSent === next.senderLocalEgressBytesSent &&
 		shareDirectState.pcmFrames === next.pcmFrames &&
 		shareDirectState.activationCounters?.attempts === next.activationCounters?.attempts &&
 		shareDirectState.activationCounters?.proofs === next.activationCounters?.proofs &&
@@ -1265,6 +1292,12 @@ export function studioSenderAbnormalReason(
 		return `${p}-sender-missing`;
 	}
 	if (proof.senderTrackState !== 'live') return `${p}-sender-track-ended`;
+	if (options.expectActive && proof.destinationTrackState !== 'live') {
+		return `${p}-destination-track-ended`;
+	}
+	if (options.expectActive && proof.destinationTrackMuted !== false) {
+		return `${p}-destination-track-muted`;
+	}
 	if (options.expectActive && proof.publicationMuted !== false) {
 		return `${p}-sender-muted`;
 	}
@@ -1421,8 +1454,8 @@ function publishShareDirectProof(nowMs: number): void {
 	setShareDirectState({
 		mode: decision.mode,
 		reason: decision.reason,
-		senderBytesSent: shareLastProof?.bytesSent ?? null,
-		senderPacketsSent: shareLastProof?.packetsSent ?? null,
+		senderLocalEgressBytesSent: shareLastProof?.localEgressBytesSent ?? null,
+		senderLocalEgressPacketsSent: shareLastProof?.localEgressPacketsSent ?? null,
 		proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
 		pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
 		activationCounters: {...shareActivationCounters},
@@ -1439,6 +1472,11 @@ function publishShareDirectProof(nowMs: number): void {
 		pcmLastGapMs: content?.lastGapMs ?? 0,
 		workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+		workletRenderedFrames: shareWorklet?.renderedFrames ?? null,
+		workletRenderedAudibleFrames: shareWorklet?.renderedAudibleFrames ?? null,
+		workletRenderedPeak: shareWorklet?.renderedPeak ?? null,
+		destinationTrackMuted: shareLastProof?.destinationTrackMuted ?? null,
+		contextCurrentTimeSec: shareLastProof?.contextCurrentTimeSec ?? null,
 		workletUnderrunFrames: shareWorklet?.underrunFrames ?? null,
 		workletProcessFrames: shareWorklet?.processFrames ?? null,
 		reconcileCounters: getStudioBridgeReconcileCounters(),
@@ -1453,8 +1491,8 @@ function publishShareDirectProof(nowMs: number): void {
 		setShareDirectState({
 			mode: wanted && !suppressed ? 'failed' : decision.mode,
 			reason: wanted && !suppressed ? 'bridge-stop-failed' : decision.reason,
-			senderBytesSent: shareLastProof?.bytesSent ?? null,
-			senderPacketsSent: shareLastProof?.packetsSent ?? null,
+			senderLocalEgressBytesSent: shareLastProof?.localEgressBytesSent ?? null,
+			senderLocalEgressPacketsSent: shareLastProof?.localEgressPacketsSent ?? null,
 			proofAtMs: shareLastAdvancedAtMs > 0 ? shareLastAdvancedAtMs : null,
 			pcmFrames: handle?.shareDirectPcmFrames?.() ?? 0,
 			activationCounters: {...shareActivationCounters},
@@ -1471,8 +1509,13 @@ function publishShareDirectProof(nowMs: number): void {
 			pcmLastGapMs: content?.lastGapMs ?? 0,
 			workletDrawnFrames: shareWorklet?.drawnFrames ?? null,
 			workletDrawnNonSilentFrames: shareWorklet?.drawnNonSilentFrames ?? null,
+			workletRenderedFrames: shareWorklet?.renderedFrames ?? null,
+			workletRenderedAudibleFrames: shareWorklet?.renderedAudibleFrames ?? null,
+			workletRenderedPeak: shareWorklet?.renderedPeak ?? null,
+			destinationTrackMuted: shareLastProof?.destinationTrackMuted ?? null,
+			contextCurrentTimeSec: shareLastProof?.contextCurrentTimeSec ?? null,
 			workletUnderrunFrames: shareWorklet?.underrunFrames ?? null,
-		workletProcessFrames: shareWorklet?.processFrames ?? null,
+			workletProcessFrames: shareWorklet?.processFrames ?? null,
 			reconcileCounters: getStudioBridgeReconcileCounters(),
 			publishCounters: typeof handle?.publishCounters === 'function' ? handle.publishCounters() : null,
 		});
@@ -1582,7 +1625,15 @@ function publishShareDirectProof(nowMs: number): void {
 			} else {
 				const evaluation = evaluateStudioSenderProof(shareBaselineProof, proof);
 				shareContentProofReason = evaluation.advanced ? null : evaluation.reason;
-				if (evaluation.advanced) {
+				if (evaluation.rebaseline === true) {
+					// Sender/worklet counter reset or stale stats:
+					// re-baseline and grant one stall window to
+					// re-prove; a dead replacement still fails
+					// closed on sender-advance age after it.
+					shareActivationCounters.proofRebaselines += 1;
+					shareBaselineProof = proof;
+					if (shareLastAdvancedAtMs > 0) shareLastAdvancedAtMs = Date.now();
+				} else if (evaluation.advanced) {
 					if (studioSenderProofAudible(shareBaselineProof, proof)) {
 						shareAudibleProven = true;
 					}
@@ -1751,8 +1802,8 @@ async function setVoiceSendState(nextIn: StudioVoiceSendState): Promise<boolean>
 	if (
 		voiceSendState.mode === next.mode &&
 		voiceSendState.reason === next.reason &&
-		voiceSendState.senderBytesSent === next.senderBytesSent &&
-		voiceSendState.senderPacketsSent === next.senderPacketsSent &&
+		voiceSendState.senderLocalEgressBytesSent === next.senderLocalEgressBytesSent &&
+		voiceSendState.senderLocalEgressPacketsSent === next.senderLocalEgressPacketsSent &&
 		voiceSendState.activationCounters?.attempts === next.activationCounters?.attempts &&
 		voiceSendState.activationCounters?.proofs === next.activationCounters?.proofs &&
 		voiceSendState.activationCounters?.failures === next.activationCounters?.failures &&
@@ -1803,6 +1854,17 @@ function masterCounterFields(): Partial<StudioVoiceSendState> {
 		pcmNonSilentFrames: content?.nonSilentFrames ?? 0,
 		workletDrawnFrames: worklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+		workletRenderedFrames: worklet?.renderedFrames ?? null,
+		workletRenderedAudibleFrames: worklet?.renderedAudibleFrames ?? null,
+		workletRenderedPeak: worklet?.renderedPeak ?? null,
+		destinationTrackMuted:
+			typeof handle?.masterDestinationTrackMuted === 'function'
+				? handle.masterDestinationTrackMuted()
+				: (lastSenderProof?.destinationTrackMuted ?? null),
+		contextCurrentTimeSec:
+			typeof handle?.contextCurrentTimeSec === 'function'
+				? handle.contextCurrentTimeSec()
+				: (lastSenderProof?.contextCurrentTimeSec ?? null),
 		workletUnderrunFrames: worklet?.underrunFrames ?? null,
 		workletProcessFrames: worklet?.processFrames ?? null,
 		pcmNonFiniteSamples: content?.nonFiniteSamples ?? 0,
@@ -1835,8 +1897,8 @@ function refreshVoiceSendCounters(): void {
 		activationCounters: getStudioMasterActivationCounters(),
 		reconcileCounters: getStudioBridgeReconcileCounters(),
 		hopCounters: getStudioVoiceHopCounters(),
-		senderBytesSent: lastSenderProof?.bytesSent ?? voiceSendState.senderBytesSent ?? null,
-		senderPacketsSent: lastSenderProof?.packetsSent ?? voiceSendState.senderPacketsSent ?? null,
+		senderLocalEgressBytesSent: lastSenderProof?.localEgressBytesSent ?? voiceSendState.senderLocalEgressBytesSent ?? null,
+		senderLocalEgressPacketsSent: lastSenderProof?.localEgressPacketsSent ?? voiceSendState.senderLocalEgressPacketsSent ?? null,
 		senderProofAtMs: lastSenderProof?.atMs ?? voiceSendState.senderProofAtMs ?? null,
 	};
 }
@@ -1872,8 +1934,8 @@ async function publishSendMode(
 	return setVoiceSendState({
 		mode,
 		reason: mode === 'standard' ? 'gate0-standard-send' : reason,
-		senderBytesSent: lastSenderProof?.bytesSent ?? null,
-		senderPacketsSent: lastSenderProof?.packetsSent ?? null,
+		senderLocalEgressBytesSent: lastSenderProof?.localEgressBytesSent ?? null,
+		senderLocalEgressPacketsSent: lastSenderProof?.localEgressPacketsSent ?? null,
 		senderProofAtMs: lastSenderProof?.atMs ?? null,
 		activationCounters: getStudioMasterActivationCounters(),
 		reconcileCounters: getStudioBridgeReconcileCounters(),
@@ -1933,19 +1995,40 @@ export interface StudioGateOpenProofBaseline {
 	 * the gate opened must not prove drawn content). */
 	readonly workletDrawnFrames: number | null;
 	readonly workletDrawnNonSilentFrames: number | null;
+	/** Rendered-output baseline (same null contract):
+	 * audible proof requires rendered audible frames to
+	 * advance, not only drawn non-silence. */
+	readonly workletRenderedFrames?: number | null;
+	readonly workletRenderedAudibleFrames?: number | null;
+	/** Context render clock at baseline capture. */
+	readonly contextCurrentTimeSec?: number | null;
 }
 
 export type StudioGateOpenProofReason =
-	'master-content-silent' | 'master-worklet-not-drawing' | 'master-worklet-content-silent';
+	| 'master-content-silent'
+	| 'master-worklet-not-drawing'
+	| 'master-worklet-content-silent'
+	| 'master-worklet-not-rendering'
+	| 'master-worklet-rendered-silent'
+	| 'master-worklet-counters-reset'
+	| 'master-destination-track-muted'
+	| 'master-context-not-running'
+	| 'master-context-clock-stalled';
 
 /**
  * Pure gate-open audible proof (exported for tests).
  * Proven only when ALL hops advance past the gate-open
  * baseline: PCM non-silent frames, worklet drawn frames
- * (fresh report), and worklet drawn NON-SILENT frames.
- * Pending names the first hop that has not proven, so the
- * deadline failure distinguishes dead input, undrawn ring
- * and drawn silence instead of one generic silent.
+ * (fresh report), worklet drawn NON-SILENT frames, and
+ * rendered AUDIBLE frames at the worklet output, with the
+ * destination track unmuted and the context running on an
+ * advancing render clock. Pending names the first hop that
+ * has not proven, so the deadline failure distinguishes
+ * dead input, undrawn ring, drawn silence, unrendered /
+ * inaudible output and a muted destination instead of one
+ * generic silent. A worklet counter reset names itself so
+ * the caller re-baselines instead of accumulating mismatch
+ * against a baseline that can never be crossed again.
  */
 export function evaluateStudioGateOpenAudibleProof(
 	baseline: StudioGateOpenProofBaseline,
@@ -1954,8 +2037,25 @@ export function evaluateStudioGateOpenAudibleProof(
 		readonly pcmFrames?: number | null;
 		readonly worklet: StudioWorkletProofCounters | null;
 		readonly nowMs: number;
+		readonly destinationTrackMuted?: boolean | null;
+		readonly contextState?: string | null;
+		readonly contextCurrentTimeSec?: number | null;
 	},
 ): {proven: boolean; quietAlive: boolean; reason: StudioGateOpenProofReason | null} {
+	if (current.contextState != null && current.contextState !== 'running') {
+		return {proven: false, quietAlive: false, reason: 'master-context-not-running'};
+	}
+	if (current.destinationTrackMuted === true) {
+		return {proven: false, quietAlive: false, reason: 'master-destination-track-muted'};
+	}
+	if (
+		current.worklet != null &&
+		((baseline.workletDrawnFrames != null && current.worklet.drawnFrames < baseline.workletDrawnFrames) ||
+			(baseline.workletRenderedFrames != null &&
+				current.worklet.renderedFrames < baseline.workletRenderedFrames))
+	) {
+		return {proven: false, quietAlive: false, reason: 'master-worklet-counters-reset'};
+	}
 	const pcmNonSilentAdvanced =
 		current.pcmNonSilentFrames != null && current.pcmNonSilentFrames > baseline.pcmNonSilentFrames;
 	const workletDrawing =
@@ -1967,12 +2067,40 @@ export function evaluateStudioGateOpenAudibleProof(
 	if (!workletDrawing) {
 		return {proven: false, quietAlive: false, reason: 'master-worklet-not-drawing'};
 	}
+	const workletRendering =
+		baseline.workletRenderedFrames != null &&
+		current.worklet != null &&
+		current.worklet.renderedFrames - baseline.workletRenderedFrames >=
+			STUDIO_GATE_OPEN_MIN_DRAWN_ADVANCE_FRAMES;
+	if (!workletRendering) {
+		return {proven: false, quietAlive: false, reason: 'master-worklet-not-rendering'};
+	}
+	// Clock consistency after drawn/rendered advance: a
+	// baseline captured this same tick has not advanced yet
+	// and already failed not-drawing above, so a frozen
+	// clock here means the counters and the context disagree.
+	if (
+		baseline.contextCurrentTimeSec != null &&
+		current.contextCurrentTimeSec != null &&
+		current.contextCurrentTimeSec <= baseline.contextCurrentTimeSec
+	) {
+		return {proven: false, quietAlive: false, reason: 'master-context-clock-stalled'};
+	}
 	const drawnNonSilentAdvanced =
 		current.worklet != null &&
 		baseline.workletDrawnNonSilentFrames != null &&
 		current.worklet.drawnNonSilentFrames > baseline.workletDrawnNonSilentFrames;
-	if (pcmNonSilentAdvanced && drawnNonSilentAdvanced) {
+	const renderedAudibleAdvanced =
+		current.worklet != null &&
+		baseline.workletRenderedAudibleFrames != null &&
+		current.worklet.renderedAudibleFrames > baseline.workletRenderedAudibleFrames;
+	if (pcmNonSilentAdvanced && drawnNonSilentAdvanced && renderedAudibleAdvanced) {
 		return {proven: true, quietAlive: false, reason: null};
+	}
+	if (pcmNonSilentAdvanced && drawnNonSilentAdvanced) {
+		// Drawn non-silence rendered below audible level:
+		// peers hear the rendered output, not the ring.
+		return {proven: false, quietAlive: false, reason: 'master-worklet-rendered-silent'};
 	}
 	if (pcmNonSilentAdvanced) {
 		// Real content entered the bridge but the track drew
@@ -2069,6 +2197,12 @@ function captureGateOpenBaseline(started: StudioBridgeHandle): StudioGateOpenPro
 		pcmFrames: content?.frames ?? 0,
 		workletDrawnFrames: worklet?.drawnFrames ?? null,
 		workletDrawnNonSilentFrames: worklet?.drawnNonSilentFrames ?? null,
+		workletRenderedFrames: worklet?.renderedFrames ?? null,
+		workletRenderedAudibleFrames: worklet?.renderedAudibleFrames ?? null,
+		contextCurrentTimeSec:
+			typeof started.contextCurrentTimeSec === 'function'
+				? started.contextCurrentTimeSec()
+				: (lastSenderProofHandle === started ? (lastSenderProof?.contextCurrentTimeSec ?? null) : null),
 	};
 }
 
@@ -2384,15 +2518,17 @@ type MasterProofResult =
 
 /**
  * Prove the Master publication is really sending: sender
- * present, publication unmuted, sender track live, outbound
- * bytes/packets increase past a post-unmute baseline, AND
- * new Master PCM frames arrive during the proof — all
- * within the deadline. Publication existence or a
- * successful unmute alone never proves sending (a 0-byte
- * publication was the silent-call defect class), and
- * sender counters alone do not either: with DTX off a dead
- * PCM feed still emits silence packets, so counters
- * advancing over a stopped feed must not claim Master.
+ * present, publication unmuted, sender + destination tracks
+ * live/unmuted, context clock advancing, worklet drawn AND
+ * rendered-audible content advancing, local-egress bytes/
+ * packets increase past a post-unmute baseline, AND new
+ * Master PCM frames arrive during the proof — all within
+ * the deadline. Local egress is not an SFU ack. Publication
+ * existence or a successful unmute alone never proves
+ * sending (a 0-byte publication was the silent-call defect
+ * class), and sender counters alone do not either: with
+ * DTX off a dead PCM feed still emits silence packets, so
+ * counters advancing over a stopped feed must not claim.
  * A fail-closed condition turning bad mid-proof aborts
  * immediately with its named reason instead of running
  * the deadline out while sending stale/gated audio.
@@ -2408,7 +2544,7 @@ async function proveMasterSender(
 	const pcmAtProofStartMs = started.lastMasterPcmAtMs();
 	let baseline: StudioMasterSenderProof | null = null;
 	let senderAdvanced = false;
-	let bytesAdvancedOnly = false;
+	let localEgressAdvancedOnly = false;
 	let lastProofReason: string | null = null;
 	for (;;) {
 		if (handle !== started || gen !== generation || participant == null) {
@@ -2452,10 +2588,10 @@ async function proveMasterSender(
 					return {status: 'aborted', reason: 'studio-pcm-content-invalid'};
 				}
 				if (
-					(baseline.bytesSent != null && proof.bytesSent != null && proof.bytesSent > baseline.bytesSent) ||
-					(baseline.packetsSent != null && proof.packetsSent != null && proof.packetsSent > baseline.packetsSent)
+					(baseline.localEgressBytesSent != null && proof.localEgressBytesSent != null && proof.localEgressBytesSent > baseline.localEgressBytesSent) ||
+					(baseline.localEgressPacketsSent != null && proof.localEgressPacketsSent != null && proof.localEgressPacketsSent > baseline.localEgressPacketsSent)
 				) {
-					bytesAdvancedOnly = true;
+					localEgressAdvancedOnly = true;
 				}
 			}
 			if (baseline == null) {
@@ -2475,6 +2611,16 @@ async function proveMasterSender(
 				}
 			} else {
 				const evaluation = evaluateStudioSenderProof(baseline, proof, {allowJitterInvalid: true});
+				if (evaluation.rebaseline === true) {
+					// Counter reset / stale stats epoch: the old
+					// baseline can never be crossed again.
+					// Re-baseline to this proof and re-prove
+					// inside the same deadline instead of
+					// failing a healthy sender as stalled.
+					activationCounters.proofRebaselines += 1;
+					baseline = proof;
+					lastProofReason = evaluation.reason;
+				} else {
 				lastProofReason = evaluation.advanced ? null : evaluation.reason;
 				if (evaluation.advanced) {
 					senderAdvanced = true;
@@ -2493,6 +2639,7 @@ async function proveMasterSender(
 						};
 					}
 				}
+				}
 				// Counters moved but no new PCM frame yet: keep
 				// polling until PCM advances or the deadline
 				// names it studio-pcm-stopped.
@@ -2505,6 +2652,9 @@ async function proveMasterSender(
 			const specific =
 				lastProofReason != null &&
 				lastProofReason !== 'sender-counters-stalled' &&
+				lastProofReason !== 'sender-counters-reset' &&
+				lastProofReason !== 'worklet-counters-reset' &&
+				lastProofReason !== 'sender-stats-stale' &&
 				lastProofReason !== 'sender-baseline-missing'
 					? `master-${lastProofReason}`
 					: null;
@@ -2516,7 +2666,7 @@ async function proveMasterSender(
 						: (specific ??
 							(lastProofReason == null && activationCounters.probeFailures > probeFailuresAtStart
 								? 'master-sender-probe-failed'
-								: bytesAdvancedOnly && !senderAdvanced
+								: localEgressAdvancedOnly && !senderAdvanced
 									? 'master-content-unproven'
 									: 'master-sender-unproven')),
 			};
@@ -2858,6 +3008,8 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 			...baseline,
 			workletDrawnFrames: worklet.drawnFrames,
 			workletDrawnNonSilentFrames: worklet.drawnNonSilentFrames,
+			workletRenderedFrames: worklet.renderedFrames,
+			workletRenderedAudibleFrames: worklet.renderedAudibleFrames,
 		};
 	}
 	const evaluation = evaluateStudioGateOpenAudibleProof(masterGateOpenBaseline, {
@@ -2865,7 +3017,26 @@ function evaluateMasterGateOpenProof(started: StudioBridgeHandle): boolean {
 		pcmFrames: content?.frames ?? null,
 		worklet,
 		nowMs,
+		destinationTrackMuted:
+			typeof started.masterDestinationTrackMuted === 'function'
+				? started.masterDestinationTrackMuted()
+				: (lastSenderProofHandle === started ? (lastSenderProof?.destinationTrackMuted ?? null) : null),
+		contextState: typeof started.contextState === 'function' ? started.contextState() : null,
+		contextCurrentTimeSec:
+			typeof started.contextCurrentTimeSec === 'function'
+				? started.contextCurrentTimeSec()
+				: (lastSenderProofHandle === started ? (lastSenderProof?.contextCurrentTimeSec ?? null) : null),
 	});
+	if (evaluation.reason === 'master-worklet-counters-reset') {
+		// Fresh worklet under a claimed Master: re-baseline
+		// to the current counters and re-prove from there.
+		// Accumulating mismatch against the pre-reset
+		// baseline would fail a healthy send closed.
+		activationCounters.proofRebaselines += 1;
+		masterGateOpenBaseline = captureGateOpenBaseline(started);
+		foldMasterGateMismatch(nowMs);
+		return false;
+	}
 	if (evaluation.proven) {
 		masterAudibleProven = true;
 		gateOpenProofCounters.proofs += 1;
@@ -3094,12 +3265,22 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 						return;
 					}
 					// Liveness after the audible claim: quiet is
-					// valid, drawn/rate/jitter/counters must move.
-					if (evaluateStudioSenderProof(previous, proof, {allowJitterInvalid: true}).advanced) {
+					// valid, drawn/rendered/rate/counters must move.
+					const evaluation = evaluateStudioSenderProof(previous, proof, {allowJitterInvalid: true});
+					if (evaluation.advanced) {
 						lastSenderAdvancedAtMs = Date.now();
 						if (!masterGateClosed() && studioSenderProofAudible(previous, proof)) {
 							masterAudibleProven = true;
 						}
+					} else if (evaluation.rebaseline === true) {
+						// Counter reset / stale stats epoch under a
+						// claimed Master: lastSenderProof already
+						// rolled to the new epoch above; grant one
+						// stall window to re-prove advance from it.
+						// A dead replacement still fails closed at
+						// the stall deadline, never claimed forever.
+						activationCounters.proofRebaselines += 1;
+						lastSenderAdvancedAtMs = Date.now();
 					}
 					// Frozen counters need no action here: the
 					// watchdog tick owns the stall deadline.
@@ -3983,8 +4164,8 @@ export function notifyStudioRoomConnected(localParticipant: LocalParticipant): v
 	setShareDirectState({
 		mode: 'inactive',
 		reason: 'bridge-restarting',
-		senderBytesSent: null,
-		senderPacketsSent: null,
+		senderLocalEgressBytesSent: null,
+		senderLocalEgressPacketsSent: null,
 		proofAtMs: null,
 		pcmFrames: 0,
 		activationCounters: {...shareActivationCounters},
@@ -4067,8 +4248,8 @@ export function notifyStudioRoomDisconnected(): void {
 	setShareDirectState({
 		mode: 'inactive',
 		reason: 'disconnected',
-		senderBytesSent: null,
-		senderPacketsSent: null,
+		senderLocalEgressBytesSent: null,
+		senderLocalEgressPacketsSent: null,
 		proofAtMs: null,
 		pcmFrames: 0,
 		activationCounters: {...shareActivationCounters},
