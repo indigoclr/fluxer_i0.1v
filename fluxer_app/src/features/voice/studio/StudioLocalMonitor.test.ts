@@ -10,6 +10,7 @@ import {
 	localPlaybackGain,
 	setMicTestMonitorActive,
 	setStudioMonitorWanted,
+	ensureStudioLocalMonitor,
 	accumulateDiscordReceiveWorkletStats,
 	discordReceiveWorkletOverflowFrameCount,
 	discordReceiveWorkletTrimmedFrameCount,
@@ -205,5 +206,90 @@ describe('monitor watchdog lifetime', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe('local monitor subscription latch', () => {
+	it('a throwing subscribe does not latch: the next ensure retries and subscribes once', () => {
+		let attempts = 0;
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudioPcm: {
+				subscribe: () => {
+					attempts += 1;
+					if (attempts === 1) throw new Error('bridge not ready');
+					return () => undefined;
+				},
+			},
+		};
+		try {
+			ensureStudioLocalMonitor();
+			expect(attempts).toBe(1);
+			// Not latched by the failure: retry reaches subscribe.
+			ensureStudioLocalMonitor();
+			expect(attempts).toBe(2);
+			// Latched after success: no duplicate subscription.
+			ensureStudioLocalMonitor();
+			expect(attempts).toBe(2);
+		} finally {
+			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+});
+
+describe('local monitor start bounds and gesture resume', () => {
+	it('a never-settling start step times out named instead of latching starting', async () => {
+		const {boundLocalMonitorStart, STUDIO_LOCAL_MONITOR_START_TIMEOUT_MS} = await import(
+			'./StudioLocalMonitor'
+		);
+		vi.useFakeTimers();
+		try {
+			const hung = boundLocalMonitorStart(new Promise(() => undefined), 'worklet registration');
+			const assertion = expect(hung).rejects.toThrow(/worklet registration timed out/);
+			await vi.advanceTimersByTimeAsync(STUDIO_LOCAL_MONITOR_START_TIMEOUT_MS);
+			await assertion;
+			// A step that settles in time passes through and
+			// leaves no deadline timer behind.
+			await expect(boundLocalMonitorStart(Promise.resolve(7), 'context resume', 250)).resolves.toBe(7);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('first gesture removes both listeners; disarm removes both without resuming', async () => {
+		const {armOneShotGestureResume} = await import('./StudioLocalMonitor');
+		const listeners = new Map<string, Set<() => void>>();
+		const target = {
+			addEventListener: (type: string, listener: () => void) => {
+				if (!listeners.has(type)) listeners.set(type, new Set());
+				listeners.get(type)?.add(listener);
+			},
+			removeEventListener: (type: string, listener: () => void) => {
+				listeners.get(type)?.delete(listener);
+			},
+		};
+		const fire = (type: string) => {
+			for (const listener of [...(listeners.get(type) ?? [])]) listener();
+		};
+		const count = () => [...listeners.values()].reduce((sum, set) => sum + set.size, 0);
+		const resume = vi.fn();
+		armOneShotGestureResume(target, resume);
+		expect(count()).toBe(2);
+		fire('pointerdown');
+		expect(resume).toHaveBeenCalledTimes(1);
+		// The unfired keydown listener must not leak for the
+		// session or resume a stopped context later.
+		expect(count()).toBe(0);
+		fire('keydown');
+		expect(resume).toHaveBeenCalledTimes(1);
+
+		const resume2 = vi.fn();
+		const disarm = armOneShotGestureResume(target, resume2);
+		disarm();
+		disarm();
+		expect(count()).toBe(0);
+		fire('pointerdown');
+		fire('keydown');
+		expect(resume2).not.toHaveBeenCalled();
 	});
 });
