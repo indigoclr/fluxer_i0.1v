@@ -649,6 +649,52 @@ impl ChainSlot {
     }
 }
 
+/// Read one stdin command line as raw bytes, bounded.
+///
+/// `BufRead::lines()` yields `Err` on a non-UTF-8 line, and the
+/// previous `while let Some(Ok(line))` loop treated that as EOF:
+/// one stray binary line silently terminated the engine (Linux
+/// field test 2026-12-17). Reading bytes and lossy-converting
+/// makes it an ordinary invalid-JSON error event instead. Lines
+/// past `max` bytes are drained to the newline and reported as
+/// oversized so a newline-free flood cannot grow memory without
+/// bound. Returns `Ok(None)` only at real EOF / IO error.
+fn read_command_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            // EOF: a partial final line still counts as a command.
+            return Ok(if buf.is_empty() && !oversized {
+                None
+            } else {
+                Some(oversized)
+            });
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !oversized {
+            if buf.len() + take > max {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if done {
+            return Ok(Some(oversized));
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("scan") {
@@ -780,9 +826,18 @@ fn serve() {
     };
 
     let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
-    while let Some(Ok(line)) = lines.next() {
-        let line = line.trim();
+    let mut reader = stdin.lock();
+    let mut raw_line: Vec<u8> = Vec::new();
+    // 64 MiB: a configure profile carrying several saved plugin
+    // states stays well under this; past it the line is drained
+    // and rejected, never buffered without bound.
+    while let Ok(Some(oversized)) = read_command_line(&mut reader, &mut raw_line, 64 << 20) {
+        if oversized {
+            events(serde_json::json!({"type": "error", "message": "command line too large"}));
+            continue;
+        }
+        let line_owned = String::from_utf8_lossy(&raw_line);
+        let line = line_owned.trim();
         if line.is_empty() {
             continue;
         }
@@ -1533,13 +1588,24 @@ fn share_proof_watcher(
     let mut last_key = String::new();
     let mut last_eval: Option<std::time::Instant> = None;
     while !shutdown.load(Ordering::SeqCst) {
+        // Identity is a formatted String; computing it every
+        // 50 ms idle tick churned cross-thread allocations and
+        // grew RSS ~0.9 kB/s via glibc arena fragmentation
+        // (Linux field test 2026-12-17, flat with
+        // MALLOC_ARENA_MAX=1). Only build it when capture is
+        // actually needed.
         let (config, activity, generation, identity) = {
             let guard = shared.lock().unwrap();
+            let needed = guard.config.audio_share_capture_needed(&guard.activity);
             (
                 guard.config.clone(),
                 guard.activity.clone(),
                 guard.share_proof_generation,
-                guard.share_proof_identity(),
+                if needed {
+                    guard.share_proof_identity()
+                } else {
+                    String::new()
+                },
             )
         };
         if !config.audio_share_capture_needed(&activity) {
@@ -6132,5 +6198,34 @@ mod editor_slot_tests {
         accumulate_peak(&mut peaks, "voice-mic", -3.0, -40.0, true);
         accumulate_peak(&mut peaks, "voice-mic", -20.0, -21.0, false);
         assert_eq!(peaks["voice-mic"], (-3.0, -21.0, true));
+    }
+
+    #[test]
+    fn command_line_reader_survives_non_utf8_and_oversized_lines() {
+        // Non-UTF-8 must come back as a (lossy) line the caller
+        // rejects as invalid JSON, not as EOF that ends the loop.
+        let data: &[u8] = b"\xff\xfe binary\n{\"type\":\"ping\"}\npartial";
+        let mut reader = std::io::BufReader::new(data);
+        let mut buf = Vec::new();
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(false));
+        assert!(serde_json::from_str::<serde_json::Value>(
+            String::from_utf8_lossy(&buf).trim()
+        )
+        .is_err());
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(false));
+        assert_eq!(String::from_utf8_lossy(&buf).trim(), "{\"type\":\"ping\"}");
+        // Partial final line at EOF still counts; then real EOF.
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(false));
+        assert_eq!(String::from_utf8_lossy(&buf).trim(), "partial");
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), None);
+        // Oversized line is drained to its newline; the next
+        // command is read intact and memory stays bounded.
+        let mut flood = vec![b'x'; 5000];
+        flood.extend_from_slice(b"\n{\"type\":\"ping\"}\n");
+        let mut reader = std::io::BufReader::new(&flood[..]);
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(true));
+        assert!(buf.is_empty());
+        assert_eq!(read_command_line(&mut reader, &mut buf, 1024).unwrap(), Some(false));
+        assert_eq!(String::from_utf8_lossy(&buf).trim(), "{\"type\":\"ping\"}");
     }
 }
