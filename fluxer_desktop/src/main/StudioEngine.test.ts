@@ -688,6 +688,121 @@ describe('parseEngineEvent editor diagnostics', () => {
 		});
 	});
 
+	it('spawn classification, WASAPI open stages and wanted definitions sum and pair', () => {
+		const complete = {
+			screenShareDirect: false,
+			audioShareWanted: true,
+			audioShareDirectLive: true,
+			audioShareSuppressed: false,
+			suppressedSourceIds: ['input-1'],
+			suppressedPeakDb: -12,
+			suppressedEpisodePeakDb: -9,
+			suppressedRoutes: 1,
+			suppressionVerdict: 'signal-proven',
+			suppressionReason: 'same-output-excluded-signal',
+			suppressionGeneration: 3,
+			suppressionReportSeq: 17,
+			suppressionStartedEvents: 2,
+			suppressionReleasedEvents: 1,
+			suppressionUnprovenEvents: 4,
+			audioShareProofShareable: true,
+			audioShareProofCode: 'proven',
+			audioShareProofReason: '',
+			audioShareProofEvaluations: 42,
+			audioShareProofBlockedEvents: 2,
+			audioShareProofResumedEvents: 1,
+			audioShareProofAgeMs: 80,
+			audioShareProofStaleEvents: 3,
+			audioShareProofGeneration: 7,
+			audioShareProofDiscardedEvents: 1,
+			audioShareSpawnAttempts: 6,
+			audioShareSpawnFailures: 4,
+			audioShareSpawnKindUnresolved: 2,
+			audioShareSpawnThreadNotStarted: 1,
+			audioShareSpawnThreadFinished: 1,
+			audioShareSpawnLastFailureReason: 'kind-unresolved',
+			audioShareEngineWantedIntent: true,
+			audioShareEngineCaptureNeeded: true,
+			audioShareWasapiOpenFailures: 3,
+			audioShareWasapiOpenTargetIdentity: 0,
+			audioShareWasapiOpenDeviceResolve: 1,
+			audioShareWasapiOpenClientActivate: 1,
+			audioShareWasapiOpenMixFormat: 0,
+			audioShareWasapiOpenStreamInitialize: 1,
+			audioShareWasapiOpenCaptureService: 0,
+			audioShareWasapiOpenStreamStart: 0,
+			audioShareWasapiOpenLastStage: 'stream-initialize',
+			audioShareWasapiOpenLastErrorCode: '0x88890004',
+			audioShareCaptureLive: true,
+			audioShareCaptureStopping: false,
+			audioShareProofStopEvents: 1,
+			audioShareProofEpisode: 9,
+			suppressionReportEmittedAtMs: Date.now(),
+		};
+		expect(suppressionSnapshotComplete(complete)).toBe(true);
+		for (const patch of [
+			// Classification / open stage sums must match totals.
+			{audioShareSpawnKindUnresolved: 1},
+			{audioShareWasapiOpenDeviceResolve: 2},
+			// Last reason/stage must name a shape that happened,
+			// with an HRESULT except target-identity.
+			{audioShareSpawnLastFailureReason: 'thread-finished', audioShareSpawnThreadFinished: 0, audioShareSpawnKindUnresolved: 3},
+			{audioShareWasapiOpenLastStage: 'mix-format'},
+			{audioShareWasapiOpenLastErrorCode: ''},
+			{audioShareWasapiOpenLastStage: 'target-identity', audioShareWasapiOpenTargetIdentity: 1, audioShareWasapiOpenDeviceResolve: 0},
+			// Wanted definitions: intent is legacy wanted,
+			// needed is intent && !screen-direct.
+			{audioShareEngineWantedIntent: false},
+			{audioShareEngineCaptureNeeded: false},
+			// Partial tuple is contradictory, never folded.
+			{audioShareWasapiOpenFailures: undefined},
+		]) {
+			expect(suppressionSnapshotComplete({...complete, ...patch})).toBe(false);
+		}
+		// Screen-suppressed share: intent stays true while
+		// capture-needed (main wanted definition) is false.
+		const suppressed = {
+			...complete,
+			screenShareDirect: true,
+			audioShareDirectLive: false,
+			audioShareSuppressed: true,
+			suppressedSourceIds: [],
+			suppressedPeakDb: -120,
+			suppressedEpisodePeakDb: -120,
+			suppressedRoutes: 0,
+			suppressionVerdict: 'structural',
+			suppressionReason: 'audio-share-suppressed-by-screen-direct',
+			audioShareProofShareable: false,
+			audioShareProofCode: 'not-evaluated',
+			audioShareProofAgeMs: null,
+			audioShareCaptureLive: false,
+			audioShareEngineCaptureNeeded: false,
+		};
+		expect(suppressionSnapshotComplete(suppressed)).toBe(true);
+		expect(
+			suppressionSnapshotComplete({...suppressed, audioShareEngineCaptureNeeded: true}),
+		).toBe(false);
+		// Error events retain label-shaped stage/openStage/code
+		// (the debug-copy readable halves of lastError).
+		expect(
+			parseEngineEvent(
+				JSON.stringify({
+					type: 'error',
+					source: 'audio-share',
+					stage: 'device-exclusive',
+					openStage: 'stream-initialize',
+					errorCode: '0x88890004',
+					message: "capture 'audio-share' failed",
+				}),
+			),
+		).toMatchObject({
+			type: 'error',
+			stage: 'device-exclusive',
+			openStage: 'stream-initialize',
+			errorCode: '0x88890004',
+		});
+	});
+
 	it('accepts both-direct as named unproven and overlap exclusion tuple', () => {
 		const base = {
 			screenShareDirect: true,
