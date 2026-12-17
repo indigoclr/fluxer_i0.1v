@@ -100,6 +100,7 @@ import {
 	getStudioVoiceSendState,
 	isStandardVoiceSendActive,
 	isStudioVoiceSendActive,
+	notifyStudioChannelBitrateCap,
 	onStudioVoiceSendChange,
 	type StudioVoiceSendState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
@@ -731,6 +732,10 @@ class VoiceEngineV2AppMediaExecutionAdapter extends Store {
 	async refreshMicrophonePublishSettings(room: Room | null, channelId: string | null): Promise<void> {
 		assertNullableObjectLike<Room>(room, 'refreshMicrophonePublishSettings.room');
 		assertOptionalNonEmptyString(channelId, 'refreshMicrophonePublishSettings.channelId');
+		// A-7: a channel bitrate edit re-plans the Master publish
+		// against the new cap even while the standard mic is not
+		// the send (Master mode is exactly when this matters).
+		if (channelId != null) notifyStudioChannelBitrateCap(this.resolveMicrophoneChannelBitrate(channelId));
 		// Standard mic only; Master publish settings are bridge-owned.
 		if (!standardMicMayPublish(getStudioVoiceSendState().mode)) return;
 		if (!room?.localParticipant || !this.hasMicrophonePublication(room)) {
