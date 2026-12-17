@@ -137,7 +137,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		setLevel(0);
 		setPeakLevel(0);
 	}, []);
-	const start = useCallback(async () => {
+	const startInternal = useCallback(async (explicitStart: boolean) => {
 		if (isStartingRef.current) return;
 		if (micExplicitlyDenied) {
 			handleMediaPermissionBlocked('microphone');
@@ -193,6 +193,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 						})
 					: await startFinalOutputMonitor({
+							explicitStart,
 							outputGain: (await currentLocalPlaybackDeafened()) ? 0 : boostedVoiceVolumePercentToTrackVolume(settings.outputVolume),
 							delaySeconds: MIC_TEST_MONITOR_DELAY_SECONDS,
 							outputDeviceId: settings.outputDeviceId,
@@ -308,8 +309,10 @@ export const useMicTest = (settings: MicTestSettings) => {
 		}
 		if (activeCaptureSignatureRef.current === captureSignature) return;
 		activeCaptureSignatureRef.current = captureSignature;
-		void start();
-	}, [captureSignature, isTesting, start]);
+		// Automatic restart on capture change: not the
+		// user's explicit mic-test start (C-2).
+		void startInternal(false);
+	}, [captureSignature, isTesting, startInternal]);
 	useEffect(() => {
 		return () => {
 			stop();
@@ -324,7 +327,8 @@ export const useMicTest = (settings: MicTestSettings) => {
 		level,
 		peakLevel,
 		monitorDelayMs: Math.round(MIC_TEST_MONITOR_DELAY_SECONDS * 1000),
-		start,
+		// Button start is the explicit user operation.
+		start: () => startInternal(true),
 		stop,
 	};
 };
