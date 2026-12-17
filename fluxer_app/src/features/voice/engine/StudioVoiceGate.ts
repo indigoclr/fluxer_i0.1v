@@ -170,6 +170,13 @@ export interface StudioVoiceGateAckSnapshot {
 	readonly failed: boolean;
 	readonly desired: StudioVoiceGateSnapshot;
 	readonly lastEngineAckAtMs: number | null;
+	/** Gate values the engine actually acked as applied
+	 * (null = none yet). Desired is intent only: a snapshot
+	 * whose desired opened but whose lastEngineAck is still
+	 * closed must not read as acked-open. Absent (older
+	 * main) is NO ack proof: acked stays null, never a
+	 * desired+not-failed fallback. */
+	readonly lastEngineAck?: StudioVoiceGateSnapshot | null;
 	readonly lastError: string | null;
 	readonly counters: StudioVoiceGateAckCounters;
 }
@@ -182,6 +189,11 @@ export interface StudioVoiceGateAckState {
 	/** Renderer IPC hop unproven (no owner reply received). */
 	readonly transportUnproven: boolean;
 	readonly desired: StudioVoiceGateSnapshot;
+	/** Last gate snapshot the owner acked as applied
+	 * (null = none acked yet). Desired-open is intent;
+	 * acked-open is when the engine actually opened. */
+	readonly acked: StudioVoiceGateSnapshot | null;
+	readonly ackedMonoMs: number | null;
 	readonly lastAckAtMs: number | null;
 	readonly lastError: string | null;
 	/** Renderer report counters for the IPC hop. */
@@ -291,6 +303,8 @@ function armPushToTalkAdoptedOpenDeadline(): void {
 let ownerGateAckFailed = false;
 let transportUnproven = false;
 let lastGateAckAtMs: number | null = null;
+let ackedGate: StudioVoiceGateSnapshot | null = null;
+let ackedGateMonoMs: number | null = null;
 let lastGateAckError: string | null = null;
 let ownerCounters: StudioVoiceGateAckCounters | null = null;
 let lastOwnerAttemptCount = -1;
@@ -362,6 +376,8 @@ export function getStudioVoiceGateAckState(): StudioVoiceGateAckState {
 		ownerFailed: ownerGateAckFailed,
 		transportUnproven,
 		desired: desiredGate,
+		acked: ackedGate,
+		ackedMonoMs: ackedGateMonoMs,
 		lastAckAtMs: lastGateAckAtMs,
 		lastError: lastGateAckError,
 		counters: {...reportCounters},
@@ -565,6 +581,29 @@ export function applyStudioVoiceGateAckSnapshot(snapshot: unknown): boolean {
 		reportCounters.adoptedFields += 1;
 	}
 	notifyGateDesiredChange(previousDesired);
+	// Engine-acked values are the ONLY acked proof. A
+	// snapshot without lastEngineAck (older main) or with
+	// a malformed one proves no engine application, so
+	// acked clears to null: desired / not-failed / echo
+	// must never stand in for a real engine ack.
+	const engineAcked: StudioVoiceGateSnapshot | null =
+		'lastEngineAck' in record && isGateSnapshot(record.lastEngineAck)
+			? {
+					...record.lastEngineAck,
+					playbackRoute:
+						record.lastEngineAck.playbackRoute === 'default' ||
+						record.lastEngineAck.playbackRoute === 'explicit'
+							? record.lastEngineAck.playbackRoute
+							: 'unknown',
+				}
+			: null;
+	if (
+		(engineAcked == null) !== (ackedGate == null) ||
+		(engineAcked != null && ackedGate != null && !gateSnapshotsEqual(ackedGate, engineAcked))
+	) {
+		ackedGate = engineAcked;
+		ackedGateMonoMs = engineAcked == null ? null : performance.now();
+	}
 	if (gateSnapshotsEqual(ownerDesired, desiredGate)) {
 		// A matching owner snapshot proves IPC delivery even
 		// when the owner latch is set (that latch is main's,
@@ -752,6 +791,20 @@ async function reportGateSnapshotOnce(options?: GateReportOptions): Promise<bool
 			if (studioVoiceGateAckMatches(result, sent) && !ownerGateAckFailed) {
 				if (seq === gateSeq) {
 					lastGateAckAtMs = Date.now();
+					// Acked is set ONLY from the snapshot's
+					// lastEngineAck (applyStudioVoiceGateAckSnapshot
+					// above). A no-snapshot / no-lastEngineAck
+					// reply (older main) is an IPC echo, not an
+					// engine ack: acked clears instead of
+					// falling back to the echoed desired values.
+					const snapshotRecord =
+						ack?.snapshot != null && typeof ack.snapshot === 'object'
+							? (ack.snapshot as Record<string, unknown>)
+							: null;
+					if (snapshotRecord == null || !('lastEngineAck' in snapshotRecord)) {
+						ackedGate = null;
+						ackedGateMonoMs = null;
+					}
 					lastGateAckError = null;
 					reportCounters.successes += 1;
 					gateProofEpochDeadlineMs = null;
