@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {PcmCreditGate} from './PcmCreditGate';
+import {forgetKindOwnedCreditLanes, PcmCreditGate} from './PcmCreditGate';
 
 describe('PcmCreditGate (A-9 renderer backpressure)', () => {
 	it('200ms stall: bounded stale delivery, oldest dropped, clean recovery', () => {
@@ -92,5 +92,76 @@ describe('PcmCreditGate (A-9 renderer backpressure)', () => {
 		// Invalid counts stay no-ops (nothing claimed to release).
 		expect(gate.ack(9, 1, Number.NaN, 20)).toEqual([]);
 		expect(gate.snapshot().overAckFrames).toBe(5);
+	});
+});
+
+describe('C-4 residual: kind-owned all-bus forget (Med-high2)', () => {
+	it('voice expiry forgets bus1+2+252 lanes; stale ack flushes nothing, fresh sends fresh', () => {
+		const gate = new PcmCreditGate<string>({creditFrames: 1, queueFrames: 4});
+		// Expired voice window 20: every bus lane exhausted with
+		// a stale queued frame behind the in-flight one.
+		for (const bus of [1, 2, 252] as const) {
+			expect(gate.offer(20, bus, `inflight-${bus}`, 0)).toEqual([`inflight-${bus}`]);
+			expect(gate.offer(20, bus, `stale-${bus}`, 1)).toEqual([]);
+		}
+		// Standby 21 promoted on bus1/2, discord 30 owns bus252.
+		const forgotten = forgetKindOwnedCreditLanes(gate, 'voice', 20, {
+			1: {webContentsId: 21},
+			2: {webContentsId: 21},
+			252: {webContentsId: 30},
+		});
+		expect(forgotten).toEqual([1, 2, 252]);
+		for (const bus of [1, 2, 252] as const) {
+			expect(gate.laneCounters().find((l) => l.webContentsId === 20 && l.bus === bus)).toMatchObject({
+				live: false,
+				queuedNow: 0,
+				droppedWindowGoneFrames: 1,
+			});
+			// Stale-send reproduction: the expired window's ack
+			// must not flush the queued stale frame anywhere.
+			expect(gate.ack(20, bus, 1, 10)).toEqual([]);
+		}
+		// Re-claim sends fresh audio only, never the stale queue.
+		expect(gate.offer(20, 2, 'fresh-share', 20)).toEqual(['fresh-share']);
+	});
+
+	it('same-window other kind keeps its lane: voice expiry beside discord/mic-test', () => {
+		const gate = new PcmCreditGate<string>({creditFrames: 1, queueFrames: 4});
+		gate.offer(20, 1, 'master', 0);
+		gate.offer(20, 2, 'share-stale', 0);
+		gate.offer(20, 2, 'share-queued', 1);
+		gate.offer(20, 252, 'discord-receive', 0);
+		// Voice expires; mic-test (same window) owns bus1 and
+		// discord (same window) owns bus252, bus2 has no owner.
+		const forgotten = forgetKindOwnedCreditLanes(gate, 'voice', 20, {
+			1: {webContentsId: 20},
+			2: {webContentsId: null},
+			252: {webContentsId: 20},
+		});
+		expect(forgotten).toEqual([2]);
+		expect(gate.laneCounters().find((l) => l.bus === 1)?.live).toBe(true);
+		expect(gate.laneCounters().find((l) => l.bus === 252)?.live).toBe(true);
+		expect(gate.ack(20, 2, 1, 10)).toEqual([]);
+	});
+
+	it('mic-test/discord kinds forget only their own bus', () => {
+		const gate = new PcmCreditGate<string>({creditFrames: 1, queueFrames: 4});
+		gate.offer(10, 1, 'mic', 0);
+		gate.offer(10, 252, 'receive', 0);
+		expect(
+			forgetKindOwnedCreditLanes(gate, 'mic-test', 10, {
+				1: {webContentsId: 11},
+				2: {webContentsId: null},
+				252: {webContentsId: 10},
+			}),
+		).toEqual([1]);
+		expect(gate.laneCounters().find((l) => l.bus === 252)?.live).toBe(true);
+		expect(
+			forgetKindOwnedCreditLanes(gate, 'discord', 10, {
+				1: {webContentsId: 11},
+				2: {webContentsId: null},
+				252: {webContentsId: 11},
+			}),
+		).toEqual([252]);
 	});
 });
