@@ -27,6 +27,134 @@ pub fn discarded_capture_events() -> u64 {
     DISCARDED_CAPTURE_EVENTS.load(Ordering::SeqCst)
 }
 
+/// WASAPI open stages for the designated audio-share capture,
+/// in the order the Windows capture thread actually walks
+/// them (capture_windows::open_client / capture_once). This
+/// is the layer BELOW share spawn: spawn counts kind
+/// resolution + thread start/finish in the engine loop, but
+/// a started thread that then fails to open the WASAPI
+/// stream retries inside the thread, so those failures were
+/// outside every spawn counter while direct-live still
+/// claimed the share. Open failures are therefore counted
+/// separately by stage (never folded into spawn failures:
+/// one spawn can retry many opens, and attempts-failures
+/// must stay the successful-spawn count). Stage counts sum
+/// to the open-failure total by construction (the total is
+/// derived as their sum, never counted independently).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShareWasapiOpenStage {
+    /// Process-loopback target identity snapshot/revalidation.
+    TargetIdentity = 0,
+    /// Enumerator creation + endpoint resolve (GetDevice /
+    /// GetDefaultAudioEndpoint).
+    DeviceResolve = 1,
+    /// IAudioClient activation (device Activate /
+    /// ActivateAudioInterfaceAsync for process loopback).
+    ClientActivate = 2,
+    /// GetMixFormat + format parse (endpoint/render kinds).
+    MixFormat = 3,
+    /// IAudioClient::Initialize (classic shared stream; a
+    /// failed low-latency attempt falls back and is not a
+    /// failure).
+    StreamInitialize = 4,
+    /// GetService(IAudioCaptureClient).
+    CaptureService = 5,
+    /// IAudioClient::Start.
+    StreamStart = 6,
+}
+
+impl ShareWasapiOpenStage {
+    pub const ALL: [Self; 7] = [
+        Self::TargetIdentity,
+        Self::DeviceResolve,
+        Self::ClientActivate,
+        Self::MixFormat,
+        Self::StreamInitialize,
+        Self::CaptureService,
+        Self::StreamStart,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetIdentity => "target-identity",
+            Self::DeviceResolve => "device-resolve",
+            Self::ClientActivate => "client-activate",
+            Self::MixFormat => "mix-format",
+            Self::StreamInitialize => "stream-initialize",
+            Self::CaptureService => "capture-service",
+            Self::StreamStart => "stream-start",
+        }
+    }
+
+    fn from_u8(value: u8) -> Option<Self> {
+        Self::ALL.iter().copied().find(|stage| *stage as u8 == value)
+    }
+}
+
+/// Cumulative (engine-process) share WASAPI open failures.
+/// Static like DISCARDED_CAPTURE_EVENTS: the capture thread
+/// records, the engine loop snapshots into the suppression /
+/// diagnostics reports; main folds across engine generations.
+/// Only the label-shaped stage + HRESULT are kept, never the
+/// free-text error (device/process names ride in that), so
+/// the debug copy stays readable without personal info.
+static SHARE_WASAPI_OPEN_FAILURES: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static SHARE_WASAPI_OPEN_LAST_STAGE: AtomicU8 = AtomicU8::new(u8::MAX);
+static SHARE_WASAPI_OPEN_LAST_CODE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+static SHARE_WASAPI_OPEN_LAST_CODE_PRESENT: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn record_share_wasapi_open_failure(stage: ShareWasapiOpenStage, error_code: Option<i32>) {
+    SHARE_WASAPI_OPEN_FAILURES[stage as usize].fetch_add(1, Ordering::SeqCst);
+    SHARE_WASAPI_OPEN_LAST_STAGE.store(stage as u8, Ordering::SeqCst);
+    SHARE_WASAPI_OPEN_LAST_CODE_PRESENT.store(error_code.is_some(), Ordering::SeqCst);
+    if let Some(code) = error_code {
+        SHARE_WASAPI_OPEN_LAST_CODE.store(code, Ordering::SeqCst);
+    }
+}
+
+/// One snapshot of the open-failure counters: per-stage
+/// counts in ShareWasapiOpenStage::ALL order, their sum, and
+/// the last stage / HRESULT (empty stage + no code before
+/// the first failure; target-identity refusals carry no
+/// HRESULT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareWasapiOpenFailureStats {
+    pub failures: u64,
+    pub by_stage: [u64; 7],
+    pub last_stage: &'static str,
+    pub last_error_code: Option<i32>,
+}
+
+pub fn share_wasapi_open_failure_stats() -> ShareWasapiOpenFailureStats {
+    let mut by_stage = [0u64; 7];
+    for (slot, counter) in by_stage.iter_mut().zip(SHARE_WASAPI_OPEN_FAILURES.iter()) {
+        *slot = counter.load(Ordering::SeqCst);
+    }
+    ShareWasapiOpenFailureStats {
+        failures: by_stage.iter().sum(),
+        by_stage,
+        last_stage: ShareWasapiOpenStage::from_u8(
+            SHARE_WASAPI_OPEN_LAST_STAGE.load(Ordering::SeqCst),
+        )
+        .map(|stage| stage.as_str())
+        .unwrap_or(""),
+        last_error_code: SHARE_WASAPI_OPEN_LAST_CODE_PRESENT
+            .load(Ordering::SeqCst)
+            .then(|| SHARE_WASAPI_OPEN_LAST_CODE.load(Ordering::SeqCst)),
+    }
+}
+
 /// Latency budget (2026-12-14 redesign): every queue on the send
 /// path has a bounded standing fill, trimmed oldest-first, so a
 /// stall (plugin load, editor open, scheduler hiccup) can never
@@ -609,6 +737,31 @@ pub fn spawn_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_wasapi_open_failures_count_by_stage_and_sum() {
+        // Delta-based: the counters are process-static, so
+        // assert this test's own records, not absolute totals.
+        let before = share_wasapi_open_failure_stats();
+        for stage in ShareWasapiOpenStage::ALL {
+            record_share_wasapi_open_failure(stage, Some(-2_147_024_809));
+        }
+        record_share_wasapi_open_failure(ShareWasapiOpenStage::StreamStart, None);
+        let after = share_wasapi_open_failure_stats();
+        for (index, stage) in ShareWasapiOpenStage::ALL.iter().enumerate() {
+            let expected = if *stage == ShareWasapiOpenStage::StreamStart { 2 } else { 1 };
+            assert_eq!(after.by_stage[index] - before.by_stage[index], expected, "{stage:?}");
+        }
+        assert_eq!(after.failures - before.failures, 8);
+        assert_eq!(after.failures, after.by_stage.iter().sum::<u64>());
+        // Last failure wins; a codeless refusal clears the code.
+        assert_eq!(after.last_stage, "stream-start");
+        assert_eq!(after.last_error_code, None);
+        record_share_wasapi_open_failure(ShareWasapiOpenStage::DeviceResolve, Some(-2_147_024_809));
+        let after = share_wasapi_open_failure_stats();
+        assert_eq!(after.last_stage, "device-resolve");
+        assert_eq!(after.last_error_code, Some(-2_147_024_809));
+    }
 
     #[test]
     fn finished_capture_thread_is_not_started_and_reaps_without_blocking() {
