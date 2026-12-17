@@ -240,6 +240,11 @@ describe('LiveKit Master sender proof', () => {
 		processFrames: seq * 960,
 		drawnFrames: seq * 960,
 		drawnNonSilentFrames: seq * 960,
+		renderedFrames: seq * 960,
+		renderedNonSilentFrames: seq * 960,
+		renderedAudibleFrames: seq * 960,
+		renderedPeak: 0.5,
+		renderedPeakSinceReport: 0.5,
 		underrunFrames: 0,
 		lastReportAtMs: seq * 20,
 	});
@@ -248,11 +253,16 @@ describe('LiveKit Master sender proof', () => {
 		senderPresent: true,
 		publicationMuted: false,
 		senderTrackState: 'live',
-		bytesSent: 1000,
-		packetsSent: 10,
+		localEgressBytesSent: 1000,
+		localEgressPacketsSent: 10,
+		localEgressStatsTimestampMs: 1000,
+		localEgressStatsAgeMs: 0,
 		atMs: 1,
 		contextState: 'running',
 		contextSampleRate: 48000,
+		contextCurrentTimeSec: 1,
+		destinationTrackState: 'live',
+		destinationTrackMuted: false,
 		trackEnabled: true,
 		content: content(1),
 		worklet: worklet(1),
@@ -263,9 +273,11 @@ describe('LiveKit Master sender proof', () => {
 	});
 	const advanced = (over: Partial<StudioMasterSenderProof> = {}) =>
 		proof({
-			bytesSent: 2000,
-			packetsSent: 20,
+			localEgressBytesSent: 2000,
+			localEgressPacketsSent: 20,
+			localEgressStatsTimestampMs: 1040,
 			atMs: 40,
+			contextCurrentTimeSec: 1.04,
 			content: content(2),
 			worklet: worklet(2),
 			...over,
@@ -273,7 +285,7 @@ describe('LiveKit Master sender proof', () => {
 
 	it('parses audio outbound-rtp counters and ignores other reports', () => {
 		const entries = [
-			{type: 'outbound-rtp', kind: 'audio', bytesSent: 500, packetsSent: 5},
+			{type: 'outbound-rtp', kind: 'audio', bytesSent: 500, packetsSent: 5, timestamp: 1234},
 			{type: 'outbound-rtp', kind: 'video', bytesSent: 9999, packetsSent: 99},
 			{type: 'inbound-rtp', kind: 'audio', bytesSent: 777, packetsSent: 7},
 			{type: 'candidate-pair', bytesSent: 123},
@@ -285,21 +297,26 @@ describe('LiveKit Master sender proof', () => {
 			},
 			{type: 'media-source', kind: 'video', totalAudioEnergy: 99},
 		];
+		// RTCStats bytesSent is renamed local egress: it is
+		// not an SFU ack / peer receipt.
 		expect(parseMasterSenderStats({forEach: (cb) => entries.forEach(cb)})).toEqual({
-			bytesSent: 500,
-			packetsSent: 5,
+			localEgressBytesSent: 500,
+			localEgressPacketsSent: 5,
+			localEgressStatsTimestampMs: 1234,
 			audioEnergy: 0.25,
 			samplesDurationSec: 12.5,
 		});
 		expect(parseMasterSenderStats({forEach: () => undefined})).toEqual({
-			bytesSent: null,
-			packetsSent: null,
+			localEgressBytesSent: null,
+			localEgressPacketsSent: null,
+			localEgressStatsTimestampMs: null,
 			audioEnergy: null,
 			samplesDurationSec: null,
 		});
 		expect(parseMasterSenderStats(null)).toEqual({
-			bytesSent: null,
-			packetsSent: null,
+			localEgressBytesSent: null,
+			localEgressPacketsSent: null,
+			localEgressStatsTimestampMs: null,
 			audioEnergy: null,
 			samplesDurationSec: null,
 		});
@@ -307,21 +324,21 @@ describe('LiveKit Master sender proof', () => {
 
 	it('0-byte / unchanged counters never prove sending', () => {
 		expect(
-			masterSenderProofAdvanced(proof({bytesSent: 0, packetsSent: 0}), proof({bytesSent: 0, packetsSent: 0})),
+			masterSenderProofAdvanced(proof({localEgressBytesSent: 0, localEgressPacketsSent: 0}), proof({localEgressBytesSent: 0, localEgressPacketsSent: 0})),
 		).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), proof())).toBe(false);
-		expect(masterSenderProofAdvanced(null, proof({bytesSent: 99999}))).toBe(false);
+		expect(masterSenderProofAdvanced(null, proof({localEgressBytesSent: 99999}))).toBe(false);
 	});
 
-	it('increased bytes or packets with live unmuted sender and advancing content proves sending', () => {
-		expect(masterSenderProofAdvanced(proof(), advanced({bytesSent: 1001}))).toBe(true);
-		expect(masterSenderProofAdvanced(proof(), advanced({bytesSent: 1000, packetsSent: 11}))).toBe(true);
+	it('increased local-egress bytes or packets with live unmuted sender/destination and advancing rendered content proves sending', () => {
+		expect(masterSenderProofAdvanced(proof(), advanced({localEgressBytesSent: 1001}))).toBe(true);
+		expect(masterSenderProofAdvanced(proof(), advanced({localEgressBytesSent: 1000, localEgressPacketsSent: 11}))).toBe(true);
 	});
 
 	it('sender counters without content proof never prove sending', () => {
 		// Bytes advance, PCM content does not (dead feed /
 		// starved ring emitting DTX-off silence packets).
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: 99999}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), proof({localEgressBytesSent: 99999}))).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), advanced({content: null}))).toBe(false);
 		// Wrong-rate content, non-finite samples, disabled
 		// track, suspended or wrong-rate context all void it.
@@ -338,7 +355,7 @@ describe('LiveKit Master sender proof', () => {
 		expect(masterSenderProofAdvanced(proof(), advanced({publicationMuted: true}))).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), advanced({publicationMuted: null}))).toBe(false);
 		expect(masterSenderProofAdvanced(proof(), advanced({senderTrackState: 'ended'}))).toBe(false);
-		expect(masterSenderProofAdvanced(proof(), proof({bytesSent: null, packetsSent: null}))).toBe(false);
+		expect(masterSenderProofAdvanced(proof(), proof({localEgressBytesSent: null, localEgressPacketsSent: null}))).toBe(false);
 	});
 
 	it('a proof error voids increasing counters (suspended context emits DTX-off silence)', () => {
@@ -410,7 +427,133 @@ describe('LiveKit Master sender proof', () => {
 		).toEqual({advanced: false, reason: 'pcm-rate-invalid'});
 	});
 
+	it('rendered/destination/clock hops fail by name (drawn alone is not audible)', () => {
+		// Drawn advances, rendered output does not.
+		expect(
+			evaluateStudioSenderProof(
+				proof(),
+				advanced({worklet: {...worklet(2), renderedFrames: 960, renderedAudibleFrames: 1920}}),
+			),
+		).toEqual({advanced: false, reason: 'worklet-not-rendering'});
+		// Drawn non-silence renders below audible level.
+		expect(
+			evaluateStudioSenderProof(
+				proof(),
+				advanced({worklet: {...worklet(2), renderedAudibleFrames: 960, renderedPeak: 0.00001}}),
+			),
+		).toEqual({advanced: false, reason: 'worklet-rendered-silent'});
+		// Destination muted/ended or unknown: rendered frames
+		// never reach the sender track.
+		expect(evaluateStudioSenderProof(proof(), advanced({destinationTrackMuted: true}))).toEqual({
+			advanced: false,
+			reason: 'destination-track-muted',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({destinationTrackMuted: null}))).toEqual({
+			advanced: false,
+			reason: 'destination-track-muted',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({destinationTrackState: 'ended'}))).toEqual({
+			advanced: false,
+			reason: 'destination-track-ended',
+		});
+		// Running state string, frozen render clock.
+		expect(evaluateStudioSenderProof(proof(), advanced({contextCurrentTimeSec: 1}))).toEqual({
+			advanced: false,
+			reason: 'context-clock-stalled',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({contextCurrentTimeSec: null}))).toEqual({
+			advanced: false,
+			reason: 'context-clock-stalled',
+		});
+	});
+
+	it('counter resets and stale stats re-baseline instead of stalling forever', () => {
+		// Sender replacement: local-egress counters restart
+		// below the baseline and can never cross it again.
+		expect(
+			evaluateStudioSenderProof(
+				proof(),
+				advanced({localEgressBytesSent: 10, localEgressPacketsSent: 1}),
+			),
+		).toEqual({advanced: false, reason: 'sender-counters-reset', rebaseline: true});
+		// Fresh worklet after bus restart.
+		expect(
+			evaluateStudioSenderProof(
+				proof(),
+				advanced({
+					worklet: {
+						...worklet(2),
+						processFrames: 100,
+						drawnFrames: 100,
+						renderedFrames: 100,
+					},
+				}),
+			),
+		).toEqual({advanced: false, reason: 'worklet-counters-reset', rebaseline: true});
+		// Cached/replayed stats report: timestamp did not
+		// advance, or the report is already aged at read.
+		expect(evaluateStudioSenderProof(proof(), advanced({localEgressStatsTimestampMs: 1000}))).toEqual({
+			advanced: false,
+			reason: 'sender-stats-stale',
+			rebaseline: true,
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({localEgressStatsAgeMs: 5000}))).toEqual({
+			advanced: false,
+			reason: 'sender-stats-stale',
+			rebaseline: true,
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({localEgressStatsAgeMs: null}))).toEqual({
+			advanced: false,
+			reason: 'sender-stats-stale',
+			rebaseline: true,
+		});
+		// Recovery: re-baselined to the reset proof, the next
+		// advance proves again.
+		const reset = advanced({localEgressBytesSent: 10, localEgressPacketsSent: 1});
+		expect(
+			masterSenderProofAdvanced(reset, {
+				...reset,
+				localEgressBytesSent: 110,
+				localEgressPacketsSent: 2,
+				localEgressStatsTimestampMs: 1080,
+				atMs: 80,
+				contextCurrentTimeSec: 1.08,
+				content: content(3),
+				worklet: worklet(3),
+			}),
+		).toBe(true);
+	});
+
 	it('parses worklet proof stats; malformed is unknown, not zero proof', () => {
+		expect(
+			parseStudioWorkletProofStats(
+				{
+					type: 'studio-latency-stats',
+					processFrames: 4800,
+					drawnFrames: 4700,
+					drawnNonSilentFrames: 4600,
+					renderedFrames: 4800,
+					renderedNonSilentFrames: 4650,
+					renderedAudibleFrames: 4600,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.25,
+					underrunFrames: 100,
+				},
+				1234,
+			),
+		).toEqual({
+			processFrames: 4800,
+			drawnFrames: 4700,
+			drawnNonSilentFrames: 4600,
+			renderedFrames: 4800,
+			renderedNonSilentFrames: 4650,
+			renderedAudibleFrames: 4600,
+			renderedPeak: 0.5,
+			renderedPeakSinceReport: 0.25,
+			underrunFrames: 100,
+			lastReportAtMs: 1234,
+		});
+		// Missing rendered counters = unknown, never zero proof.
 		expect(
 			parseStudioWorkletProofStats(
 				{
@@ -422,13 +565,7 @@ describe('LiveKit Master sender proof', () => {
 				},
 				1234,
 			),
-		).toEqual({
-			processFrames: 4800,
-			drawnFrames: 4700,
-			drawnNonSilentFrames: 4600,
-			underrunFrames: 100,
-			lastReportAtMs: 1234,
-		});
+		).toBeNull();
 		expect(parseStudioWorkletProofStats({type: 'studio-latency-stats'})).toBeNull();
 		expect(parseStudioWorkletProofStats(null)).toBeNull();
 	});
