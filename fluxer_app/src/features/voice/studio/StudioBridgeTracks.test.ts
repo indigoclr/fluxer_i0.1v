@@ -5,7 +5,9 @@ import {
 	isStudioBridgeTrack,
 	muteSyncTargetForPublication,
 	registerAudioSharePlaceholderOwner,
+	registerAudioShareSelfStreamSync,
 	registerStudioBridgeTrack,
+	syncAudioShareSelfStream,
 	withdrawAudioSharePlaceholderVideo,
 } from './StudioBridgeTracks';
 
@@ -127,5 +129,32 @@ describe('audio-share placeholder owner registry', () => {
 		unregisterReplacement();
 		await withdrawAudioSharePlaceholderVideo();
 		expect(replacementWithdrawn).toBe(1);
+	});
+});
+
+describe('audio-share gateway self_stream sync seam', () => {
+	it('reports sent only when the engine handler sent it (retryable, never claimed)', () => {
+		registerAudioShareSelfStreamSync(null);
+		expect(syncAudioShareSelfStream(true)).toBe(false);
+		const sent: Array<boolean> = [];
+		let connectionReady = false;
+		registerAudioShareSelfStreamSync((enabled) => {
+			if (!connectionReady) return false;
+			sent.push(enabled);
+			return true;
+		});
+		// Publish before the connection context is ready: not
+		// sent, bridge reconcile must retry (the old
+		// LocalTrackPublished path dropped it forever).
+		expect(syncAudioShareSelfStream(true)).toBe(false);
+		connectionReady = true;
+		expect(syncAudioShareSelfStream(true)).toBe(true);
+		expect(syncAudioShareSelfStream(false)).toBe(true);
+		expect(sent).toEqual([true, false]);
+		registerAudioShareSelfStreamSync(() => {
+			throw new Error('gateway gone');
+		});
+		expect(syncAudioShareSelfStream(true)).toBe(false);
+		registerAudioShareSelfStreamSync(null);
 	});
 });
