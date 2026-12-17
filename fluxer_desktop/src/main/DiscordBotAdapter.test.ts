@@ -112,6 +112,12 @@ import {
 	RECEIVE_MAX_STALL_DEBT_FRAMES,
 	mergeDiscordActiveThreads,
 	discordReplyContentError,
+	classifyReceiveReleaseHop,
+	isReceiveStreamDead,
+	isReceiveReconnectBoundary,
+	hasReceiveSpeakingHandler,
+	resetReceiveHopCounters,
+	RECEIVE_MAX_SPEAKERS,
 } from './DiscordBotAdapter';
 
 function guildWithMe(): never {
@@ -2177,6 +2183,130 @@ describe('audit B receive structural fixes', () => {
 		vi.advanceTimersByTime(0);
 		expect(getDiscordBotState().receivedLostPackets).toBe(before.receivedLostPackets);
 		dateSpy.mockRestore();
+	});
+});
+
+describe('phase-zero Discord receive critical fixes', () => {
+	afterEach(() => { vi.useRealTimers(); setDiscordReceivePcmSink(null); setDiscordReceiving(false); });
+	const rtpPkt = (seq: number, ssrc: number) => {
+		const b = Buffer.alloc(12);
+		b[0] = 0x80;
+		b[1] = 120;
+		b.writeUInt16BE(seq, 2);
+		b.writeUInt32BE(ssrc, 8);
+		return b;
+	};
+
+	it('C4: release hop classification names unknown-ssrc/unsubscribed/decrypt drops', () => {
+		expect(classifyReceiveReleaseHop({userId: null, hadStream: false, receiving: true, dataAdvanced: false})).toBe('unknown-ssrc');
+		expect(classifyReceiveReleaseHop({userId: 'u', hadStream: false, receiving: true, dataAdvanced: false})).toBe('unsubscribed');
+		// DAVE null-drop: subscribed, receiving, no stream data.
+		expect(classifyReceiveReleaseHop({userId: 'u', hadStream: true, receiving: true, dataAdvanced: false})).toBe('decrypt-dropped');
+		expect(classifyReceiveReleaseHop({userId: 'u', hadStream: true, receiving: false, dataAdvanced: false})).toBe('not-receiving');
+		expect(classifyReceiveReleaseHop({userId: 'u', hadStream: true, receiving: true, dataAdvanced: true})).toBe('data');
+		// Wired through installReceiveReorder: unknown SSRC and
+		// known-but-unsubscribed releases are counted by name,
+		// not hidden inside the released total.
+		const seen: Array<number> = [];
+		const receiver = {
+			onUdpMessage: (msg: Buffer) => { seen.push(msg.readUInt16BE(2)); },
+			ssrcMap: {get: (ssrc: number) => (ssrc === 888002 ? {userId: 'user-known'} : undefined)},
+		};
+		expect(installReceiveReorder(receiver as never)).toBe(true);
+		const before = getDiscordBotState();
+		receiver.onUdpMessage(rtpPkt(1, 888001)); // unknown SSRC
+		receiver.onUdpMessage(rtpPkt(1, 888002)); // known, no subscription
+		const after = getDiscordBotState();
+		expect(seen).toEqual([1, 1]);
+		expect(after.receiveUnknownSsrcPackets).toBe(before.receiveUnknownSsrcPackets + 1);
+		expect(after.receiveUnsubscribedPackets).toBe(before.receiveUnsubscribedPackets + 1);
+		expect(after.receiveDecryptDroppedPackets).toBe(before.receiveDecryptDroppedPackets);
+	});
+
+	it('C3: dead subscription streams are detected before wiring', () => {
+		expect(isReceiveStreamDead(null)).toBe(true);
+		expect(isReceiveStreamDead({destroyed: true})).toBe(true);
+		expect(isReceiveStreamDead({closed: true})).toBe(true);
+		expect(isReceiveStreamDead({readableEnded: true})).toBe(true);
+		expect(isReceiveStreamDead({destroyed: false, closed: false})).toBe(false);
+	});
+
+	it('C2: signalling/connecting after ready is a reconnect epoch boundary', () => {
+		expect(isReceiveReconnectBoundary('ready', 'signalling')).toBe(true);
+		expect(isReceiveReconnectBoundary('ready', 'connecting')).toBe(true);
+		expect(isReceiveReconnectBoundary('ready', 'disconnected')).toBe(true);
+		expect(isReceiveReconnectBoundary('connecting', 'signalling')).toBe(false); // initial join
+		expect(isReceiveReconnectBoundary('ready', 'ready')).toBe(false);
+		expect(isReceiveReconnectBoundary('idle', 'connecting')).toBe(false);
+	});
+
+	it('C12: install/speaking wiring reports failure instead of vanishing', () => {
+		expect(installReceiveReorder(undefined)).toBe(false);
+		expect(installReceiveReorder({} as never)).toBe(false);
+		expect(hasReceiveSpeakingHandler(undefined)).toBe(false);
+		const receiver = {
+			speaking: {on: (_event: string, _handler: (userId: string) => void) => undefined},
+		};
+		expect(hasReceiveSpeakingHandler(receiver as never)).toBe(false);
+		expect(registerReceiveSpeakingHandler(receiver as never, () => undefined)).toBe(true);
+		expect(hasReceiveSpeakingHandler(receiver as never)).toBe(true);
+	});
+
+	it('C7: hop counters are episode-scoped', () => {
+		const receiver = {onUdpMessage: (_msg: Buffer) => undefined};
+		installReceiveReorder(receiver as never);
+		receiver.onUdpMessage(rtpPkt(3, 888003));
+		expect(getDiscordBotState().receiveUdpPackets).toBeGreaterThan(0);
+		resetReceiveHopCounters();
+		const state = getDiscordBotState();
+		expect(state.receiveUdpPackets).toBe(0);
+		expect(state.receiveUdpReleasedPackets).toBe(0);
+		expect(state.receiveUnknownSsrcPackets).toBe(0);
+		expect(state.receiveArrivalStage).toBe('not-receiving');
+	});
+
+	it('C5: tick PLC credit expires on real audio, never offsets a later loss', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		const out: Array<Float32Array> = [];
+		setDiscordReceivePcmSink((samples) => { out.push(samples); });
+		const frame = (value: number) => new Float32Array(960 * 2).fill(value);
+		queueReceivedPcm('user-credit', frame(0.25));
+		queueReceivedPcm('user-credit', frame(0.5));
+		vi.advanceTimersByTime(40); // both real frames play
+		vi.advanceTimersByTime(40); // two tick PLC frames: credit 2
+		// Real audio resumes (jitter gap, no declared loss):
+		// the credit dies with that gap.
+		queueReceivedPcm('user-credit', frame(0.25));
+		// A later declared loss inserts in full.
+		expect(queueReceiveLossConcealment('user-credit', 1)).toBe(1);
+	});
+
+	it('C6: sink-dropped real frames are counted, not just failures', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false);
+		setDiscordReceivePcmSink(null);
+		const before = getDiscordBotState();
+		queueReceivedPcm('user-sinkdrop', new Float32Array(960 * 2).fill(0.5));
+		queueReceivedPcm('user-sinkdrop', new Float32Array(960 * 2).fill(0.5));
+		vi.advanceTimersByTime(60);
+		const after = getDiscordBotState();
+		expect(after.receiveSinkDroppedFrames).toBeGreaterThan(before.receiveSinkDroppedFrames);
+		expect(after.receiveSinkFrames).toBe(before.receiveSinkFrames);
+	});
+
+	it('C8: speaker cap eviction is counted with its dropped samples', () => {
+		vi.useFakeTimers();
+		setDiscordReceiving(false); // clear timelines from earlier tests
+		setDiscordReceivePcmSink(() => undefined);
+		const before = getDiscordBotState();
+		for (let i = 0; i < RECEIVE_MAX_SPEAKERS + 1; i++) {
+			queueReceivedPcm(`user-evict-${i}`, new Float32Array(960 * 2).fill(0.1));
+		}
+		const after = getDiscordBotState();
+		expect(after.receiveSpeakerEvictions).toBe(before.receiveSpeakerEvictions + 1);
+		expect(after.receiveQueueDroppedSamples)
+			.toBeGreaterThanOrEqual(before.receiveQueueDroppedSamples + 960 * 2);
 	});
 });
 
