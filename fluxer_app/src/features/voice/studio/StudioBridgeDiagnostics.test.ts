@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
+import {formatAudioDebugValue} from './AudioDebugFormat';
 import {
 	createStudioAudioShareNotEvaluatedTracker,
 	formatStudioAudioShareProof,
@@ -7,8 +8,7 @@ import {
 	studioSuppressionReportExpired,
 	formatStudioBridgeDiagnostics,
 	formatStudioSuppression,
-	studioAudioShareProofChipText,
-	studioAudioShareProofChipVisible,
+	studioAudioShareProofDebugSection,
 	studioAudioShareProofVerdict,
 	studioAudioShareProofWarning,
 	studioAudioShareWantedState,
@@ -218,14 +218,65 @@ describe('studio audio-share separation proof UI', () => {
 	it('proven state is readable with generation/discard counters and never warns', () => {
 		expect(studioAudioShareProofVerdict(proven)).toBe('proven');
 		expect(studioAudioShareProofWarning(proven)).toBeNull();
-		expect(studioAudioShareProofChipVisible(proven)).toBe(true);
-		expect(studioAudioShareProofChipText(proven)).toBe('分離証明 証明済み・世代7');
+		// Aggregation: verdict/generation live in the debug section.
+		expect(studioAudioShareProofDebugSection(proven).proofVerdict).toBe('proven');
+		expect(studioAudioShareProofDebugSection(proven).proofGeneration).toBe(7);
 		const text = formatStudioAudioShareProof(proven);
 		expect(text).toContain('分離証明 証明済み');
 		expect(text).toContain('評価120回・停止1回・再開1回');
 		expect(text).toContain('鮮度80ms');
 		expect(text).toContain('証明世代7・世代破棄3回');
 		expect(text).toContain('エンジン世代2');
+	});
+
+	it('aggregated proof judgment stays readable through the debug sanitizer, without leaks', () => {
+		// Executing the aggregation destination path: chip/proof/
+		// suppression Japanese lines collapsed to `other` there.
+		const text = formatAudioDebugValue(
+			studioAudioShareProofDebugSection({
+				...proven,
+				suppressionVerdict: 'signal-proven',
+				suppressionReason: 'same-output-excluded-signal',
+				suppressedSourceIds: ['fixed-track'],
+				suppressedRoutes: 1,
+				suppressedPeakDb: -9,
+				suppressedEpisodePeakDb: -9,
+				retiringCaptureSource: 'voice-mic',
+				retiringNoSendSources: ['voice-mic'],
+			}),
+			6_000,
+		);
+		expect(text).toContain('proofVerdict=proven');
+		expect(text).toContain('proofCode=proven');
+		expect(text).toContain('proofEvaluations=120');
+		expect(text).toContain('suppressionVerdict=signal-proven');
+		expect(text).toContain('suppressionUnproven=false');
+		expect(text).toContain('suppressedCount=1');
+		expect(text).toContain('retiringNoSendCount=1');
+		expect(text).not.toContain('=other');
+		expect(text).not.toContain('fixed-track');
+		expect(text).not.toContain('voice-mic');
+		// Blocked: the code names the stop; the free-text reason
+		// (device names ride it) never enters the section.
+		const blockedText = formatAudioDebugValue(
+			studioAudioShareProofDebugSection({
+				audioShareWanted: true,
+				audioShareProofShareable: false,
+				audioShareProofCode: 'designated-is-default',
+				audioShareProofReason: '既定出力 Analog (1+2) のため停止しました',
+				suppressionAgeMs: 10,
+			}),
+			6_000,
+		);
+		expect(blockedText).toContain('proofVerdict=blocked');
+		expect(blockedText).toContain('proofCode=designated-is-default');
+		expect(blockedText).not.toContain('Analog');
+		expect(blockedText).not.toContain('=other');
+		// Absent report: unknown stays named, never proven/zero.
+		const absentText = formatAudioDebugValue(studioAudioShareProofDebugSection(null), 6_000);
+		expect(absentText).toContain('proofVerdict=unknown');
+		expect(absentText).toContain('suppressionVerdict=なし');
+		expect(absentText).not.toContain('proofEvaluations=');
 	});
 
 	it('stop-in-progress evidence reaches the proof line, never as stopped', () => {
@@ -265,11 +316,10 @@ describe('studio audio-share separation proof UI', () => {
 		expect(studioAudioShareProofVerdict(blocked)).toBe('blocked');
 		const warning = studioAudioShareProofWarning(blocked);
 		expect(warning).toContain('音声共有停止: engine-proof-discarded');
-		// Absent counters are unknown, never fabricated zeros.
-		expect(warning).toContain('評価不明回');
-		expect(warning).toContain('世代破棄不明回');
-		expect(warning).toContain('鮮度未測定');
-		expect(warning).not.toContain('評価0回');
+		// Reason only on the badge; counters/ages aggregate
+		// to the debug section, absent stays undefined there.
+		expect(warning).not.toContain('評価');
+		expect(studioAudioShareProofDebugSection(blocked).proofEvaluations).toBeUndefined();
 	});
 
 	it('intent alone never proves: not-evaluated and unknown stay distinct', () => {
@@ -281,7 +331,7 @@ describe('studio audio-share separation proof UI', () => {
 		};
 		expect(studioAudioShareProofVerdict(notEvaluated)).toBe('not-evaluated');
 		expect(studioAudioShareProofWarning(notEvaluated)).toBeNull();
-		expect(studioAudioShareProofChipVisible(notEvaluated)).toBe(true);
+		expect(studioAudioShareProofDebugSection(notEvaluated).proofVerdict).toBe('not-evaluated');
 		expect(formatStudioAudioShareProof(notEvaluated)).toContain('分離証明 未評価');
 		expect(formatStudioAudioShareProof(notEvaluated)).toContain('鮮度未測定');
 
@@ -292,13 +342,7 @@ describe('studio audio-share separation proof UI', () => {
 			studioAudioShareProofVerdict({audioShareWanted: true, audioShareProofShareable: true}),
 		).toBe('unknown');
 		expect(formatStudioAudioShareProof(null)).toContain('不明');
-		expect(studioAudioShareProofChipVisible(null)).toBe(false);
-		// No share wanted and no evidence: no chip clutter.
-		expect(studioAudioShareProofChipVisible({audioShareWanted: false})).toBe(false);
-		// Past evidence stays readable after the share stops.
-		expect(
-			studioAudioShareProofChipVisible({audioShareWanted: false, audioShareProofDiscardedEvents: 1}),
-		).toBe(true);
+		expect(studioAudioShareProofDebugSection(null).proofVerdict).toBe('unknown');
 	});
 	it('proven needs a measured in-deadline age; tuple mismatch blocks', () => {
 		const base = {audioShareWanted: true, audioShareProofShareable: true, audioShareProofCode: 'proven', suppressionAgeMs: 100, suppressionStale: false};
@@ -306,7 +350,7 @@ describe('studio audio-share separation proof UI', () => {
 		// evidence, never 証明済み.
 		for (const age of [null, undefined, -1, 1001]) {
 			expect(studioAudioShareProofVerdict({...base, audioShareProofAgeMs: age})).toBe('stale');
-			expect(studioAudioShareProofChipText({...base, audioShareProofAgeMs: age})).not.toContain('証明済み');
+			expect(studioAudioShareProofDebugSection({...base, audioShareProofAgeMs: age}).proofVerdict).not.toBe('proven');
 		}
 		expect(studioAudioShareProofVerdict({...base, audioShareProofAgeMs: 1000})).toBe('proven');
 		// Shareable flag disagreeing with a named blocked code
@@ -344,8 +388,7 @@ describe('diagnostics freshness and read-hop failures', () => {
 			suppressionStale: true,
 		};
 		expect(studioAudioShareProofVerdict(staleProven)).toBe('stale');
-		expect(studioAudioShareProofChipText(staleProven)).toBe('分離証明 古い報告（期限切れ）');
-		expect(studioAudioShareProofChipVisible(staleProven)).toBe(true);
+		expect(studioAudioShareProofDebugSection(staleProven).proofVerdict).toBe('stale');
 		const text = formatStudioAudioShareProof(staleProven);
 		expect(text).toContain('分離証明 不明（報告が古い）');
 		expect(text).toContain('報告鮮度60000ms（古い）');
@@ -520,8 +563,7 @@ describe('chip/report expiry by effective age', () => {
 		expect(studioAudioShareProofVerdict(freshProven, 920)).toBe('proven');
 		expect(studioAudioShareProofVerdict(freshProven, 921)).toBe('stale');
 		expect(studioAudioShareProofVerdict(freshProven, 2300)).toBe('stale');
-		expect(studioAudioShareProofChipText(freshProven, 5000)).toContain('古い報告（期限切れ）');
-		expect(studioAudioShareProofChipText(freshProven, 5000)).not.toContain('証明済み');
+		expect(studioAudioShareProofDebugSection(freshProven, 5000).proofVerdict).toBe('stale');
 		expect(studioAudioShareProofWarning(freshProven, 5000)).toContain('proof-report-stale');
 		expect(formatStudioAudioShareProof(freshProven, 5000)).toContain('報告鮮度5200ms（古い）');
 		expect(formatStudioAudioShareProof(freshProven, 5000)).toContain('鮮度5080ms');
@@ -558,10 +600,8 @@ describe('chip/report expiry by effective age', () => {
 		expect(text).toContain('報告鮮度不明');
 	});
 
-	it('wanted with no report keeps a named unknown chip and warning', () => {
-		expect(studioAudioShareProofChipVisible(null, 0)).toBe(false);
-		expect(studioAudioShareProofChipVisible(null)).toBe(false);
-		expect(studioAudioShareProofChipText(null)).toBe('分離証明 不明（未取得）');
+	it('wanted with no report keeps a named unknown verdict and warning', () => {
+		expect(studioAudioShareProofDebugSection(null).proofVerdict).toBe('unknown');
 		expect(studioAudioShareProofWarning(null, 0)).toBeNull();
 		expect(studioAudioShareProofWarning(null)).toBeNull();
 	});
@@ -642,9 +682,7 @@ describe('not-evaluated deadline', () => {
 		expect(start.episodes).toBe(1);
 		expect(studioAudioShareProofVerdict(wanted, 0, start.ageMs)).toBe('not-evaluated');
 		expect(studioAudioShareProofWarning(wanted, 0, start)).toBeNull();
-		expect(studioAudioShareProofChipText(wanted, 0, tracker.observe(wanted, 11_200))).toContain(
-			'未評価・継続1200ms',
-		);
+		expect(studioAudioShareProofDebugSection(wanted, 0, tracker.observe(wanted, 11_200)).notEvaluatedAgeMs).toBe(1200);
 		// Two surfaces observing past the deadline count one expiry.
 		const expired = tracker.observe(wanted, 12_501);
 		const expiredAgain = tracker.observe(wanted, 13_000);
@@ -652,12 +690,11 @@ describe('not-evaluated deadline', () => {
 		expect(expired.expiries).toBe(1);
 		expect(expiredAgain.expiries).toBe(1);
 		expect(studioAudioShareProofVerdict(wanted, 0, expired.ageMs)).toBe('not-evaluated-expired');
-		expect(studioAudioShareProofChipText(wanted, 0, expired)).toContain('未評価（期限満了）');
-		expect(studioAudioShareProofChipVisible(wanted, 0, expired)).toBe(true);
+		expect(studioAudioShareProofDebugSection(wanted, 0, expired).proofVerdict).toBe('not-evaluated-expired');
 		const warning = studioAudioShareProofWarning(wanted, 0, expired);
 		expect(warning).toContain('proof-not-evaluated-timeout');
-		expect(warning).toContain('未評価継続2501ms');
-		expect(warning).toContain('未評価満了1回・未評価エピソード1回');
+		expect(warning).not.toContain('未評価満了1回');
+		expect(studioAudioShareProofDebugSection(wanted, 0, expired).notEvaluatedExpiries).toBe(1);
 		expect(warning).not.toContain('証明済み');
 		// Recovery keeps the expiry counter evidence readable.
 		const recovered = tracker.observe(
@@ -781,18 +818,18 @@ describe('not-evaluated deadline reach (surface/unknown/generation churn)', () =
 			late,
 		);
 		expect(warning).toContain('proof-not-evaluated-timeout');
-		expect(warning).toContain('未評価満了1回');
+		expect(warning).not.toContain('未評価満了1回');
 	});
 
-	it('expired pending reaches chip/warning/diagnostics even when the proof snapshot is missing', () => {
+	it('expired pending reaches warning/diagnostics even when the proof snapshot is missing', () => {
 		const tracker = createStudioAudioShareNotEvaluatedTracker();
 		tracker.observe(wanted, 0);
 		const expired = tracker.observe(wanted, 3000);
-		expect(studioAudioShareProofChipText(null, 0, expired)).toContain('未評価（期限満了）');
+		expect(studioAudioShareProofDebugSection(null, 0, expired).notEvaluatedExpired).toBe(true);
 		const warning = studioAudioShareProofWarning(null, 0, expired);
 		expect(warning).toContain('proof-not-evaluated-timeout');
 		expect(warning).toContain('proof-report-missing');
-		expect(warning).toContain('未評価満了1回');
+		expect(warning).not.toContain('未評価満了1回');
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
 			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
@@ -1114,7 +1151,7 @@ describe('not-evaluated deadline reach (idle churn / held snapshot / placeholder
 		expect(expired.expiries).toBe(1);
 		const warning = studioAudioShareProofWarning(placeholder, 0, expired);
 		expect(warning).toContain('音声共有停止: suppression-report-incomplete');
-		expect(warning).toContain('未評価満了1回・未評価エピソード1回');
+		expect(warning).not.toContain('未評価満了1回');
 		// Partial tuple (no code) beside shareable=true is
 		// unknown evidence: it neither ends nor resets a
 		// live episode.
@@ -1407,7 +1444,7 @@ describe('not-evaluated deadline reach (continuous cap anchor / counter adoption
 		expect(studioAudioShareProofWarning(null, 0, pending)).toContain(
 			'proof-not-evaluated-timeout',
 		);
-		expect(studioAudioShareProofChipText(null, 0, pending)).toContain('期限満了');
+		expect(studioAudioShareProofDebugSection(null, 0, pending).notEvaluatedAgeMs).toBe(9000);
 	});
 });
 
@@ -1500,7 +1537,6 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 		expect(expired.episodes).toBe(1);
 		expect(expired.expiries).toBe(1);
 		expect(studioAudioShareProofWarning(null, 0, expired)).toBeNull();
-		expect(studioAudioShareProofChipVisible(null, 0, expired)).toBe(false);
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
 			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
@@ -1568,11 +1604,11 @@ describe('audit residual 5: wanted single-owner consumption', () => {
 		};
 		expect(studioAudioShareProofVerdict(staleIdle)).toBe('stale');
 		expect(studioAudioShareProofWarning(staleIdle)).toBeNull();
-		expect(studioAudioShareProofChipVisible(staleIdle)).toBe(false);
+		expect(studioAudioShareProofDebugSection(staleIdle).proofVerdict).toBe('stale');
 		// Same stale report while wanted still warns by name.
 		const staleWanted = {...staleIdle, audioShareWantedState: 'wanted' as const};
 		expect(studioAudioShareProofWarning(staleWanted)).toContain('proof-report-stale');
-		expect(studioAudioShareProofChipVisible(staleWanted)).toBe(true);
+		expect(studioAudioShareProofDebugSection(staleWanted).proofVerdict).toBe('stale');
 	});
 
 	it('wall-clock steps do not move read freshness (monotonic)', () => {
