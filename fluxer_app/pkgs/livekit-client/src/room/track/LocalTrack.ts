@@ -310,6 +310,15 @@ export default abstract class LocalTrack<TrackKind extends Track.Kind = Track.Ki
 	}
 
 	async setDeviceId(deviceId: ConstrainDOMString): Promise<boolean> {
+		// A user-provided track has no capture device to switch:
+		// it may be synthetic (e.g. the studio Master OUT worklet
+		// track published as Microphone), and restarting it would
+		// replace it with a getUserMedia track. No-op success;
+		// neither constraints nor pendingDeviceChange are touched,
+		// so a later unmute cannot reacquire either.
+		if (this.providedByUser) {
+			return true;
+		}
 		if (
 			this._constraints.deviceId === deviceId &&
 			this._mediaStreamTrack.getSettings().deviceId === unwrapConstraint(deviceId)
@@ -470,6 +479,13 @@ export default abstract class LocalTrack<TrackKind extends Track.Kind = Track.Ki
 	}
 
 	protected async restart(constraints?: MediaTrackConstraints, isUnmuting?: boolean) {
+		// Dedicated-track guard (see setDeviceId): restart is a
+		// getUserMedia reacquisition, which must never replace a
+		// user-provided/synthetic track. The app that provided
+		// the track owns its lifecycle (replaceTrack/stop).
+		if (this.providedByUser) {
+			return this;
+		}
 		this.manuallyStopped = false;
 		const unlock = await this.trackChangeLock.lock();
 		const previousProvidedByUser = this.providedByUser;
