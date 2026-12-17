@@ -1007,6 +1007,7 @@ export default () => {
 				'import.meta.env.MODE': JSON.stringify(mode),
 				'import.meta.env.BUILD_VERSION': JSON.stringify(buildInfo.version),
 				'import.meta.env.BUILD_CHANNEL': JSON.stringify(buildInfo.channel),
+				'import.meta.env.BUILD_SOURCE_SHA': JSON.stringify(buildInfo.sourceSha ?? ''),
 			}),
 			{
 				apply(compiler) {
