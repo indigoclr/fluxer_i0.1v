@@ -1234,8 +1234,7 @@ fn process_session(
     if !dump.status_success {
         return Err(format!("pw-dump failed: {}", first_line(&dump.stderr)));
     }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&dump.stdout).map_err(|e| format!("parse pw-dump output: {e}"))?;
+    let parsed = parse_pw_dump(&dump.stdout)?;
     let Some((target, stream_count)) = find_pw_node_target(&parsed, target_pid) else {
         return Err(format!(
             "no PipeWire audio output node for pid {target_pid} \
@@ -1255,8 +1254,10 @@ fn process_session(
     }
 
     let mut child = std::process::Command::new(&pw_record)
+        // No --raw: PipeWire 1.0 pw-record rejects it (field-test
+        // proven); stdout "-" with explicit rate/channels/format
+        // is raw PCM.
         .args([
-            "--raw",
             "--rate=48000",
             "--channels=2",
             "--channel-map=stereo",
@@ -1436,6 +1437,18 @@ fn bytes_to_stereo_f32(carry: &mut Vec<u8>, bytes: &[u8]) -> Vec<f32> {
 /// `object.serial` (current pw-record), else `node.name`, else the
 /// object id (older pw-record). Returns the target and how many
 /// output streams that pid has.
+/// Parse pw-dump stdout. pw-dump can append a second JSON array
+/// when the graph changes while it prints; parse the first value
+/// only (field-test proven: "trailing characters" refused every
+/// app-output capture in that race).
+fn parse_pw_dump(stdout: &str) -> Result<serde_json::Value, String> {
+    serde_json::Deserializer::from_str(stdout)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .ok_or_else(|| "parse pw-dump output: empty".to_string())?
+        .map_err(|e| format!("parse pw-dump output: {e}"))
+}
+
 fn find_pw_node_target(dump: &serde_json::Value, pid: u32) -> Option<(String, usize)> {
     let objects = dump.as_array()?;
     let mut found: Option<String> = None;
@@ -2094,6 +2107,14 @@ pub fn list_audio_json() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pw_dump_parse_ignores_appended_second_array() {
+        let parsed = parse_pw_dump("[{\"id\":1}]\n[{\"id\":2}]\n").expect("first array parses");
+        assert_eq!(parsed[0]["id"], 1);
+        assert!(parse_pw_dump("").is_err());
+        assert!(parse_pw_dump("not json").is_err());
+    }
 
     #[test]
     fn monitor_name_mapping_is_idempotent() {
