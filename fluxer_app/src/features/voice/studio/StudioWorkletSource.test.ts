@@ -24,6 +24,7 @@ function createProcessor(
 	options: Parameters<typeof studioRingWorkletSource>[0],
 	channels?: number,
 	jitterBufferMs?: number,
+	asrc?: boolean,
 ): {processor: FakeProcessor; posted: Array<Record<string, unknown>>} {
 	const posted: Array<Record<string, unknown>> = [];
 	class FakeAudioWorkletProcessor {
@@ -43,8 +44,8 @@ function createProcessor(
 		registerProcessor,
 	);
 	if (ProcessorClass == null) throw new Error('processor was not registered');
-	const processor = new ProcessorClass(
-		channels == null ? undefined : {processorOptions: {channels, jitterBufferMs}},
+	const processor = new (ProcessorClass as new (options?: unknown) => FakeProcessor)(
+		channels == null ? undefined : {processorOptions: {channels, jitterBufferMs, asrc}},
 	);
 	return {processor, posted};
 }
@@ -341,5 +342,89 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		feed(processor, [0.5, -0.5]);
 		const [left] = render(processor, 2, 1);
 		expect(left![0]).toBe(0.5);
+	});
+});
+
+describe('studioRingWorkletSource clock servo (Master ASRC)', () => {
+	/**
+	 * Production Master ring (stereo, 40 ms prebuffer) fed
+	 * 5 ms engine chunks from a crystal offset by `ppm`,
+	 * drained in 128-frame render quanta. 600 s each way:
+	 * open loop, 100 ppm walks standing by 2880 frames
+	 * (60 ms) — past the whole prebuffer.
+	 */
+	function runClock(ppm: number, asrc: boolean, seconds = 600): Record<string, unknown> {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-asrc', defaultChannels: 2},
+			2,
+			40,
+			asrc,
+		);
+		const chunk = new Float32Array(240 * 2).fill(0.25);
+		const output = [new Float32Array(128), new Float32Array(128)];
+		let inputAcc = 0;
+		const blocks = (seconds * 48000) / 128;
+		for (let block = 0; block < blocks; block++) {
+			inputAcc += 128 * (1 + ppm / 1_000_000);
+			while (inputAcc >= 240) {
+				processor.port.onmessage?.({data: chunk});
+				inputAcc -= 240;
+			}
+			processor.process([], [output]);
+		}
+		return posted.at(-1)!;
+	}
+
+	it.each([100, -100])(
+		'%i ppm for 600 s: servo learns the offset, no underrun, no trim/overflow growth',
+		(ppm: number) => {
+			const stats = runClock(ppm, true);
+			expect(stats.underrunFrames).toBe(0);
+			expect(stats.trimmedFrames).toBe(0);
+			expect(stats.overflowFrames).toBe(0);
+			expect(Math.abs((stats.asrcPpm as number) - ppm)).toBeLessThan(20);
+			expect(Math.abs((stats.asrcIntegralPpm as number) - ppm)).toBeLessThan(20);
+			// Standing back near the 40 ms prebuffer target,
+			// not walked to empty or to the trim threshold.
+			expect(stats.standingMs as number).toBeGreaterThan(28);
+			expect(stats.standingMs as number).toBeLessThan(55);
+		},
+		60_000,
+	);
+
+	it(
+		'control: open loop at -100 ppm underruns (the servo test can fail)',
+		() => {
+			const stats = runClock(-100, false);
+			expect(stats.underrunFrames as number).toBeGreaterThan(0);
+		},
+		60_000,
+	);
+
+	it('gate-epoch flush drops the tail and stale-epoch frames, counted', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-flush', defaultChannels: 2},
+			2,
+			40,
+			true,
+		);
+		const loud = new Float32Array(240 * 2).fill(0.9);
+		for (let i = 0; i < 20; i++) {
+			processor.port.onmessage?.({
+				data: {type: 'studio-pcm-frame', samples: loud, gateEpoch: 1} as never,
+			});
+		}
+		expect(processor.available).toBeGreaterThan(0);
+		processor.port.onmessage?.({data: {type: 'studio-flush', gateEpoch: 2} as never});
+		expect(processor.available).toBe(0);
+		expect(processor.primed).toBe(false);
+		// Late pre-mute frame: dropped, never rebuilds the tail.
+		processor.port.onmessage?.({
+			data: {type: 'studio-pcm-frame', samples: loud, gateEpoch: 1} as never,
+		});
+		expect(processor.available).toBe(0);
+		render(processor, 2, 4800);
+		expect(posted.at(-1)).toMatchObject({flushes: 1, staleEpochFrames: 240, gateEpoch: 2});
+		expect(posted.at(-1)!.flushedFrames as number).toBeGreaterThan(0);
 	});
 });
