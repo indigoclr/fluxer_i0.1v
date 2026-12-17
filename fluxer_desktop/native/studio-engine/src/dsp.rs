@@ -1710,6 +1710,9 @@ pub struct Resampler {
     /// Clock-drift correction in ppm: positive consumes input faster
     /// (capture clock running fast relative to the 48 kHz tick).
     drift_ppm: f64,
+    /// Cached sinc kernel constants for the current cutoff
+    /// (rebuilt only when the input rate changes the cutoff).
+    kernel: Option<SincKernel>,
 }
 
 /// Clock-drift correction for one capture ring.
@@ -1758,6 +1761,65 @@ impl DriftController {
 }
 
 const SINC_RADIUS: usize = 16;
+const SINC_TAPS: usize = 2 * SINC_RADIUS + 1;
+
+/// Per-tap constants for the windowed-sinc kernel at one cutoff.
+/// The kernel weight for tap `k` at fractional phase `frac` is
+/// `window[k] * sin(pi*cutoff*(frac-k)) / (pi*(frac-k))`. The
+/// window depends only on `k`, and
+/// `sin(pi*cutoff*frac - pi*cutoff*k)` expands by angle addition
+/// into per-frame `sin/cos(pi*cutoff*frac)` times per-tap
+/// `sin/cos(pi*cutoff*k)` constants. Precomputing those turns
+/// 99 transcendentals per output frame (sin + 2 cos per tap)
+/// into 2, with identical math; measured on the Linux field
+/// test, the direct form burned ~11% of a core per capture
+/// stream whenever drift correction left the fast path.
+struct SincKernel {
+    cutoff: f64,
+    window: [f64; SINC_TAPS],
+    sin_b: [f64; SINC_TAPS],
+    cos_b: [f64; SINC_TAPS],
+}
+
+impl SincKernel {
+    fn new(cutoff: f64) -> Self {
+        let mut kernel = Self {
+            cutoff,
+            window: [0.0; SINC_TAPS],
+            sin_b: [0.0; SINC_TAPS],
+            cos_b: [0.0; SINC_TAPS],
+        };
+        for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
+            // Blackman window.
+            let t = (k as f64 / SINC_RADIUS as f64 + 1.0) / 2.0;
+            kernel.window[i] = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos()
+                + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
+            let b = std::f64::consts::PI * cutoff * k as f64;
+            kernel.sin_b[i] = b.sin();
+            kernel.cos_b[i] = b.cos();
+        }
+        kernel
+    }
+
+    /// Kernel weights for one output frame at fractional phase
+    /// `frac` in [0, 1). Tap `i` multiplies history frame
+    /// `base + i - SINC_RADIUS`.
+    fn weights(&self, frac: f64) -> [f64; SINC_TAPS] {
+        let a = std::f64::consts::PI * self.cutoff * frac;
+        let (sin_a, cos_a) = a.sin_cos();
+        let mut weights = [0.0f64; SINC_TAPS];
+        for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
+            let x = frac - k as f64;
+            let sinc = if x.abs() < 1e-9 {
+                self.cutoff
+            } else {
+                (sin_a * self.cos_b[i] - cos_a * self.sin_b[i]) / (std::f64::consts::PI * x)
+            };
+            weights[i] = sinc * self.window[i];
+        }
+        weights
+    }
+}
 
 impl Resampler {
     pub fn new(input_rate: u32) -> Self {
@@ -1768,6 +1830,7 @@ impl Resampler {
             consumed: 0,
             emitted_base: 0,
             drift_ppm: 0.0,
+            kernel: None,
         }
     }
 
@@ -1823,30 +1886,25 @@ impl Resampler {
             return;
         }
         let step = self.input_rate as f64 / SAMPLE_RATE as f64 * (1.0 + self.drift_ppm / 1_000_000.0);
+        // Cutoff for downsampling to avoid aliasing.
+        let cutoff = (SAMPLE_RATE as f64 / self.input_rate as f64).min(1.0);
+        if self.kernel.as_ref().is_none_or(|kernel| kernel.cutoff != cutoff) {
+            self.kernel = Some(SincKernel::new(cutoff));
+        }
+        let kernel = self.kernel.as_ref().expect("kernel just built");
         // Need SINC_RADIUS frames of lookahead.
         while self.phase + SINC_RADIUS as f64 + 1.0 < self.history.len() as f64 {
             let center = self.phase;
             let base = center.floor() as i64;
+            let weights = kernel.weights(center - base as f64);
             let mut acc = [0.0f64; 2];
             let mut weight_sum = 0.0f64;
-            // Cutoff for downsampling to avoid aliasing.
-            let cutoff = (SAMPLE_RATE as f64 / self.input_rate as f64).min(1.0);
-            for k in -(SINC_RADIUS as i64)..=(SINC_RADIUS as i64) {
+            for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
                 let idx = base + k;
                 if idx < 0 || idx as usize >= self.history.len() {
                     continue;
                 }
-                let x = center - idx as f64;
-                let sinc = if x.abs() < 1e-9 {
-                    cutoff
-                } else {
-                    (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
-                };
-                // Blackman window.
-                let t = (k as f64 / SINC_RADIUS as f64 + 1.0) / 2.0;
-                let window = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos()
-                    + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
-                let w = sinc * window;
+                let w = weights[i];
                 let frame = self.history[idx as usize];
                 acc[0] += frame[0] as f64 * w;
                 acc[1] += frame[1] as f64 * w;
@@ -2197,6 +2255,36 @@ mod tests {
         assert_eq!(corrected.drift_ppm(), 0.0);
         corrected.set_drift_ppm(1e9);
         assert_eq!(corrected.drift_ppm(), 2000.0);
+    }
+
+    #[test]
+    fn sinc_kernel_weights_match_direct_formula() {
+        // The angle-addition kernel must reproduce the direct
+        // per-tap sin/cos formula it replaced (optimization must
+        // not change the audio).
+        for cutoff in [1.0, 0.5, 0.75] {
+            let kernel = SincKernel::new(cutoff);
+            for frac in [0.0, 0.25, 0.5, 0.999, 0.123_456] {
+                let weights = kernel.weights(frac);
+                for (i, k) in (-(SINC_RADIUS as i64)..=(SINC_RADIUS as i64)).enumerate() {
+                    let x = frac - k as f64;
+                    let sinc = if x.abs() < 1e-9 {
+                        cutoff
+                    } else {
+                        (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
+                    };
+                    let t = (k as f64 / SINC_RADIUS as f64 + 1.0) / 2.0;
+                    let window = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos()
+                        + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
+                    let direct = sinc * window;
+                    assert!(
+                        (weights[i] - direct).abs() < 1e-12,
+                        "cutoff={cutoff} frac={frac} k={k}: {} vs {direct}",
+                        weights[i]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
