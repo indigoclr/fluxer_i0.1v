@@ -41,8 +41,10 @@
 #![cfg(windows)]
 
 use crate::capture::{
-    emit_capture_recovered, record_share_wasapi_open_failure, CaptureActivity,
+    emit_capture_recovered, record_identity_refusal, record_share_wasapi_open_failure,
+    CaptureActivity,
     CaptureHealthAnnouncer, CaptureKind, EventSink, Ring, ShareWasapiOpenStage,
+    TerminalCause, CAPTURE_REOPEN_BACKOFF_CAP_MS, CAPTURE_REOPEN_BACKOFF_FLOOR_MS,
     CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::config::ProcessInfo;
@@ -302,11 +304,17 @@ struct ProcessIdentity {
 struct TargetRefusal {
     stage: &'static str,
     message: String,
+    /// HRESULT when a Windows call produced the refusal
+    /// (identity-refusal breakdown counting only).
+    error_code: Option<i32>,
 }
 
 impl TargetRefusal {
     fn new(stage: &'static str, message: String) -> Self {
-        Self { stage, message }
+        Self { stage, message, error_code: None }
+    }
+    fn with_code(stage: &'static str, message: String, error_code: Option<i32>) -> Self {
+        Self { stage, message, error_code }
     }
 }
 
@@ -353,10 +361,12 @@ type CaptureResult<T> = Result<T, CaptureError>;
 
 enum ProbeFailure {
     /// No process owns this pid (OpenProcess invalid-parameter).
-    NotFound,
+    NotFound(Option<i32>),
     /// The process may exist but its identity cannot be proven
     /// (access denied, query failure): never capture unverified.
-    Unverified(String),
+    /// Carries the HRESULT when a Windows call produced it
+    /// (identity-refusal breakdown counting).
+    Unverified(String, Option<i32>),
 }
 
 struct ProcessProbe {
@@ -392,9 +402,9 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
             // must not be reported as an exit.
             let code = error.code().0 as u32;
             if code == 0x8007_0057 || code == 87 {
-                ProbeFailure::NotFound
+                ProbeFailure::NotFound(Some(error.code().0))
             } else {
-                ProbeFailure::Unverified(format!("OpenProcess failed: {error}"))
+                ProbeFailure::Unverified(format!("OpenProcess failed: {error}"), Some(error.code().0))
             }
         })?;
     let probe = (|| -> Result<ProcessProbe, ProbeFailure> {
@@ -402,6 +412,7 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
         if wait == WAIT_FAILED {
             return Err(ProbeFailure::Unverified(
                 "process exit check failed".to_string(),
+                None,
             ));
         }
         let exited = wait == WAIT_OBJECT_0;
@@ -415,13 +426,14 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
             GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
         }
         .map_err(|error| {
-            ProbeFailure::Unverified(format!("GetProcessTimes failed: {error}"))
+            ProbeFailure::Unverified(format!("GetProcessTimes failed: {error}"), Some(error.code().0))
         })?;
         let creation_time =
             ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
         if creation_time == 0 {
             return Err(ProbeFailure::Unverified(
                 "process creation time was not reported".to_string(),
+                None,
             ));
         }
         // Long paths can exceed MAX_PATH; one retry at the
@@ -447,9 +459,10 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
                     let code = error.code().0 as u32;
                     // ERROR_INSUFFICIENT_BUFFER (122): retry larger.
                     if code != 0x8007_007a && code != 122 {
-                        return Err(ProbeFailure::Unverified(format!(
-                            "QueryFullProcessImageNameW failed: {error}"
-                        )));
+                        return Err(ProbeFailure::Unverified(
+                            format!("QueryFullProcessImageNameW failed: {error}"),
+                            Some(error.code().0),
+                        ));
                     }
                 }
             }
@@ -457,6 +470,7 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
         if image_name.is_empty() {
             return Err(ProbeFailure::Unverified(
                 "process image name was not reported".to_string(),
+                None,
             ));
         }
         Ok(ProcessProbe {
@@ -570,21 +584,23 @@ fn snapshot_process_identity(pid: u32) -> Result<ProcessIdentity, TargetRefusal>
         ));
     }
     let probe = probe_process(pid).map_err(|failure| match failure {
-        ProbeFailure::NotFound => TargetRefusal::new(
+        ProbeFailure::NotFound(code) => TargetRefusal::with_code(
             "target-exited",
             format!(
                 "app-output target pid {pid} was not found when capture started \
                  (the app exited); refusing to capture whatever later reuses \
                  that pid — reselect the app output"
             ),
+            code,
         ),
-        ProbeFailure::Unverified(detail) => TargetRefusal::new(
+        ProbeFailure::Unverified(detail, code) => TargetRefusal::with_code(
             "target-identity-unverified",
             format!(
                 "app-output target pid {pid} identity could not be verified \
                  ({detail}); refusing to capture unverified — reselect the \
                  app output"
             ),
+            code,
         ),
     })?;
     check_not_own_tree(pid)?;
@@ -610,7 +626,7 @@ fn snapshot_process_identity(pid: u32) -> Result<ProcessIdentity, TargetRefusal>
 /// instance need not be the selected one.
 fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), TargetRefusal> {
     let probe = probe_process(snapshot.pid).map_err(|failure| match failure {
-        ProbeFailure::NotFound => TargetRefusal::new(
+        ProbeFailure::NotFound(code) => TargetRefusal::with_code(
             "target-exited",
             format!(
                 "app-output target pid {} ('{}') has exited; no audio is captured. \
@@ -618,8 +634,9 @@ fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), TargetRefusa
                  automatically — reselect the app output",
                 snapshot.pid, snapshot.image_name
             ),
+            code,
         ),
-        ProbeFailure::Unverified(detail) => TargetRefusal::new(
+        ProbeFailure::Unverified(detail, code) => TargetRefusal::with_code(
             "target-identity-unverified",
             format!(
                 "app-output target pid {} ('{}') identity could no longer be \
@@ -627,6 +644,7 @@ fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), TargetRefusa
                  wrong app — reselect the app output",
                 snapshot.pid, snapshot.image_name
             ),
+            code,
         ),
     })?;
     if probe.exited {
@@ -652,19 +670,15 @@ fn emit_target_refusal(
     refusal: &TargetRefusal,
     open_stage: Option<ShareWasapiOpenStage>,
 ) {
+    record_identity_refusal(refusal.stage, refusal.error_code);
     events(serde_json::json!({
         "type": "error",
         "source": source_name,
         "stage": refusal.stage,
         "openStage": open_stage.map(|stage| stage.as_str()),
+        "errorCode": refusal.error_code.map(|code| format!("0x{:08x}", code as u32)),
         "message": format!("capture '{source_name}': {}", refusal.message),
     }));
-}
-
-fn wait_for_stop(stop: &Arc<AtomicBool>) {
-    while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 }
 
 /// One activated (not yet initialized) WASAPI client plus everything
@@ -924,15 +938,20 @@ pub fn run_capture(
         AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut mmcss_index).ok()
     };
     // ProcessLoopback only: snapshot the target identity for
-    // this generation. A refusal here is permanent (report
-    // once, capture nothing, wait for stop): retrying could
+    // this generation. A refusal here is terminal (report
+    // once, capture nothing, end the thread): retrying could
     // only succeed by capturing whatever later reuses the pid.
     let mut process_identity = None;
     if let CaptureKind::ProcessLoopback { target_process_id } = kind {
         match snapshot_process_identity(target_process_id) {
             Ok(identity) => process_identity = Some(identity),
             Err(refusal) => {
-                ring.set_activity(CaptureActivity::Retrying);
+                // Terminal: end the thread (reaped by the
+                // engine loop) instead of parking in
+                // wait-for-stop, which read as a live /
+                // established capture and held suppression
+                // and direct-live over a dead capture.
+                ring.set_terminal(TerminalCause::Refusal);
                 if source_name == "audio-share" {
                     record_share_wasapi_open_failure(
                         ShareWasapiOpenStage::TargetIdentity,
@@ -940,7 +959,6 @@ pub fn run_capture(
                     );
                 }
                 emit_target_refusal(&events, source_name, &refusal, Some(ShareWasapiOpenStage::TargetIdentity));
-                wait_for_stop(&stop);
                 if let Some(handle) = mmcss {
                     unsafe {
                         let _ = AvRevertMmThreadCharacteristics(handle);
@@ -953,7 +971,7 @@ pub fn run_capture(
             }
         }
     }
-    let mut backoff_ms = 250u64;
+    let mut backoff_ms = CAPTURE_REOPEN_BACKOFF_FLOOR_MS;
     let mut last_error_message = String::new();
     // Announce recovery on the first healthy packet of this
     // capture instance even when THIS thread never errored:
@@ -983,15 +1001,17 @@ pub fn run_capture(
                 // own tree: stop with the named error instead
                 // of retrying the bare pid (which could only
                 // capture the wrong app) or falling back to
-                // the default output. Reselecting creates a
-                // fresh generation; this one waits for stop so
-                // the named error stays the current state.
-                ring.set_activity(CaptureActivity::Retrying);
+                // the default output. The thread ENDS here
+                // (terminal activity, reaped by the engine
+                // loop, spawn backoff owns any retry): parking
+                // in wait-for-stop read as live/established
+                // and held suppression + direct-live over a
+                // capture delivering 0 frames.
+                ring.set_terminal(TerminalCause::Refusal);
                 health.on_error();
                 if !stop.load(Ordering::SeqCst) {
                     emit_target_refusal(&events, source_name, refusal, error.open_stage());
                 }
-                wait_for_stop(&stop);
                 break;
             }
             Err(CaptureError::Windows { error, open_stage }) => {
@@ -1005,10 +1025,16 @@ pub fn run_capture(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                // A capture that ran healthily (e.g. DAW changed the
-                // device rate) restarts backoff from the floor.
+                // A capture that ran healthily for a sustained
+                // stretch (e.g. DAW changed the device rate)
+                // restarts backoff from the floor. The 10 s
+                // session sustain exceeds the 5 s backoff cap,
+                // so a brief healthy blip before failing keeps
+                // (and grows) the backoff — the same discipline
+                // as zombie respawn / share spawn / Linux
+                // re-open, never an instant-established clear.
                 if started.elapsed() > std::time::Duration::from_secs(10) {
-                    backoff_ms = 250;
+                    backoff_ms = CAPTURE_REOPEN_BACKOFF_FLOOR_MS;
                 }
                 let (stage, guidance) = classify_capture_error(&error);
                 let message = format!(
@@ -1039,7 +1065,7 @@ pub fn run_capture(
                     std::thread::sleep(std::time::Duration::from_millis(25));
                     waited += 25;
                 }
-                backoff_ms = (backoff_ms * 2).min(5000);
+                backoff_ms = (backoff_ms * 2).min(CAPTURE_REOPEN_BACKOFF_CAP_MS);
             }
         }
     }
@@ -1097,6 +1123,9 @@ fn capture_once(
         client
             .Start()
             .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::StreamStart))?;
+        // Stream started: established even before the first
+        // packet (silent process loopback delivers none).
+        ring.set_activity(CaptureActivity::Opened);
         let mut resampler = Resampler::new(format.sample_rate);
         // Clock-drift correction: target 5 ms trough ring fill
         // (~7.5-10 ms mean standing latency; was 10 ms trough /
