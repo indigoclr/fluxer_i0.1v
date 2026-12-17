@@ -5,7 +5,7 @@
 
 use crate::dsp::{
     BuiltinKind, BuiltinParams, CompressorParams, EqParams, EqSectionParams, GainParams,
-    GateParams, Strip,
+    GateParams, Strip, MAX_COMPENSATION_FRAMES,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -383,9 +383,19 @@ fn str_of(value: Option<&Value>) -> Option<String> {
 /// classId normalized: trim, drop braces/hyphens, uppercase; empty
 /// becomes None (first audio class) instead of never matching.
 fn class_id_of(value: Option<&Value>) -> Option<String> {
-    let raw = str_of(value)?;
+    Some(normalize_class_id(&str_of(value)?))
+}
+
+/// One classId normalization for slots AND blacklist entries:
+/// Electron keys a blacklist entry with the saved classId
+/// verbatim, so a braced/hyphenated moduleinfo CID stored as
+/// `{56535458-...}|mod.vst3` never matched the slot's
+/// normalized 32-hex id here -- a repeatedly crashing plug-in
+/// was blacklisted in the profile yet loaded again every run.
+fn normalize_class_id(raw: &str) -> String {
+    let raw = raw.trim();
     let normalized: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_uppercase();
-    if normalized.len() == 32 { Some(normalized) } else { Some(raw.to_uppercase()) }
+    if normalized.len() == 32 { normalized } else { raw.to_uppercase() }
 }
 
 /// Parse `builtinKind` + flat `builtinParams` (number|boolean record)
@@ -1257,8 +1267,11 @@ impl EngineConfig {
     /// self-capture / feedback effective-gain calculation must
     /// include; omitting it understated the loop gain by up to
     /// iLIMIT's +48 dB). EQ: output trim plus every enabled
-    /// peaking section's positive gain (sections cascade, so
-    /// their boosts can stack). Compressor: makeup (gain
+    /// section's peak (sections cascade, so their boosts can
+    /// stack) -- peaking positive gain, and the high-pass /
+    /// low-pass resonance (dsp::eq_resonance_peak_db: Q 18 is
+    /// +25.1 dB at the cutoff, booked as 0 before, which alone
+    /// could defeat the -12 dB loop cap). Compressor: makeup (gain
     /// reduction only ever subtracts). Gate: never above
     /// unity. iLIMIT: its gain (the limiter only subtracts).
     /// External VST3 gain is plug-in-internal and cannot be
@@ -1277,8 +1290,14 @@ impl EngineConfig {
                     + params
                         .sections
                         .iter()
-                        .filter(|section| section.enabled && section.filter_type == 1)
-                        .map(|section| section.gain_db.max(0.0))
+                        .filter(|section| section.enabled)
+                        .map(|section| {
+                            if section.filter_type == 1 {
+                                section.gain_db.max(0.0)
+                            } else {
+                                crate::dsp::eq_resonance_peak_db(section.q, section.slope)
+                            }
+                        })
                         .sum::<f32>()
             }
             Some(BuiltinParams::Compressor(params)) => params.makeup_db,
@@ -1725,8 +1744,12 @@ impl EngineConfig {
         if !self.voice_reaches_master() {
             return 0;
         }
-        fixed_latency_samples.saturating_sub(additional_latency_samples) as usize
-            + (self.settings.latency_compensation_ms.max(0.0) * 48.0) as usize
+        // Declared plug-in latency is an untrusted u32: cap at
+        // what the delay line can apply, so the latency report
+        // never claims compensation that is not happening.
+        (fixed_latency_samples.saturating_sub(additional_latency_samples) as usize
+            + (self.settings.latency_compensation_ms.max(0.0) * 48.0) as usize)
+            .min(MAX_COMPENSATION_FRAMES)
     }
 
     /// Routing-aware capture need: a source is captured when the
@@ -2222,8 +2245,17 @@ impl EngineConfig {
             let entry = entry.to_lowercase();
             match &slot.class_id {
                 Some(class_id) => {
-                    entry == format!("{}|{module}", class_id.to_lowercase())
-                        || entry == class_id.to_lowercase()
+                    // Split on the FIRST '|': a Linux module file
+                    // name may itself contain one. The class half
+                    // goes through the slot's own normalization
+                    // (braces/hyphens/case), never verbatim.
+                    match entry.split_once('|') {
+                        Some((entry_class, entry_module)) => {
+                            normalize_class_id(entry_class) == *class_id
+                                && entry_module == module
+                        }
+                        None => normalize_class_id(&entry) == *class_id,
+                    }
                 }
                 None => entry == slot.path.to_lowercase(),
             }
@@ -2701,6 +2733,58 @@ mod tests {
         // headroom 12, split 6 + 6, no built-in gain either side.
         assert_eq!(additional, Some(6.0));
         assert_eq!(bus, Some((6.0, 0.0)));
+    }
+
+    #[test]
+    fn eq_resonance_and_negative_builtin_count_in_the_loop_cap() {
+        // High-Q high-pass on the render-loopback input: the
+        // resonance (+25.1 dB at Q 18) is engine-known gain, so
+        // the effective route gain must pay for it under the
+        // -12 dB cap. Booked as 0 before, the EQ alone put the
+        // loop at +13 dB.
+        let profile = |q: f32| json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100,"inserts":[
+                {"id":"eq","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"eq","builtinParams":{
+                    "section1Type":0,"section1Enabled":true,"section1Freq":1000,
+                    "section1Q":q,"section1Slope":12,
+                    "section2Enabled":false,"section3Enabled":false}}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile(18.0));
+        let booked = config.node_insert_gain_db("input-1");
+        assert!((booked - 25.11).abs() < 0.1, "booked={booked}");
+        let gain = config.route_gain("input-1", "master-in").unwrap();
+        assert!(gain + booked <= FEEDBACK_LOOP_GAIN_CAP_DB + 0.01, "gain={gain}");
+        // Butterworth Q books nothing and is not corrected past
+        // the plain self-capture cap.
+        let config = EngineConfig::from_profile(&profile(0.707));
+        assert_eq!(config.node_insert_gain_db("input-1"), 0.0);
+        assert_eq!(
+            config.route_gain("input-1", "master-in"),
+            Some(FEEDBACK_LOOP_GAIN_CAP_DB)
+        );
+        // Negative built-in (-24 dB iLIMIT gain) plus external:
+        // the chain allowance really is -12 dB (12 dB external
+        // headroom over a -24 dB booking), the case the guard's
+        // old max(0.0) clamp silently widened to unity.
+        let profile = json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [{"sourceId":"input-1","gainDb":0,"preampPercent":100,"inserts":[
+                {"id":"lim","path":"","classId":null,"enabled":true,"bypassed":false,
+                 "builtinKind":"gain","builtinParams":{"gainDb":-24}},
+                {"id":"ext","name":"Boost","path":"C:/boost.vst3","classId":"AA","enabled":true,"bypassed":false}
+            ]}],
+            "routes": [
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.self_capture_guard_allowances().0, Some(-12.0));
     }
 
     #[test]
@@ -3379,6 +3463,15 @@ mod tests {
         // (the additional input is silent either way).
         let config = EngineConfig::from_profile(&json!({}));
         assert_eq!(config.compensation_frames(480, 0), 480);
+        // Absurd declared plug-in latency (untrusted u32) caps
+        // at what the delay line applies: the latency report
+        // must never claim compensation not happening.
+        assert_eq!(config.compensation_frames(u32::MAX, 0), MAX_COMPENSATION_FRAMES);
+        let offset = EngineConfig::from_profile(&json!({
+            "settings": {"latencyCompensationMs": 1000.0}
+        }));
+        assert_eq!(offset.compensation_frames(96_000, 0), MAX_COMPENSATION_FRAMES);
+        assert_eq!(offset.compensation_frames(480, 0), 480 + 48_000);
     }
 
 
@@ -3555,5 +3648,30 @@ mod tests {
         assert_eq!(config.additional_input_id.as_deref(), Some("input-7"));
         assert_eq!(config.mixer_inputs.len(), 1);
         assert_eq!(config.mixer_inputs[0].device_id.as_deref(), Some("dev-7"));
+    }
+
+    #[test]
+    fn blacklist_matches_braced_hyphenated_class_id_entries() {
+        let profile = serde_json::json!({
+            "voiceFx": {"vst3Slots": [{
+                "id": "s1", "name": "X", "path": "/home/u/.vst3/X.vst3",
+                "classId": "{56535458-1234-5678-9ABC-DEF012345678}",
+                "enabled": true
+            }]},
+            "vst3Blacklist": ["{56535458-1234-5678-9abc-def012345678}|x.vst3"]
+        });
+        let config = EngineConfig::from_profile(&profile);
+        assert_eq!(config.slots.len(), 1);
+        assert!(config.slot_blacklisted(&config.slots[0]),
+            "verbatim Electron blacklist key must match the normalized slot id");
+        // A different module with the same class stays unlisted,
+        // and a bare braced legacy entry still matches.
+        let mut other = config.slots[0].clone();
+        other.path = "/home/u/.vst3/Other.vst3".into();
+        assert!(!config.slot_blacklisted(&other));
+        let bare = EngineConfig::from_profile(&serde_json::json!({
+            "vst3Blacklist": ["{56535458-1234-5678-9ABC-DEF012345678}"]
+        }));
+        assert!(bare.slot_blacklisted(&config.slots[0]));
     }
 }
