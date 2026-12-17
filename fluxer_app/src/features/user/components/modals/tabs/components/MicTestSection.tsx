@@ -27,14 +27,26 @@ interface MicTestSectionProps {
 
 export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings}) => {
 	const {i18n} = useLingui();
-	const {isTesting, isStarting, sendUnavailable, unavailableReason, level, monitorDelayMs, start, stop} =
-		useMicTest(settings);
+	const {
+		isTesting,
+		isStarting,
+		sendUnavailable,
+		unavailableReason,
+		gateWarning,
+		level,
+		monitorDelayMs,
+		start,
+		stop,
+	} = useMicTest(settings);
 	return (
 		<div className={styles.bar} data-active={isTesting ? 'true' : 'false'} data-flx="user.mic-test-section.bar">
 			<div className={styles.meter} data-flx="user.mic-test-section.meter">
 				<AudioLevelMeter level={isTesting ? level : 0} data-flx="user.mic-test-section.audio-level-meter" />
 			</div>
 
+			{/* One fixed line, text swapped only (no layout
+			    flicker): unavailable > known-closed gate warning
+			    while the return is audible > delay note. */}
 			<p className={styles.delayNote} data-flx="user.mic-test-section.delay-note">
 				{sendUnavailable
 					? micTestUnavailableWording(
@@ -43,7 +55,9 @@ export const MicTestSection: React.FC<MicTestSectionProps> = observer(({settings
 									? 'mic-test-standard-input-unavailable'
 									: null),
 						)
-					: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
+					: isTesting && gateWarning != null
+						? gateWarning
+						: i18n._(MIC_TEST_RETURN_DELAY_DESCRIPTOR, {delayMs: monitorDelayMs})}
 			</p>
 
 			<Button
