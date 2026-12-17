@@ -298,7 +298,12 @@ function isIdentifierReturn(line) {
 	return match != null && PATTERN.test(match[1]);
 }
 
-export function classifyCandidate(file, line) {
+export function classifyCandidate(file, rawLine) {
+	// Windows CRLF checkout (.89 build failure): a trailing
+	// \r broke end-anchored rules (counters: { flipped to
+	// 未分類) and the identifier-return sink. Classification
+	// is line-ending invariant.
+	const line = rawLine.replace(/\r$/, '');
 	if (!PATTERN.test(line) || (!SINK.test(line) && !isIdentifierReturn(line))) return null;
 	const trimmed = line.trim();
 	// A comment/import prefix exempts only a line that is
@@ -324,7 +329,7 @@ export function classifyCandidate(file, line) {
 function main() {
 	const rows = [];
 	for (const file of files) {
-		const lines = readFileSync(file, 'utf8').split('\n');
+		const lines = readFileSync(file, 'utf8').split(/\r?\n/);
 		lines.forEach((line, index) => {
 			const classified = classifyCandidate(file, line);
 			if (classified == null) return;
