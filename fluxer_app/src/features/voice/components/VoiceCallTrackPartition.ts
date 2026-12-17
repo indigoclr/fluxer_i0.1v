@@ -101,16 +101,27 @@ export function audioSharePresentationForTrackRef(
 	trackRef: TrackReferenceOrPlaceholder,
 ): AudioSharePresentation | null {
 	if (asVoiceTrackSource(trackRef.source) !== VoiceTrackSource.ScreenShare) return null;
-	if (
-		isTrackReference(trackRef) &&
-		!isAudioSharePlaceholderVideoPublication(trackRef.publication as AudioSharePublicationLike)
-	) {
-		return null;
-	}
 	const publications = Array.from(
 		trackRef.participant.trackPublications.values(),
 	) as Array<AudioSharePublicationLike>;
-	return selectAudioSharePresentation(publications);
+	const presentation = selectAudioSharePresentation(publications);
+	if (presentation == null) return null;
+	if (isTrackReference(trackRef)) {
+		// The ref must BE the presentation's placeholder video
+		// (or a synthesized ref): a real video ref never reads
+		// as audio share. Judged by the presentation selection
+		// itself, not the marker name alone, so a rewritten
+		// placeholder name still presents its card.
+		const publication = trackRef.publication as AudioSharePublicationLike;
+		if (
+			presentation.video == null ||
+			(publication !== presentation.video &&
+				!isAudioSharePlaceholderVideoPublication(publication))
+		) {
+			return null;
+		}
+	}
+	return presentation;
 }
 
 /** The live audio-share publication behind an audio-share
