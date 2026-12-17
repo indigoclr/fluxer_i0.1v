@@ -357,11 +357,19 @@ interface ConnectToVoiceChannelOptions {
 	skipChannelGate?: boolean;
 	deferNavigationUntilConnected?: boolean;
 	initialViewerStreamKeys?: Array<string>;
+	/** C-2: false for automatic entries (reconnection
+	 * manager, AFK automatic move, P2P-refusal retry
+	 * including the skip-confirm immediate retry); only
+	 * a user join/move/retry/restore entry is explicit.
+	 * An automatic retry keeps its automatic origin and
+	 * never becomes a disqualification-release trigger. */
+	explicitJoin?: boolean;
 }
 
 interface ConnectDirectlyOptions {
 	deferNavigationUntilConnected?: boolean;
 	initialViewerStreamKeys?: Array<string>;
+	explicitJoin?: boolean;
 }
 
 type TerminalUnloadVoiceDisconnectReason = 'pagehide' | 'beforeunload' | 'unload';
@@ -900,7 +908,7 @@ class MediaEngineFacade extends Store {
 			// Suppression intent acked BEFORE the restored
 			// direct track can publish; ack failure withholds
 			// the restore (named failure, no doubling).
-			await this.claimStudioScreenSuppression(true);
+			await this.claimStudioScreenSuppression(true, false);
 			restored = await voiceEngineV2AppScreenShareExecutionAdapter.restoreScreenShareAfterReconnect(
 				args.room,
 				args.screenShareSnapshot,
@@ -1345,11 +1353,13 @@ class MediaEngineFacade extends Store {
 				this.connectDirectly(resolvedGuildId, channelId, {
 					deferNavigationUntilConnected: options.deferNavigationUntilConnected,
 					initialViewerStreamKeys: options.initialViewerStreamKeys,
+						explicitJoin: options.explicitJoin,
 				}),
 			() =>
 				this.connectDirectly(resolvedGuildId, channelId, {
 					deferNavigationUntilConnected: options.deferNavigationUntilConnected,
 					initialViewerStreamKeys: options.initialViewerStreamKeys,
+						explicitJoin: options.explicitJoin,
 				}),
 			() => voiceEngineV2AppConnectionHostAdapter.clearInFlightConnect(),
 		);
@@ -1357,6 +1367,7 @@ class MediaEngineFacade extends Store {
 		await this.connectDirectly(resolvedGuildId, channelId, {
 			deferNavigationUntilConnected: options.deferNavigationUntilConnected,
 			initialViewerStreamKeys: options.initialViewerStreamKeys,
+			explicitJoin: options.explicitJoin,
 		});
 	}
 
@@ -1418,7 +1429,11 @@ class MediaEngineFacade extends Store {
 			});
 			await this.disconnectForChannelMove('user');
 		}
-		if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) {
+		if (
+			!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId, {
+				explicitJoin: options.explicitJoin !== false,
+			})
+		) {
 			// Explicit join/rejoin must not silently disappear in
 			// the 1s connection throttle. Wait it out once, then
 			// re-check that another attempt has not superseded us.
@@ -1433,7 +1448,11 @@ class MediaEngineFacade extends Store {
 				currentChannelId: voiceEngineV2AppConnectionHostAdapter.channelId,
 			});
 			if (retryDecision.type === 'noop') return;
-			if (!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId)) {
+			if (
+				!voiceEngineV2AppConnectionHostAdapter.startConnection(guildId, channelId, {
+					explicitJoin: options.explicitJoin !== false,
+				})
+			) {
 				logger.warn('Voice connection still throttled after retry; join not started', {guildId, channelId});
 				this.showJoinFailure('throttled');
 				return;
@@ -2445,12 +2464,17 @@ class MediaEngineFacade extends Store {
 	/** Claim suppression before a publish that may create or
 	 * change direct audio. Throws a named error on ack
 	 * failure/deadline: the publish is withheld. */
-	private async claimStudioScreenSuppression(audioMayBeDirect: boolean): Promise<void> {
+	private async claimStudioScreenSuppression(
+		audioMayBeDirect: boolean,
+		explicitShareStart = false,
+	): Promise<void> {
 		const current = this.currentStudioScreenIntent();
 		const ack = await reportStudioScreenShareIntent(
 			true,
 			audioMayBeDirect || current.audioDirect,
 			current.audioDirect ? getActiveScreenShareAudioOutputIdentity() : null,
+			2_500,
+			{explicitShareStart},
 		);
 		if (!ack.ok) {
 			throw new Error(
@@ -2472,7 +2496,7 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
 		if (enabled) {
-			await this.claimStudioScreenSuppression(options?.audio !== false);
+			await this.claimStudioScreenSuppression(options?.audio !== false, true);
 		}
 		try {
 			await voiceEngineV2AppScreenShareExecutionAdapter.setScreenShareEnabled(
@@ -2492,7 +2516,7 @@ class MediaEngineFacade extends Store {
 		options?: DeviceScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<void> {
-		await this.claimStudioScreenSuppression(options?.audioDeviceId != null);
+		await this.claimStudioScreenSuppression(options?.audioDeviceId != null, true);
 		try {
 			await voiceEngineV2AppScreenShareExecutionAdapter.startDeviceScreenShare(this.room, options, publishOptions);
 		} finally {
@@ -2554,7 +2578,7 @@ class MediaEngineFacade extends Store {
 		publishOptions?: TrackPublishOptions,
 		captureContext?: DisplayScreenShareCaptureContext,
 	): Promise<boolean> {
-		await this.claimStudioScreenSuppression(options?.audio !== false);
+		await this.claimStudioScreenSuppression(options?.audio !== false, true);
 		try {
 			return await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDisplayScreenShare(
 				this.room,
@@ -2571,7 +2595,7 @@ class MediaEngineFacade extends Store {
 		options?: DeviceScreenShareCaptureOptions,
 		publishOptions?: TrackPublishOptions,
 	): Promise<boolean> {
-		await this.claimStudioScreenSuppression(options?.audioDeviceId != null);
+		await this.claimStudioScreenSuppression(options?.audioDeviceId != null, true);
 		try {
 			return await voiceEngineV2AppScreenShareExecutionAdapter.replaceActiveDeviceScreenShare(
 				this.room,
@@ -2586,7 +2610,7 @@ class MediaEngineFacade extends Store {
 	async ensureLinuxScreenShareAudioPublication(
 		linuxRule?: NonNullable<NativeAudioStartOptions['linuxRule']>,
 	): Promise<boolean> {
-		await this.claimStudioScreenSuppression(true);
+		await this.claimStudioScreenSuppression(true, true);
 		try {
 			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureLinuxScreenShareAudioPublication(
 				this.room,
@@ -2598,7 +2622,7 @@ class MediaEngineFacade extends Store {
 	}
 
 	async ensureWindowScreenShareAudioPublication(sourceId: string): Promise<boolean> {
-		await this.claimStudioScreenSuppression(true);
+		await this.claimStudioScreenSuppression(true, true);
 		try {
 			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureWindowScreenShareAudioPublication(
 				this.room,
@@ -2618,7 +2642,7 @@ class MediaEngineFacade extends Store {
 	}
 
 	async ensureDeviceScreenShareMicPublication(audioDeviceId: string): Promise<boolean> {
-		await this.claimStudioScreenSuppression(true);
+		await this.claimStudioScreenSuppression(true, true);
 		try {
 			return await voiceEngineV2AppScreenShareExecutionAdapter.ensureDeviceScreenShareMicPublication(
 				this.room,
@@ -2938,7 +2962,10 @@ class MediaEngineFacade extends Store {
 		if (!connected || !guildId || !channelId) return;
 		const guild = Guilds.getGuild(guildId);
 		if (!guild?.afkChannelId || channelId === guild.afkChannelId) return;
-		await this.connectToVoiceChannel(guildId, guild.afkChannelId);
+		// C-2: the AFK tick move is automatic, not a user
+		// join, so it must never fire explicit voice-join
+		// (consumer-disqualification clearing origin).
+		await this.connectToVoiceChannel(guildId, guild.afkChannelId, {explicitJoin: false});
 	}
 
 	getLastConnectedChannel(): {
@@ -3068,7 +3095,13 @@ class MediaEngineFacade extends Store {
 		target: {guildId: string | null; channelId: string} | null,
 	): void {
 		if (refusal === 'consent-required' && target && !VoiceP2pConsent.isAgreed(target.channelId)) {
-			const retry = () => void this.connectToVoiceChannel(target.guildId, target.channelId);
+			// C-2 (04 ruling): this retry is automatic-origin,
+			// including when requestP2pConsent returns true
+			// immediately via skip-confirm. It must not arm
+			// explicit voice-join / release disqualification;
+			// only a user explicit join/start does.
+			const retry = () =>
+				void this.connectToVoiceChannel(target.guildId, target.channelId, {explicitJoin: false});
 			if (requestP2pConsent(target.guildId, target.channelId, retry, () => {})) retry();
 			return;
 		}
