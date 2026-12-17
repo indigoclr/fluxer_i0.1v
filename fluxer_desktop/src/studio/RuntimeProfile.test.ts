@@ -459,7 +459,7 @@ describe('batch A runtime fixes', () => {
 		expect(runtime.buses.map((bus) => bus.id)).toEqual(['bus-hidden']);
 	});
 
-	it('group-only process additional input canonicalizes; PID drops exe name', () => {
+	it('group-only process additional input canonicalizes; PID keeps exe name for engine validation', () => {
 		const saved = pollutedProfile();
 		const processProfile: StudioProfile = {
 			...saved,
@@ -478,8 +478,26 @@ describe('batch A runtime fixes', () => {
 		const runtime = projectRuntimeProfile(processProfile, 5);
 		expect(runtime.sources[1]?.inputKind).toBe('wasapi-process-loopback');
 		expect(runtime.sources[1]?.inputGroup).toBe('process-loopback');
-		// Saved name preserved; runtime copy matches PID only.
-		expect(runtime.sources[1]?.targetProcessName).toBeNull();
+		// Exe name MUST ride with the PID: engine validation
+		// (PID-reuse) refuses every spawn without it.
+		expect(runtime.sources[1]?.targetProcessName).toBe('DAW.exe');
 		expect(processProfile.sources[1]?.targetProcessName).toBe('DAW.exe');
+	});
+
+	it('process audio-share designation keeps exe name with PID (spawn-failure regression)', () => {
+		const saved = pollutedProfile();
+		const profile: StudioProfile = {
+			...saved,
+			settings: {
+				...saved.settings,
+				audioShareOutput: {
+					id: 'process:1234:DAW.exe', name: 'DAW.exe', group: 'process-loopback',
+					inputKind: 'wasapi-process-loopback', targetProcessId: 1234, targetProcessName: 'DAW.exe',
+				} as never,
+			},
+		};
+		const runtime = projectRuntimeProfile(profile, 5);
+		expect(runtime.settings.audioShareOutput?.targetProcessId).toBe(1234);
+		expect(runtime.settings.audioShareOutput?.targetProcessName).toBe('DAW.exe');
 	});
 });
