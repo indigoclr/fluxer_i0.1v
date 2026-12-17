@@ -2,6 +2,24 @@
 import {describe, expect, it, vi} from 'vitest';
 import {startStudioPcmBridge} from './StudioPcmBridge';
 
+/** waitFor whose timeout failure names the internal publish
+ * state (06 condition): a bare assertion timeout cannot tell
+ * rate-invalid refusal from a dead bridge, so the failure
+ * message carries the full publishCounters snapshot. */
+async function waitForPublish(
+	handle: {publishCounters(): unknown},
+	assertion: () => void,
+	options?: Parameters<typeof vi.waitFor>[1],
+): Promise<void> {
+	try {
+		await vi.waitFor(assertion, options);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
+	}
+}
+
+
 /** A-3 integration: the real bridge (fake participant +
  * fake AudioContext) must regenerate a lost Master context,
  * republish muted, restore activation intent and re-prove,
@@ -174,17 +192,30 @@ async function startHarness(): Promise<Harness> {
 	};
 	const loud = new Float32Array(480).fill(0.5);
 	let seq = 0;
-	const feed = () =>
-		cb?.({
-			bus: 1,
-			channels: 2,
-			sampleRate: 48000,
-			samples: loud,
-			seq: ++seq,
-			engineGeneration: 1,
-			gateEpoch: 1,
-			gateOpen: true,
-		});
+	// Catch-up feeder (Windows ~15.6 ms timer resolution
+	// would otherwise deliver ~1/3 rate and the publish
+	// gate rightly refuses rate-invalid): send every
+	// frame due by wall clock.
+	let feedStartMs = 0;
+	let fedFrames = 0;
+	const feed = () => {
+		if (feedStartMs === 0) feedStartMs = Date.now();
+		// At least one per call; extras self-correct via due.
+		const due = Math.max(Math.floor((Date.now() - feedStartMs) / 5) + 1, fedFrames + 1);
+		while (fedFrames < due) {
+			fedFrames += 1;
+			cb?.({
+				bus: 1,
+				channels: 2,
+				sampleRate: 48000,
+				samples: loud,
+				seq: ++seq,
+				engineGeneration: 1,
+				gateEpoch: 1,
+				gateOpen: true,
+			});
+		}
+	};
 	// Master worklet posts are {type:'studio-pcm-frame',samples};
 	// muted/gate-closed posts carry same-duration silence.
 	const loudCount = (): number =>
@@ -200,9 +231,9 @@ async function startHarness(): Promise<Harness> {
 	const handle = await startStudioPcmBridge(participant as never, {});
 	const timer = setInterval(feed, 5);
 	feed();
-	await vi.waitFor(() => expect(handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
+	await waitForPublish(handle, () => expect(handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
 	await handle.setSendActive(true);
-	await vi.waitFor(() => expect(handle.publishCounters().masterFeed?.phase).toBe('active'), {
+	await waitForPublish(handle, () => expect(handle.publishCounters().masterFeed?.phase).toBe('active'), {
 		timeout: 5000,
 		interval: 20,
 	});
@@ -236,7 +267,7 @@ describe('A-3 Master context regeneration (integration)', () => {
 			const [masterCtx, shareCtx] = h.contexts;
 			const publishesBefore = h.publishes.length;
 			masterCtx.lose();
-			await vi.waitFor(() => expect(h.handle.publishCounters().masterContextRegenerations).toBe(1), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().masterContextRegenerations).toBe(1), {
 				timeout: 5000,
 				interval: 20,
 			});
@@ -252,18 +283,18 @@ describe('A-3 Master context regeneration (integration)', () => {
 			// Republish on the fresh context is pre-muted, and
 			// activation intent is restored: the timer recheck
 			// re-proves and loud PCM flows again.
-			await vi.waitFor(() => expect(h.publishes.length).toBeGreaterThan(publishesBefore), {
+			await waitForPublish(h.handle, () => expect(h.publishes.length).toBeGreaterThan(publishesBefore), {
 				timeout: 5000,
 				interval: 20,
 			});
 			expect(h.publishes.at(-1)?.isMutedAtPublish).toBe(true);
-			await vi.waitFor(() => expect(h.handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
-			await vi.waitFor(() => expect(h.handle.publishCounters().masterFeed?.phase).toBe('active'), {
+			await waitForPublish(h.handle, () => expect(h.handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().masterFeed?.phase).toBe('active'), {
 				timeout: 5000,
 				interval: 20,
 			});
 			const loudBefore = h.loudPosts();
-			await vi.waitFor(() => expect(h.loudPosts()).toBeGreaterThan(loudBefore), {
+			await waitForPublish(h.handle, () => expect(h.loudPosts()).toBeGreaterThan(loudBefore), {
 				timeout: 5000,
 				interval: 20,
 			});
@@ -279,7 +310,7 @@ describe('A-3 Master context regeneration (integration)', () => {
 			const liveMst = h.publishes.at(-1)?.mst;
 			h.failNextContextConstruction();
 			masterCtx.lose();
-			await vi.waitFor(() => expect(h.handle.publishCounters().masterContextRegenFailures).toBe(1), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().masterContextRegenFailures).toBe(1), {
 				timeout: 5000,
 				interval: 20,
 			});
@@ -292,16 +323,16 @@ describe('A-3 Master context regeneration (integration)', () => {
 			// regeneration spacing (5 s) and now succeeds:
 			// the failed attempt counted toward the cap but
 			// did not wedge recovery.
-			await vi.waitFor(() => expect(h.handle.publishCounters().masterContextRegenerations).toBe(1), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().masterContextRegenerations).toBe(1), {
 				timeout: 10_000,
 				interval: 50,
 			});
-			await vi.waitFor(() => expect(h.handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
+			await waitForPublish(h.handle, () => expect(h.handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
 			// Activation intent survives the failed attempt:
 			// unpublish cleared activeDesired, so without the
 			// pending-intent hold the retry would recapture
 			// wantedActive=false and stay muted forever.
-			await vi.waitFor(() => expect(h.handle.publishCounters().masterFeed?.phase).toBe('active'), {
+			await waitForPublish(h.handle, () => expect(h.handle.publishCounters().masterFeed?.phase).toBe('active'), {
 				timeout: 5000,
 				interval: 20,
 			});
