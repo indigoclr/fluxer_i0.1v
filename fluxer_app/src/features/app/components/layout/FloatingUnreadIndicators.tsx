@@ -10,6 +10,7 @@ import {
 } from '@app/features/app/components/layout/FloatingUnreadEdges';
 import styles from '@app/features/app/components/layout/FloatingUnreadIndicators.module.css';
 import type {ScrollIndicatorSeverity} from '@app/features/app/components/layout/ScrollIndicatorStateMachine';
+import {syncObservedElements} from '@app/features/platform/utils/ObservedElementSync';
 import {Edge, type VerticalEdge} from '@app/features/ui/AxisOrientation';
 import type {ScrollerHandle} from '@app/features/ui/components/Scroller';
 import FocusRing from '@app/features/ui/focus_ring/FocusRing';
@@ -172,22 +173,15 @@ function resolveScrollerNode(scroller: ScrollerHandle | null): HTMLElement | nul
 	return scroller.getViewportElement();
 }
 
-function observeScrollContentElements(
-	resizeObserver: ResizeObserver,
-	container: HTMLElement,
-	ownerWindow: Window & typeof globalThis,
-): void {
+function scrollContentElements(container: HTMLElement, ownerWindow: Window & typeof globalThis): Array<Element> {
 	const contentWrapper = container.firstElementChild;
-	if (!(contentWrapper instanceof ownerWindow.HTMLElement)) return;
-	const contentChildren = contentWrapper.children;
-	if (contentChildren.length === 0) {
-		resizeObserver.observe(contentWrapper);
-		return;
+	if (!(contentWrapper instanceof ownerWindow.HTMLElement)) return [];
+	const elements: Array<Element> = [];
+	for (let index = 0; index < contentWrapper.children.length; index += 1) {
+		const child = contentWrapper.children[index];
+		if (child instanceof ownerWindow.HTMLElement) elements.push(child);
 	}
-	for (let index = 0; index < contentChildren.length; index += 1) {
-		const child = contentChildren[index];
-		if (child instanceof ownerWindow.HTMLElement) resizeObserver.observe(child);
-	}
+	return elements.length === 0 ? [contentWrapper] : elements;
 }
 
 interface OwnedSettleTimer {
@@ -396,13 +390,47 @@ export const FloatingUnreadIndicators = observer(
 			} else {
 				resizeObserver = null;
 			}
+			const observedContentElements = new Set<Element>();
+			let contentSyncFrame: OwnedAnimationFrame | null = null;
+			let contentMutationObserver: MutationObserver | null = null;
 			if (resizeObserver != null) {
 				resizeObserver.observe(container);
-				observeScrollContentElements(resizeObserver, container, ownerWindow);
+				syncObservedElements(
+					resizeObserver,
+					observedContentElements,
+					scrollContentElements(container, ownerWindow),
+				);
+				// The content children are not fixed at mount: rows are
+				// added, removed and re-parented as the list changes.
+				// Observing only the mount-time children missed resizes
+				// of every later child and kept observing detached
+				// ones, so reconcile the observed set on child-list
+				// changes (rAF-coalesced) and refresh geometry when it
+				// actually changed.
+				if (ownerWindow.MutationObserver != null) {
+					contentMutationObserver = new ownerWindow.MutationObserver(() => {
+						if (contentSyncFrame != null) return;
+						const frameId = ownerWindow.requestAnimationFrame(() => {
+							contentSyncFrame = null;
+							const changed = syncObservedElements(
+								resizeObserver,
+								observedContentElements,
+								scrollContentElements(container, ownerWindow),
+							);
+							if (changed) handleLayoutChange();
+						});
+						contentSyncFrame = {id: frameId, ownerWindow};
+					});
+					contentMutationObserver.observe(container, {childList: true, subtree: true});
+				}
 			}
 			return () => {
 				container.removeEventListener('scroll', handleScroll);
 				ownerWindow.removeEventListener('resize', handleLayoutChange);
+				contentMutationObserver?.disconnect();
+				cancelOwnedAnimationFrame(contentSyncFrame);
+				contentSyncFrame = null;
+				observedContentElements.clear();
 				if (resizeObserver != null) {
 					resizeObserver.disconnect();
 				}
