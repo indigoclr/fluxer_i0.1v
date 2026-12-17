@@ -71,6 +71,76 @@ export interface FinalOutputHopCounters {
 	readonly lastFrameAtMs: number;
 }
 
+/** Session diagnostics for the audio-debug surface: the
+ * mic-test return is the comparison path when Master OUT
+ * reaches the test but not voice/share, so its hop counters
+ * must be readable outside the settings hook that owns the
+ * monitor instance. Counts/labels only, no device identity. */
+export interface FinalOutputMonitorDiagnostics {
+	readonly active: boolean;
+	readonly starts: number;
+	readonly startFailures: number;
+	readonly lastStartFailureReason: string | null;
+	readonly readyReason: MicTestReadyReason | null;
+	readonly firstFrameWaitMs: number | null;
+	readonly framesReceived: number;
+	readonly framesRejectedWrongBusOrFormat: number;
+	readonly workletRenderReports: number;
+	readonly lastFrameAtMs: number;
+	readonly lastRenderedAtMs: number;
+	readonly contextState: string | null;
+	readonly contextSampleRate: number | null;
+	readonly playbackStalled: boolean;
+	readonly playbackReason: string | null;
+	readonly stallEntries: number;
+	readonly recoveries: number;
+	readonly stops: number;
+}
+
+const finalOutputDiagnostics: {
+	active: boolean;
+	starts: number;
+	startFailures: number;
+	lastStartFailureReason: string | null;
+	readyReason: MicTestReadyReason | null;
+	firstFrameWaitMs: number | null;
+	framesReceived: number;
+	framesRejectedWrongBusOrFormat: number;
+	workletRenderReports: number;
+	lastFrameAtMs: number;
+	lastRenderedAtMs: number;
+	contextState: string | null;
+	contextSampleRate: number | null;
+	playbackStalled: boolean;
+	playbackReason: string | null;
+	stallEntries: number;
+	recoveries: number;
+	stops: number;
+} = {
+	active: false,
+	starts: 0,
+	startFailures: 0,
+	lastStartFailureReason: null,
+	readyReason: null,
+	firstFrameWaitMs: null,
+	framesReceived: 0,
+	framesRejectedWrongBusOrFormat: 0,
+	workletRenderReports: 0,
+	lastFrameAtMs: 0,
+	lastRenderedAtMs: 0,
+	contextState: null,
+	contextSampleRate: null,
+	playbackStalled: false,
+	playbackReason: null,
+	stallEntries: 0,
+	recoveries: 0,
+	stops: 0,
+};
+
+export function getFinalOutputMonitorDiagnostics(): FinalOutputMonitorDiagnostics {
+	return {...finalOutputDiagnostics};
+}
+
 export interface FinalOutputMonitor {
 	analyser: AnalyserNode;
 	outputGain: GainNode;
@@ -123,7 +193,17 @@ export async function startFinalOutputMonitor(options: {
 	onStartFailure?: (reason: MicTestUnavailableReason) => void;
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
+	finalOutputDiagnostics.starts += 1;
+	finalOutputDiagnostics.readyReason = null;
+	finalOutputDiagnostics.firstFrameWaitMs = null;
+	finalOutputDiagnostics.framesReceived = 0;
+	finalOutputDiagnostics.framesRejectedWrongBusOrFormat = 0;
+	finalOutputDiagnostics.workletRenderReports = 0;
+	finalOutputDiagnostics.playbackStalled = false;
+	finalOutputDiagnostics.playbackReason = null;
 	if (globals.fluxerStudio == null || globals.fluxerStudioPcm == null) {
+		finalOutputDiagnostics.startFailures += 1;
+		finalOutputDiagnostics.lastStartFailureReason = 'mic-test-bridge-unavailable';
 		options.onStartFailure?.('mic-test-bridge-unavailable');
 		return null;
 	}
@@ -160,6 +240,10 @@ export async function startFinalOutputMonitor(options: {
 			recordStudioWorkletStats('mic-test', event.data);
 			lastRenderedAtMs = Date.now();
 			workletRenderReports += 1;
+			finalOutputDiagnostics.lastRenderedAtMs = lastRenderedAtMs;
+			finalOutputDiagnostics.workletRenderReports = workletRenderReports;
+			finalOutputDiagnostics.contextState = context.state;
+			finalOutputDiagnostics.contextSampleRate = context.sampleRate;
 		};
 		recordStudioContextLatency('mic-test', context);
 		const analyser = context.createAnalyser();
@@ -195,6 +279,7 @@ export async function startFinalOutputMonitor(options: {
 		const settleReady = (value: boolean, reason: MicTestReadyReason): void => {
 			if (readyReason != null) return;
 			readyReason = reason;
+			finalOutputDiagnostics.readyReason = reason;
 			resolveReady(value);
 		};
 		const subscribedAtMs = Date.now();
@@ -210,6 +295,7 @@ export async function startFinalOutputMonitor(options: {
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
 			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) {
 				framesRejectedWrongBusOrFormat += 1;
+				finalOutputDiagnostics.framesRejectedWrongBusOrFormat = framesRejectedWrongBusOrFormat;
 				return;
 			}
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs, Date.now(), 'mic-test');
@@ -218,6 +304,11 @@ export async function startFinalOutputMonitor(options: {
 			if (firstFrameWaitMs == null) {
 				firstFrameWaitMs = lastFrameAtMs - subscribedAtMs;
 			}
+			finalOutputDiagnostics.lastFrameAtMs = lastFrameAtMs;
+			finalOutputDiagnostics.framesReceived = framesReceived;
+			finalOutputDiagnostics.firstFrameWaitMs = firstFrameWaitMs;
+			finalOutputDiagnostics.contextState = context.state;
+			finalOutputDiagnostics.contextSampleRate = context.sampleRate;
 			clearTimeout(timeout);
 			settleReady(true, 'mic-test-pcm-ready');
 			node.port.postMessage(frame.samples);
@@ -237,8 +328,14 @@ export async function startFinalOutputMonitor(options: {
 							? 'mic-test-render-stopped'
 							: null;
 			const stalled = reason != null;
+			finalOutputDiagnostics.contextState = context.state;
+			finalOutputDiagnostics.contextSampleRate = context.sampleRate;
 			if (stalled !== playbackStalled) {
 				playbackStalled = stalled;
+				finalOutputDiagnostics.playbackStalled = stalled;
+				finalOutputDiagnostics.playbackReason = reason ?? 'mic-test-playing';
+				if (stalled) finalOutputDiagnostics.stallEntries += 1;
+				else finalOutputDiagnostics.recoveries += 1;
 				options.onPlaybackState?.(stalled, reason ?? 'mic-test-playing');
 			}
 		}, 250);
@@ -246,6 +343,9 @@ export async function startFinalOutputMonitor(options: {
 			.updateActivity({source: 'mic-test', micTestMonitor: true})
 			.catch(() => undefined);
 		let stopped = false;
+		finalOutputDiagnostics.active = true;
+		finalOutputDiagnostics.contextState = context.state;
+		finalOutputDiagnostics.contextSampleRate = context.sampleRate;
 		return {
 			analyser,
 			outputGain: gain,
@@ -265,6 +365,8 @@ export async function startFinalOutputMonitor(options: {
 			stop(): void {
 				if (stopped) return;
 				stopped = true;
+				finalOutputDiagnostics.active = false;
+				finalOutputDiagnostics.stops += 1;
 				settleReady(false, 'mic-test-stopped-before-ready');
 				clearInterval(stallWatchdog);
 				if (suppressionHeld) {
@@ -294,6 +396,11 @@ export async function startFinalOutputMonitor(options: {
 			},
 		};
 	} catch {
+		finalOutputDiagnostics.active = false;
+		finalOutputDiagnostics.startFailures += 1;
+		finalOutputDiagnostics.lastStartFailureReason = startPhase;
+		finalOutputDiagnostics.contextState = context.state;
+		finalOutputDiagnostics.contextSampleRate = context.sampleRate;
 		options.onStartFailure?.(startPhase);
 		if (suppressionHeld) {
 			suppressionHeld = false;
