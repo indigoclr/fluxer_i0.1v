@@ -228,7 +228,8 @@ export const useMicTest = (settings: MicTestSettings) => {
 						? 'mic-test-standard-input-unavailable'
 						: (startFailureReason ??
 							(readyReason === 'mic-test-ready-deadline-expired' ||
-							readyReason === 'mic-test-stopped-before-ready'
+							readyReason === 'mic-test-stopped-before-ready' ||
+							readyReason === 'mic-test-claim-consumer-disqualified'
 								? readyReason
 								: 'mic-test-monitor-start-failed'));
 				logger.warn('Mic test unavailable', {reason, hopCounters});
