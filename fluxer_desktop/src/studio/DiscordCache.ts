@@ -59,6 +59,12 @@ export class SwrCache<T> {
 	// result would pass the guard and overwrite the newer entry
 	// stored in the meantime.
 	private pendingLoads = new Map<string, number>();
+	/** Background (stale-hit) refreshes that rejected: the stale
+	 * copy answered, so without this counter the failure was
+	 * silent and every later get retried invisibly. Foreground
+	 * load rejections propagate to their caller and do not
+	 * count here. */
+	private backgroundRefreshFailures = 0;
 
 	constructor(
 		private now: () => number = Date.now,
@@ -80,6 +86,11 @@ export class SwrCache<T> {
 	 * grow with every invalidated key. */
 	get generationCount(): number {
 		return this.generations.size;
+	}
+
+	/** Rejected stale-hit background refreshes (diagnostics). */
+	get backgroundRefreshFailureCount(): number {
+		return this.backgroundRefreshFailures;
 	}
 
 	private touch(key: string): void {
@@ -129,7 +140,9 @@ export class SwrCache<T> {
 			return {data: hit.data, fetchedAt: hit.at, fromCache: true, stale: false};
 		}
 		if (hit) {
-			void this.load(key, ttlMs, loader, options).catch(() => undefined);
+			void this.load(key, ttlMs, loader, options).catch(() => {
+				this.backgroundRefreshFailures += 1;
+			});
 			return {
 				data: hit.data,
 				fetchedAt: Number.isFinite(hit.at) ? hit.at : null,
@@ -152,7 +165,11 @@ export class SwrCache<T> {
 		}
 		const generation = this.generations.get(key) ?? 0;
 		this.pendingLoads.set(key, (this.pendingLoads.get(key) ?? 0) + 1);
-		const promise = loader()
+		// A loader that throws synchronously (not an async fn)
+		// must become a rejection: escaping here skipped the
+		// finally below, leaking the pendingLoads row forever,
+		// and made a stale hit throw instead of answering.
+		const promise = (async () => loader())()
 			.then((data): SwrFreshness<T> => {
 				const landedAt = this.now();
 				if ((this.generations.get(key) ?? 0) === generation) {
@@ -173,6 +190,14 @@ export class SwrCache<T> {
 			})
 			.finally(() => {
 				if (this.inflight.get(key) === promise) this.inflight.delete(key);
+				// Enforce the cap again once this load is no longer
+				// inflight-protected: many concurrent distinct-key
+				// loads each stored while every other entry was
+				// inflight, so insert-time eviction could evict
+				// nothing and the overflow stayed retained until
+				// some unrelated later insert. Settling is the
+				// moment entries become evictable (pins aside).
+				this.evictOverflow(key);
 				const pending = (this.pendingLoads.get(key) ?? 1) - 1;
 				if (pending > 0) {
 					this.pendingLoads.set(key, pending);
@@ -514,9 +539,21 @@ interface GateState<T> {
  * - State is deleted when a key goes idle; failure bookkeeping is
  *   bounded and cleared on success / abandonAll.
  */
+/** Retained per-key failure rows (backoff count + 429
+ * not-before). Bounded: see recordFailure for how an active
+ * 429 row is evicted without losing its wait. */
+export const SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP = 256;
+
 export class SerializedLoadGate<T> {
 	private states = new Map<string, GateState<T>>();
 	private failures = new Map<string, {count: number; at: number; notBefore: number}>();
+	/** Failure rows evicted by the retained-row cap (cumulative). */
+	private failureRowsEvicted = 0;
+	/** Evicted rows whose active 429 wait was collapsed into the
+	 * gate-wide not-before instead of being dropped (cumulative).
+	 * Distinct from Discord GLOBAL 429 events: the wait was
+	 * per-route, the collapse is our bounded-memory conservatism. */
+	private rateLimitRowsCollapsed = 0;
 	private zombies = 0;
 	private epoch = 0;
 	/** Global-429 not-before shared by every key (see
@@ -542,6 +579,21 @@ export class SerializedLoadGate<T> {
 	/** Global 429 waits recorded (diagnostics/tests). */
 	get globalRateLimitCount(): number {
 		return this.globalRateLimitEvents;
+	}
+
+	/** Retained per-key failure rows (diagnostics/tests). */
+	get failureRowCount(): number {
+		return this.failures.size;
+	}
+
+	/** Failure rows evicted by the cap (diagnostics/tests). */
+	get failureRowEvictions(): number {
+		return this.failureRowsEvicted;
+	}
+
+	/** Active 429 rows collapsed gate-wide on eviction. */
+	get rateLimitRowCollapses(): number {
+		return this.rateLimitRowsCollapsed;
 	}
 
 	/** Remaining global-429 wait in ms (0 = none). */
@@ -992,9 +1044,41 @@ export class SerializedLoadGate<T> {
 		});
 		// Bounded bookkeeping: failure rows for channels ever
 		// opened must not accumulate for the whole session.
-		while (this.failures.size > 256) {
-			const oldest = this.failures.keys().next().value as string;
-			this.failures.delete(oldest);
+		// Eviction must never silently drop an ACTIVE 429
+		// not-before: the blind oldest-first eviction lost the
+		// wait once >256 distinct channels had failed, and the
+		// next explicit fetch for the evicted channel issued
+		// inside retry_after. Prefer rows whose wait already
+		// expired (LRU first); only when every retained row is
+		// still inside its 429 wait, evict the earliest-expiring
+		// one and collapse its wait into the gate-wide
+		// not-before — over-blocking other keys until it expires
+		// is the bounded-memory price of never issuing early,
+		// and it is counted, not silent. (Keeping every active
+		// row instead would grow without bound in a session
+		// that 429s on ever-new channels.)
+		while (this.failures.size > SERIALIZED_LOAD_GATE_FAILURE_ROW_CAP) {
+			const evictNow = this.now();
+			let victim: string | null = null;
+			let victimNotBefore = Number.POSITIVE_INFINITY;
+			for (const [candidate, row] of this.failures) {
+				if (row.notBefore <= evictNow) {
+					victim = candidate;
+					victimNotBefore = row.notBefore;
+					break;
+				}
+				if (row.notBefore < victimNotBefore) {
+					victim = candidate;
+					victimNotBefore = row.notBefore;
+				}
+			}
+			if (victim == null) break;
+			this.failures.delete(victim);
+			this.failureRowsEvicted += 1;
+			if (victimNotBefore > evictNow) {
+				this.globalNotBefore = Math.max(this.globalNotBefore, victimNotBefore);
+				this.rateLimitRowsCollapsed += 1;
+			}
 		}
 	}
 }
