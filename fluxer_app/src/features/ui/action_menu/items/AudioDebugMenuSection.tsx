@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import Config from '@app/features/app/config/Config';
 import {getFinalOutputMonitorDiagnostics} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
 import {getAudioShareArrivalCounters} from '@app/features/voice/components/AudioShareArrivalProof';
 import {getVoiceInputLevelReasonCounters} from '@app/features/voice/components/VoiceInputLevelReason';
@@ -8,11 +9,14 @@ import {getSettingsRenderCounters} from '@app/features/voice/components/mixer/Mi
 import {getRegionCropDiagnostics} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
 import {getStudioVoiceGateAckState, getStudioVoiceGateKnownState} from '@app/features/voice/engine/StudioVoiceGate';
 import {
+	audioDebugDiscordChainColumns,
+	audioDebugEngineUpstreamColumns,
+	audioDebugWindowIdentity,
 	formatAudioDebug,
+	type AudioDebugHopColumn,
 	type AudioDebugReadState,
 	type AudioDebugSection,
 } from '@app/features/voice/studio/AudioDebugFormat';
-import {getStudioLatencySnapshot} from '@app/features/voice/studio/LatencyDiagnostics';
 import {
 	getMixerSelectionGuard,
 	getStandardMicSyncReportCounters,
@@ -34,15 +38,28 @@ import {getStudioMonitorState} from '@app/features/voice/studio/StudioLocalMonit
 import {getStudioUiStateDiagnostics} from '@app/features/voice/studio/StudioUiState';
 import {getNativeAudioCaptureDiagnosticState} from '@app/features/voice/utils/NativeAudioCaptureBridge';
 import {readVoiceInputDiagnostics} from '@app/features/voice/utils/VoiceInputRuntime';
-import {useEffect, useState} from 'react';
+import * as Modal from '@app/features/app/components/dialogs/Modal';
+import {Button} from '@app/features/ui/button/Button';
+import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
+import {modal} from '@app/features/ui/commands/ModalCommands';
+import {writeClipboardText} from '@app/features/ui/commands/TextCopyCommands';
+import {getDiscordRendererDiagnostics} from '@app/features/voice/components/discord/DiscordRendererDiagnostics';
+import {
+	observeStudioAudioShareNotEvaluated,
+	type StudioAudioShareProofState,
+} from '@app/features/voice/studio/StudioBridgeDiagnosticsFormat';
+import {readStudioEngineStdin} from '@app/features/voice/studio/StudioEngineStdinDiagnostics';
+import {readStudioPcmRouting} from '@app/features/voice/studio/StudioPcmRoutingDiagnostics';
+import {useEffect, useRef, useState} from 'react';
 
 /**
- * Non-interactive full audio-path debug block rendered
- * directly under the developer-mode "Debug user" entry
- * (2026-12-17 user proposal, expanded same day: every
- * problem counter, no omissions). It only exists while the
- * menu is open, refreshes at 1 Hz, scrolls inside its own
- * box, and shows no personal/auth data (the formatter
+ * Full audio-path debug popup opened without developer
+ * mode from the 音声デバッグ entry in user / voice-participant
+ * context menus and in the Discord-mode header (2026-12-17
+ * user proposal, expanded same day: every problem counter,
+ * no omissions; developer mode gates only record debug). It only exists while the
+ * popup is open, refreshes at 1 Hz (pausable), copies
+ * exactly the shown text, and shows no personal/auth data (the formatter
  * sanitizes every owner snapshot). Engine and Discord
  * state ride side-effect-free preload reads (engineStatus;
  * discordDebugState — never the claim-moving discordState
@@ -62,6 +79,100 @@ function safeSection(title: string, read: () => unknown): AudioDebugSection {
 	}
 }
 
+type Hop = readonly [string, number | null];
+
+/**
+ * Rendered-non-silent is a broken hop only when audible
+ * content was accepted (gate-closed Master / quiet share is
+ * silence by construction). The bus owner already judged
+ * that for its firstZeroHop; reuse its verdict instead of
+ * re-deriving audibility here: the hop counts in the column
+ * only when it moved or the owner named it first-zero.
+ */
+function renderedNonSilentHop(
+	value: number | null | undefined,
+	ownerFirstZeroHop: string | null | undefined,
+): Hop {
+	const shown =
+		value != null && (value > 0 || ownerFirstZeroHop === 'worklet-rendered-non-silent')
+			? value
+			: null;
+	return ['worklet-rendered-non-silent', shown];
+}
+
+interface BridgeBusHops {
+	readonly subscriberFrames: number;
+	readonly acceptedFrames: number;
+	readonly consumedFrames: number;
+	readonly workletDrawnFrames: number | null;
+	readonly workletRenderedNonSilentFrames: number | null;
+	readonly firstZeroHop: string | null;
+}
+
+function bridgeBusColumn(label: string, bus: BridgeBusHops | undefined): AudioDebugHopColumn {
+	if (bus == null) {
+		return {
+			label,
+			hops: [
+				['subscriber', null],
+				['accepted', null],
+				['consumed', null],
+				['worklet-drawn', null],
+				['worklet-rendered-non-silent', null],
+			],
+		};
+	}
+	return {
+		label,
+		hops: [
+			['subscriber', bus.subscriberFrames],
+			['accepted', bus.acceptedFrames],
+			['consumed', bus.consumedFrames],
+			['worklet-drawn', bus.workletDrawnFrames],
+			renderedNonSilentHop(bus.workletRenderedNonSilentFrames, bus.firstZeroHop),
+		],
+	};
+}
+
+interface PlayerBusHops {
+	readonly subscriberFrames: number;
+	readonly acceptedFrames: number;
+	readonly consumedFrames: number;
+	readonly workletDrawnFrames: number;
+	readonly workletRenderedNonSilentFrames: number;
+	readonly workletReports: number;
+	readonly firstZeroHop: string | null;
+}
+
+function playerBusColumn(label: string, bus: PlayerBusHops | undefined): AudioDebugHopColumn {
+	if (bus == null) {
+		return {
+			label,
+			hops: [
+				['subscriber', null],
+				['accepted', null],
+				['consumed', null],
+				['worklet-drawn', null],
+				['worklet-rendered-non-silent', null],
+			],
+		};
+	}
+	return {
+		label,
+		hops: [
+			['subscriber', bus.subscriberFrames],
+			['accepted', bus.acceptedFrames],
+			['consumed', bus.consumedFrames],
+			// No worklet report yet: drawn is unknown, not zero.
+			['worklet-drawn', bus.workletReports > 0 ? bus.workletDrawnFrames : null],
+			renderedNonSilentHop(
+				bus.workletReports > 0 ? bus.workletRenderedNonSilentFrames : null,
+				bus.firstZeroHop,
+			),
+		],
+	};
+}
+
 const INITIAL_READ: AudioDebugReadState = {
 	read: 'pending',
 	attempts: 0,
@@ -77,8 +188,20 @@ type StudioReadApi = {
 	discordDebugState?: () => Promise<unknown>;
 };
 
+/** Read counters survive popup close: reopening used to
+ * reset attempts/failures/timeouts to 0, erasing the evidence
+ * the popup exists to copy. Module owner per method. */
+const persistedDiagnosticReads = new Map<string, AudioDebugReadState>();
+
 function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioDebugReadState {
-	const [state, setState] = useState<AudioDebugReadState>(INITIAL_READ);
+	const [state, setStateRaw] = useState<AudioDebugReadState>(
+		() => persistedDiagnosticReads.get(method) ?? INITIAL_READ,
+	);
+	const setState = (update: (prev: AudioDebugReadState) => AudioDebugReadState): void => {
+		const next = update(persistedDiagnosticReads.get(method) ?? INITIAL_READ);
+		persistedDiagnosticReads.set(method, next);
+		setStateRaw(next);
+	};
 	useEffect(() => {
 		let cancelled = false;
 		let generation = 0;
@@ -99,7 +222,7 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 			const own = ++generation;
 			setState((prev) => ({...prev, attempts: prev.attempts + 1}));
 			const deadline = window.setTimeout(() => {
-				if (cancelled || own !== generation) return;
+				if (own !== generation) return;
 				generation += 1;
 				inFlight = false;
 				setState((prev) => ({...prev, read: 'timeout', timeouts: prev.timeouts + 1}));
@@ -114,9 +237,7 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 				(snapshot) => {
 					window.clearTimeout(deadline);
 					if (cancelled || own !== generation) {
-						if (!cancelled) {
-							setState((prev) => ({...prev, discardedLate: prev.discardedLate + 1}));
-						}
+						setState((prev) => ({...prev, discardedLate: prev.discardedLate + 1}));
 						return;
 					}
 					inFlight = false;
@@ -134,9 +255,7 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 				() => {
 					window.clearTimeout(deadline);
 					if (cancelled || own !== generation) {
-						if (!cancelled) {
-							setState((prev) => ({...prev, discardedLate: prev.discardedLate + 1}));
-						}
+						setState((prev) => ({...prev, discardedLate: prev.discardedLate + 1}));
 						return;
 					}
 					inFlight = false;
@@ -155,7 +274,7 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 	return state;
 }
 
-export function AudioDebugMenuSection(): React.ReactElement {
+function AudioDebugPopup(): React.ReactElement {
 	const [, setTick] = useState(0);
 	const engine = useDiagnosticRead('engineStatus');
 	const discord = useDiagnosticRead('discordDebugState');
@@ -183,6 +302,42 @@ export function AudioDebugMenuSection(): React.ReactElement {
 	const hopCounters = 'bus1Frames' in hop ? hop : null;
 	const publishCounters = publish != null && 'masterPublishes' in publish ? publish : null;
 	const activationCounters = 'attempts' in activation ? activation : null;
+	const monitor = safeSection('monitor', getStudioMonitorState).value as
+		| ReturnType<typeof getStudioMonitorState>
+		| {readFailed: true};
+	const monitorState = 'mode' in monitor ? monitor : null;
+	const routingRead = readStudioPcmRouting(
+		(engine.snapshot as {pcmRouting?: unknown} | undefined)?.pcmRouting,
+	);
+	// claim=activity=consumer for the voice window, compared
+	// as booleans only; the window ids never enter the text.
+	// A mic-test-owned bus-1 destination is not the voice
+	// consumer, so that pair stays unknown, not mismatch.
+	const routing = routingRead.kind === 'ok' ? routingRead.snapshot : null;
+	const windowIdentity =
+		routing == null
+			? null
+			: audioDebugWindowIdentity({
+					claimWindowId: routing.voiceClaimantId,
+					activityWindowId: routing.activityOwners.voiceOwnerWindowId,
+					consumerWindowId:
+						routing.destinations.bus1.kind === 'voice'
+							? routing.destinations.bus1.webContentsId
+							: null,
+				});
+	// Capture / engine-main upstream and Discord main-side
+	// chains ride the engine snapshot; both builders are
+	// scope-pure per column (episode never mixed with
+	// cumulative) and absent/malformed hops stay null
+	// (unknown), so their columns read 不明, never zero.
+	const firstZeroColumns: Array<AudioDebugHopColumn> = [
+		...audioDebugEngineUpstreamColumns(engine.snapshot),
+		bridgeBusColumn('Master送信', publishCounters?.pcmBuses?.bus1),
+		bridgeBusColumn('共有送信', publishCounters?.pcmBuses?.bus2),
+		playerBusColumn('Monitor再生', monitorState?.pcmBuses?.bus1),
+		playerBusColumn('Discord受信再生', monitorState?.pcmBuses?.bus252),
+		...audioDebugDiscordChainColumns(engine.snapshot),
+	];
 	const sections: Array<AudioDebugSection> = [
 		{title: '送信状態（全項目）', value: voice},
 		{title: '共有状態（全項目）', value: share},
@@ -199,7 +354,7 @@ export function AudioDebugMenuSection(): React.ReactElement {
 		safeSection('共有相手到達', getAudioShareArrivalCounters),
 		safeSection('ネイティブ画面共有音声捕捉', getNativeAudioCaptureDiagnosticState),
 		safeSection('マイクテスト返し', getFinalOutputMonitorDiagnostics),
-		safeSection('Monitor再生', getStudioMonitorState),
+		{title: 'Monitor再生', value: monitor},
 		safeSection('標準入力同期', () => ({
 			state: getStandardMicSyncState(),
 			reportCounters: getStandardMicSyncReportCounters(),
@@ -210,29 +365,24 @@ export function AudioDebugMenuSection(): React.ReactElement {
 		safeSection('標準入力グラフ', readVoiceInputDiagnostics),
 		safeSection('メーター証明', getMixerMeterProofCounters),
 		safeSection('設定画面描画（がたつき）', getSettingsRenderCounters),
-		safeSection('経路レイテンシ', getStudioLatencySnapshot),
 		safeSection('UI状態保存', getStudioUiStateDiagnostics),
+		// Typed hop reads (absent/malformed stay named), moved
+		// from the deleted settings diagnostics panel.
+		{title: 'PCMルーティング判定', value: routingRead},
+		safeSection('エンジンstdin背圧判定', () =>
+			readStudioEngineStdin(
+				(engine.snapshot as {stdinBackpressure?: unknown} | undefined)?.stdinBackpressure,
+			),
+		),
+		safeSection('Discord画面側計数', getDiscordRendererDiagnostics),
+		safeSection('音声共有未評価期限', () =>
+			observeStudioAudioShareNotEvaluated(
+				(engine.snapshot as {suppression?: StudioAudioShareProofState | null} | undefined)?.suppression,
+				performance.now(),
+			),
+		),
 	];
-	return (
-		<div
-			data-flx="ui.action-menu.items.audio-debug-menu-section"
-			aria-label="音声デバッグ"
-			style={{
-				whiteSpace: 'pre-line',
-				fontSize: 11,
-				lineHeight: 1.5,
-				fontVariantNumeric: 'tabular-nums',
-				padding: '4px 12px 8px',
-				maxWidth: 340,
-				minWidth: 0,
-				maxHeight: '55vh',
-				overflowY: 'auto',
-				overflowWrap: 'anywhere',
-				opacity: 0.9,
-				userSelect: 'text',
-			}}
-		>
-			{formatAudioDebug({
+	const liveText = formatAudioDebug({
 				voiceMode: voiceState?.mode ?? 'unknown',
 				voiceReason: voiceState?.reason ?? 'state-read-failed',
 				voicePublishedAtMs: voiceState?.publishedAtMs ?? null,
@@ -265,7 +415,100 @@ export function AudioDebugMenuSection(): React.ReactElement {
 				discord,
 				sections,
 				nowMs: Date.now(),
-			})}
-		</div>
+				buildVersion: Config.BUILD_VERSION,
+				sourceSha: Config.BUILD_SOURCE_SHA,
+				firstZeroColumns,
+				windowIdentity,
+			});
+	const [frozenText, setFrozenText] = useState<string | null>(null);
+	const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+	const copyGeneration = useRef(0);
+	const shownText = frozenText ?? liveText;
+	const copyShown = (): void => {
+		// Copy exactly the string on screen at click time (the
+		// 1 Hz tick must not swap counters mid-copy), through
+		// the shared Electron/navigator/textarea clipboard
+		// path. Failure is named in place; the text stays
+		// selectable for manual copy.
+		const own = ++copyGeneration.current;
+		setCopyState('copying');
+		void writeClipboardText(shownText).then(
+			() => { if (own === copyGeneration.current) setCopyState('copied'); },
+			() => { if (own === copyGeneration.current) setCopyState('failed'); },
+		);
+	};
+	return (
+		<Modal.Root size="large" data-flx="ui.action-menu.items.audio-debug.popup">
+			<Modal.Header title="音声デバッグ" data-flx="ui.action-menu.items.audio-debug.header" />
+			<Modal.Content data-flx="ui.action-menu.items.audio-debug.content">
+				<div style={{display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', paddingBottom: 8}}>
+					<Button variant="primary" onClick={copyShown} disabled={copyState === 'copying'} data-flx="ui.action-menu.items.audio-debug.copy">
+						{copyState === 'copying' ? 'コピー中…' : '全てコピー'}
+					</Button>
+					<Button variant="secondary" onClick={() => setFrozenText(frozenText == null ? liveText : null)} data-flx="ui.action-menu.items.audio-debug.freeze">
+						{frozenText == null ? '更新を一時停止' : '更新を再開'}
+					</Button>
+					<span role="status" style={{fontSize: 12}}>
+						{copyState === 'copied' ? 'コピーしました' : copyState === 'failed' ? 'コピー失敗（本文を選択して手動コピー可）' : frozenText != null ? '一時停止中（表示時刻の値）' : '1秒更新中'}
+					</span>
+				</div>
+				<pre
+					aria-label="音声デバッグ全情報"
+					style={{
+						whiteSpace: 'pre-wrap',
+						overflowWrap: 'anywhere',
+						fontSize: 11,
+						lineHeight: 1.5,
+						fontVariantNumeric: 'tabular-nums',
+						userSelect: 'text',
+						margin: 0,
+					}}
+				>
+					{shownText}
+				</pre>
+			</Modal.Content>
+		</Modal.Root>
+	);
+}
+
+/**
+ * Entry only: the counters themselves live in the popup
+ * (2026-12-17 user instruction: popup + copy button, every
+ * internal debug surface consolidated here except latency,
+ * which stays in settings). Never developer-gated: context
+ * menus and the Discord-mode header render it unconditionally
+ * (record debug stays developer-only). A plain button works
+ * in the context menu, the bottom sheet custom slot and the
+ * Discord header (`inline`); opening goes through the shared
+ * modal stack, so closing the menu cannot unmount the popup
+ * and the modal (z 10000) sits above Discord mode (z 1100).
+ */
+export function AudioDebugMenuSection(
+	{onClose, inline}: {onClose?: () => void; inline?: boolean} = {},
+): React.ReactElement {
+	const open = (): void => {
+		const render = modal(() => <AudioDebugPopup data-flx="ui.action-menu.items.audio-debug.popup-render" />);
+		if (onClose) ModalCommands.pushAfterBottomSheetClose(onClose, render);
+		else ModalCommands.push(render);
+	};
+	return (
+		<button
+			type="button"
+			onClick={open}
+			data-flx="ui.action-menu.items.audio-debug-menu-section.open"
+			style={{
+				display: inline ? 'inline-block' : 'block',
+				width: inline ? 'auto' : '100%',
+				textAlign: 'left',
+				padding: '6px 12px',
+				background: 'none',
+				border: 'none',
+				color: 'inherit',
+				font: 'inherit',
+				cursor: 'pointer',
+			}}
+		>
+			音声デバッグ
+		</button>
 	);
 }
