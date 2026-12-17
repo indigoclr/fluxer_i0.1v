@@ -61,7 +61,8 @@ use capture::{
     EventSink, Ring, CAPTURE_RING_CAPACITY_FRAMES,
 };
 use config::{
-    builtin_plugin_display_name, validate_process_loopback_target, Activity, EngineConfig, PlaybackRoute,
+    builtin_plugin_display_name, validate_process_loopback_target_coded, Activity, EngineConfig,
+    PlaybackRoute,
     BUILTIN_PLUGIN_DISPLAY_NAMES_LABEL,
 };
 use dsp::{
@@ -348,13 +349,12 @@ struct ChainSlot {
     held_builtin_in_db: f32,
     held_builtin_out_db: f32,
     held_builtin_gate_open: Option<bool>,
-    /// Consecutive process() failures and the fault-silence
-    /// cooldown before the next retry; repeated failure
-    /// requests a chain rebuild (fresh instance) instead of
-    /// staying faulted until an unrelated structural edit.
-    process_failures: u32,
-    process_cooldown_blocks: u32,
-    needs_rebuild: bool,
+    /// process() failure run, fault-silence cooldown and
+    /// reporting episode (see ProcessFailureState): repeated
+    /// failure requests a chain rebuild (fresh instance)
+    /// instead of staying faulted until an unrelated
+    /// structural edit.
+    process_failure: ProcessFailureState,
     /// Manual-bypass crossfade of a live external instance
     /// (None settled). Created only by sync_chain_live seeing
     /// the user's toggle on a loaded, healthy slot -- never on
@@ -629,9 +629,7 @@ fn ensure_editor_chain_slot(
         held_builtin_in_db: -120.0,
         held_builtin_out_db: -120.0,
         held_builtin_gate_open: None,
-        process_failures: 0,
-        process_cooldown_blocks: 0,
-        needs_rebuild: false,
+        process_failure: ProcessFailureState::default(),
         plugin_fade: None,
     });
     true
@@ -1070,12 +1068,31 @@ fn serve() {
     unsafe {
         let _ = windows::Win32::Media::timeBeginPeriod(1);
     }
-    let events: EventSink = Arc::new(|value: serde_json::Value| {
-        let stderr = std::io::stderr();
-        let mut lock = stderr.lock();
-        let _ = writeln!(lock, "{value}");
-        let _ = lock.flush();
-    });
+    // Event writer separation (same pipe-stall reason as
+    // the PCM writer): bounded queue + dedicated thread;
+    // a full queue drops and counts instead of stalling
+    // the audio tick / capture threads on stderr.
+    let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<String>(1024);
+    std::thread::Builder::new()
+        .name("studio-event-writer".into())
+        .spawn(move || {
+            let stderr = std::io::stderr();
+            while let Ok(line) = event_rx.recv() {
+                let mut lock = stderr.lock();
+                let _ = writeln!(lock, "{line}");
+                let _ = lock.flush();
+            }
+        })
+        .expect("spawn event writer thread");
+    let event_dropped = Arc::new(AtomicU64::new(0));
+    let events: EventSink = {
+        let event_dropped = event_dropped.clone();
+        Arc::new(move |value: serde_json::Value| {
+            if event_tx.try_send(value.to_string()).is_err() {
+                event_dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
     let shared = Arc::new(Mutex::new(Shared {
         config: Arc::new(EngineConfig::default()),
         activity: Activity::default(),
@@ -1116,9 +1133,10 @@ fn serve() {
         let events = events.clone();
         let shutdown = shutdown.clone();
         let editor_requests = editor_requests.clone();
+        let event_dropped = event_dropped.clone();
         std::thread::Builder::new()
             .name("studio-audio".into())
-            .spawn(move || audio_loop(shared, events, shutdown, editor_requests))
+            .spawn(move || audio_loop(shared, events, shutdown, editor_requests, event_dropped))
             .expect("spawn audio thread")
     };
 
@@ -1328,6 +1346,149 @@ fn serve() {
     }
 }
 
+/// Capture respawn backoff floor / cap: 250 ms doubling
+/// to 5 s, the one schedule shared by terminal-zombie
+/// respawn, share spawn retry and capture re-open.
+const RESPAWN_BACKOFF_FLOOR_MS: u64 = 250;
+const RESPAWN_BACKOFF_CAP_MS: u64 = 5_000;
+/// Continuous establishment required before a zombie respawn
+/// backoff entry clears. Instant establishment used to clear
+/// it, so established -> zombie flapping respawned at once
+/// forever and the backoff never grew. The sustain window
+/// equals the backoff cap: a capture that stays established
+/// this long has outlived the longest retry interval, so
+/// clearing then cannot make the flap cadence faster than
+/// the capped backoff it replaces; a zombie before the
+/// window keeps (and grows) the entry instead.
+const ZOMBIE_ESTABLISHED_CLEAR_MS: u64 = RESPAWN_BACKOFF_CAP_MS;
+
+/// Why a capture kind could not be resolved for one
+/// selection, as data: resolution itself emits nothing and
+/// counts nothing, so each caller owns its reporting
+/// discipline. The normal rebuild path reports every failure
+/// (capture_kind_for); the terminal-zombie re-resolution
+/// reports once per reason episode (see
+/// Captures::zombie_reresolve_failure). `stage` is the coded
+/// identity-refusal reason when the failure is one; the
+/// other failures (virtual device, no app selected,
+/// uncapturable kind) carry no stage, exactly as their
+/// error events always have. `reportable` is false only
+/// when the source is not currently needed: not a failure,
+/// nothing to name, and no episode starts or ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureKindFailure {
+    stage: Option<&'static str>,
+    message: String,
+    reportable: bool,
+}
+
+impl CaptureKindFailure {
+    fn unresolved(stage: Option<&'static str>, message: String) -> Self {
+        Self {
+            stage,
+            message,
+            reportable: true,
+        }
+    }
+
+    fn not_needed() -> Self {
+        Self {
+            stage: None,
+            message: String::new(),
+            reportable: false,
+        }
+    }
+
+    /// Episode identity of the reason: the coded stage for
+    /// an identity refusal (its message variants -- self /
+    /// child / parent own-tree -- are one reason), the
+    /// message itself for the uncoded failures.
+    fn reason_key(&self) -> String {
+        match self.stage {
+            Some(stage) => format!("stage:{stage}"),
+            None => format!("message:{}", self.message),
+        }
+    }
+}
+
+/// One open kind-resolution failure episode for a source:
+/// the reason already reported, and how many same-reason
+/// repeats were suppressed (aggregated) since. The episode
+/// ends on a reason change (reported once, with this count
+/// as suppressedRepeats), on resolution success, or on an
+/// episode boundary (capture rebuild / re-designation).
+/// Shared by terminal-zombie re-resolution (additional
+/// input) and direct-share spawn: both re-resolve the same
+/// selection on a capped backoff, so both report once per
+/// reason episode instead of re-emitting the error (and
+/// re-counting the identity refusal) every retry, forever.
+struct ReasonEpisode {
+    reason_key: String,
+    suppressed: u64,
+}
+
+/// Outcome of reporting one failure through a reason
+/// episode, so each caller keeps its own cumulative
+/// emitted/suppressed counters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EpisodeReport {
+    Emitted,
+    Suppressed,
+    NotReportable,
+}
+
+/// Report one kind-resolution failure once per reason
+/// episode for the source. The first failure (and every
+/// reason change) emits the error event and, for an
+/// identity refusal, counts it; same-reason repeats on the
+/// backoff cadence do neither -- they aggregate into the
+/// episode, and the next emitted report carries the
+/// aggregated count as suppressedRepeats. The caller ends
+/// the episode on resolution success or an episode
+/// boundary by clearing `episode`. A not-needed source
+/// reports nothing and leaves any open episode untouched.
+fn report_reason_episode(
+    episode: &mut Option<ReasonEpisode>,
+    source: &str,
+    failure: &CaptureKindFailure,
+    events: &EventSink,
+) -> EpisodeReport {
+    if !failure.reportable {
+        return EpisodeReport::NotReportable;
+    }
+    let reason_key = failure.reason_key();
+    if let Some(open) = episode.as_mut() {
+        if open.reason_key == reason_key {
+            open.suppressed = open.suppressed.saturating_add(1);
+            return EpisodeReport::Suppressed;
+        }
+    }
+    let suppressed_repeats = episode
+        .replace(ReasonEpisode {
+            reason_key,
+            suppressed: 0,
+        })
+        .map_or(0, |open| open.suppressed);
+    if let Some(stage) = failure.stage {
+        capture::record_identity_refusal(stage, None);
+        events(serde_json::json!({
+            "type": "error",
+            "source": source,
+            "stage": stage,
+            "message": failure.message,
+            "suppressedRepeats": suppressed_repeats,
+        }));
+    } else {
+        events(serde_json::json!({
+            "type": "error",
+            "source": source,
+            "message": failure.message,
+            "suppressedRepeats": suppressed_repeats,
+        }));
+    }
+    EpisodeReport::Emitted
+}
+
 #[derive(Default)]
 struct Captures {
     mic: Option<CaptureHandle>,
@@ -1370,7 +1531,67 @@ struct Captures {
     /// Replacement mixer inputs withheld the same way, with
     /// the kind/ring they will spawn into after join proof.
     pending_inputs: Vec<(String, CaptureKind, Arc<Ring>, bool)>,
+    /// Terminal-zombie respawn backoff per source:
+    /// (consecutive respawn attempts, next attempt ms).
+    /// First zombie respawns at once; repeats back off
+    /// 250 ms doubling to the 5 s cap (the share spawn
+    /// discipline), and only establishment sustained for
+    /// ZOMBIE_ESTABLISHED_CLEAR_MS clears the entry -- a
+    /// brief established blip before the next zombie keeps
+    /// it, so flapping grows the backoff. Identity
+    /// refusals never enter it.
+    zombie_respawn: HashMap<String, (u32, u64)>,
+    /// When each source was first observed established in
+    /// its current unbroken established stretch; dropped
+    /// the first tick it is not established. Observation
+    /// time, not open time: an unobserved stretch proves
+    /// no continuity, so this can only delay a clear.
+    zombie_established_since: HashMap<String, u64>,
+    /// Open re-resolution failure episode per mixer source
+    /// (see ReasonEpisode): repeats of the same reason
+    /// neither re-emit the error event nor re-count the
+    /// identity refusal; they aggregate here.
+    zombie_reresolve_episodes: HashMap<String, Option<ReasonEpisode>>,
+    /// Cumulative zombie re-resolution failure reports
+    /// emitted / same-reason repeats suppressed, exposed in
+    /// latency diagnostics so the aggregation is evidence,
+    /// not just absence of events.
+    zombie_reresolve_emitted_events: u64,
+    zombie_reresolve_suppressed_events: u64,
     generation: u64,
+}
+
+/// Track one source's establishment continuity and clear
+/// its respawn backoff only once establishment has been
+/// observed unbroken for ZOMBIE_ESTABLISHED_CLEAR_MS. Any
+/// tick not established (zombie, opening, retrying, no
+/// handle) breaks the stretch without clearing: the next
+/// zombie respawn then records on top of the kept entry
+/// and the backoff grows instead of restarting as a first
+/// attempt. Free function over the two maps so the caller
+/// can borrow them disjointly from the capture list and
+/// clone no source id per tick.
+fn zombie_note_established(
+    zombie_respawn: &mut HashMap<String, (u32, u64)>,
+    zombie_established_since: &mut HashMap<String, u64>,
+    source: &str,
+    established: bool,
+    now_ms: u64,
+) {
+    if !established {
+        zombie_established_since.remove(source);
+        return;
+    }
+    let since = match zombie_established_since.get(source) {
+        Some(since) => *since,
+        None => {
+            zombie_established_since.insert(source.to_string(), now_ms);
+            now_ms
+        }
+    };
+    if now_ms.saturating_sub(since) >= ZOMBIE_ESTABLISHED_CLEAR_MS {
+        zombie_respawn.remove(source);
+    }
 }
 
 impl Captures {
@@ -1530,6 +1751,184 @@ impl Captures {
         spawned
     }
 
+    fn zombie_respawn_due(&self, source: &str, now_ms: u64) -> bool {
+        self.zombie_respawn
+            .get(source)
+            .is_none_or(|(_, next_ms)| now_ms >= *next_ms)
+    }
+
+    fn zombie_respawn_record(&mut self, source: &str, now_ms: u64) {
+        let entry = self.zombie_respawn.entry(source.to_string()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        let backoff_ms = (RESPAWN_BACKOFF_FLOOR_MS << (entry.0 - 1).min(5))
+            .min(RESPAWN_BACKOFF_CAP_MS);
+        entry.1 = now_ms.saturating_add(backoff_ms);
+    }
+
+    /// Report one terminal-zombie re-resolution failure
+    /// through the shared reason-episode gate (see
+    /// report_reason_episode): once per reason episode,
+    /// same-reason repeats aggregate into the cumulative
+    /// suppressed counter instead of re-emitting. Resolution
+    /// success (in respawn_terminal_zombies) or a capture
+    /// rebuild ends the episode.
+    fn zombie_reresolve_failure(
+        &mut self,
+        source: &str,
+        failure: &CaptureKindFailure,
+        events: &EventSink,
+    ) {
+        if !failure.reportable {
+            return;
+        }
+        let episode = self
+            .zombie_reresolve_episodes
+            .entry(source.to_string())
+            .or_insert(None);
+        match report_reason_episode(episode, source, failure, events) {
+            EpisodeReport::Emitted => {
+                self.zombie_reresolve_emitted_events =
+                    self.zombie_reresolve_emitted_events.saturating_add(1);
+            }
+            EpisodeReport::Suppressed => {
+                self.zombie_reresolve_suppressed_events = self
+                    .zombie_reresolve_suppressed_events
+                    .saturating_add(1);
+            }
+            EpisodeReport::NotReportable => {}
+        }
+    }
+
+    /// Reap terminal-zombie mic / mixer-input captures and
+    /// respawn them under the same selection, instead of
+    /// parking no-input/no-send until an unrelated config
+    /// rebuild. Only respawnable finishes qualify (zombie
+    /// cause or spawn failure; see
+    /// CaptureHandle::finished_respawnable): an identity
+    /// refusal stays parked until reselect, and a live
+    /// capture delivering silent frames is never touched --
+    /// silence is not a zombie proof. The dead handle goes
+    /// through retiring + reap (join counted), the
+    /// replacement through pending + spawn_pending (never
+    /// beside an unproven join), into a fresh ring so the
+    /// old generation's frames/activity cannot prove the
+    /// new one. Returns sources actually spawned this call.
+    fn respawn_terminal_zombies(
+        &mut self,
+        now_ms: u64,
+        voice_needed: bool,
+        mic_ring: &mut Arc<Ring>,
+        mic_device_id: &Option<String>,
+        events: &EventSink,
+        mixer_kind: &dyn Fn(&str) -> Result<CaptureKind, CaptureKindFailure>,
+    ) -> Vec<String> {
+        // Sustained establishment clears the backoff: a
+        // capture that recovered for a full clear window
+        // and later zombies again respawns at once, while
+        // an established blip straight back into a zombie
+        // keeps the entry so the backoff grows (flapping
+        // cannot restart as a first attempt every time).
+        let mic_established = self
+            .mic
+            .as_ref()
+            .is_some_and(|handle| handle.established(mic_ring));
+        zombie_note_established(
+            &mut self.zombie_respawn,
+            &mut self.zombie_established_since,
+            "voice-mic",
+            mic_established,
+            now_ms,
+        );
+        for (source_id, handle, ring, _) in &self.mixer_inputs {
+            let established = handle
+                .as_ref()
+                .is_some_and(|handle| handle.established(ring));
+            zombie_note_established(
+                &mut self.zombie_respawn,
+                &mut self.zombie_established_since,
+                source_id,
+                established,
+                now_ms,
+            );
+        }
+
+        let mut spawned = Vec::new();
+        if voice_needed
+            && self
+                .mic
+                .as_ref()
+                .is_some_and(|handle| handle.finished_respawnable(mic_ring))
+            && self.zombie_respawn_due("voice-mic", now_ms)
+        {
+            if let Some(handle) = self.mic.take() {
+                handle.request_stop();
+                self.retiring_other
+                    .push((handle, now_ms, "voice-mic".to_string()));
+            }
+            self.reap_retiring();
+            *mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+            self.pending_mic = true;
+            self.zombie_respawn_record("voice-mic", now_ms);
+            spawned.extend(self.spawn_pending(events, mic_ring, mic_device_id));
+        }
+        let candidates: Vec<String> = self
+            .mixer_inputs
+            .iter()
+            .filter(|(source_id, handle, ring, _)| {
+                handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.finished_respawnable(ring))
+                    && self.zombie_respawn_due(source_id, now_ms)
+            })
+            .map(|(source_id, _, _, _)| source_id.clone())
+            .collect();
+        for source_id in candidates {
+            // Re-resolve the kind under the current selection:
+            // a process target is revalidated by the fresh
+            // generation, never captured by bare pid. An
+            // unresolved kind stays named no-input and is
+            // re-resolved on the backoff, not spun on; the
+            // failure is reported once per reason episode
+            // (same-reason repeats aggregate instead of
+            // re-emitting the error and re-counting the
+            // identity refusal every backoff interval,
+            // forever). Resolution success ends the episode.
+            let kind = match mixer_kind(&source_id) {
+                Ok(kind) => {
+                    self.zombie_reresolve_episodes.remove(&source_id);
+                    kind
+                }
+                Err(failure) => {
+                    self.zombie_reresolve_failure(&source_id, &failure, events);
+                    self.zombie_respawn_record(&source_id, now_ms);
+                    continue;
+                }
+            };
+            let fault = kind.frame_absence_is_fault();
+            if let Some(entry) = self
+                .mixer_inputs
+                .iter_mut()
+                .find(|(id, _, _, _)| *id == source_id)
+            {
+                if let Some(handle) = entry.1.take() {
+                    handle.request_stop();
+                    self.retiring_other
+                        .push((handle, now_ms, source_id.clone()));
+                }
+            }
+            self.reap_retiring();
+            self.pending_inputs.push((
+                source_id.clone(),
+                kind,
+                Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES)),
+                fault,
+            ));
+            self.zombie_respawn_record(&source_id, now_ms);
+            spawned.extend(self.spawn_pending(events, mic_ring, mic_device_id));
+        }
+        spawned
+    }
+
     /// How long the oldest share-capture stop has been
     /// pending; None when no share stop is outstanding. A
     /// wedged capture thread grows this without bound while
@@ -1610,13 +2009,19 @@ impl Captures {
     /// the current capture, or a retiring one whose stop is
     /// not yet proven. Never inferred from intent.
     fn share_capture_live(&self) -> bool {
+        // Live = established (opened/running) current capture,
+        // or a retiring capture whose stop is unproven. An
+        // opening/retrying/terminal current capture is not
+        // live: reporting it live claimed a share delivering
+        // 0 frames and held suppression over the additional
+        // input.
         self.audio_share
             .as_ref()
-            .is_some_and(|(handle, _)| handle.started())
+            .is_some_and(|(handle, ring)| handle.established(ring))
             || self
                 .retiring_share
                 .iter()
-                .any(|(handle, _, _)| handle.started())
+                .any(|(handle, _, _)| !handle.is_finished())
     }
 
     /// A share capture stop is requested but unproven.
@@ -1840,9 +2245,7 @@ fn attach_preloaded(
     slot.failed = false;
     slot.fault = false;
     slot.loading = false;
-    slot.process_failures = 0;
-    slot.process_cooldown_blocks = 0;
-    slot.needs_rebuild = false;
+    slot.process_failure.reset_fresh_instance();
     // Attach is not a manual toggle: the track was silent
     // while loading, so the instance sounds fully wet (or
     // settled bypass) from the first frame, never a dry blend.
@@ -2016,11 +2419,66 @@ fn share_proof_watcher(
     }
 }
 
+/// Per-hop peak evidence (counting only): cumulative peak,
+/// last-1s peak (reset at each diagnostics emission),
+/// audible-frame counts (peak >= -80 dBFS, the shared
+/// audible threshold) and peak-bucket frame counts, so the
+/// hop where Master level disappears is named by the next
+/// debug copy instead of inferred.
+#[derive(Clone, Copy, Default)]
+struct HopPeak {
+    peak: f32,
+    recent_peak: f32,
+    audible_frames: u64,
+    recent_audible_frames: u64,
+    frames: u64,
+    /// Frame-peak buckets: silent(0), (0,-80dB), [-80,-40),
+    /// [-40,-12), [-12,inf).
+    buckets: [u64; 5],
+}
+impl HopPeak {
+    fn observe(&mut self, block: &[f32]) {
+        for frame in block.chunks_exact(2) {
+            let peak = frame[0].abs().max(frame[1].abs());
+            if !peak.is_finite() { continue; }
+            self.frames += 1;
+            if peak > self.peak { self.peak = peak; }
+            if peak > self.recent_peak { self.recent_peak = peak; }
+            if peak >= 0.0001 {
+                self.audible_frames += 1;
+                self.recent_audible_frames += 1;
+            }
+            let bucket = if peak == 0.0 { 0 }
+                else if peak < 0.0001 { 1 }
+                else if peak < 0.01 { 2 }
+                else if peak < 0.251_188_64 { 3 }
+                else { 4 };
+            self.buckets[bucket] += 1;
+        }
+    }
+    fn reset_recent(&mut self) {
+        self.recent_peak = 0.0;
+        self.recent_audible_frames = 0;
+    }
+    fn json(&self) -> serde_json::Value {
+        let db = |peak: f32| if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 };
+        serde_json::json!({
+            "peakDb": db(self.peak),
+            "recentPeakDb": db(self.recent_peak),
+            "audibleFrames": self.audible_frames,
+            "recentAudibleFrames": self.recent_audible_frames,
+            "frames": self.frames,
+            "peakBuckets": self.buckets,
+        })
+    }
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
     shutdown: Arc<AtomicBool>,
     editor_requests: Arc<Mutex<Vec<EditorRequest>>>,
+    event_dropped: Arc<AtomicU64>,
 ) {
     // MMCSS "Pro Audio" for the mixer/plugin tick, same reason as
     // the capture threads: scheduling delay is standing latency.
@@ -2204,7 +2662,35 @@ fn audio_loop(
     let master_seq = AtomicU64::new(0);
     let share_direct_seq = AtomicU64::new(0);
     let discord_seq = AtomicU64::new(0);
-    let stdout = std::io::stdout();
+    // Writer separation: PCM stdout and event stderr are
+    // written by dedicated threads behind bounded queues.
+    // A stalled main-process pipe must not stall the audio
+    // tick (synchronous write_all/flush did: main load ->
+    // pipe full -> tick late -> more load). Full queue drops
+    // are counted, never silent, and the tick continues.
+    let (pcm_writer_tx, pcm_writer_rx) =
+        std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::Builder::new()
+        .name("studio-pcm-writer".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            while let Ok(bytes) = pcm_writer_rx.recv() {
+                let mut lock = stdout.lock();
+                if lock.write_all(&bytes).is_err() || lock.flush().is_err() {
+                    break; // Electron gone.
+                }
+            }
+        })
+        .expect("spawn pcm writer thread");
+    let mut pcm_writer_dropped_blocks: u64 = 0;
+    let mut pcm_writer_dropped_bytes: u64 = 0;
+    // Hop peaks: fixed capture / additional capture / Bus1 /
+    // Master bus (pre-gate sum) / engine bus1 send (post-gate).
+    let mut hop_fixed = HopPeak::default();
+    let mut hop_additional = HopPeak::default();
+    let mut hop_bus1 = HopPeak::default();
+    let mut hop_master_bus = HopPeak::default();
+    let mut hop_engine_bus1 = HopPeak::default();
     let started = std::time::Instant::now();
     let mut next_levels_deadline_ms = 0.0f64;
     // Held peaks since the last levels emission (see accumulate_peak).
@@ -2316,6 +2802,15 @@ fn audio_loop(
             share_last_advance_ms = None;
             captures.pending_mic = false;
             captures.pending_inputs.clear();
+            captures.zombie_respawn.clear();
+            // A rebuild re-resolves (and reports) every
+            // selection itself, so zombie backoff continuity
+            // and any open re-resolution failure episode end
+            // here: a kind that resolves at rebuild and
+            // fails at a later zombie is a new episode and
+            // reports afresh.
+            captures.zombie_established_since.clear();
+            captures.zombie_reresolve_episodes.clear();
             captures.stop_all(
                 audio_share_needed && share_proof != Some(ShareProof::Proven),
                 started.elapsed().as_millis() as u64,
@@ -2417,7 +2912,50 @@ fn audio_loop(
             }
             // Withheld mic/additional replacements spawn only
             // now, after the old join was reaped above.
-            captures.spawn_pending(&events, &mic_ring, &config.mic_device_id);
+            let mut respawned =
+                captures.spawn_pending(&events, &mic_ring, &config.mic_device_id);
+            // Terminal-zombie mic/additional captures reap and
+            // respawn here (same selection, capped backoff)
+            // instead of parking no-input/no-send until a
+            // config rebuild; identity refusals stay parked.
+            respawned.extend(captures.respawn_terminal_zombies(
+                started.elapsed().as_millis() as u64,
+                voice_needed,
+                &mut mic_ring,
+                &config.mic_device_id,
+                &events,
+                // Resolve only the zombie source itself, as
+                // data: resolving every needed input here
+                // re-emitted other sources' errors (and
+                // re-counted their identity refusals) on
+                // every backoff retry. Reporting is the
+                // episode gate's job in
+                // respawn_terminal_zombies; a source no
+                // longer needed is not a failure.
+                &|source_id| {
+                    let needed = config.needed_mixer_inputs(&activity);
+                    let Some(input) = needed
+                        .iter()
+                        .copied()
+                        .find(|input| input.source_id == source_id)
+                    else {
+                        return Err(CaptureKindFailure::not_needed());
+                    };
+                    let processes = process_table_for(std::iter::once(input));
+                    resolve_capture_kind(input, &config, &processes)
+                },
+            ));
+            // A respawned capture starts on a fresh ring:
+            // fresh stall grace/baseline, fault latch kept
+            // until frames actually advance (rearm contract).
+            for source in &respawned {
+                if source == "voice-mic" {
+                    fixed_stall.rearm(started.elapsed().as_millis() as u64, 0);
+                }
+                if config.additional_input_id.as_deref() == Some(source.as_str()) {
+                    additional_stall.rearm(started.elapsed().as_millis() as u64, 0);
+                }
+            }
             // Retiring-stop deadline: an unproven stop past
             // the deadline is named once per source episode
             // (and cleared only when no overdue stop remains),
@@ -2486,8 +3024,13 @@ fn audio_loop(
                 share_proof_episode = share_proof_episode.wrapping_add(1);
                 if share_proof == Some(ShareProof::Proven) {
                     // Proof return may spawn again at once even
-                    // when an earlier attempt failed.
-                    share_spawn_retry.reset();
+                    // when an earlier attempt failed. Backoff
+                    // only: the kind episode / refusal park
+                    // survive, so proof flapping cannot
+                    // re-emit the same kind failure or respawn
+                    // a refused target (the park itself ends
+                    // when the blocked branch retires it).
+                    share_spawn_retry.reset_backoff();
                 }
                 share_proof_prev = share_proof;
             }
@@ -2512,39 +3055,85 @@ fn audio_loop(
             } else if !proof_stale {
                 share_proof_stale_warned = false;
             }
-            // A share capture thread that finished on its own
-            // (panic / fatal exit) is not established, however
-            // long its handle was stored: reap it and retry on
-            // the spawn backoff instead of pulling silence from
-            // an orphaned ring while claiming direct-live.
-            if captures
+            // Establishment continuity for the spawn backoff:
+            // only establishment sustained for the backoff cap
+            // clears it (note_established); a brief established
+            // blip before the thread finishes keeps the entry
+            // so flapping grows the backoff instead of
+            // restarting at the 250 ms floor every time.
+            let share_now_ms = started.elapsed().as_millis() as u64;
+            let share_established = captures
                 .audio_share
                 .as_ref()
-                .is_some_and(|(handle, _)| handle.is_finished())
-            {
-                // Route through retiring + reap so the join is
-                // counted (retiring_reaped_events, and the
-                // proof-stop subset when proof was already
-                // lost): reaping inline here left this stop
-                // outside every stop counter.
-                captures.retire_share(
-                    audio_share_needed && share_proof != Some(ShareProof::Proven),
-                    started.elapsed().as_millis() as u64,
+                .is_some_and(|(handle, ring)| handle.established(ring));
+            share_spawn_retry.note_established(share_established, share_now_ms);
+            // A share capture thread that finished on its own
+            // (panic / fatal exit / identity refusal) is not
+            // established, however long its handle was stored.
+            // An identity refusal parks under its attempt key
+            // (the mic/additional discipline): respawning the
+            // same designation re-refused and re-emitted (and
+            // re-counted) the refusal on every backoff retry,
+            // forever. Any other finish retires and retries on
+            // the spawn backoff instead of pulling silence from
+            // an orphaned ring while claiming direct-live.
+            if let Some(cause) = captures.audio_share.as_ref().and_then(|(handle, ring)| {
+                handle.is_finished().then(|| ring.terminal_cause())
+            }) {
+                let attempt_key = format!(
+                    "{}|{}",
+                    config.audio_share_output_key(),
+                    activity.playback_route.as_str()
                 );
-                share_proof_stop_events += captures.reap_retiring();
-                if audio_share_needed && share_proof == Some(ShareProof::Proven) {
-                    // Counted as a failed attempt so spawn
-                    // failures never exceed spawn attempts.
-                    share_spawn_retry.on_attempt();
-                    share_spawn_retry
-                        .on_failure(
-                            started.elapsed().as_millis() as u64,
+                let disposition = share_finished_disposition(
+                    cause,
+                    audio_share_needed,
+                    share_proof == Some(ShareProof::Proven),
+                    share_spawn_retry.refusal_parked_key.as_deref(),
+                    &attempt_key,
+                );
+                match disposition {
+                    ShareFinishedDisposition::ParkRefusal => {
+                        share_spawn_retry.refusal_parked_key = Some(attempt_key);
+                        // Counted once as a failed attempt so
+                        // spawn failures never exceed attempts;
+                        // AlreadyParked ticks count nothing.
+                        share_spawn_retry.on_attempt();
+                        share_spawn_retry.on_failure(
+                            share_now_ms,
                             ShareSpawnFailureReason::ThreadFinished,
                         );
+                    }
+                    ShareFinishedDisposition::AlreadyParked => {}
+                    ShareFinishedDisposition::RetireRetry
+                    | ShareFinishedDisposition::RetireOnly => {
+                        let retry =
+                            disposition == ShareFinishedDisposition::RetireRetry;
+                        // Route through retiring + reap so the
+                        // join is counted (retiring_reaped_events,
+                        // and the proof-stop subset when proof
+                        // was already lost): reaping inline here
+                        // left this stop outside every counter.
+                        // Retiring the stored handle also ends
+                        // any refusal park on it.
+                        share_spawn_retry.refusal_parked_key = None;
+                        captures.retire_share(
+                            audio_share_needed && share_proof != Some(ShareProof::Proven),
+                            share_now_ms,
+                        );
+                        share_proof_stop_events += captures.reap_retiring();
+                        if retry {
+                            share_spawn_retry.on_attempt();
+                            share_spawn_retry.on_failure(
+                                share_now_ms,
+                                ShareSpawnFailureReason::ThreadFinished,
+                            );
+                        }
+                    }
                 }
             }
             if !audio_share_needed {
-                captures.retire_share(false, started.elapsed().as_millis() as u64);
+                captures.retire_share(false, share_now_ms);
                 share_spawn_retry.reset();
             } else if share_proof == Some(ShareProof::Proven) {
                 let attempt_key = format!(
@@ -2552,15 +3141,16 @@ fn audio_loop(
                     config.audio_share_output_key(),
                     activity.playback_route.as_str()
                 );
-                let spawn_now_ms = started.elapsed().as_millis() as u64;
                 // No replacement beside an unproven stop: the
                 // old capture must actually end first, or two
                 // captures of the designated output coexist and
                 // the stop claim is false. Stopping is reported
-                // (captureLive + stopping) until the reap.
+                // (captureLive + stopping) until the reap. A
+                // parked refusal handle is stored, so it blocks
+                // spawning here until its key moves on.
                 if captures.audio_share.is_none()
                     && !captures.share_capture_stopping()
-                    && share_spawn_retry.due(&attempt_key, spawn_now_ms)
+                    && share_spawn_retry.due(&attempt_key, share_now_ms)
                 {
                     share_spawn_retry.on_attempt();
                     // Both failure shapes retry on the same
@@ -2572,8 +3162,14 @@ fn audio_loop(
                     // one-shot key left either failure dead
                     // until an unrelated flip; a started()==false
                     // handle was even stored as if established.
-                    match audio_share_capture_kind(&config, &events) {
-                        Some(kind) => {
+                    // Kind resolution reports once per reason
+                    // episode (kind_failure): same-reason repeats
+                    // aggregate instead of re-emitting the error
+                    // and re-counting the identity refusal every
+                    // backoff interval, forever.
+                    match audio_share_capture_kind(&config) {
+                        Ok(kind) => {
+                            share_spawn_retry.kind_resolved();
                             let ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
                             let handle = spawn_capture(
                                 kind,
@@ -2582,13 +3178,21 @@ fn audio_loop(
                                 "audio-share".to_string(),
                             );
                             if handle.started() {
+                                // Not success yet: identity refusal /
+                                // open failure inside the thread must
+                                // keep the spawn backoff growing.
+                                // The backoff clears only on
+                                // establishment sustained for the
+                                // cap (note_established above).
                                 captures.audio_share = Some((handle, ring));
-                                share_spawn_retry.on_success();
                             } else {
-                                share_spawn_retry.on_failure(spawn_now_ms, ShareSpawnFailureReason::ThreadNotStarted);
+                                share_spawn_retry.on_failure(share_now_ms, ShareSpawnFailureReason::ThreadNotStarted);
                             }
                         }
-                        None => share_spawn_retry.on_failure(spawn_now_ms, ShareSpawnFailureReason::KindUnresolved),
+                        Err(failure) => {
+                            share_spawn_retry.kind_failure(&failure, &events);
+                            share_spawn_retry.on_failure(share_now_ms, ShareSpawnFailureReason::KindUnresolved);
+                        }
                     }
                 }
             } else {
@@ -2599,7 +3203,11 @@ fn audio_loop(
                 // it in reap_retiring when the join returns, and
                 // until then the snapshot reports the capture
                 // live + stopping instead of claiming stopped.
-                captures.retire_share(true, started.elapsed().as_millis() as u64);
+                // Retiring the stored handle ends any refusal
+                // park, so proof return may try the designation
+                // once more.
+                share_spawn_retry.refusal_parked_key = None;
+                captures.retire_share(true, share_now_ms);
             }
         }
         // Preload completions attach/fail per slot as they
@@ -2846,10 +3454,10 @@ fn audio_loop(
         // loads a fresh one; the track stays silent meanwhile.
         if preload_rx.is_none()
             && all_chain_slots(&chain, &node_chains)
-                .any(|slot| slot.needs_rebuild)
+                .any(|slot| slot.process_failure.needs_rebuild)
         {
             for slot in all_chain_slots_mut(&mut chain, &mut node_chains) {
-                if slot.needs_rebuild {
+                if slot.process_failure.needs_rebuild {
                     if let Some(plugin) = slot.plugin.as_mut() {
                         plugin.request_state_capture();
                     }
@@ -2864,9 +3472,7 @@ fn audio_loop(
                     }
                     slot.failed = false;
                     slot.loading = true;
-                    slot.process_failures = 0;
-                    slot.process_cooldown_blocks = 0;
-                    slot.needs_rebuild = false;
+                    slot.process_failure.reset_fresh_instance();
                 }
             }
             chain_version = u64::MAX;
@@ -3291,6 +3897,7 @@ fn audio_loop(
             let block = &mut voice_block;
             block.fill(0.0);
             mic_ring.pull(block);
+            hop_fixed.observe(block);
             centre_monoize_fixed_track(block);
             apply_preamp(block, config.voice_strip.preamp_percent);
             // Voice chain output is always fully wet (Dry/Wet removed).
@@ -3335,8 +3942,11 @@ fn audio_loop(
         // capture-recovered pair drives main's fixedInputError
         // (bridge deactivation + Discord Master block) through
         // the existing path. Recovery is the first new frame.
-        let fixed_capture_missing =
-            voice_needed && !captures.mic.as_ref().is_some_and(|handle| handle.started());
+        let fixed_capture_missing = voice_needed
+            && !captures.mic.as_ref().is_some_and(|handle| {
+                handle.started()
+                    && mic_ring.activity() != capture::CaptureActivity::Terminal
+            });
         let fixed_frames = mic_ring.frames_pushed();
         if voice_needed && !fixed_capture_missing {
             fixed_stall.observe(now_ms, fixed_frames, true, mic_ring.activity());
@@ -3499,20 +4109,28 @@ fn audio_loop(
                 // would-sound judgment treats it as not live,
                 // so the graph input must be silence in fact,
                 // not just in the verdict.
-                if !handle.as_ref().is_some_and(|handle| handle.started())
+                if !handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.established(ring))
                     || (additional_stalled
                         && config.additional_input_id.as_deref()
                             == Some(source_id.as_str()))
                 {
                     input_part.fill(0.0);
                 }
-                if handle.as_ref().is_some_and(|handle| handle.started()) {
+                if handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.established(ring))
+                {
                     any_capture = true;
                     if silence_source.as_deref() != Some(source_id.as_str())
                         && silence_warned.is_none()
                     {
                         silence_source = Some(source_id.clone());
                     }
+                }
+                if config.additional_input_id.as_deref() == Some(source_id.as_str()) {
+                    hop_additional.observe(&input_part);
                 }
                 for (dst, src) in mixer_raw_block.iter_mut().zip(input_part.iter()) {
                     *dst = dsp::sanitize(*dst + *src);
@@ -3551,7 +4169,10 @@ fn audio_loop(
                         left,
                         right,
                         clipped(&input_part),
-                        if !handle.as_ref().is_some_and(|handle| handle.started()) {
+                        if !handle
+                            .as_ref()
+                            .is_some_and(|handle| handle.established(ring))
+                        {
                             "no-input"
                         } else if additional_stalled
                             && config.additional_input_id.as_deref()
@@ -3699,18 +4320,34 @@ fn audio_loop(
         // not a substitute for separation. Process loopback
         // (own tree excluded) and IF loopback input pairs
         // (TotalMix etc., no own playback) share at full level.
+        // Established = thread alive AND stream opened/
+        // running. Separation proof (share_proof) and capture
+        // establishment are separate states; direct-live,
+        // suppression and display require BOTH.
         let share_capture_established = captures
             .audio_share
             .as_ref()
-            .is_some_and(|(handle, _)| handle.started());
+            .is_some_and(|(handle, ring)| handle.established(ring));
+        let share_capture_activity = captures
+            .audio_share
+            .as_ref()
+            .map(|(_, ring)| ring.activity().as_str())
+            .unwrap_or("none");
         // Reported capture liveness includes a retiring capture
         // whose stop is not yet proven; direct-live above stays
         // bound to the current established capture only.
         let share_capture_live = captures.share_capture_live();
         let share_capture_stopping = captures.share_capture_stopping();
-        let share_direct_live = audio_share_needed
-            && share_proof == Some(ShareProof::Proven)
-            && share_capture_established;
+        // One AND gate for send + suppression + display (see
+        // share_send_gate): a contradictory tuple is rejected
+        // by name and can neither send, suppress the additional
+        // input, nor read direct-live.
+        let share_gate = share_send_gate(
+            audio_share_needed,
+            share_proof == Some(ShareProof::Proven),
+            share_capture_established,
+        );
+        let share_direct_live = share_gate.live();
         share_direct_block.fill(0.0);
         if share_direct_live {
             if let Some((_, ring)) = &captures.audio_share {
@@ -3828,8 +4465,10 @@ fn audio_loop(
             .find(|(source_id, _, _, _)| {
                 config.additional_input_id.as_deref() == Some(source_id.as_str())
             })
-            .is_some_and(|(_, handle, _, _)| {
-                handle.as_ref().is_some_and(|handle| handle.started())
+            .is_some_and(|(_, handle, ring, _)| {
+                handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.established(ring))
             })
             && !additional_stalled;
         let additional_would_sound = match config.additional_input_id.as_deref() {
@@ -3938,6 +4577,7 @@ fn audio_loop(
             && config.settings.audio_share_output.is_some()
             && (activity.in_call || activity.live_sharing || activity.discord_sending);
         let share_open_failures = capture::share_wasapi_open_failure_stats();
+        let identity_refusals = capture::identity_refusal_stats();
         let audio_share_suppressed =
             audio_share_wanted && activity.screen_share_audio_direct && !share_direct_live;
         let (proof_shareable, proof_code, proof_reason) = match share_proof {
@@ -3998,9 +4638,17 @@ fn audio_loop(
             share_spawn_retry.attempts,
             share_spawn_retry.failed_attempts,
         );
+        // Established/activity/proof/identity-refusal moves
+        // re-emit too: opening->terminal (both not live, both
+        // not established) otherwise left the displayed state
+        // frozen at the spawn tick until the 1 Hz snapshot.
         let suppression_key = format!(
-            "{suppression_key}|{audio_share_needed}|{}|{}",
-            share_open_failures.failures, share_open_failures.last_stage
+            "{suppression_key}|{audio_share_needed}|{}|{}|{proof_shareable}|{share_capture_established}|{share_capture_activity}|{}|{}|{}",
+            share_open_failures.failures,
+            share_open_failures.last_stage,
+            identity_refusals.total,
+            identity_refusals.last_kind,
+            share_gate.code()
         );
         if last_suppression_key.as_deref() != Some(suppression_key.as_str()) {
             last_suppression_key = Some(suppression_key);
@@ -4076,6 +4724,27 @@ fn audio_loop(
                     .map(|code| format!("0x{:08x}", code as u32))
                     .unwrap_or_default(),
                 "audioShareCaptureLive": share_capture_live,
+                "audioShareSeparationProven": proof_shareable,
+                "audioShareCaptureEstablished": share_capture_established,
+                // The AND gate verdict over the two legs above:
+                // contradictory tuples carry their named
+                // rejection here and direct-live stays false.
+                "audioShareSendGate": share_gate.code(),
+                "audioShareSendGateLive": share_gate.live(),
+                "audioShareCaptureActivity": share_capture_activity,
+                "identityRefusals": identity_refusals.total,
+                "identityRefusalNotSelected": identity_refusals.by_kind[0],
+                "identityRefusalExited": identity_refusals.by_kind[1],
+                "identityRefusalPidReused": identity_refusals.by_kind[2],
+                "identityRefusalOwnTree": identity_refusals.by_kind[3],
+                "identityRefusalUnverified": identity_refusals.by_kind[4],
+                "identityRefusalNameMismatch": identity_refusals.by_kind[5],
+                "identityRefusalNameMissing": identity_refusals.by_kind[6],
+                "identityRefusalOther": identity_refusals.by_kind[7],
+                "identityRefusalLastKind": identity_refusals.last_kind,
+                "identityRefusalLastErrorCode": identity_refusals.last_error_code
+                    .map(|code| format!("0x{:08x}", code as u32))
+                    .unwrap_or_default(),
                 "audioShareCaptureStopping": share_capture_stopping,
                 "audioShareProofStopEvents": share_proof_stop_events,
                 "audioShareProofEpisode": share_proof_episode,
@@ -4116,6 +4785,12 @@ fn audio_loop(
         // signal, and local Monitor playback / mic test / the
         // master meter listen to it itself. No Voice/Mix split
         // and no Monitor cue mix, so nothing is heard twice.
+        if let Some(bus_id) = config.bus_id.as_deref() {
+            if let Some(buffer) = graph_out.node_outputs.get(bus_id) {
+                hop_bus1.observe(buffer);
+            }
+        }
+        hop_master_bus.observe(&graph_out.master);
         let mut master_out = graph_out.master.clone();
         // Master is meter-only: no master chain, gain, mute,
         // pan or output preamp exists to apply here. The summed
@@ -4176,6 +4851,7 @@ fn audio_loop(
         // its own state (publish bridge / monitor flag / test).
         let monitor_playback = config.monitor_playback_enabled() && activity.any_audio();
         if activity.in_call || activity.live_sharing || activity.mic_test_monitor || monitor_playback {
+            hop_engine_bus1.observe(&master_tap);
             encode_pcm_frame(1, 2, master_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &master_tap, &mut frame_bytes);
             if (activity.in_call || activity.live_sharing) && share_direct_live {
                 encode_pcm_frame(2, 2, share_direct_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &share_direct_block, &mut frame_bytes);
@@ -4206,9 +4882,15 @@ fn audio_loop(
             }
         }
         if !frame_bytes.is_empty() {
-            let mut lock = stdout.lock();
-            if lock.write_all(&frame_bytes).is_err() || lock.flush().is_err() {
-                break; // Electron gone.
+            match pcm_writer_tx.try_send(std::mem::take(&mut frame_bytes)) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(bytes)) => {
+                    pcm_writer_dropped_blocks += 1;
+                    pcm_writer_dropped_bytes += bytes.len() as u64;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    break; // Electron gone.
+                }
             }
         }
         engine_process_ms_max = engine_process_ms_max
@@ -4235,7 +4917,14 @@ fn audio_loop(
             engine_process_ms_max = 0.0;
             last_latency_diag = Some(snapshot);
             suppression_report_seq = suppression_report_seq.wrapping_add(1);
-            events(serde_json::json!({
+            let hop_peaks_json = serde_json::json!({
+                "fixedCapture": hop_fixed.json(),
+                "additionalCapture": hop_additional.json(),
+                "bus1": hop_bus1.json(),
+                "masterBus": hop_master_bus.json(),
+                "engineBus1": hop_engine_bus1.json(),
+            });
+            let mut latency_diag = serde_json::json!({
                 "type": "latency-diagnostics",
                 "tickLateMs": snapshot.0,
                 // Cumulative since engine start (delta over a
@@ -4358,8 +5047,51 @@ fn audio_loop(
                 "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
                 "suppressionReportEmittedMonoMs": monotonic_ms_now(),
-            }));
+            });
+            if let Some(object) = latency_diag.as_object_mut() {
+                object.insert("pcmWriterDroppedBlocks".into(), pcm_writer_dropped_blocks.into());
+                object.insert("eventWriterDropped".into(), event_dropped.load(Ordering::SeqCst).into());
+                object.insert("pcmWriterDroppedBytes".into(), pcm_writer_dropped_bytes.into());
+                object.insert("hopPeaks".into(), hop_peaks_json);
+                object.insert("audioShareSeparationProven".into(), proof_shareable.into());
+                object.insert("audioShareCaptureEstablished".into(), share_capture_established.into());
+                object.insert("audioShareSendGate".into(), share_gate.code().into());
+                object.insert("audioShareSendGateLive".into(), share_gate.live().into());
+                object.insert("audioShareCaptureActivity".into(), share_capture_activity.into());
+                object.insert("identityRefusals".into(), identity_refusals.total.into());
+                object.insert("identityRefusalNotSelected".into(), identity_refusals.by_kind[0].into());
+                object.insert("identityRefusalExited".into(), identity_refusals.by_kind[1].into());
+                object.insert("identityRefusalPidReused".into(), identity_refusals.by_kind[2].into());
+                object.insert("identityRefusalOwnTree".into(), identity_refusals.by_kind[3].into());
+                object.insert("identityRefusalUnverified".into(), identity_refusals.by_kind[4].into());
+                object.insert("identityRefusalNameMismatch".into(), identity_refusals.by_kind[5].into());
+                object.insert("identityRefusalNameMissing".into(), identity_refusals.by_kind[6].into());
+                object.insert("identityRefusalOther".into(), identity_refusals.by_kind[7].into());
+                object.insert("identityRefusalLastKind".into(), identity_refusals.last_kind.into());
+                object.insert("identityRefusalLastErrorCode".into(), identity_refusals.last_error_code.map(|code| format!("0x{:08x}", code as u32)).unwrap_or_default().into());
+                // Zombie re-resolution failure reports: emitted
+                // once per reason episode, same-reason repeats
+                // aggregated as suppressed (never an unbounded
+                // error stream on the backoff cadence). Inserted
+                // here, not in the json! above: two more fields
+                // there exceed the macro recursion limit.
+                object.insert("zombieReresolveEmittedEvents".into(), captures.zombie_reresolve_emitted_events.into());
+                object.insert("zombieReresolveSuppressedEvents".into(), captures.zombie_reresolve_suppressed_events.into());
+                // Same discipline on the direct-share spawn:
+                // kind-resolution reports emitted once per
+                // reason episode, repeats aggregated; a parked
+                // identity refusal is named, not respawned.
+                object.insert("audioShareKindEmittedEvents".into(), share_spawn_retry.kind_emitted_events.into());
+                object.insert("audioShareKindSuppressedEvents".into(), share_spawn_retry.kind_suppressed_events.into());
+                object.insert("audioShareRefusalParked".into(), share_spawn_retry.refusal_parked_key.is_some().into());
+            }
+            events(latency_diag);
             suppressed_peak_max = 0.0;
+            hop_fixed.reset_recent();
+            hop_additional.reset_recent();
+            hop_bus1.reset_recent();
+            hop_master_bus.reset_recent();
+            hop_engine_bus1.reset_recent();
         }
 
         // Meter peaks accumulate every tick while a meter is on screen
@@ -4596,17 +5328,21 @@ fn process_table_for<'a>(
     }
 }
 
-/// Capture kind for one selection (mixer input or designated
-/// audio-share output). None = cannot capture; the failure is
-/// reported and nothing is faked. The IF loopback channel pair
-/// is the selection's own channelPairStart.
-fn capture_kind_for(
+/// Resolve the capture kind for one selection (mixer input
+/// or designated audio-share output) as data: Err = cannot
+/// capture, with the named reason, and nothing is faked.
+/// Resolution emits nothing and counts nothing; reporting
+/// belongs to the caller (capture_kind_for reports every
+/// failure on the normal rebuild path; the zombie
+/// re-resolution and the direct-share spawn report once per
+/// reason episode). The IF
+/// loopback channel pair is the selection's own
+/// channelPairStart.
+fn resolve_capture_kind(
     input: &config::CaptureInputConfig,
     config: &EngineConfig,
-    events: &EventSink,
     processes: &[config::ProcessInfo],
-    source: &str,
-) -> Option<CaptureKind> {
+) -> Result<CaptureKind, CaptureKindFailure> {
     // Group wins over kind notation: a capture-endpoint
     // loopback (Stereo Mix / IF pair, legacy wasapi-loopback
     // kind) opens as a capture endpoint with its channel pair,
@@ -4614,20 +5350,19 @@ fn capture_kind_for(
     match input.capture_category() {
         "capture" => {
             if input.input_kind == "virtual-device" {
-                events(serde_json::json!({
-                    "type": "error",
-                    "source": source,
-                    "message": "virtual audio devices are unsupported; use IF loopback pair or process loopback",
-                }));
-                return None;
+                return Err(CaptureKindFailure::unresolved(
+                    None,
+                    "virtual audio devices are unsupported; use IF loopback pair or process loopback"
+                        .to_string(),
+                ));
             }
-            Some(CaptureKind::Endpoint {
+            Ok(CaptureKind::Endpoint {
                 device_id: input.device_id.clone(),
                 channel_pair_start: input.channel_pair_start(),
             })
         }
         // Output device taken as input via render loopback.
-        "render" => Some(CaptureKind::RenderLoopback {
+        "render" => Ok(CaptureKind::RenderLoopback {
             device_id: input.device_id.clone(),
         }),
         "process" => match input.target_process_id {
@@ -4639,41 +5374,67 @@ fn capture_kind_for(
                 // Fluxer) be captured, echoing the other
                 // party, and a reused PID captured the wrong
                 // app entirely.
-                match validate_process_loopback_target(
+                match validate_process_loopback_target_coded(
                     target,
                     input.target_process_name.as_deref(),
                     config.own_process_id,
                     processes,
                 ) {
-                    Ok(()) => Some(CaptureKind::ProcessLoopback {
+                    Ok(()) => Ok(CaptureKind::ProcessLoopback {
                         target_process_id: target,
                     }),
-                    Err(message) => {
-                        events(serde_json::json!({
-                            "type": "error",
-                            "source": source,
-                            "message": message,
-                        }));
-                        None
+                    Err((code, message)) => {
+                        Err(CaptureKindFailure::unresolved(Some(code), message))
                     }
                 }
             }
             None => {
                 // Never pretend: no target app selected means no capture.
+                Err(CaptureKindFailure::unresolved(
+                    None,
+                    "アプリ出力が選択されていません。アプリ出力を指定してください。"
+                        .to_string(),
+                ))
+            }
+        },
+        other => Err(CaptureKindFailure::unresolved(
+            None,
+            format!("input kind '{other}' cannot be captured (own playback cannot be excluded); select an app output or an IF loopback input pair"),
+        )),
+    }
+}
+
+/// Capture kind for one selection on the normal rebuild
+/// path: every resolution failure is reported at once --
+/// error event, plus the identity-refusal count for a coded
+/// refusal. The episode gate thins only the backoff-cadence
+/// re-resolution repeats (zombie respawn, share spawn),
+/// never this path.
+fn capture_kind_for(
+    input: &config::CaptureInputConfig,
+    config: &EngineConfig,
+    events: &EventSink,
+    processes: &[config::ProcessInfo],
+    source: &str,
+) -> Option<CaptureKind> {
+    match resolve_capture_kind(input, config, processes) {
+        Ok(kind) => Some(kind),
+        Err(failure) => {
+            if let Some(stage) = failure.stage {
+                capture::record_identity_refusal(stage, None);
                 events(serde_json::json!({
                     "type": "error",
                     "source": source,
-                    "message": "アプリ出力が選択されていません。アプリ出力を指定してください。",
+                    "stage": stage,
+                    "message": failure.message,
                 }));
-                None
+            } else {
+                events(serde_json::json!({
+                    "type": "error",
+                    "source": source,
+                    "message": failure.message,
+                }));
             }
-        },
-        other => {
-            events(serde_json::json!({
-                "type": "error",
-                "source": source,
-                "message": format!("input kind '{other}' cannot be captured (own playback cannot be excluded); select an app output or an IF loopback input pair"),
-            }));
             None
         }
     }
@@ -4800,6 +5561,54 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// The single direct-share send gate: suppression, the bus-2 /
+/// Discord direct send and the direct-live display all derive
+/// from this one AND判定, never from either leg alone.
+/// `separation_proven` (分離証明) and `capture_established`
+/// (捕捉成立: thread alive AND stream opened/running) are
+/// separate states; only needed && proven && established is
+/// live. Every other tuple -- including the contradictory
+/// proven-without-established and established-without-proven
+/// -- is rejected under a named code, so a report can never
+/// read live/suppressed/sent on one leg. (Spawning the capture
+/// attempt on proven alone is not gated here: that is how
+/// establishment is reached, and it sends/suppresses nothing.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSendGate {
+    Live,
+    Rejected(&'static str),
+}
+
+impl ShareSendGate {
+    fn live(self) -> bool {
+        matches!(self, ShareSendGate::Live)
+    }
+    fn code(self) -> &'static str {
+        match self {
+            ShareSendGate::Live => "live",
+            ShareSendGate::Rejected(code) => code,
+        }
+    }
+}
+
+fn share_send_gate(
+    needed: bool,
+    separation_proven: bool,
+    capture_established: bool,
+) -> ShareSendGate {
+    match (needed, separation_proven, capture_established) {
+        (true, true, true) => ShareSendGate::Live,
+        (true, true, false) => ShareSendGate::Rejected("proven-without-established"),
+        (true, false, true) => ShareSendGate::Rejected("established-without-proven"),
+        (true, false, false) => {
+            ShareSendGate::Rejected("neither-proven-nor-established")
+        }
+        (false, _, true) => ShareSendGate::Rejected("established-without-need"),
+        (false, true, false) => ShareSendGate::Rejected("proven-without-need"),
+        (false, false, false) => ShareSendGate::Rejected("share-not-needed"),
+    }
+}
+
 /// Suppression report verdict: what the engine can actually
 /// prove this tick about same-output doubling, named so an
 /// unproven state can never read as proven downstream.
@@ -4918,16 +5727,23 @@ fn share_proof_effective(proof: Option<ShareProof>, age_ms: Option<u64>) -> Opti
 }
 
 /// Direct-share spawn retry: one owner for attempt identity,
-/// backoff deadline and counters. A failed attempt (capture
-/// kind unresolved or capture thread spawn failed) retries
-/// after 250 ms doubling to a 5 s cap — the same schedule as
-/// capture re-open — for as long as the share stays needed
-/// and proven, so a target app/device appearing later starts
-/// the share without an unrelated config flip. A new attempt
-/// key (re-designation / route change) or reset() (proof
-/// return, capture rebuild, share no longer needed) attempts
-/// immediately; counters are cumulative diagnostics and
-/// survive resets.
+/// backoff deadline, kind-resolution episode and counters.
+/// A failed attempt (capture kind unresolved or capture
+/// thread spawn failed) retries after 250 ms doubling to a
+/// 5 s cap — the same schedule as capture re-open — for as
+/// long as the share stays needed and proven, so a target
+/// app/device appearing later starts the share without an
+/// unrelated config flip. A new attempt key (re-designation
+/// / route change) or reset() (capture rebuild, share no
+/// longer needed) attempts immediately and ends the kind
+/// episode; proof return re-arms the backoff only, so a
+/// flapping proof cannot re-emit the same kind failure.
+/// Establishment clears the backoff only once sustained for
+/// RESPAWN_BACKOFF_CAP_MS (the zombie discipline): instant
+/// establishment used to clear it, so an established ->
+/// finished flap respawned at the 250 ms floor forever and
+/// the backoff never grew. Counters are cumulative
+/// diagnostics and survive resets.
 /// The three spawn-layer failure shapes, typed so a new
 /// failure path cannot silently fold into thread-finished
 /// (the old string match's default arm): kind unresolved
@@ -4957,6 +5773,31 @@ struct ShareSpawnRetry {
     key: String,
     failures: u32,
     next_attempt_ms: u64,
+    /// When the share capture was first observed established
+    /// in its current unbroken established stretch; dropped
+    /// the first tick it is not established. Only a stretch
+    /// of RESPAWN_BACKOFF_CAP_MS clears the backoff.
+    established_since_ms: Option<u64>,
+    /// Open kind-resolution failure episode (see
+    /// ReasonEpisode): same-reason repeats on the spawn
+    /// backoff neither re-emit the error nor re-count the
+    /// identity refusal; they aggregate here.
+    kind_episode: Option<ReasonEpisode>,
+    /// Cumulative kind-resolution reports emitted /
+    /// same-reason repeats suppressed, exposed in latency
+    /// diagnostics so the aggregation is evidence.
+    kind_emitted_events: u64,
+    kind_suppressed_events: u64,
+    /// Attempt key whose share capture ended in an identity
+    /// refusal and is parked (handle kept stored, finished,
+    /// not established): respawning the same designation
+    /// could only refuse again -- or capture the wrong app
+    /// -- and re-emitted the refusal (and re-counted it) on
+    /// every backoff retry, forever. Parked until the key
+    /// changes (reselect), proof is lost and returns, a
+    /// capture rebuild, or the share stops being needed:
+    /// the mic/additional refusal discipline.
+    refusal_parked_key: Option<String>,
     attempts: u64,
     failed_attempts: u64,
     /// Named failure shapes (a bare failure count could not
@@ -4970,43 +5811,152 @@ struct ShareSpawnRetry {
 }
 
 impl ShareSpawnRetry {
+    /// Episode boundary (capture rebuild / share no longer
+    /// needed): backoff, kind episode, establishment stretch
+    /// and refusal park all end; the next attempt reports
+    /// afresh.
     fn reset(&mut self) {
         self.key.clear();
         self.failures = 0;
         self.next_attempt_ms = 0;
+        self.established_since_ms = None;
+        self.kind_episode = None;
+        self.refusal_parked_key = None;
+    }
+
+    /// Proof return: spawn may attempt at once again, but
+    /// the kind episode and refusal park survive -- proof
+    /// flapping (OS default-output churn) is not a new
+    /// designation, so it must not re-emit the same kind
+    /// failure or respawn a refused target.
+    fn reset_backoff(&mut self) {
+        self.failures = 0;
+        self.next_attempt_ms = 0;
+        self.established_since_ms = None;
     }
 
     /// True when an attempt for `key` may run at `now_ms`.
-    /// A key change re-arms immediately.
+    /// A key change re-arms immediately and ends the kind
+    /// episode (a new designation reports afresh).
     fn due(&mut self, key: &str, now_ms: u64) -> bool {
         if self.key != key {
             self.key = key.to_string();
             self.failures = 0;
             self.next_attempt_ms = 0;
+            self.established_since_ms = None;
+            self.kind_episode = None;
         }
         now_ms >= self.next_attempt_ms
     }
 
     fn on_attempt(&mut self) {
-        self.attempts += 1;
+        self.attempts = self.attempts.saturating_add(1);
     }
 
     fn on_failure(&mut self, now_ms: u64, reason: ShareSpawnFailureReason) {
-        self.failed_attempts += 1;
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
         self.last_failure_reason = reason.as_str();
         match reason {
-            ShareSpawnFailureReason::KindUnresolved => self.kind_unresolved += 1,
-            ShareSpawnFailureReason::ThreadNotStarted => self.thread_not_started += 1,
-            ShareSpawnFailureReason::ThreadFinished => self.thread_finished += 1,
+            ShareSpawnFailureReason::KindUnresolved => {
+                self.kind_unresolved = self.kind_unresolved.saturating_add(1)
+            }
+            ShareSpawnFailureReason::ThreadNotStarted => {
+                self.thread_not_started = self.thread_not_started.saturating_add(1)
+            }
+            ShareSpawnFailureReason::ThreadFinished => {
+                self.thread_finished = self.thread_finished.saturating_add(1)
+            }
         }
-        self.failures += 1;
-        let backoff_ms = (250u64 << (self.failures - 1).min(5)).min(5000);
-        self.next_attempt_ms = now_ms + backoff_ms;
+        self.failures = self.failures.saturating_add(1);
+        let backoff_ms =
+            (RESPAWN_BACKOFF_FLOOR_MS << (self.failures - 1).min(5)).min(RESPAWN_BACKOFF_CAP_MS);
+        self.next_attempt_ms = now_ms.saturating_add(backoff_ms);
     }
 
-    fn on_success(&mut self) {
-        self.failures = 0;
-        self.next_attempt_ms = 0;
+    /// Track establishment continuity and clear the spawn
+    /// backoff only once establishment has been observed
+    /// unbroken for RESPAWN_BACKOFF_CAP_MS. Any tick not
+    /// established breaks the stretch without clearing: a
+    /// brief established blip before the thread finishes
+    /// keeps the entry, so the next failure records on top
+    /// and the backoff grows (250 -> 500 -> 1000 ms ...)
+    /// instead of restarting at the floor every flap.
+    fn note_established(&mut self, established: bool, now_ms: u64) {
+        if !established {
+            self.established_since_ms = None;
+            return;
+        }
+        let since = *self.established_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= RESPAWN_BACKOFF_CAP_MS {
+            self.failures = 0;
+            self.next_attempt_ms = 0;
+        }
+    }
+
+    /// Report one kind-resolution failure through the
+    /// shared reason-episode gate: once per reason episode,
+    /// same-reason repeats aggregate into the cumulative
+    /// suppressed counter.
+    fn kind_failure(&mut self, failure: &CaptureKindFailure, events: &EventSink) {
+        match report_reason_episode(&mut self.kind_episode, "audio-share", failure, events) {
+            EpisodeReport::Emitted => {
+                self.kind_emitted_events = self.kind_emitted_events.saturating_add(1);
+            }
+            EpisodeReport::Suppressed => {
+                self.kind_suppressed_events = self.kind_suppressed_events.saturating_add(1);
+            }
+            EpisodeReport::NotReportable => {}
+        }
+    }
+
+    /// Resolution success ends the kind episode: a later
+    /// failure (even the same reason) reports afresh.
+    fn kind_resolved(&mut self) {
+        self.kind_episode = None;
+    }
+}
+
+/// What the audio loop does with a share capture thread
+/// that finished on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareFinishedDisposition {
+    /// Identity refusal under the current key, first sight:
+    /// park it (keep the finished handle stored) and count
+    /// the failed attempt once; never respawn this key.
+    ParkRefusal,
+    /// The parked refusal for this key, seen again: do
+    /// nothing (no re-count, no respawn, no re-emit).
+    AlreadyParked,
+    /// Any other finish while needed and proven: retire and
+    /// retry on the spawn backoff.
+    RetireRetry,
+    /// Finished while not needed / not proven, or a parked
+    /// refusal whose key moved on: retire only (the spawn
+    /// gate below owns any new attempt).
+    RetireOnly,
+}
+
+fn share_finished_disposition(
+    cause: capture::TerminalCause,
+    needed: bool,
+    proven: bool,
+    parked_key: Option<&str>,
+    attempt_key: &str,
+) -> ShareFinishedDisposition {
+    if cause == capture::TerminalCause::Refusal && needed && proven {
+        if parked_key == Some(attempt_key) {
+            ShareFinishedDisposition::AlreadyParked
+        } else if parked_key.is_none() {
+            ShareFinishedDisposition::ParkRefusal
+        } else {
+            // Parked under a superseded key: retire it so
+            // the new designation can spawn.
+            ShareFinishedDisposition::RetireOnly
+        }
+    } else if needed && proven {
+        ShareFinishedDisposition::RetireRetry
+    } else {
+        ShareFinishedDisposition::RetireOnly
     }
 }
 
@@ -5033,7 +5983,22 @@ fn audio_share_separation_proof(
             reason: "Stereo Mix（ステレオ ミキサー）は再生デバイス全体のミックスで自再生音（相手の声）が乗るため、分離を証明できず直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選択してください。",
         };
     }
+    if EngineConfig::direct_identity_incomplete(designated) {
+        // Separation is not proven from an incomplete
+        // identity (process without pid/name, capture
+        // without device id): Proven here conflated the
+        // designation category with an established,
+        // identified capture.
+        return ShareProof::Blocked {
+            code: "designated-identity-incomplete",
+            reason: "指定された音声の正体（プロセス／デバイス）を特定できず、自再生音が乗っていないことを証明できないため直接音声共有を停止しました。アプリ出力かIFのループバック入力ペア（TotalMix等）を選び直してください。",
+        };
+    }
     if !designated.is_render_loopback() {
+        // Separation proven by category only; capture
+        // establishment is the separate state reported as
+        // audioShareCaptureEstablished and required (AND)
+        // for direct-live / suppression / display.
         return ShareProof::Proven;
     }
     match playback_route {
@@ -5077,13 +6042,22 @@ fn audio_share_proof_now(config: &EngineConfig, playback_route: PlaybackRoute) -
     audio_share_separation_proof(config, playback_route, default_render_id.as_deref())
 }
 
-/// Designated audio-share capture kind. Callers must hold a
-/// Proven verdict from audio_share_separation_proof; this
-/// only maps the designation to its capture kind.
-fn audio_share_capture_kind(config: &EngineConfig, events: &EventSink) -> Option<CaptureKind> {
-    let designated = config.settings.audio_share_output.as_ref()?;
+/// Designated audio-share capture kind, as data. Callers
+/// must hold a Proven verdict from
+/// audio_share_separation_proof; this only maps the
+/// designation to its capture kind. Reporting belongs to
+/// the spawn retry's reason-episode gate (kind_failure), so
+/// a kind that stays unresolved on the backoff cadence
+/// reports once per reason, not once per retry. No
+/// designation is not a failure (not_needed).
+fn audio_share_capture_kind(
+    config: &EngineConfig,
+) -> Result<CaptureKind, CaptureKindFailure> {
+    let Some(designated) = config.settings.audio_share_output.as_ref() else {
+        return Err(CaptureKindFailure::not_needed());
+    };
     let processes = process_table_for(std::iter::once(designated));
-    capture_kind_for(designated, config, events, &processes, "audio-share")
+    resolve_capture_kind(designated, config, &processes)
 }
 /// Rebuild one insert chain (VST3 + built-in, same slots;
 /// capacity 16 per displayed track; Master has no chain).
@@ -5158,9 +6132,7 @@ fn rebuild_chain(
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
-                process_failures: 0,
-                process_cooldown_blocks: 0,
-                needs_rebuild: false,
+                process_failure: ProcessFailureState::default(),
                 plugin_fade: None,
             })
             .collect();
@@ -5188,9 +6160,7 @@ fn rebuild_chain(
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
-                process_failures: 0,
-                process_cooldown_blocks: 0,
-                needs_rebuild: false,
+                process_failure: ProcessFailureState::default(),
                 plugin_fade: None,
             };
             if !slot.enabled {
@@ -5250,28 +6220,47 @@ fn rebuild_chain(
                 };
             }
             // Reuse the live instance (same slot id + signature) or
-            // the preload thread's freshly loaded instance.
-            let reused = old
+            // the preload thread's freshly loaded instance. A
+            // reused instance is the SAME instance, so its
+            // process() failure discipline carries over whole:
+            // failure run, cooldown, rebuild request, sustained-
+            // success count and report episode clear only on
+            // PROCESS_SUCCESS_CLEAR_BLOCKS of success, never
+            // because a reorder / unrelated rebuild rebuilt the
+            // chain around it. Only a freshly loaded instance
+            // starts from the default (base) state.
+            let reused_live = old
                 .iter()
                 .position(|candidate| {
                     candidate.slot_id == slot.id
                         && candidate.signature == base.signature
                         && candidate.plugin.is_some()
                 })
-                .and_then(|index| old.swap_remove(index).plugin)
-                .or_else(|| match preloaded.remove(&preload_key(chain_key, &slot.id)) {
-                    // Signature must match the slot's current
-                    // path|classId; a stale preload for a re-pointed
-                    // slot is retired off the audio loop, never
-                    // attached and never dropped here.
-                    Some((signature, plugin)) if signature == base.signature => Some(plugin),
-                    Some((_, plugin)) => {
-                        vst3::retire_plugin(plugin);
-                        None
-                    }
-                    None => None,
-                });
-            if let Some(plugin) = reused {
+                .map(|index| old.swap_remove(index));
+            if let Some(mut previous) = reused_live {
+                return ChainSlot {
+                    bypassed: slot.bypassed,
+                    configured_bypassed: slot.bypassed,
+                    plugin: previous.plugin.take(),
+                    failed: previous.failed,
+                    fault: previous.fault,
+                    process_failure: previous.process_failure,
+                    ..base
+                };
+            }
+            let preloaded_plugin = match preloaded.remove(&preload_key(chain_key, &slot.id)) {
+                // Signature must match the slot's current
+                // path|classId; a stale preload for a re-pointed
+                // slot is retired off the audio loop, never
+                // attached and never dropped here.
+                Some((signature, plugin)) if signature == base.signature => Some(plugin),
+                Some((_, plugin)) => {
+                    vst3::retire_plugin(plugin);
+                    None
+                }
+                None => None,
+            };
+            if let Some(plugin) = preloaded_plugin {
                 return ChainSlot { bypassed: slot.bypassed, configured_bypassed: slot.bypassed, plugin: Some(plugin), ..base };
             }
             // Never load synchronously on the audio loop: a missing
@@ -5461,6 +6450,85 @@ fn process_retry_cooldown_blocks(failures: u32) -> u32 {
     (200u32 << shift).min(6000)
 }
 
+/// Consecutive process() success blocks (5 ms each) that
+/// clear a failure run: 5 s, the respawn backoff cap. One
+/// successful block used to clear the run instantly, so a
+/// fail -> cooldown -> one good block -> fail flap retried
+/// at the 1 s cooldown floor forever, never reached the
+/// rebuild threshold, and re-emitted load-failed every
+/// cycle. Brief success still sounds (fault clears at
+/// once); only the failure run / cooldown growth / report
+/// episode wait for sustained success.
+const PROCESS_SUCCESS_CLEAR_BLOCKS: u32 = 1_000;
+
+/// One slot's process() failure discipline: failure run,
+/// fault-silence cooldown, rebuild request, sustained-
+/// success clear, and once-per-episode reporting (the
+/// capture reason-episode discipline: first failure and
+/// the rebuild-threshold crossing report, same-reason
+/// repeats aggregate as suppressedRepeats on the next
+/// report instead of re-emitting every cooldown cycle).
+#[derive(Default)]
+struct ProcessFailureState {
+    failures: u32,
+    cooldown_blocks: u32,
+    needs_rebuild: bool,
+    success_blocks: u32,
+    reported: bool,
+    rebuild_reported: bool,
+    suppressed_repeats: u64,
+}
+
+impl ProcessFailureState {
+    /// Fresh instance attached / rebuild started: the run
+    /// and episode end. Suppressed repeats stay pending so
+    /// the next report still carries the aggregated count.
+    fn reset_fresh_instance(&mut self) {
+        self.failures = 0;
+        self.cooldown_blocks = 0;
+        self.needs_rebuild = false;
+        self.success_blocks = 0;
+        self.reported = false;
+        self.rebuild_reported = false;
+    }
+
+    fn note_success(&mut self) {
+        self.success_blocks = self
+            .success_blocks
+            .saturating_add(1)
+            .min(PROCESS_SUCCESS_CLEAR_BLOCKS);
+        if self.success_blocks >= PROCESS_SUCCESS_CLEAR_BLOCKS {
+            self.failures = 0;
+            self.success_blocks = 0;
+            self.reported = false;
+            self.rebuild_reported = false;
+        }
+    }
+
+    /// Record one process() failure. Returns the aggregated
+    /// suppressed count when this failure reports (first of
+    /// the episode, or the rebuild-threshold crossing), or
+    /// None when it aggregates silently.
+    fn note_failure(&mut self) -> Option<u64> {
+        self.success_blocks = 0;
+        self.failures = self.failures.saturating_add(1);
+        self.cooldown_blocks = process_retry_cooldown_blocks(self.failures);
+        if self.failures >= PROCESS_FAILURE_REBUILD_AFTER {
+            self.needs_rebuild = true;
+        }
+        if !self.reported || (self.needs_rebuild && !self.rebuild_reported) {
+            self.reported = true;
+            if self.needs_rebuild {
+                self.rebuild_reported = true;
+            }
+            Some(std::mem::take(&mut self.suppressed_repeats))
+        } else {
+            self.suppressed_repeats = self.suppressed_repeats.saturating_add(1);
+            None
+        }
+    }
+}
+
 /// Run a loaded external instance for one block, crossfading
 /// against the raw dry input while a manual-bypass fade is in
 /// flight, and do the process()-failure bookkeeping either
@@ -5511,7 +6579,11 @@ fn run_plugin_slot(slot: &mut ChainSlot, block: &mut [f32], events: &EventSink) 
         }
     };
     if processed {
-        slot.process_failures = 0;
+        // Sounding again clears the fault at once; the
+        // failure run clears only on sustained success
+        // (note_success), so flapping keeps growing the
+        // cooldown and still reaches the rebuild threshold.
+        slot.process_failure.note_success();
         slot.fault = false;
         if slot.plugin_fade.is_some_and(|fade| !fade.active(bypassed)) {
             slot.plugin_fade = None;
@@ -5520,20 +6592,18 @@ fn run_plugin_slot(slot: &mut ChainSlot, block: &mut [f32], events: &EventSink) 
         slot.plugin_fade = None;
         slot.failed = true;
         slot.fault = true;
-        slot.process_failures += 1;
-        slot.process_cooldown_blocks = process_retry_cooldown_blocks(slot.process_failures);
-        if slot.process_failures >= PROCESS_FAILURE_REBUILD_AFTER {
-            slot.needs_rebuild = true;
+        if let Some(suppressed_repeats) = slot.process_failure.note_failure() {
+            events(serde_json::json!({
+                "type": "load-failed",
+                "slotId": slot.slot_id,
+                "reason": format!(
+                    "process() returned failure (stage=process, attempt {}); track silenced, retrying with backoff{}, not blacklisted",
+                    slot.process_failure.failures,
+                    if slot.process_failure.needs_rebuild { ", rebuilding instance" } else { "" }
+                ),
+                "suppressedRepeats": suppressed_repeats,
+            }));
         }
-        events(serde_json::json!({
-            "type": "load-failed",
-            "slotId": slot.slot_id,
-            "reason": format!(
-                "process() returned failure (stage=process, attempt {}); track silenced, retrying with backoff{}, not blacklisted",
-                slot.process_failures,
-                if slot.needs_rebuild { ", rebuilding instance" } else { "" }
-            ),
-        }));
     }
     processed
 }
@@ -5643,8 +6713,8 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
         // A non-OK tresult is NOT a confirmed crash and never
         // blacklists from here.
         if slot.failed && slot.plugin.is_some() {
-            if slot.process_cooldown_blocks > 0 {
-                slot.process_cooldown_blocks -= 1;
+            if slot.process_failure.cooldown_blocks > 0 {
+                slot.process_failure.cooldown_blocks -= 1;
                 prev_out_db = Some(slot.diag_out_db);
                 continue;
             }
@@ -5716,9 +6786,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         }];
         assert!(ensure_editor_chain_slot(&mut chain, &config.slots, 16, "new"));
@@ -5997,9 +7065,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         }];
         // Bypass on + new threshold: same processor instance, flag set.
@@ -6102,9 +7168,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         };
         let mut block = vec![0.5, 0.5];
@@ -6140,9 +7204,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         };
         let mut block = vec![0.5, 0.5];
@@ -6162,9 +7224,6 @@ mod editor_slot_tests {
         // combination blocks with a named reason (no -12 dB
         // attenuated resend). An IF/TotalMix loopback input
         // pair (no own playback) shares on any playback route.
-        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = captured.clone();
-        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
         let designated = |kind: &str, group: Option<&str>| config::CaptureInputConfig {
             source_id: String::new(),
             input_kind: kind.into(),
@@ -6227,8 +7286,8 @@ mod editor_slot_tests {
             ShareProof::Proven
         );
         assert_eq!(
-            audio_share_capture_kind(&config, &events),
-            Some(CaptureKind::RenderLoopback {
+            audio_share_capture_kind(&config),
+            Ok(CaptureKind::RenderLoopback {
                 device_id: Some("{dev}".into()),
             })
         );
@@ -6257,8 +7316,8 @@ mod editor_slot_tests {
             );
         }
         assert_eq!(
-            audio_share_capture_kind(&config, &events),
-            Some(CaptureKind::Endpoint {
+            audio_share_capture_kind(&config),
+            Ok(CaptureKind::Endpoint {
                 device_id: Some("{dev}".into()),
                 channel_pair_start: 2,
             })
@@ -6292,6 +7351,22 @@ mod editor_slot_tests {
                 );
             }
         }
+        // Incomplete identity never proves separation:
+        // process without pid/name, capture without device.
+        let mut incomplete_process = designated("wasapi-process-loopback", Some("process-loopback"));
+        incomplete_process.device_id = None;
+        config.settings.audio_share_output = Some(incomplete_process);
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(&config, PlaybackRoute::Default, None)),
+            "designated-identity-incomplete"
+        );
+        let mut incomplete_capture = designated("wasapi-loopback", Some("capture"));
+        incomplete_capture.device_id = None;
+        config.settings.audio_share_output = Some(incomplete_capture);
+        assert_eq!(
+            blocked_code(audio_share_separation_proof(&config, PlaybackRoute::Default, None)),
+            "designated-identity-incomplete"
+        );
         // A named IF/TotalMix pair still proves (user routing).
         let mut totalmix = designated("wasapi-loopback", Some("capture"));
         totalmix.device_name = Some("Loopback 1-2 (TotalMix)".into());
@@ -6300,6 +7375,20 @@ mod editor_slot_tests {
             audio_share_separation_proof(&config, PlaybackRoute::Explicit, None),
             ShareProof::Proven
         );
+    }
+
+    #[test]
+    fn hop_peak_buckets_and_audible_threshold() {
+        let mut hop = HopPeak::default();
+        // silent, residue (<-80dB), audible, loud
+        hop.observe(&[0.0, 0.0, 0.00001, 0.0, 0.001, 0.0, 0.5, -0.5]);
+        assert_eq!(hop.frames, 4);
+        assert_eq!(hop.audible_frames, 2);
+        assert_eq!(hop.buckets, [1, 1, 1, 0, 1]);
+        assert!(hop.json()["peakDb"].as_f64().unwrap() > -7.0);
+        hop.reset_recent();
+        assert_eq!(hop.recent_audible_frames, 0);
+        assert_eq!(hop.audible_frames, 2);
     }
 
     #[test]
@@ -6397,6 +7486,34 @@ mod editor_slot_tests {
             suppression_counter_transition("structural", "signal-proven"),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn share_send_gate_requires_proven_and_established() {
+        // Full truth table: only needed && proven &&
+        // established is live (send + suppression + display
+        // all derive from this one verdict).
+        assert_eq!(share_send_gate(true, true, true), ShareSendGate::Live);
+        assert!(share_send_gate(true, true, true).live());
+        assert_eq!(share_send_gate(true, true, true).code(), "live");
+        // Contradictory tuples are rejected by name, never
+        // accepted on either leg alone.
+        for (needed, proven, established, code) in [
+            (true, true, false, "proven-without-established"),
+            (true, false, true, "established-without-proven"),
+            (true, false, false, "neither-proven-nor-established"),
+            (false, true, true, "established-without-need"),
+            (false, false, true, "established-without-need"),
+            (false, true, false, "proven-without-need"),
+            (false, false, false, "share-not-needed"),
+        ] {
+            let gate = share_send_gate(needed, proven, established);
+            assert!(!gate.live(), "{needed} {proven} {established}");
+            assert_eq!(gate.code(), code);
+            // A rejected gate also keeps the Discord bus on
+            // the Master-only mark (no direct-share content).
+            assert_eq!(discord_pcm_bus(gate.live()), 253);
+        }
     }
 
     #[test]
@@ -6600,17 +7717,23 @@ mod editor_slot_tests {
         }
         assert_eq!(last_interval, 5000, "backoff reaches the 5 s cap");
         assert_eq!(retry.attempts, retry.failed_attempts);
-        // Success re-arms immediately and clears the failure
-        // run; counters stay cumulative.
+        // Establishment clears the failure run only once
+        // sustained for the backoff cap; counters stay
+        // cumulative. (The flap cadence itself is pinned by
+        // share_spawn_established_flap_grows_backoff_until_sustained.)
         retry.on_attempt();
-        retry.on_success();
+        retry.note_established(true, now);
+        assert_eq!(retry.failures, 12, "brief establishment keeps the run");
+        retry.note_established(true, now + RESPAWN_BACKOFF_CAP_MS);
+        assert_eq!(retry.failures, 0, "sustained establishment clears it");
         assert!(retry.due("dev|default", now));
         assert_eq!(retry.failed_attempts + 1, retry.attempts);
         // A new designation attempts at once even mid-backoff.
         retry.on_failure(now, ShareSpawnFailureReason::KindUnresolved);
         assert!(!retry.due("dev|default", now));
         assert!(retry.due("other|default", now), "key change re-arms");
-        // Reset (proof return / rebuild / not needed) too.
+        // Reset (rebuild / not needed) too; proof return
+        // re-arms the backoff only (reset_backoff).
         retry.on_failure(now, ShareSpawnFailureReason::KindUnresolved);
         retry.reset();
         assert!(retry.due("other|default", now));
@@ -6619,6 +7742,288 @@ mod editor_slot_tests {
         assert_eq!(retry.kind_unresolved + retry.thread_not_started + retry.thread_finished, retry.failed_attempts);
         assert_eq!(retry.thread_finished, 1);
         assert_eq!(retry.last_failure_reason, "thread-finished");
+    }
+
+    #[test]
+    fn share_kind_failure_reports_once_per_reason_episode() {
+        // Regression: an unresolved share kind was
+        // re-resolved on every spawn-backoff retry and each
+        // retry re-emitted the error and re-counted the
+        // identity refusal, unbounded. Now one report per
+        // reason episode (the zombie discipline), repeats
+        // aggregate, a reason change reports once carrying
+        // the aggregated count, resolution success and a
+        // key change end the episode, and proof-return
+        // backoff reset does not.
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
+        let mut retry = ShareSpawnRetry::default();
+        assert!(retry.due("dev|default", 0));
+        let uncoded = |message: &str| {
+            CaptureKindFailure::unresolved(None, message.to_string())
+        };
+        for _ in 0..6 {
+            retry.kind_failure(&uncoded("app output not selected"), &events);
+        }
+        {
+            let reported = captured.lock().unwrap();
+            assert_eq!(reported.len(), 1, "one report per episode: {reported:?}");
+            assert_eq!(reported[0]["source"], "audio-share");
+            assert_eq!(reported[0]["suppressedRepeats"], 0);
+        }
+        assert_eq!(retry.kind_emitted_events, 1);
+        assert_eq!(retry.kind_suppressed_events, 5);
+        // Proof-return backoff reset keeps the episode:
+        // proof flapping must not re-emit the same failure.
+        retry.reset_backoff();
+        retry.kind_failure(&uncoded("app output not selected"), &events);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(retry.kind_suppressed_events, 6);
+        // Reason change reports once, carrying the count.
+        retry.kind_failure(&uncoded("virtual device"), &events);
+        {
+            let reported = captured.lock().unwrap();
+            assert_eq!(reported.len(), 2);
+            assert_eq!(reported[1]["suppressedRepeats"], 6);
+        }
+        // Resolution success ends the episode.
+        retry.kind_resolved();
+        retry.kind_failure(&uncoded("virtual device"), &events);
+        assert_eq!(captured.lock().unwrap().len(), 3);
+        // A key change (re-designation) ends it too.
+        assert!(retry.due("other|default", 0));
+        retry.kind_failure(&uncoded("virtual device"), &events);
+        let reported = captured.lock().unwrap();
+        assert_eq!(reported.len(), 4, "new designation reports afresh");
+        assert_eq!(reported[3]["suppressedRepeats"], 0);
+        assert_eq!(retry.kind_emitted_events, 4);
+    }
+
+    #[test]
+    fn share_spawn_established_flap_grows_backoff_until_sustained() {
+        // Regression: on_success cleared the spawn backoff
+        // the first tick the capture was established, so
+        // established -> finished flapping respawned at the
+        // 250 ms floor forever. Now brief establishment
+        // keeps the entry and the backoff grows
+        // 250 -> 500 -> 1000 ms; only establishment
+        // sustained for the 5 s cap clears it.
+        let mut retry = ShareSpawnRetry::default();
+        assert!(retry.due("dev|default", 0));
+        retry.on_attempt();
+        retry.on_failure(0, ShareSpawnFailureReason::ThreadFinished);
+        assert_eq!(retry.next_attempt_ms, 250);
+        // Spawned at 250, established briefly, finished at
+        // 400: the failure records on top, backoff 500 ms.
+        retry.note_established(true, 300);
+        retry.note_established(false, 400);
+        retry.on_attempt();
+        retry.on_failure(400, ShareSpawnFailureReason::ThreadFinished);
+        assert_eq!(retry.next_attempt_ms, 900, "flap grows to 500 ms");
+        // Again: established blip, finished, backoff 1000 ms.
+        retry.note_established(true, 950);
+        retry.note_established(false, 1_000);
+        retry.on_attempt();
+        retry.on_failure(1_000, ShareSpawnFailureReason::ThreadFinished);
+        assert_eq!(retry.next_attempt_ms, 2_000, "flap grows to 1000 ms");
+        // Sustained establishment: one ms short keeps the
+        // run, the full cap clears it.
+        retry.note_established(true, 2_000);
+        retry.note_established(true, 2_000 + RESPAWN_BACKOFF_CAP_MS - 1);
+        assert_eq!(retry.failures, 3, "one ms short still keeps it");
+        retry.note_established(true, 2_000 + RESPAWN_BACKOFF_CAP_MS);
+        assert_eq!(retry.failures, 0, "sustained establishment clears it");
+        assert!(retry.due("dev|default", 2_000 + RESPAWN_BACKOFF_CAP_MS));
+    }
+
+    #[test]
+    fn share_refusal_parks_until_key_moves_on() {
+        // Regression: a share capture ending in an identity
+        // refusal was retired and respawned on the backoff,
+        // re-refusing (and re-emitting / re-counting) the
+        // same designation forever. It parks under its key
+        // instead, like mic/additional refusals.
+        use capture::TerminalCause;
+        let park = share_finished_disposition(
+            TerminalCause::Refusal,
+            true,
+            true,
+            None,
+            "dev|default",
+        );
+        assert_eq!(park, ShareFinishedDisposition::ParkRefusal);
+        assert_eq!(
+            share_finished_disposition(
+                TerminalCause::Refusal,
+                true,
+                true,
+                Some("dev|default"),
+                "dev|default"
+            ),
+            ShareFinishedDisposition::AlreadyParked,
+            "parked ticks neither re-count nor respawn"
+        );
+        assert_eq!(
+            share_finished_disposition(
+                TerminalCause::Refusal,
+                true,
+                true,
+                Some("dev|default"),
+                "other|default"
+            ),
+            ShareFinishedDisposition::RetireOnly,
+            "key change retires the park so the new designation spawns"
+        );
+        // Zombie / panic finishes still retry on the backoff.
+        assert_eq!(
+            share_finished_disposition(TerminalCause::Zombie, true, true, None, "dev|default"),
+            ShareFinishedDisposition::RetireRetry
+        );
+        // Not needed / not proven: retire only, no retry.
+        assert_eq!(
+            share_finished_disposition(TerminalCause::Zombie, false, true, None, "dev|default"),
+            ShareFinishedDisposition::RetireOnly
+        );
+        assert_eq!(
+            share_finished_disposition(TerminalCause::Refusal, true, false, None, "dev|default"),
+            ShareFinishedDisposition::RetireOnly
+        );
+    }
+
+    #[test]
+    fn process_failure_flap_grows_cooldown_and_reports_once_per_episode() {
+        // Regression: one successful block cleared the
+        // process() failure run, so fail -> cooldown -> one
+        // good block -> fail flapping stayed at the 1 s
+        // cooldown floor, never rebuilt, and re-emitted
+        // load-failed every cycle.
+        let mut state = ProcessFailureState::default();
+        assert_eq!(state.note_failure(), Some(0), "first failure reports");
+        assert_eq!(state.cooldown_blocks, 200, "1 s cooldown");
+        // Brief success does not clear the run.
+        state.note_success();
+        assert_eq!(state.note_failure(), None, "same episode aggregates");
+        assert_eq!(state.failures, 2);
+        assert_eq!(state.cooldown_blocks, 400, "flap grows the cooldown");
+        state.note_success();
+        assert_eq!(state.note_failure(), None);
+        assert_eq!(state.cooldown_blocks, 800);
+        state.note_success();
+        assert_eq!(state.note_failure(), None);
+        assert!(!state.needs_rebuild);
+        // Fifth failure crosses the rebuild threshold: that
+        // reason change reports, carrying suppressed repeats.
+        state.note_success();
+        assert_eq!(state.note_failure(), Some(3));
+        assert!(state.needs_rebuild, "flap still reaches rebuild");
+        // Sustained success clears the run and the episode.
+        let mut state = ProcessFailureState::default();
+        assert_eq!(state.note_failure(), Some(0));
+        for _ in 0..PROCESS_SUCCESS_CLEAR_BLOCKS - 1 {
+            state.note_success();
+        }
+        assert_eq!(state.failures, 1, "one block short keeps the run");
+        state.note_success();
+        assert_eq!(state.failures, 0, "sustained success clears it");
+        assert_eq!(state.note_failure(), Some(0), "new episode reports");
+        assert_eq!(state.cooldown_blocks, 200, "cooldown back at the floor");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reused_instance_keeps_process_failure_discipline_across_rebuild() {
+        // Regression (06 re-audit of 51be0666): rebuild_chain
+        // reused the live instance but built the new slot from
+        // the default base, so a reorder / unrelated rebuild
+        // instantly cleared the failure run, cooldown and
+        // report episode of the SAME instance -- the flap
+        // discipline note_success enforces was bypassed by
+        // rebuilding the chain around it. Only a freshly
+        // loaded instance starts clean.
+        let mut config = EngineConfig::default();
+        config.slots = vec![slot("ext")];
+        let signature = slot_signature(&config.slots[0]);
+        let events: EventSink = Arc::new(|_| {});
+        let old = vec![ChainSlot {
+            slot_id: "ext".into(),
+            signature: signature.clone(),
+            bypassed: false,
+            plugin: Some(LoadedPlugin::dummy_for_test()),
+            builtin: None,
+            builtin_processor: None,
+            failed: true,
+            fault: true,
+            loading: false,
+            configured_bypassed: false,
+            diag_in_db: -120.0,
+            diag_out_db: -120.0,
+            diag_processed: false,
+            held_builtin_gr_db: 0.0,
+            held_builtin_clip: false,
+            held_builtin_in_db: -120.0,
+            held_builtin_out_db: -120.0,
+            held_builtin_gate_open: None,
+            process_failure: ProcessFailureState {
+                failures: 3,
+                cooldown_blocks: 800,
+                needs_rebuild: false,
+                success_blocks: 10,
+                reported: true,
+                rebuild_reported: false,
+                suppressed_repeats: 2,
+            },
+            plugin_fade: None,
+        }];
+        let mut rebuilt = rebuild_chain(
+            &config,
+            &config.slots,
+            config::TRACK_INSERT_CAPACITY,
+            "voice",
+            true,
+            None,
+            &events,
+            old,
+            &mut HashMap::new(),
+        );
+        assert_eq!(rebuilt.len(), 1);
+        let slot = &mut rebuilt[0];
+        assert!(slot.plugin.is_some(), "same instance reused");
+        assert!(slot.failed && slot.fault, "fault silence survives the rebuild");
+        assert_eq!(slot.process_failure.failures, 3, "failure run not cleared");
+        assert_eq!(slot.process_failure.cooldown_blocks, 800, "cooldown not cleared");
+        assert!(slot.process_failure.reported, "report episode not cleared");
+        assert_eq!(slot.process_failure.suppressed_repeats, 2);
+        // The carried-over run still clears only on sustained
+        // success: 10 banked + 989 = one block short.
+        for _ in 0..PROCESS_SUCCESS_CLEAR_BLOCKS - 11 {
+            slot.process_failure.note_success();
+        }
+        assert_eq!(slot.process_failure.failures, 3, "one block short keeps the run");
+        slot.process_failure.note_success();
+        assert_eq!(slot.process_failure.failures, 0, "sustained success clears it");
+        // A freshly preloaded instance starts clean.
+        let mut preloaded: HashMap<String, (String, LoadedPlugin)> = [(
+            preload_key("voice", "ext"),
+            (signature, LoadedPlugin::dummy_for_test()),
+        )]
+        .into_iter()
+        .collect();
+        let rebuilt = rebuild_chain(
+            &config,
+            &config.slots,
+            config::TRACK_INSERT_CAPACITY,
+            "voice",
+            true,
+            None,
+            &events,
+            Vec::new(),
+            &mut preloaded,
+        );
+        assert!(rebuilt[0].plugin.is_some());
+        assert!(!rebuilt[0].failed && !rebuilt[0].fault);
+        assert_eq!(rebuilt[0].process_failure.failures, 0);
+        assert_eq!(rebuilt[0].process_failure.cooldown_blocks, 0);
     }
 
     #[test]
@@ -6646,6 +8051,510 @@ mod editor_slot_tests {
         assert_eq!(captures.spawn_pending(&events, &ring, &None), vec!["voice-mic"]);
         assert!(captures.mic.is_some());
         assert!(captures.retiring_no_send_sources().is_empty());
+        if let Some(handle) = captures.mic.take() {
+            handle.request_stop();
+            handle.reap();
+        }
+    }
+
+    #[test]
+    fn terminal_zombie_mic_and_additional_reap_and_respawn() {
+        // Finished zombie mic + additional: reaped (join
+        // counted) and respawned under the same selection
+        // instead of parking no-input/no-send. An identity
+        // refusal beside them stays parked until reselect.
+        let events: EventSink = Arc::new(|_| {});
+        let mut mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        mic_ring.set_terminal(capture::TerminalCause::Zombie);
+        let (mic_handle, _) = CaptureHandle::for_test(true);
+        let add_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        add_ring.set_terminal(capture::TerminalCause::Zombie);
+        let (add_handle, _) = CaptureHandle::for_test(true);
+        let refusal_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        refusal_ring.set_terminal(capture::TerminalCause::Refusal);
+        let (refusal_handle, _) = CaptureHandle::for_test(true);
+        for handle in [&mic_handle, &add_handle, &refusal_handle] {
+            while !handle.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let mut captures = Captures {
+            mic: Some(mic_handle),
+            mixer_inputs: vec![
+                ("additional".to_string(), Some(add_handle), add_ring, true),
+                (
+                    "refused".to_string(),
+                    Some(refusal_handle),
+                    refusal_ring,
+                    false,
+                ),
+            ],
+            ..Default::default()
+        };
+        let kind = |_: &str| {
+            Ok(CaptureKind::Endpoint {
+                device_id: None,
+                channel_pair_start: 0,
+            })
+        };
+        let spawned = captures.respawn_terminal_zombies(
+            10_000,
+            true,
+            &mut mic_ring,
+            &None,
+            &events,
+            &kind,
+        );
+        assert_eq!(spawned, vec!["voice-mic", "additional"]);
+        assert!(captures.mic.is_some(), "mic respawned, not parked");
+        assert!(
+            captures.mixer_inputs[0].1.is_some(),
+            "additional respawned, not parked"
+        );
+        assert!(
+            captures.mixer_inputs[1].1.is_some(),
+            "refusal handle untouched (parked until reselect)"
+        );
+        assert_eq!(
+            captures.retiring_reaped_events, 2,
+            "both zombie joins counted"
+        );
+        // Repeat zombie before establishment backs off: the
+        // next respawn waits out the 250 ms floor.
+        if let Some(handle) = captures.mic.take() {
+            handle.request_stop();
+            handle.reap();
+        }
+        mic_ring.set_terminal(capture::TerminalCause::Zombie);
+        let (again, _) = CaptureHandle::for_test(true);
+        while !again.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        captures.mic = Some(again);
+        assert!(captures
+            .respawn_terminal_zombies(10_100, true, &mut mic_ring, &None, &events, &kind)
+            .is_empty());
+        assert_eq!(
+            captures
+                .respawn_terminal_zombies(10_250, true, &mut mic_ring, &None, &events, &kind),
+            vec!["voice-mic"]
+        );
+        // Establishment clears the backoff entry only once
+        // sustained for the full clear window: a brief
+        // established observation keeps it (flapping must
+        // not restart as a first attempt).
+        if let Some(handle) = captures.mic.take() {
+            handle.request_stop();
+            handle.reap();
+        }
+        let (live, release) = CaptureHandle::for_test(false);
+        mic_ring.set_activity(capture::CaptureActivity::Opened);
+        captures.mic = Some(live);
+        captures.respawn_terminal_zombies(20_000, true, &mut mic_ring, &None, &events, &kind);
+        assert!(
+            captures.zombie_respawn.contains_key("voice-mic"),
+            "brief establishment does not clear the backoff"
+        );
+        captures.respawn_terminal_zombies(
+            20_000 + ZOMBIE_ESTABLISHED_CLEAR_MS - 1,
+            true,
+            &mut mic_ring,
+            &None,
+            &events,
+            &kind,
+        );
+        assert!(
+            captures.zombie_respawn.contains_key("voice-mic"),
+            "one ms short of the sustain window still keeps it"
+        );
+        captures.respawn_terminal_zombies(
+            20_000 + ZOMBIE_ESTABLISHED_CLEAR_MS,
+            true,
+            &mut mic_ring,
+            &None,
+            &events,
+            &kind,
+        );
+        assert!(
+            !captures.zombie_respawn.contains_key("voice-mic"),
+            "sustained establishment clears the backoff"
+        );
+        release.store(true, Ordering::SeqCst);
+        if let Some(handle) = captures.mic.take() {
+            handle.reap();
+        }
+        for (_, handle, _, _) in captures.mixer_inputs.drain(..) {
+            if let Some(handle) = handle {
+                handle.request_stop();
+                handle.reap();
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_zombie_reresolve_failure_reports_once_per_reason_episode() {
+        // Regression: an unresolved additional kind was
+        // re-resolved on every backoff retry and each retry
+        // re-emitted the error event and re-counted the
+        // identity refusal, unbounded (the 5 s backoff cap
+        // still repeats forever). Now one report per reason
+        // episode, same-reason repeats aggregated, a reason
+        // change reports once carrying the aggregated count,
+        // and resolution success ends the episode. The
+        // normal rebuild path still reports every failure.
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
+        let stage_events = |captured: &Arc<Mutex<Vec<serde_json::Value>>>| {
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.get("stage").is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // target-name-missing / -mismatch are recorded only
+        // through capture_kind_for / the episode gate, so
+        // their global counters are exact deltas here.
+        let refusals_before = capture::identity_refusal_stats();
+        let add_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        add_ring.set_terminal(capture::TerminalCause::Zombie);
+        let (add_handle, _) = CaptureHandle::for_test(true);
+        while !add_handle.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut captures = Captures {
+            mixer_inputs: vec![("additional".to_string(), Some(add_handle), add_ring, true)],
+            ..Default::default()
+        };
+        let mut mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        let calls = Arc::new(AtomicU64::new(0));
+        let failing = |stage: &'static str| {
+            let calls = calls.clone();
+            move |_: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(CaptureKindFailure::unresolved(
+                    Some(stage),
+                    format!("refused: {stage}"),
+                ))
+            }
+        };
+        let missing = failing("target-name-missing");
+        // First failure reports; a not-yet-due tick does not
+        // even re-resolve.
+        assert!(captures
+            .respawn_terminal_zombies(10_000, false, &mut mic_ring, &None, &events, &missing)
+            .is_empty());
+        assert!(captures
+            .respawn_terminal_zombies(10_100, false, &mut mic_ring, &None, &events, &missing)
+            .is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "backoff holds re-resolution");
+        // Same reason on the whole backoff cadence (250 ms
+        // doubling to the 5 s cap): no further report, no
+        // further identity-refusal count, repeats aggregate.
+        for now_ms in [10_250, 10_750, 11_750, 13_750, 17_750] {
+            assert!(captures
+                .respawn_terminal_zombies(now_ms, false, &mut mic_ring, &None, &events, &missing)
+                .is_empty());
+        }
+        let reported = stage_events(&captured);
+        assert_eq!(reported.len(), 1, "one report per reason episode: {reported:?}");
+        assert_eq!(reported[0]["stage"], "target-name-missing");
+        assert_eq!(reported[0]["suppressedRepeats"], 0);
+        assert_eq!(captures.zombie_reresolve_emitted_events, 1);
+        assert_eq!(captures.zombie_reresolve_suppressed_events, 5);
+        let refusals = capture::identity_refusal_stats();
+        assert_eq!(
+            refusals.by_kind[6] - refusals_before.by_kind[6],
+            1,
+            "identity refusal counted once per episode, not per retry"
+        );
+        assert_eq!(refusals.by_kind[5], refusals_before.by_kind[5]);
+        // Reason change reports once, carrying the aggregated
+        // suppressed count; its own repeats then aggregate.
+        let mismatch = failing("target-name-mismatch");
+        assert!(captures
+            .respawn_terminal_zombies(22_750, false, &mut mic_ring, &None, &events, &mismatch)
+            .is_empty());
+        assert!(captures
+            .respawn_terminal_zombies(27_750, false, &mut mic_ring, &None, &events, &mismatch)
+            .is_empty());
+        let reported = stage_events(&captured);
+        assert_eq!(reported.len(), 2, "reason change reports once: {reported:?}");
+        assert_eq!(reported[1]["stage"], "target-name-mismatch");
+        assert_eq!(reported[1]["suppressedRepeats"], 5);
+        assert_eq!(captures.zombie_reresolve_emitted_events, 2);
+        assert_eq!(captures.zombie_reresolve_suppressed_events, 6);
+        assert_eq!(
+            capture::identity_refusal_stats().by_kind[5] - refusals_before.by_kind[5],
+            1
+        );
+        // Resolution success ends the episode and respawns.
+        let ok = |_: &str| {
+            Ok(CaptureKind::Endpoint {
+                device_id: None,
+                channel_pair_start: 0,
+            })
+        };
+        assert_eq!(
+            captures.respawn_terminal_zombies(32_750, false, &mut mic_ring, &None, &events, &ok),
+            vec!["additional"]
+        );
+        assert!(
+            captures.zombie_reresolve_episodes.is_empty(),
+            "resolution success ends the episode"
+        );
+        // The same reason failing again after success is a
+        // new episode and reports afresh.
+        if let Some(handle) = captures.mixer_inputs[0].1.take() {
+            handle.request_stop();
+            handle.reap();
+        }
+        captures.mixer_inputs[0]
+            .2
+            .set_terminal(capture::TerminalCause::Zombie);
+        let (again, _) = CaptureHandle::for_test(true);
+        while !again.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        captures.mixer_inputs[0].1 = Some(again);
+        assert!(captures
+            .respawn_terminal_zombies(37_750, false, &mut mic_ring, &None, &events, &mismatch)
+            .is_empty());
+        let reported = stage_events(&captured);
+        assert_eq!(reported.len(), 3, "new episode reports afresh: {reported:?}");
+        assert_eq!(reported[2]["suppressedRepeats"], 0);
+        assert_eq!(
+            capture::identity_refusal_stats().by_kind[5] - refusals_before.by_kind[5],
+            2
+        );
+        // Normal rebuild path unchanged: capture_kind_for
+        // reports (and counts) every failure, no thinning.
+        let mut config = EngineConfig::default();
+        config.own_process_id = Some(424_242);
+        let input = config::CaptureInputConfig {
+            source_id: "additional".into(),
+            input_kind: "wasapi-process-loopback".into(),
+            input_group: Some("process-loopback".into()),
+            device_id: None,
+            target_process_id: Some(424_243),
+            target_process_name: None,
+            channel_pair_start: Some(0),
+            device_name: None,
+        };
+        let processes = vec![config::ProcessInfo {
+            pid: 424_243,
+            parent_pid: 1,
+            name: "app".into(),
+            aliases: Vec::new(),
+        }];
+        for _ in 0..2 {
+            assert!(capture_kind_for(&input, &config, &events, &processes, "additional").is_none());
+        }
+        assert_eq!(
+            stage_events(&captured).len(),
+            5,
+            "rebuild path emits every failure"
+        );
+        assert_eq!(
+            capture::identity_refusal_stats().by_kind[6] - refusals_before.by_kind[6],
+            3,
+            "rebuild path counts every identity refusal"
+        );
+        for (_, handle, _, _) in captures.mixer_inputs.drain(..) {
+            if let Some(handle) = handle {
+                handle.request_stop();
+                handle.reap();
+            }
+        }
+    }
+
+    #[test]
+    fn zombie_reresolve_gate_aggregates_uncoded_and_ignores_not_needed() {
+        // Uncoded failures key their episode on the message;
+        // an identity refusal keys on its stage alone (own-
+        // message variants are one reason); a source no
+        // longer needed reports nothing and neither starts
+        // nor ends an episode.
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
+        let mut captures = Captures::default();
+        let uncoded = |message: &str| {
+            CaptureKindFailure::unresolved(None, message.to_string())
+        };
+        captures.zombie_reresolve_failure("additional", &uncoded("virtual device"), &events);
+        captures.zombie_reresolve_failure("additional", &uncoded("virtual device"), &events);
+        captures.zombie_reresolve_failure("additional", &CaptureKindFailure::not_needed(), &events);
+        captures.zombie_reresolve_failure("additional", &uncoded("virtual device"), &events);
+        {
+            let reported = captured.lock().unwrap();
+            assert_eq!(reported.len(), 1, "same message aggregates: {reported:?}");
+            assert!(reported[0].get("stage").is_none(), "uncoded stays uncoded");
+        }
+        assert_eq!(captures.zombie_reresolve_suppressed_events, 2);
+        captures.zombie_reresolve_failure("additional", &uncoded("no app selected"), &events);
+        let coded = |message: &str| {
+            CaptureKindFailure::unresolved(
+                Some("target-not-selected"),
+                message.to_string(),
+            )
+        };
+        captures.zombie_reresolve_failure("additional", &coded("self"), &events);
+        captures.zombie_reresolve_failure("additional", &coded("child process"), &events);
+        let reported = captured.lock().unwrap();
+        assert_eq!(reported.len(), 3, "reason changes report once: {reported:?}");
+        assert_eq!(reported[1]["suppressedRepeats"], 2);
+        assert_eq!(reported[2]["stage"], "target-not-selected");
+        assert_eq!(captures.zombie_reresolve_emitted_events, 3);
+        assert_eq!(captures.zombie_reresolve_suppressed_events, 3);
+        // Episodes are per source: another source failing
+        // with the open reason still reports its own.
+        drop(reported);
+        captures.zombie_reresolve_failure("other", &coded("self"), &events);
+        assert_eq!(captured.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn terminal_zombie_established_flap_grows_backoff_until_sustained() {
+        // Regression: establishment cleared the respawn
+        // backoff instantly, so established -> zombie
+        // flapping respawned at once forever as a "first"
+        // attempt. Now only establishment sustained for the
+        // clear window (the backoff cap: outliving the
+        // longest retry interval) clears it; a zombie
+        // before that records on top and the backoff grows.
+        assert_eq!(ZOMBIE_ESTABLISHED_CLEAR_MS, RESPAWN_BACKOFF_CAP_MS);
+        let events: EventSink = Arc::new(|_| {});
+        let kind = |_: &str| {
+            Ok(CaptureKind::Endpoint {
+                device_id: None,
+                channel_pair_start: 0,
+            })
+        };
+        let zombie_mic = |captures: &mut Captures, mic_ring: &Arc<Ring>| {
+            if let Some(handle) = captures.mic.take() {
+                handle.request_stop();
+                handle.reap();
+            }
+            mic_ring.set_terminal(capture::TerminalCause::Zombie);
+            let (handle, _) = CaptureHandle::for_test(true);
+            while !handle.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            captures.mic = Some(handle);
+        };
+        let established_mic = |captures: &mut Captures, mic_ring: &Arc<Ring>| {
+            if let Some(handle) = captures.mic.take() {
+                handle.request_stop();
+                handle.reap();
+            }
+            mic_ring.set_activity(capture::CaptureActivity::Opened);
+            let (handle, release) = CaptureHandle::for_test(false);
+            captures.mic = Some(handle);
+            release
+        };
+        let mut captures = Captures::default();
+        let mut mic_ring = Arc::new(Ring::new(CAPTURE_RING_CAPACITY_FRAMES));
+        zombie_mic(&mut captures, &mic_ring);
+        assert_eq!(
+            captures.respawn_terminal_zombies(10_000, true, &mut mic_ring, &None, &events, &kind),
+            vec!["voice-mic"],
+            "first zombie respawns at once"
+        );
+        assert_eq!(captures.zombie_respawn.get("voice-mic"), Some(&(1, 10_250)));
+        // Established blip, then zombie again before the
+        // sustain window: backoff kept and grown, not reset.
+        let release = established_mic(&mut captures, &mic_ring);
+        assert!(captures
+            .respawn_terminal_zombies(10_100, true, &mut mic_ring, &None, &events, &kind)
+            .is_empty());
+        assert_eq!(
+            captures.zombie_respawn.get("voice-mic"),
+            Some(&(1, 10_250)),
+            "brief establishment does not clear the backoff"
+        );
+        release.store(true, Ordering::SeqCst);
+        zombie_mic(&mut captures, &mic_ring);
+        assert_eq!(
+            captures.respawn_terminal_zombies(10_250, true, &mut mic_ring, &None, &events, &kind),
+            vec!["voice-mic"]
+        );
+        assert_eq!(
+            captures.zombie_respawn.get("voice-mic"),
+            Some(&(2, 10_750)),
+            "flap grows the backoff to 500 ms"
+        );
+        // Flap again: grows to 1 s.
+        let release = established_mic(&mut captures, &mic_ring);
+        assert!(captures
+            .respawn_terminal_zombies(10_300, true, &mut mic_ring, &None, &events, &kind)
+            .is_empty());
+        release.store(true, Ordering::SeqCst);
+        zombie_mic(&mut captures, &mic_ring);
+        assert_eq!(
+            captures.respawn_terminal_zombies(10_750, true, &mut mic_ring, &None, &events, &kind),
+            vec!["voice-mic"]
+        );
+        assert_eq!(
+            captures.zombie_respawn.get("voice-mic"),
+            Some(&(3, 11_750)),
+            "repeated flap keeps growing the backoff"
+        );
+        // Sustained establishment clears it: kept one ms
+        // short of the window, cleared at the window, and
+        // the next zombie is a first attempt again.
+        let release = established_mic(&mut captures, &mic_ring);
+        assert!(captures
+            .respawn_terminal_zombies(11_000, true, &mut mic_ring, &None, &events, &kind)
+            .is_empty());
+        assert!(captures
+            .respawn_terminal_zombies(
+                11_000 + ZOMBIE_ESTABLISHED_CLEAR_MS - 1,
+                true,
+                &mut mic_ring,
+                &None,
+                &events,
+                &kind
+            )
+            .is_empty());
+        assert!(
+            captures.zombie_respawn.contains_key("voice-mic"),
+            "one ms short of sustained still keeps the backoff"
+        );
+        assert!(captures
+            .respawn_terminal_zombies(
+                11_000 + ZOMBIE_ESTABLISHED_CLEAR_MS,
+                true,
+                &mut mic_ring,
+                &None,
+                &events,
+                &kind
+            )
+            .is_empty());
+        assert!(
+            !captures.zombie_respawn.contains_key("voice-mic"),
+            "sustained establishment clears the backoff"
+        );
+        release.store(true, Ordering::SeqCst);
+        zombie_mic(&mut captures, &mic_ring);
+        assert_eq!(
+            captures.respawn_terminal_zombies(
+                11_000 + ZOMBIE_ESTABLISHED_CLEAR_MS,
+                true,
+                &mut mic_ring,
+                &None,
+                &events,
+                &kind
+            ),
+            vec!["voice-mic"],
+            "zombie after sustained establishment respawns at once"
+        );
+        assert_eq!(
+            captures.zombie_respawn.get("voice-mic"),
+            Some(&(1, 11_000 + ZOMBIE_ESTABLISHED_CLEAR_MS + 250))
+        );
         if let Some(handle) = captures.mic.take() {
             handle.request_stop();
             handle.reap();
@@ -6784,9 +8693,7 @@ mod editor_slot_tests {
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
-                process_failures: 0,
-                process_cooldown_blocks: 0,
-                needs_rebuild: false,
+                process_failure: ProcessFailureState::default(),
                 plugin_fade: None,
             }]
         };
@@ -7217,9 +9124,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         }];
         let events: EventSink = Arc::new(|_| {});
@@ -7294,9 +9199,7 @@ mod editor_slot_tests {
                 held_builtin_in_db: -120.0,
                 held_builtin_out_db: -120.0,
                 held_builtin_gate_open: None,
-                process_failures: 0,
-                process_cooldown_blocks: 0,
-                needs_rebuild: false,
+                process_failure: ProcessFailureState::default(),
                 plugin_fade: None,
             }]
         };
@@ -7475,9 +9378,7 @@ mod editor_slot_tests {
             held_builtin_in_db: -120.0,
             held_builtin_out_db: -120.0,
             held_builtin_gate_open: None,
-            process_failures: 0,
-            process_cooldown_blocks: 0,
-            needs_rebuild: false,
+            process_failure: ProcessFailureState::default(),
             plugin_fade: None,
         }];
         let events: EventSink = Arc::new(|_| {});
