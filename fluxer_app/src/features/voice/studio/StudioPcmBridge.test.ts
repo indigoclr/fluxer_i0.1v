@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
+import {registerAudioShareSelfStreamSync} from './StudioBridgeTracks';
 import {
 	applyStudioMasterSendActive,
 	isStudioPublicationLiveInParticipant,
@@ -11,9 +12,13 @@ import {
 	parseMasterSenderStats,
 	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
+	runStudioContextRegenerationAttempt,
 	shouldBypassStudioPublishGate,
+	startStudioPcmBridge,
 	studioActivationBlockedByAbsentPcm,
 	studioActiveDesiredRecheck,
+	studioAudioShareEffectiveEnabled,
+	studioAudioShareIntentEnabled,
 	studioPlaceholderWanted,
 	STUDIO_ACTIVATION_RESTART_AFTER_FAILURES,
 	STUDIO_PUBLISH_GATE_BYPASS_MS,
@@ -21,7 +26,10 @@ import {
 	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
 } from './StudioPcmBridge';
-import {STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS} from './StudioMasterSendIntegrity';
+import {
+	STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY,
+	STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
+} from './StudioMasterSendIntegrity';
 
 describe('planStudioTrackPublish', () => {
 	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
@@ -83,6 +91,43 @@ describe('planStudioTrackPublish', () => {
 		expect(shareOnly.publishShareDirect).toBe(true);
 	});
 
+	it('proof-blocked: audio off fail-closed, placeholder card on fail-open (intent vs effective)', () => {
+		// Main sends intentEnabled=true (saved intent) with
+		// enabled=false (separation proof blocked). The old
+		// single enabled dropped the card + self_stream with
+		// the audio.
+		const blocked = {
+			audioShare: {
+				enabled: false,
+				intentEnabled: true,
+				destination: 'both' as const,
+				trackName: 'Share',
+				outputName: 'Speakers',
+			},
+		};
+		const plan = planStudioTrackPublish(blocked, 1);
+		expect(plan.publishShareDirect).toBe(false);
+		expect(plan.audioShareToFluxer).toBe(false);
+		expect(plan.publishShareDirectVideo).toBe(true);
+		expect(studioAudioShareIntentEnabled(blocked)).toBe(true);
+		expect(studioAudioShareEffectiveEnabled(blocked)).toBe(false);
+		// Intent off never sounds/presents, even if an
+		// inconsistent snapshot claims effective on.
+		const intentOff = {audioShare: {...blocked.audioShare, enabled: true, intentEnabled: false}};
+		expect(planStudioTrackPublish(intentOff, 1).publishShareDirect).toBe(false);
+		expect(planStudioTrackPublish(intentOff, 1).publishShareDirectVideo).toBe(false);
+		// Screen-share direct audio still suppresses both:
+		// the real share owns the card.
+		const suppressed = planStudioTrackPublish({...blocked, screenShareAudioDirect: true}, 1);
+		expect(suppressed.publishShareDirect).toBe(false);
+		expect(suppressed.publishShareDirectVideo).toBe(false);
+		// Old main (no intent field): intent falls back to
+		// effective enable, unchanged behaviour.
+		const legacy = {audioShare: {enabled: true, destination: 'both' as const, trackName: 'Share', outputName: 'Speakers'}};
+		expect(studioAudioShareIntentEnabled(legacy)).toBe(true);
+		expect(planStudioTrackPublish(legacy, 1).publishShareDirectVideo).toBe(true);
+	});
+
 	it('screen-share direct audio live suppresses the silent audio-share track', () => {
 		const plan = planStudioTrackPublish(
 			{
@@ -117,6 +162,14 @@ describe('studioShareDesignationKey (same name is not same output)', () => {
 		const otherPair = structuredClone(base);
 		otherPair.audioShare.channelPairStart = 2;
 		expect(studioShareDesignationKey(otherPair)).not.toBe(studioShareDesignationKey(base));
+	});
+
+	it('proof block/resume is not a redesignation: key follows intent, not effective', () => {
+		const proven = {...base, audioShare: {...base.audioShare, intentEnabled: true}};
+		const blocked = {...base, audioShare: {...base.audioShare, enabled: false, intentEnabled: true}};
+		expect(studioShareDesignationKey(blocked)).toBe(studioShareDesignationKey(proven));
+		const intentOff = {...base, audioShare: {...base.audioShare, enabled: false, intentEnabled: false}};
+		expect(studioShareDesignationKey(intentOff)).not.toBe(studioShareDesignationKey(proven));
 	});
 });
 
@@ -877,11 +930,12 @@ describe('studioActiveDesiredRecheck (desired-vs-actual drift)', () => {
 		expect(studioPlaceholderWanted({stopped: false, desired: true, suppressed: true})).toBe(false);
 		expect(studioPlaceholderWanted({stopped: true, desired: true, suppressed: false})).toBe(false);
 	});
-	it('desired-active drift reactivates: missing/muted/disabled/placeholder', () => {
+	it('desired-active drift reactivates: missing/muted/disabled (not placeholder)', () => {
 		expect(studioActiveDesiredRecheck({...live, publicationPresent: false, publicationMuted: null})).toBe('activate');
 		expect(studioActiveDesiredRecheck({...live, publicationMuted: true})).toBe('activate');
 		expect(studioActiveDesiredRecheck({...live, trackEnabled: false})).toBe('activate');
-		expect(studioActiveDesiredRecheck({...live, placeholderMissing: true})).toBe('activate');
+		// 04: missing card retries alone, never re-activates audio.
+		expect(studioActiveDesiredRecheck({...live, placeholderMissing: true})).toBe('none');
 	});
 	it('constant activation failure escalates to bus restart, not another same unmute', () => {
 		expect(
@@ -1002,4 +1056,423 @@ describe('evaluateStudioShareContextRecovery (bus-2 context health, mirrors Mast
 			}),
 		).toEqual({action: 'regenerate', reason: 'regenerate-closed'});
 	});
+});
+
+describe('runStudioContextRegenerationAttempt (A-3 exception accounting)', () => {
+	it('exceptions during regeneration count toward the finite limit and end in named no-send', async () => {
+		// Mirror the bridge accounting: begin() is the finite
+		// cap bookkeeping, failed() is the failure count +
+		// named no-send reason. Every attempt throws (sync
+		// constructor throw, async unpublish/republish
+		// rejection): none may escape as an unhandled
+		// rejection, skip the cap, or skip the named reason.
+		let regenerationsSinceHealthy = 0;
+		let regenFailures = 0;
+		let lastFailureReason: string | null = null;
+		const begin = (): void => {
+			regenerationsSinceHealthy += 1;
+		};
+		const failed = (): void => {
+			regenFailures += 1;
+			lastFailureReason = 'Master-context-regeneration-failed';
+		};
+		const throwingAttempts: Array<() => Promise<void>> = [
+			() => {
+				throw new Error('new AudioContext failed');
+			},
+			async () => {
+				throw new Error('unpublish rejected');
+			},
+			async () => {
+				throw new Error('reconcilePlaceholder failed');
+			},
+		];
+		for (const attempt of throwingAttempts) {
+			await expect(runStudioContextRegenerationAttempt({begin, attempt, failed})).resolves.toBe(false);
+		}
+		expect(regenerationsSinceHealthy).toBe(STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY);
+		expect(regenFailures).toBe(STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY);
+		expect(lastFailureReason).toBe('Master-context-regeneration-failed');
+		// At the cap the health verdict is the named terminal
+		// no-send, for both the Master verdict and the share
+		// decision that mirrors it.
+		expect(
+			evaluateStudioShareContextRecovery({
+				state: 'closed',
+				sampleRate: 48000,
+				everRan: true,
+				nonRunningForMs: 0,
+				clockStalledForMs: 0,
+				rateRegenerations: 0,
+				regenerationsSinceHealthy,
+				nowMs: 1_000_000,
+				lastRegenAtMs: 0,
+			}),
+		).toEqual({action: 'no-send-regeneration-exhausted', reason: 'no-send-regeneration-exhausted'});
+	});
+	it('begin runs before the attempt, success never calls failed, a throwing failed handler is swallowed', async () => {
+		const order: Array<string> = [];
+		await expect(
+			runStudioContextRegenerationAttempt({
+				begin: () => order.push('begin'),
+				attempt: async () => {
+					order.push('attempt');
+				},
+				failed: () => order.push('failed'),
+			}),
+		).resolves.toBe(true);
+		expect(order).toEqual(['begin', 'attempt']);
+		await expect(
+			runStudioContextRegenerationAttempt({
+				begin: () => undefined,
+				attempt: async () => {
+					throw new Error('boom');
+				},
+				failed: () => {
+					throw new Error('accounting boom');
+				},
+			}),
+		).resolves.toBe(false);
+	});
+});
+
+describe('truthful PCM ack (H-2 subscribe return)', () => {
+	it('bus 1/2 handled frames ack true, bus 252/other ack false, stopped bridge acks false', async () => {
+		class FakeAudioContext {
+			state = 'running';
+			sampleRate = 48000;
+			currentTime = 0;
+			destination = {};
+			audioWorklet = {addModule: async () => undefined};
+			addEventListener(): void {}
+			removeEventListener(): void {}
+			async resume(): Promise<void> {}
+			async close(): Promise<void> {
+				this.state = 'closed';
+			}
+			createMediaStreamDestination(): unknown {
+				return {
+					stream: {
+						getAudioTracks: () => [{enabled: true, muted: false, readyState: 'live', stop: () => undefined}],
+					},
+				};
+			}
+		}
+		class FakeAudioWorkletNode {
+			port = {onmessage: null, postMessage: () => undefined};
+			connect(): void {}
+			disconnect(): void {}
+		}
+		type Frame = {
+			bus: number;
+			channels: number;
+			sampleRate: number;
+			samples: Float32Array;
+			seq?: number;
+			engineGeneration?: number;
+			gateEpoch?: number;
+			gateOpen?: boolean;
+		};
+		let callback: ((frame: Frame) => boolean) | null = null;
+		const globals = globalThis as Record<string, unknown>;
+		const previous = {window: globals.window, AudioContext: globals.AudioContext, AudioWorkletNode: globals.AudioWorkletNode};
+		globals.window = {
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined,
+			fluxerStudioPcm: {
+				subscribe: (next: (frame: Frame) => boolean) => {
+					callback = next;
+					return () => undefined;
+				},
+			},
+		};
+		globals.AudioContext = FakeAudioContext;
+		globals.AudioWorkletNode = FakeAudioWorkletNode;
+		const samples = new Float32Array(480).fill(0.25);
+		const master = (seq: number): Frame => ({
+			bus: 1,
+			channels: 2,
+			sampleRate: 48000,
+			samples,
+			seq,
+			engineGeneration: 1,
+			gateEpoch: 1,
+			gateOpen: true,
+		});
+		try {
+			// Nothing desired: valid bus-1/2 frames are
+			// intentional not-desired drops by the live
+			// bridge, so they ack true; 252 belongs to the
+			// player consumer and bus 0 to nobody.
+			const idle = await startStudioPcmBridge({} as never, {masterRouted: false});
+			expect(callback).not.toBeNull();
+			expect(callback?.(master(1))).toBe(true);
+			expect(callback?.({bus: 2, channels: 2, sampleRate: 48000, samples})).toBe(true);
+			expect(callback?.({bus: 252, channels: 2, sampleRate: 48000, samples})).toBe(false);
+			expect(callback?.({bus: 0, channels: 2, sampleRate: 48000, samples})).toBe(false);
+			// Malformed / unstamped on our bus: handled,
+			// counted drops by the live bridge.
+			expect(callback?.({bus: 2, channels: 1, sampleRate: 48000, samples})).toBe(true);
+			expect(callback?.({bus: 1, channels: 2, sampleRate: 48000, samples})).toBe(true);
+			await idle.stop();
+			// Stopped bridge: a frame that still reaches the
+			// old callback is proven non-consumption.
+			expect(callback?.({bus: 2, channels: 2, sampleRate: 48000, samples})).toBe(false);
+			expect(callback?.(master(2))).toBe(false);
+
+			// Desired Master with no track yet: the frame is
+			// handled (proof + publish retry), ack true.
+			const desired = await startStudioPcmBridge({} as never, {});
+			expect(callback?.(master(1))).toBe(true);
+			await desired.stop();
+			expect(callback?.(master(2))).toBe(false);
+		} finally {
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete globals[key];
+				else globals[key] = value;
+			}
+		}
+	});
+});
+
+describe('bus-2 muted publish + proof-blocked card (integration, fake participant)', () => {
+	it('pre-muted publish, window PCM not injected, card/self_stream follow intent', async () => {
+		class FakeTrack extends EventTarget {
+			enabled = true;
+			muted = false;
+			readyState = 'live';
+			contentHint = '';
+			constructor(
+				readonly kind: string,
+				readonly id: string,
+			) {
+				super();
+			}
+			readonly label = 'fake';
+			getConstraints(): MediaTrackConstraints {
+				return {};
+			}
+			getSettings(): MediaTrackSettings {
+				return {channelCount: 2, sampleRate: 48000};
+			}
+			requestFrame(): void {}
+			stop(): void {
+				this.readyState = 'ended';
+			}
+			clone(): FakeTrack {
+				return new FakeTrack(this.kind, `${this.id}-clone`);
+			}
+		}
+		const posts: Array<unknown> = [];
+		const startedAt = Date.now();
+		let trackSeq = 0;
+		class FakeAudioContext {
+			state = 'running';
+			sampleRate = 48000;
+			destination = {};
+			audioWorklet = {addModule: async () => undefined};
+			get currentTime(): number {
+				return (Date.now() - startedAt) / 1000;
+			}
+			addEventListener(): void {}
+			removeEventListener(): void {}
+			async resume(): Promise<void> {}
+			async close(): Promise<void> {
+				this.state = 'closed';
+			}
+			createMediaStreamDestination(): unknown {
+				const track = new FakeTrack('audio', `audio-${++trackSeq}`);
+				return {stream: {getAudioTracks: () => [track]}};
+			}
+		}
+		class FakeAudioWorkletNode {
+			port = {onmessage: null, postMessage: (message: unknown) => posts.push(message)};
+			connect(): void {}
+			disconnect(): void {}
+		}
+		type Frame = {bus: number; channels: number; sampleRate: number; samples: Float32Array};
+		let pcmCallback: ((frame: Frame) => boolean) | null = null;
+		const videoTrack = new FakeTrack('video', 'placeholder-video');
+		const globals = globalThis as Record<string, unknown>;
+		class FakeMediaStream {
+			constructor(private readonly tracks: Array<FakeTrack> = []) {}
+			getTracks(): Array<FakeTrack> {
+				return [...this.tracks];
+			}
+			getAudioTracks(): Array<FakeTrack> {
+				return this.tracks.filter((track) => track.kind === 'audio');
+			}
+			getVideoTracks(): Array<FakeTrack> {
+				return this.tracks.filter((track) => track.kind === 'video');
+			}
+		}
+		const previous = {
+			window: globals.window,
+			document: globals.document,
+			AudioContext: globals.AudioContext,
+			AudioWorkletNode: globals.AudioWorkletNode,
+			MediaStream: globals.MediaStream,
+		};
+		globals.MediaStream = FakeMediaStream;
+		globals.window = {
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined,
+			fluxerStudioPcm: {
+				subscribe: (next: (frame: Frame) => boolean) => {
+					pcmCallback = next;
+					return () => undefined;
+				},
+			},
+		};
+		globals.document = {
+			createElement: () => ({
+				width: 0,
+				height: 0,
+				getContext: () => ({fillStyle: '', fillRect: () => undefined}),
+				captureStream: () => ({getVideoTracks: () => [videoTrack]}),
+			}),
+		};
+		globals.AudioContext = FakeAudioContext;
+		globals.AudioWorkletNode = FakeAudioWorkletNode;
+
+		const selfStreamCalls: Array<boolean> = [];
+		registerAudioShareSelfStreamSync((enabled) => {
+			selfStreamCalls.push(enabled);
+			return true;
+		});
+		// Fake participant: placeholder video publishes at
+		// once; the share-audio publish is held open so the
+		// publish window can be fed PCM.
+		const publications = new Map<string, Record<string, unknown>>();
+		let audioCapture: {track: {isMuted: boolean; mediaStreamTrack: FakeTrack}; isMutedAtPublish: boolean; mstEnabledAtPublish: boolean} | null =
+			null;
+		let releaseAudioPublish: () => void = () => undefined;
+		const audioPublishGate = new Promise<void>((resolve) => {
+			releaseAudioPublish = resolve;
+		});
+		let sidSeq = 0;
+		const participant = {
+			trackPublications: publications,
+			publishTrack: async (track: never, options: {source?: unknown}) => {
+				const local = track as unknown as {
+					kind?: string;
+					isMuted?: boolean;
+					mediaStreamTrack?: FakeTrack;
+					mute?: () => Promise<void>;
+					unmute?: () => Promise<void>;
+				};
+				const isVideo = local.kind === 'video';
+				if (!isVideo) {
+					audioCapture = {
+						track: local as never,
+						isMutedAtPublish: local.isMuted === true,
+						mstEnabledAtPublish: local.mediaStreamTrack?.enabled === true,
+					};
+					await audioPublishGate;
+				}
+				const sid = `TR_${++sidSeq}`;
+				const publication: Record<string, unknown> = {
+					trackSid: sid,
+					source: options.source,
+					track: isVideo ? {mediaStreamTrack: track} : track,
+					mute: async () => {
+						await local.mute?.();
+					},
+					unmute: async () => {
+						await local.unmute?.();
+					},
+				};
+				Object.defineProperty(publication, 'isMuted', {
+					get: () => (isVideo ? false : local.isMuted === true),
+				});
+				publications.set(sid, publication);
+				return publication;
+			},
+			unpublishTrack: async (track: unknown) => {
+				for (const [sid, publication] of publications) {
+					if (publication.track === track) publications.delete(sid);
+				}
+			},
+		};
+		const shareSettings = (enabled: boolean, intentEnabled: boolean) => ({
+			masterRouted: false,
+			audioShare: {
+				enabled,
+				intentEnabled,
+				destination: 'both' as const,
+				trackName: 'Share',
+				outputName: 'Speakers',
+				outputId: '{a}',
+			},
+		});
+		const loud = new Float32Array(480).fill(0.5);
+		const feedFrame = (): void => {
+			pcmCallback?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+		};
+		const loudPosts = (): number =>
+			posts.filter((post) => post instanceof Float32Array && post.some((value) => value !== 0)).length;
+		let feedTimer: ReturnType<typeof setInterval> | null = null;
+		try {
+			const handle = await startStudioPcmBridge(participant as never, shareSettings(true, true));
+			try {
+				await vi.waitFor(() => expect(handle.shareDirectVideoPublished()).toBe(true));
+				expect(selfStreamCalls).toEqual([true]);
+				// Feed bus-2 PCM at realtime until the publish
+				// gate proves the window and publish starts.
+				feedTimer = setInterval(feedFrame, 5);
+				await vi.waitFor(() => expect(audioCapture).not.toBeNull(), {timeout: 4_000, interval: 20});
+				// Publish window: pre-muted LocalAudioTrack,
+				// MST disabled, and window PCM not injected.
+				expect(audioCapture?.isMutedAtPublish).toBe(true);
+				expect(audioCapture?.mstEnabledAtPublish).toBe(false);
+				await new Promise((resolve) => setTimeout(resolve, 120));
+				expect(loudPosts()).toBe(0);
+				expect(handle.publishCounters().shareFeed?.droppedClosedFrames ?? 0).toBeGreaterThan(0);
+				releaseAudioPublish();
+				await vi.waitFor(() => expect(handle.shareDirectPublished()).toBe(true));
+				if (feedTimer != null) clearInterval(feedTimer);
+				feedTimer = null;
+				expect(handle.publishCounters().sharePreMutedPublishes).toBe(1);
+				expect(handle.publishCounters().shareFeed?.phase).toBe('muted');
+				// Verified-muted: PCM becomes same-duration
+				// silence in the ring, never samples.
+				feedFrame();
+				const lastPost = posts.at(-1);
+				expect(lastPost).toBeInstanceOf(Float32Array);
+				expect((lastPost as Float32Array).every((value) => value === 0)).toBe(true);
+				expect(loudPosts()).toBe(0);
+				// Activation: verified unmute opens the feed.
+				feedTimer = setInterval(feedFrame, 5);
+				await handle.setShareDirectActive(true);
+				expect(handle.publishCounters().shareFeed?.phase).toBe('active');
+				feedFrame();
+				expect(loudPosts()).toBeGreaterThan(0);
+				if (feedTimer != null) clearInterval(feedTimer);
+				feedTimer = null;
+				// Proof blocked: audio unpublishes fail-closed,
+				// card + self_stream stay (intent on).
+				await handle.updateSettings(shareSettings(false, true));
+				expect(handle.publishShareDirect).toBe(false);
+				expect(handle.shareDirectPublished()).toBe(false);
+				expect(handle.shareDirectVideoPublished()).toBe(true);
+				expect(selfStreamCalls).not.toContain(false);
+				const loudBefore = loudPosts();
+				feedFrame();
+				expect(loudPosts()).toBe(loudBefore);
+				// Intent off: card withdraws, self_stream clears.
+				await handle.updateSettings(shareSettings(false, false));
+				expect(handle.shareDirectVideoPublished()).toBe(false);
+				expect(selfStreamCalls.at(-1)).toBe(false);
+			} finally {
+				if (feedTimer != null) clearInterval(feedTimer);
+				await handle.stop().catch(() => undefined);
+			}
+		} finally {
+			registerAudioShareSelfStreamSync(null);
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete globals[key];
+				else globals[key] = value;
+			}
+		}
+	}, 15_000);
 });
