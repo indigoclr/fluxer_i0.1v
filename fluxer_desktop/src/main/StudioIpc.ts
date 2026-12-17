@@ -83,7 +83,9 @@ import {audioShareProofBlockedState, audioShareProofProvenState, locateStudioEng
 import {execFile, type ExecFileOptionsWithStringEncoding} from 'node:child_process';
 import * as os from 'node:os';
 import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type ActivityReport, type ActivityState} from '@electron/studio/Activity';
+import {PcmCreditGate} from '@electron/studio/PcmCreditGate';
 import {PcmTargetClaim, type PcmTargetClaimKind} from '@electron/studio/PcmTargetClaim';
+import type {MasterPcmStamp} from '@electron/studio/MasterPcmStamp';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
 import {app, BrowserWindow, ipcMain} from 'electron';
@@ -686,18 +688,37 @@ function flushDeferredProfileSave(): StudioProfile | null {
  */
 /**
  * Engine PCM -> renderer bridge for LiveKit publish.
- * Immediate forward, no batching (2026-12-14 latency redesign):
- * the previous 20 ms batch timer added 0-20 ms (avg 10 ms) plus a
- * drop-oldest queue that could hold 150-500 ms of standing PCM
- * after a main-thread stall. Realtime audio is never queued here:
- * each 5 ms engine frame goes straight to the renderer worklet,
- * whose bounded ring trims any backlog oldest-first. If no window
- * is available the frame is dropped, never stored for later.
+ * Immediate forward, no batching (2026-12-14 latency redesign),
+ * bounded by the A-9 credit gate: at most 8 unacked frames per
+ * (window, bus) enter the Electron IPC queue, beyond that a
+ * 4-deep drop-oldest queue holds only the newest frames, so a
+ * renderer stall can never accumulate a 150-500 ms backlog to
+ * burst into the worklet ring on recovery. If no window is
+ * available the frame is dropped, never stored for later.
  * Forwarding happens while a Master OUT listener is live
  * (call/share publish, Monitor switch, mic test), so the
  * existing mic path is untouched when the engine is idle.
  */
 const PCM_FORWARD_CHANNEL = 'fluxer-studio:pcm';
+const PCM_ACK_CHANNEL = 'fluxer-studio:pcm-ack';
+/**
+ * A-9 renderer backpressure: credit + drop-oldest at the IPC
+ * boundary (PcmCreditGate). The preload acks each frame after
+ * renderer subscribers consumed it; a renderer stall drops
+ * the oldest queued frames (counted in pcmRouting.pcmCredit)
+ * instead of accumulating an unbounded IPC backlog that
+ * bursts into the worklet ring on recovery.
+ */
+interface PcmForwardPayload {
+	readonly bus: 1 | 2 | 252;
+	readonly channels: number;
+	readonly sampleRate: number;
+	readonly samples: Float32Array;
+	readonly localMonitor?: boolean;
+	readonly sentAtMs: number;
+	readonly [key: string]: unknown;
+}
+const pcmCreditGate = new PcmCreditGate<PcmForwardPayload>();
 /**
  * Window targeting by registered sender, never by title guess:
  * the renderer that reports activity / asks for bridge state is
@@ -846,6 +867,7 @@ function pruneRegisteredWindows(): void {
 			registeredWindowIds.delete(id);
 			metersVisibleByWindow.delete(id);
 			pcmTargetClaim.windowDestroyed(id);
+			pcmCreditGate.forget(id);
 			if (activityAggregator.windowDestroyed(id)) {
 				// Owner window gone: its inCall/mic-test flags
 				// clear in the aggregate; re-drive the engine
@@ -877,7 +899,7 @@ function queuePcmForRenderer(
 	bus: 1 | 2 | 252,
 	channels: number,
 	samples: Float32Array,
-	options?: {readonly localMonitor?: boolean},
+	options?: {readonly localMonitor?: boolean; readonly masterStamp?: MasterPcmStamp},
 ): boolean {
 	const destination = pcmTargetClaim.destinationFor(bus);
 	const targetId = destination.webContentsId;
@@ -887,6 +909,7 @@ function queuePcmForRenderer(
 		// the other claimant) and drop this frame rather than
 		// retargeting audio to an arbitrary window.
 		pcmTargetClaim.windowDestroyed(targetId);
+		pcmCreditGate.forget(targetId);
 		notePcmDroppedNoTarget(bus, true);
 		return false;
 	}
@@ -925,7 +948,7 @@ function queuePcmForRenderer(
 			bus252ForwardedMicTestTargetFrames += 1;
 		}
 	}
-	target.webContents.send(PCM_FORWARD_CHANNEL, {
+	const payload: PcmForwardPayload = {
 		bus,
 		channels,
 		sampleRate: 48000,
@@ -935,12 +958,39 @@ function queuePcmForRenderer(
 		// plays this same bus-1 signal (publish/mic-test
 		// consumers ignore the flag). No separate monitor bus.
 		...(options?.localMonitor === true ? {localMonitor: true} : {}),
+		// Master integrity stamp (bus 1 only): engine seq +
+		// generation + main gate epoch/open. The publish
+		// bridge drops unstamped/duplicate/stale-epoch Master
+		// frames and flushes its ring on epoch changes;
+		// local-monitor/mic-test consumers ignore it.
+		...(options?.masterStamp != null ? {...options.masterStamp} : {}),
 		// Epoch stamp so the renderer can measure main->renderer
 		// PCM transfer time for latency diagnostics. Diagnostics
 		// only: forwarding timing/buffering is unchanged.
 		sentAtMs: Date.now(),
-	});
+	};
+	for (const frame of pcmCreditGate.offer(target.webContents.id, bus, payload, Date.now())) {
+		target.webContents.send(PCM_FORWARD_CHANNEL, frame);
+	}
 	return true;
+}
+
+/** Renderer consumed PCM frames: release credit and flush the
+ * drop-oldest queue in order. Sender id is the lane identity;
+ * acks from a window with no lane are ignored by the gate. */
+function handlePcmAck(senderId: number, raw: unknown): void {
+	if (typeof raw !== 'object' || raw == null) return;
+	const {bus, count} = raw as {bus?: unknown; count?: unknown};
+	if (bus !== 1 && bus !== 2 && bus !== 252) return;
+	if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) return;
+	const target = windowByWebContentsId(senderId);
+	if (target == null) {
+		pcmCreditGate.forget(senderId);
+		return;
+	}
+	for (const frame of pcmCreditGate.ack(senderId, bus, count, Date.now())) {
+		target.webContents.send(PCM_FORWARD_CHANNEL, frame);
+	}
 }
 
 /**
@@ -1086,6 +1136,7 @@ function bridgeState(): unknown {
 			discordPcmDeferredDroppedFrames,
 			activityOwners: activityAggregator.activityOwners(),
 			engineMasterDroppedFrames: studioEngine.getMasterPcmDroppedFrames(),
+			pcmCredit: pcmCreditGate.snapshot(),
 		},
 		// Retiring capture evidence at top level (renderer
 		// reach): source, count, reaped, pending age, named
@@ -1351,7 +1402,7 @@ const studioEngine = new StudioEngine({
 	// even when recovery was proven owner-side after a respawn
 	// with no renderer gate report in flight.
 	onGateAckChange: () => broadcastBridgeState(),
-	onMasterPcm: (samples) => {
+	onMasterPcm: (samples, stamp) => {
 		// Master OUT (bus 1) is the one signal for the Fluxer
 		// track, local Monitor playback and the mic-test return.
 		// Forward while any of those listeners is live; the
@@ -1372,7 +1423,7 @@ const studioEngine = new StudioEngine({
 			lastActivity.micTestMonitor === true ||
 			localMonitor
 		) {
-			queuePcmForRenderer(1, 2, samples, {localMonitor});
+			queuePcmForRenderer(1, 2, samples, {localMonitor, masterStamp: stamp});
 		} else {
 			// Engine emitted Master PCM but main's activity
 			// aggregate has no live listener: counted, never
@@ -1762,6 +1813,8 @@ export function registerStudioIpcHandlers(): void {
 	};
 	const autoLoginTimer = setTimeout(() => maybeAutoLoginDiscord('app-start'), 3000);
 	autoLoginTimer.unref?.();
+
+	ipcMain.on(PCM_ACK_CHANNEL, (event, raw: unknown) => handlePcmAck(event.sender.id, raw));
 
 	ipcMain.handle(STUDIO_IPC_CHANNELS.getProfile, () => {
 		// Screen transition flush: a surface opening (settings tab,
