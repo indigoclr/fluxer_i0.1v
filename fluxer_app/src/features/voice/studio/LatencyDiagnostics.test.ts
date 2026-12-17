@@ -4,6 +4,7 @@ import {afterEach, beforeEach, describe, expect, it} from 'vitest';
 import {
 	clearStudioLatencyDiagnostics,
 	formatStudioLatencyDiagnostics,
+	formatStudioLatencyValueLines,
 	formatStudioPluginLatencyBreakdown,
 	getStudioLatencySnapshot,
 	recordStudioContextLatency,
@@ -11,6 +12,7 @@ import {
 	recordStudioWorkletStats,
 	setStudioLatencyLogSink,
 	studioLatencyPathForBus,
+	studioWorkletCounterDebugSection,
 } from './LatencyDiagnostics';
 
 const latency = {
@@ -107,10 +109,16 @@ describe('latency diagnostics recording', () => {
 		const lines = formatStudioLatencyDiagnostics({
 			latency, measured: null, snapshot: getStudioLatencySnapshot(), nowMs: 6000,
 		});
-		expect(lines.join('\n')).toContain('破棄累計 overflow 30 / trim 45フレーム');
-		expect(lines.join('\n')).toContain('非有限サンプル 3');
-		expect(lines.join('\n')).toContain('再プライム 2回');
-		expect(lines.join('\n')).toContain('部分フレーム破棄 4サンプル');
+		// 04 ruling: settings latency lines carry no counters;
+		// the same counters are the 音声デバッグ section.
+		expect(lines.join('\n')).not.toContain('overflow');
+		expect(lines.join('\n')).not.toContain('再プライム');
+		expect(studioWorkletCounterDebugSection()).toContainEqual(
+			expect.objectContaining({
+				route: 'discord-receive', underrunFrames: 10, reprimes: 2, overflowFrames: 30,
+				trimmedFrames: 45, nonFiniteSamples: 3, partialFrameSamples: 4,
+			}),
+		);
 	});
 
 	it('logs at most once per 10 s per path', () => {
@@ -145,7 +153,6 @@ describe('formatStudioLatencyDiagnostics', () => {
 			},
 			snapshot: getStudioLatencySnapshot(),
 			slotNameFor: (slotId) => ({'voice-1': 'Voice EQ', 'master-1': 'Master Limiter'})[slotId],
-			droppedPcmFrames: 3,
 			nowMs: 10004,
 		});
 		const text = lines.join('\n');
@@ -160,9 +167,9 @@ describe('formatStudioLatencyDiagnostics', () => {
 		expect(text).toContain('補正遅延 12.0ms（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→Bus1経由の時間差は表示のみで補正対象外）');
 		expect(text).toContain('PCM転送実測(main→renderer) 4.0ms');
 		expect(text).toContain('ワークレット滞留実測 19.0ms');
-		expect(text).toContain('アンダーラン累計 12フレーム');
+		expect(text).not.toContain('アンダーラン累計');
 		expect(text).toContain('ネットワーク／Opus／受信側は未計測');
-		expect(text).toContain('PCM欠落フレーム累計 3');
+		expect(text).not.toContain('PCM欠落');
 		// Per-plugin breakdown with names and ms.
 		expect(text).toContain('固定チェーン: Voice EQ 2.00ms（96 samples）');
 		expect(text).toContain('旧Master（保存のみ・未配線）: Master Limiter 1.00ms（48 samples）');
@@ -217,33 +224,61 @@ describe('formatStudioLatencyDiagnostics', () => {
 	});
 });
 
-describe('cumulative engine counters line', () => {
-	it('labels loss as since-engine-start cumulative, once, and stays silent when healthy or absent', () => {
+describe('cumulative engine counters (音声デバッグ only)', () => {
+	it('settings latency lines carry the tick-late total VALUE (ruling 2), never the counters', () => {
 		const lost = formatStudioLatencyDiagnostics({
 			latency,
-			measured: {
-				tickLateMs: 4.7,
-				tickLateCount: 7,
-				tickLateTotalMs: 15.25,
-				tickLateLostTicks: 3,
-				editorLoadAttempts: 256,
-				editorLoadAttemptEvictions: 2,
-			},
-			snapshot: [],
-			nowMs: 1000,
+			measured: {tickLateMs: 4.7, tickLateCount: 7, tickLateTotalMs: 15.25, tickLateLostTicks: 3, editorLoadAttempts: 256, editorLoadAttemptEvictions: 2},
+			snapshot: [], nowMs: 1000,
+		}).join('\n');
+		// tickLateTotalMs is a latency value: this display group
+		// is its home (it strips from 音声デバッグ). The count
+		// beside it stays debug evidence only.
+		expect(lost).toContain('エンジン ティック遅れ累積 15.3ms（エンジン起動後）');
+		expect(lost).not.toContain('遅れティック 7回');
+		expect(lost).not.toContain('tickLateCount');
+		expect(lost).not.toContain('追い出し');
+		const healthy = formatStudioLatencyDiagnostics({
+			latency,
+			measured: {tickLateMs: 0, tickLateCount: 0, tickLateTotalMs: 0, tickLateLostTicks: 0, editorLoadAttempts: 3, editorLoadAttemptEvictions: 0},
+			snapshot: [], nowMs: 1000,
+		}).join('\n');
+		expect(healthy).toContain('エンジン ティック遅れ累積 0.0ms（エンジン起動後）');
+		const unmeasured = formatStudioLatencyDiagnostics({latency, measured: null, snapshot: [], nowMs: 1000}).join('\n');
+		expect(unmeasured).toContain('エンジン ティック遅れ累積 未計測');
+	});
+});
+
+describe('Discord receive latency lines (ruling 2: display destination in settings)', () => {
+	it('shows adaptive window and jitter p95 while receiving', () => {
+		const lines = formatStudioLatencyValueLines({
+			measured: {tickLateTotalMs: 15.25},
+			discordReceive: {adaptiveWindowMs: 137, jitterP95Ms: 42.4, receiving: true, voiceStatus: 'ready'},
 		});
-		const cumulative = lost.filter((line) => line.startsWith('エンジン起動後累計'));
-		expect(cumulative).toHaveLength(1);
-		expect(cumulative[0]).toContain('遅れティック 7回・喪失 15.3ms（約3ティック）');
-		expect(cumulative[0]).toContain('エディタ試行ラッチ追い出し 2件（現在 256件）');
-		for (const measured of [
-			{tickLateMs: 0, tickLateCount: 0, tickLateTotalMs: 0, tickLateLostTicks: 0, editorLoadAttempts: 3, editorLoadAttemptEvictions: 0},
-			{tickLateMs: 1.5},
-			null,
-		]) {
-			const lines = formatStudioLatencyDiagnostics({latency, measured, snapshot: [], nowMs: 1000});
-			expect(lines.join('\n')).not.toContain('エンジン起動後累計');
-		}
+		expect(lines[0]).toBe('Discord受信レイテンシ: 適応窓 137.0ms・jitter p95 42.4ms');
+		expect(lines[1]).toContain('ティック遅れ累積 15.3ms');
+	});
+
+	it('distinguishes 未接続 from 未計測 and never shows the default window as measured', () => {
+		expect(formatStudioLatencyValueLines({
+			discordReceive: {adaptiveWindowMs: 80, jitterP95Ms: 0, receiving: false, voiceStatus: 'idle'},
+		})[0]).toBe('Discord受信レイテンシ: 未接続（受信なし・idle）');
+		expect(formatStudioLatencyValueLines({discordReceive: null})[0])
+			.toBe('Discord受信レイテンシ: 未計測（状態未取得）');
+		expect(formatStudioLatencyValueLines({
+			discordReceive: {adaptiveWindowMs: null, jitterP95Ms: null, receiving: true, voiceStatus: 'ready'},
+		})[0]).toBe('Discord受信レイテンシ: 適応窓 未計測・jitter p95 未計測');
+	});
+
+	it('keeps its destination inside the full latency lines too', () => {
+		const text = formatStudioLatencyDiagnostics({
+			latency,
+			measured: {tickLateTotalMs: 3},
+			discordReceive: {adaptiveWindowMs: 90, jitterP95Ms: 12, receiving: true, voiceStatus: 'ready'},
+			snapshot: [], nowMs: 1000,
+		}).join('\n');
+		expect(text).toContain('Discord受信レイテンシ: 適応窓 90.0ms・jitter p95 12.0ms');
+		expect(text).toContain('エンジン ティック遅れ累積 3.0ms（エンジン起動後）');
 	});
 });
 
