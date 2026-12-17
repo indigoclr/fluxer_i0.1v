@@ -13,11 +13,11 @@ import {
 	type MixerPopoverSnapshot,
 } from './MixerPopovers';
 
-const stripSource = () => readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8');
-const panelSource = () => readFileSync(new URL('./StudioMixerPanel.tsx', import.meta.url), 'utf8');
-const panelCss = () => readFileSync(new URL('./StudioMixerPanel.module.css', import.meta.url), 'utf8');
-const stripCss = () => readFileSync(new URL('./ChannelStrip.module.css', import.meta.url), 'utf8');
-const globalsCss = () => readFileSync(new URL('../../../../app/globals.css', import.meta.url), 'utf8');
+const stripSource = () => readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const panelSource = () => readFileSync(new URL('./StudioMixerPanel.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const panelCss = () => readFileSync(new URL('./StudioMixerPanel.module.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const stripCss = () => readFileSync(new URL('./ChannelStrip.module.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const globalsCss = () => readFileSync(new URL('../../../../app/globals.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 /** Resolve a z-index declaration made of one layer variable
  * (from globals.css) plus an optional +/- offset. */
@@ -327,7 +327,7 @@ describe('mixer popover coordination', () => {
 		const tab = readFileSync(
 			new URL('../../../user/components/modals/tabs/StudioTab.tsx', import.meta.url),
 			'utf8',
-		);
+		).replace(/\r\n/g, '\n');
 		expect(tab).toContain('popoverSurface="settings"');
 		expect(panelSource()).toContain('popoverSurface="call"');
 
