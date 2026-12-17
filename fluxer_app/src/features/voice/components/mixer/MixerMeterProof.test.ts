@@ -2,9 +2,11 @@
 
 import {readFileSync} from 'node:fs';
 import {beforeEach, describe, expect, it} from 'vitest';
+import {formatAudioDebugValue} from '../../studio/AudioDebugFormat';
 import {
-	formatMixerMeterProofCounters,
 	getMixerMeterProofCounters,
+	mixerMeterProofDebugSection,
+	mixerMeterProofHop,
 	noteMixerLevelsReceived,
 	noteMixerMeterAccepted,
 	noteMixerMeterDroppedInvisible,
@@ -52,16 +54,34 @@ describe('mixer meter proof counters (per surface)', () => {
 		expect(getMixerMeterProofCounters().settings.levelsReceived).toBe(1);
 	});
 
-	it('formats a one-line proof naming surface and every hop', () => {
+	it('hop judgment stays readable through the debug sanitizer, never other', () => {
+		// Executing the aggregation destination path: the old
+		// preformatted Japanese line collapsed to `other` here.
 		noteMixerLevelsReceived('settings', true, 1);
 		noteMixerMeterAccepted('settings', 'push', 2);
 		noteMixerMeterRendered('settings', -6, 3);
-		const line = formatMixerMeterProofCounters('settings', getMixerMeterProofCounters().settings);
-		expect(line).toContain('[settings]');
-		expect(line).toContain('受信1');
-		expect(line).toContain('受理1');
-		expect(line).toContain('描画1');
-		expect(line).toContain('-6.0dB');
+		noteMixerLevelsReceived('call', true, 4);
+		noteMixerMeterAccepted('call', 'poll', 5);
+		const counters = getMixerMeterProofCounters();
+		expect(mixerMeterProofHop(counters.settings)).toBe('rendered');
+		// Poll acceptance alone never proves the push path.
+		expect(mixerMeterProofHop(counters.call)).toBe('poll-only');
+		const text = formatAudioDebugValue(mixerMeterProofDebugSection(counters), 6_000);
+		expect(text).toContain('settingsHop=rendered');
+		expect(text).toContain('callHop=poll-only');
+		expect(text).toContain('levelsReceived=1');
+		expect(text).toContain('framesRendered=1');
+		expect(text).toContain('maxRenderedPeakDb=-6');
+		expect(text).not.toContain('=other');
+	});
+
+	it('hop judgment names each broken hop', () => {
+		const base = getMixerMeterProofCounters().settings;
+		expect(mixerMeterProofHop(base)).toBe('no-receipt');
+		expect(mixerMeterProofHop({...base, levelsReceived: 1})).toBe('received-not-accepted');
+		expect(mixerMeterProofHop({...base, levelsReceived: 1, pushAccepted: 1})).toBe(
+			'accepted-not-rendered',
+		);
 	});
 });
 
@@ -74,6 +94,7 @@ describe('settings/call meter visibility wiring', () => {
 	const studioTab = () => read('../../../user/components/modals/tabs/StudioTab.tsx');
 	const panel = () => read('./StudioMixerPanel.tsx');
 	const channelStrip = () => read('./ChannelStrip.tsx');
+	const debugPopup = () => read('../../../ui/action_menu/items/AudioDebugMenuSection.tsx');
 
 	it('settings tab binds visibility via callback ref on all roots, never a mount effect', () => {
 		const source = studioTab();
@@ -85,16 +106,31 @@ describe('settings/call meter visibility wiring', () => {
 		// follows the observed visibility of the visible tab.
 		expect(source).toContain('useState(false)');
 		expect(source).toContain('metersVisible: mixerVisible && displayVisible');
-		expect(source).toContain('<MixerMeterProofLine surface="settings" />');
+		// Proof readout off the active surface (2026-12-18 user
+		// instruction); the debug popup is its only home.
+		expect(source).not.toContain('MixerMeterProofLine');
 	});
 
-	it('call panel uses the same callback-ref binding and proof line', () => {
+	it('call panel uses the same callback-ref binding, proof labels off-surface', () => {
 		const source = panel();
 		expect(source).toContain('createDynamicDisplayRef(setDisplayVisible)');
 		expect(source).not.toContain('observeDynamicDisplay(panelRef.current');
 		expect(source).toContain('ref={panelCallbackRef}');
 		expect(source).toContain('metersVisible: displayVisible');
-		expect(source).toContain('<MixerMeterProofLine surface="call" />');
+		expect(source).not.toContain('MixerMeterProofLine');
+		expect(source).not.toContain('voice.mixer.audio-share-proof-status');
+		expect(source).not.toContain('studioAudioShareProofChipText');
+		const debug = debugPopup();
+		expect(debug).toContain("safeSection('メーター証明'");
+		expect(debug).toContain("safeSection('分離証明・抑止'");
+		// Structured sections only: preformatted proof lines
+		// sanitize to `other` at the destination.
+		expect(debug).toContain('mixerMeterProofDebugSection');
+		expect(debug).toContain('studioAudioShareProofDebugSection');
+		expect(debug).not.toContain('formatMixerMeterProofCounters');
+		expect(debug).not.toContain('formatStudioAudioShareProof');
+		expect(debug).not.toContain('formatStudioSuppression');
+		expect(debug).not.toContain('studioAudioShareProofChipText');
 	});
 
 	it('strip bank counts received payloads and meters count accept/drop/render per surface', () => {
