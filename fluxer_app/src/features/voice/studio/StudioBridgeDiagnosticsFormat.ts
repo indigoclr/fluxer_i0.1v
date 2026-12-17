@@ -1491,8 +1491,9 @@ function rateText(value: number | null | undefined): string {
 
 /** PCM/worklet/sender actuals for one bus: the .40
  * crackle/no-send/input-0 split needs frames, silence,
- * rate/jitter/gap, worklet draw/underrun and sender bytes
- * on the settings surface, not only sender-proof age.
+ * rate/jitter/gap, worklet draw/render/underrun, destination
+ * and sender LOCAL-egress bytes (not SFU receipt) on the
+ * settings surface, not only sender-proof age.
  * Absent reads 不明, distinct from measured 0. */
 function pcmEvidenceText(
 	label: string,
@@ -1510,19 +1511,25 @@ function pcmEvidenceText(
 		readonly pcmLastGapMs?: number;
 		readonly workletDrawnFrames?: number | null;
 		readonly workletDrawnNonSilentFrames?: number | null;
+		readonly workletRenderedFrames?: number | null;
+		readonly workletRenderedAudibleFrames?: number | null;
+		readonly workletRenderedPeak?: number | null;
 		readonly workletUnderrunFrames?: number | null;
 		readonly workletProcessFrames?: number | null;
+		readonly destinationTrackMuted?: boolean | null;
+		readonly contextCurrentTimeSec?: number | null;
 		readonly contextSampleRate?: number | null;
 	},
-	senderBytesSent: number | null | undefined,
-	senderPacketsSent: number | null | undefined,
+	senderLocalEgressBytesSent: number | null | undefined,
+	senderLocalEgressPacketsSent: number | null | undefined,
 ): string {
 	return (
 		`${label}PCM フレーム${counterText(state.pcmFrames)}・無音${counterText(state.pcmSilentFrames)}・有音${counterText(state.pcmNonSilentFrames)}・非有限${counterText(state.pcmNonFiniteSamples)}` +
 		`・rate ${rateText(state.pcmRateHz)}（${validText(state.pcmRateValid)}）・context ${rateText(state.contextSampleRate)}` +
 		`・jitter ${validText(state.pcmJitterValid)}・不正gap${counterText(state.pcmInvalidJitterGaps)}・50ms超gap${counterText(state.pcmGapsOver50Ms)}・最大gap${msText(state.pcmMaxGapMs)}・直近gap${msText(state.pcmLastGapMs)}` +
-		`・worklet process${counterText(state.workletProcessFrames ?? undefined)}・drawn${counterText(state.workletDrawnFrames ?? undefined)}・drawn有音${counterText(state.workletDrawnNonSilentFrames ?? undefined)}・underrun${counterText(state.workletUnderrunFrames ?? undefined)}` +
-		`・sender bytes${counterText(senderBytesSent ?? undefined)}・packets${counterText(senderPacketsSent ?? undefined)}`
+		`・worklet process${counterText(state.workletProcessFrames ?? undefined)}・drawn${counterText(state.workletDrawnFrames ?? undefined)}・drawn有音${counterText(state.workletDrawnNonSilentFrames ?? undefined)}・rendered${counterText(state.workletRenderedFrames ?? undefined)}・rendered有音${counterText(state.workletRenderedAudibleFrames ?? undefined)}・renderedPeak${state.workletRenderedPeak == null ? '不明' : state.workletRenderedPeak.toFixed(3)}・underrun${counterText(state.workletUnderrunFrames ?? undefined)}` +
+		`・destination ${state.destinationTrackMuted == null ? '不明' : state.destinationTrackMuted ? 'muted' : 'live'}・contextClock ${state.contextCurrentTimeSec == null ? '不明' : `${state.contextCurrentTimeSec.toFixed(2)}s`}` +
+		`・sender local-egress bytes${counterText(senderLocalEgressBytesSent ?? undefined)}・packets${counterText(senderLocalEgressPacketsSent ?? undefined)}（SFU受信確認ではない）`
 	);
 }
 
@@ -1678,8 +1685,8 @@ export function formatStudioBridgeDiagnostics(
 	const parts = [
 		`Master ${voice.mode}/${voice.reason}・sender証明 ${ageText(voice.senderProofAtMs, nowMs)}・${snapshotAgeText(voice.publishedAtMs, nowMs)}`,
 		`共有 ${share.mode}/${share.reason}・sender証明 ${ageText(share.proofAtMs, nowMs)}・${snapshotAgeText(share.publishedAtMs, nowMs)}`,
-		pcmEvidenceText('Master', voice, voice.senderBytesSent, voice.senderPacketsSent),
-		pcmEvidenceText('共有', share, share.senderBytesSent, share.senderPacketsSent),
+		pcmEvidenceText('Master', voice, voice.senderLocalEgressBytesSent, voice.senderLocalEgressPacketsSent),
+		pcmEvidenceText('共有', share, share.senderLocalEgressBytesSent, share.senderLocalEgressPacketsSent),
 		reconcile != null
 			? `reconcile 要求${counterText(reconcile.requested)}・実行${counterText(reconcile.started)}・完了${counterText(reconcile.completed)}・失敗${counterText(reconcile.failed)}・合流${counterText(reconcile.coalesced)}・期限満了${counterText(reconcile.deadlineExpiries)}` +
 					`・滞留 実行中${stagnationText(reconcile.runningAgeMs)}/保留${stagnationText(reconcile.pendingAgeMs)}` +
