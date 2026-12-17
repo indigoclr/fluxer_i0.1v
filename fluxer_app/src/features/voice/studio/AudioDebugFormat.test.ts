@@ -2,6 +2,7 @@
 import {describe, expect, it} from 'vitest';
 import {
 	AUDIO_DEBUG_KNOWN_HOPS,
+	audioDebugAgeNowMs,
 	audioDebugDiscordChainColumns,
 	audioDebugEngineUpstreamColumns,
 	audioDebugFirstZeroHop,
@@ -75,6 +76,79 @@ describe('formatAudioDebug', () => {
 		expect(text).toContain('共有: inactive/not-designated');
 		// Copy evidence carries its capture instant.
 		expect(text).toContain('取得時刻: 1970-01-01T00:00:06.000Z');
+	});
+
+	it('share spawn/open failures and wanted definitions stay readable, free text drops', () => {
+		const text = formatAudioDebugValue(
+			{
+				lastError: "capture 'audio-share' failed for Analog (1+2)",
+				audioShareLastError: 'デバイスが排他使用されています',
+				audioShareLastErrorStage: 'device-exclusive',
+				audioShareLastErrorOpenStage: 'stream-initialize',
+				audioShareLastErrorCode: '0x88890004',
+				audioShareProofReason: '分離を証明できません',
+				audioShareProofCode: 'designated-is-default',
+				audioShareSpawnFailures: 4,
+				audioShareSpawnKindUnresolved: 2,
+				audioShareSpawnThreadNotStarted: 1,
+				audioShareSpawnThreadFinished: 1,
+				audioShareSpawnLastFailureReason: 'kind-unresolved',
+				audioShareWasapiOpenFailures: 3,
+				audioShareWasapiOpenDeviceResolve: 1,
+				audioShareWasapiOpenStreamInitialize: 2,
+				audioShareWasapiOpenLastStage: 'stream-initialize',
+				audioShareWasapiOpenLastErrorCode: '0x88890004',
+				audioShareMainWanted: false,
+				audioShareEngineWantedIntent: true,
+				audioShareEngineCaptureNeeded: false,
+			},
+			6_000,
+		);
+		for (const readable of [
+			'audioShareLastErrorStage=device-exclusive',
+			'audioShareLastErrorOpenStage=stream-initialize',
+			'audioShareLastErrorCode=0x88890004',
+			'audioShareProofCode=designated-is-default',
+			'audioShareSpawnLastFailureReason=kind-unresolved',
+			'audioShareWasapiOpenFailures=3',
+			'audioShareWasapiOpenLastStage=stream-initialize',
+			'audioShareMainWanted=false',
+			'audioShareEngineWantedIntent=true',
+			'audioShareEngineCaptureNeeded=false',
+		]) {
+			expect(text).toContain(readable);
+		}
+		expect(text).not.toContain('Analog');
+		expect(text).not.toContain('排他');
+		expect(text).not.toContain('lastError=');
+		expect(text).not.toContain('=other');
+	});
+
+	it('source-id lists without an Id suffix render as counts, never entries', () => {
+		// retiringNoSendSources/activeSources leaked verbatim
+		// beside the count-only suppressedSourceIds.
+		const text = formatAudioDebugValue(
+			{
+				suppression: {
+					suppressedSourceIds: ['fixed-track'],
+					retiringCaptureSource: 'voice-mic',
+					retiringNoSendSources: ['voice-mic', 'additional-1'],
+					suppressedRoutes: 1,
+				},
+				activeSources: ['voice-mic'],
+				loadSource: 'profile',
+			},
+			6_000,
+		);
+		expect(text).toContain('suppressedSourceIds件数=1');
+		expect(text).toContain('retiringNoSendSources件数=2');
+		expect(text).toContain('activeSources件数=1');
+		expect(text).toContain('suppressedRoutes=1');
+		// Scalar source enums are labels, not ids.
+		expect(text).toContain('loadSource=profile');
+		expect(text).not.toContain('voice-mic');
+		expect(text).not.toContain('fixed-track');
+		expect(text).not.toContain('additional-1');
 	});
 
 	it('keeps unknown distinct from zero/absent', () => {
@@ -376,6 +450,9 @@ describe('latency stays in settings (stripped at any depth)', () => {
 					audioShareProofCode: 'proven',
 				},
 				slotFaults: [{reason: 'load-failed'}],
+				// engineStatus.discordReceiveLatency (ruling 2
+				// wiring): values strip here, state stays.
+				discordReceiveLatency: {adaptiveWindowMs: 137, jitterP95Ms: 42, receiving: true, voiceStatus: 'ready'},
 			}),
 			// Discord snapshot: adaptive-jitter window + jitter
 			// p95 are latency (settings/mixer placement) and must
@@ -406,9 +483,9 @@ describe('latency stays in settings (stripped at any depth)', () => {
 		});
 		for (const gone of [
 			'totalSamples', 'totalMs', 'captureRing', 'bridgeMs', 'estimatedVoiceMs', 'latencySamples',
-			'tickLate', 'engineProcessMsMax', 'StandingMs', 'jitterBuffer', 'roundTrip',
+			'tickLateMs', 'tickLateTotalMs', 'engineProcessMsMax', 'StandingMs', 'jitterBuffer', 'roundTrip',
 			'outputLatencyMs', 'latencyCompensationMs', 'latency=',
-			'receiveAdaptiveWindowMs', 'receiveJitterP95Ms', '137', 'AdaptiveWindow', 'JitterP95',
+			'receiveAdaptiveWindowMs', 'receiveJitterP95Ms', '137', 'AdaptiveWindow', 'JitterP95', 'adaptiveWindowMs', 'jitterP95Ms',
 		]) {
 			expect(text).not.toContain(gone);
 		}
@@ -424,6 +501,12 @@ describe('latency stays in settings (stripped at any depth)', () => {
 		expect(text).toContain('receiveDeclaredLostFrames=9');
 		expect(text).toContain('receiveDtxGapFrames=4');
 		expect(text).toContain('decodedPackets=123');
+		// Late-tick counts are problem evidence (settings no
+		// longer carries cumulative counters); durations strip.
+		expect(text).toContain('receiving=true');
+		expect(text).toContain('voiceStatus=ready');
+		expect(text).toContain('tickLateCount=4');
+		expect(text).toContain('tickLateLostTicks=2');
 	});
 	it('drops gap/buffered durations at any depth, keeps gap/buffer counts and stamps', () => {
 		const text = formatAudioDebug({
@@ -694,5 +777,55 @@ describe('Discord columns are scope-pure (audit 高4)', () => {
 		expect(text).toContain(
 			'最初の0: Discord受信main（episode）=不明 Discord送信main（episode）=不明 Discord送信opus（接続累積）=不明',
 		);
+	});
+});
+
+describe('displayed ages on the monotonic clock (wall-step injection)', () => {
+	it('a wall step moves no age: read age is the monotonic difference, stamp ages use the anchored clock', () => {
+		const anchor = {wallMs: 1_000_000, monoMs: 5_000};
+		// 5 s of monotonic time; the wall clock stepped +1 h
+		// (and, in the second copy, -1 h) meanwhile.
+		expect(audioDebugAgeNowMs(anchor, 10_000)).toBe(1_005_000);
+		for (const wallNow of [1_005_000 + 3_600_000, 1_005_000 - 3_600_000]) {
+			const text = formatAudioDebug({
+				...base,
+				voicePublishedAtMs: 1_000_000,
+				engine: {...okRead({running: true, lastAckAtMs: 1_002_000}), lastReadAtMs: 1_003_000, lastReadMonoMs: 8_000},
+				sections: [{title: 's', value: {proofAtMs: 1_004_000}}],
+				nowMs: wallNow,
+				nowMonoMs: 10_000,
+				ageNowMs: audioDebugAgeNowMs(anchor, 10_000),
+			});
+			// Read: 10_000-8_000 monotonic = 2 s, never the wall age.
+			expect(text).toContain('エンジン取得: 取得済み 最終2秒前');
+			// Owner wall stamps against the anchored now.
+			expect(text).toContain('状態5秒前');
+			expect(text).toContain('lastAckAtMs=1002000（3秒前）');
+			expect(text).toContain('proofAtMs=1004000（1秒前）');
+			expect(text).not.toContain('3605秒前');
+			expect(text).not.toContain('時刻ずれ');
+		}
+	});
+
+	it('Discord SSRC counters survive the sanitizer; SSRC values and the DAVE id do not', () => {
+		const text = formatAudioDebug({
+			...base,
+			discord: okRead({
+				receiving: true,
+				receiveUnknownSsrcPackets: 11,
+				receiveUnknownSsrcHeldPackets: 7,
+				receiveUnknownSsrcRecoveredPackets: 5,
+				receiveUnknownSsrcExpiredPackets: 2,
+				receiveUdpSsrcs: 3,
+				daveTransitionId: 42,
+				ssrc: 123456,
+			}),
+		});
+		expect(text).toContain('receiveUnknownSsrcHeldPackets=7');
+		expect(text).toContain('receiveUnknownSsrcRecoveredPackets=5');
+		expect(text).toContain('receiveUnknownSsrcExpiredPackets=2');
+		expect(text).toContain('receiveUdpSsrcs=3');
+		expect(text).not.toContain('daveTransitionId');
+		expect(text).not.toContain('123456');
 	});
 });
