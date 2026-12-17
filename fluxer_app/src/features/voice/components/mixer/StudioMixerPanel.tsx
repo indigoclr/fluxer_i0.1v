@@ -90,6 +90,11 @@ import {MixerMeterProofLine} from '@app/features/voice/components/mixer/MixerMet
 import {applyProfilePatch, flushDeferredProfileSave, PROFILE_SAVED_EVENT, profilePatch, saveProfilePatch, saveRetryDelayMs} from '@app/features/voice/studio/ProfilePatch';
 import {loadStudioUiState, patchStudioUiState} from '@app/features/voice/studio/StudioUiState';
 import {isStudioMixerUiVisible, isStudioRoutingUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
+import {
+	formatRegionCropDiagnostics,
+	getRegionCropDiagnostics,
+	regionCropBlackBadgeText,
+} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {formatKeyCombo} from '@app/features/input/utils/KeybindUtils';
 import styles from '@app/features/voice/components/mixer/StudioMixerPanel.module.css';
@@ -1552,6 +1557,22 @@ function StudioMixerPanel() {
 	const suppressedNames = (suppression?.suppressedSourceIds ?? []).map(
 		(id) => profile?.sources.find((source) => source.id === id)?.name ?? id,
 	);
+	// Region-share black frame: receivers see black while the
+	// share stays up; the sender must see that too, not only a
+	// console transition log. Read on the panel's existing
+	// render cadence (status poll ~1 Hz); the badge text is
+	// state-only and the volatile counters stay out of the
+	// poll material key above, so per-frame counts cannot
+	// reflow the header. Sustained-black threshold inside the
+	// helper keeps the start transient from flashing it.
+	const regionCropDiagnostics = (() => {
+		try {
+			return getRegionCropDiagnostics();
+		} catch {
+			return null;
+		}
+	})();
+	const regionCropBlackBadge = regionCropBlackBadgeText(regionCropDiagnostics);
 	const panelWarnings: Array<string> = [
 		// Every simultaneous silence warning shows; none hides another.
 		...((status?.silenceWarnings ?? (status?.silenceWarning ? [status.silenceWarning] : []))
@@ -1638,6 +1659,11 @@ function StudioMixerPanel() {
 								? '不可（ブリッジ不在）'
 								: `失敗（${statusPoll.lastError ?? '理由不明'}）`
 					}・試行${statusPoll.attempts}回・失敗${statusPoll.failures}回・期限満了${statusPoll.timeouts}回・遅延破棄${statusPoll.discardedLate}回・ブリッジ不在確認${statusPoll.absentChecks}回・古いスナップショット${statusPoll.staleSnapshots}回`,
+				]
+			: []),
+		...(regionCropBlackBadge != null
+			? [
+					`${regionCropBlackBadge}: 相手には黒画面が届いています。範囲／表示を確認してください（有効な範囲に戻れば自動で復帰します）。${formatRegionCropDiagnostics(regionCropDiagnostics)}`,
 				]
 			: []),
 		...(error != null ? [error] : []),
@@ -1854,6 +1880,21 @@ function StudioMixerPanel() {
 						data-flx="voice.mixer.audio-share-proof-status"
 					>
 						{studioAudioShareProofChipText(suppression, suppressionSnapshotAgeMs, notEvaluatedPending)}
+					</span>
+				)}
+				{/* Sustained region-share black frame, named on the
+				    sender surface (warning badge carries the detail).
+				    State-only text; counters in the title. */}
+				{regionCropBlackBadge != null && (
+					<span
+						className={styles.engineStatus}
+						role="status"
+						tabIndex={0}
+						title={formatRegionCropDiagnostics(regionCropDiagnostics)}
+						aria-label={`${regionCropBlackBadge}。相手には黒画面が届いています`}
+						data-flx="voice.mixer.region-crop-black-status"
+					>
+						{regionCropBlackBadge}
 					</span>
 				)}
 				{/* The engine dot is a freshness claim too: a
