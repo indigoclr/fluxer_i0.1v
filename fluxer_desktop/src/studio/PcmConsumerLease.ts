@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {PcmTargetClaim, PcmTargetClaimKind} from '@electron/studio/PcmTargetClaim';
+import type {PcmTargetClaim, PcmTargetClaimKind, PcmTargetClaimResult} from '@electron/studio/PcmTargetClaim';
 
 /**
  * Real PCM consumer proof, lease expiry and claim/activity
@@ -56,6 +56,14 @@ import type {PcmTargetClaim, PcmTargetClaimKind} from '@electron/studio/PcmTarge
  * first), never wall clock alone: speech ending on bus 252 must
  * not evict a consumer five seconds later.
  *
+ * Every `nowMs` in this module is MONOTONIC
+ * (performance.now() in main), never Date.now(): lease
+ * spans, the stale-claim deadline, probe throttles and the
+ * 15 s provisional deadline must neither extend on a
+ * wall-clock step backwards nor expire early on a step
+ * forwards. Stamps kept here are ages/deadlines on that
+ * one base; wall clock is display-only and lives outside.
+ *
  * Diagnostics carry opaque small webContents ints and enum
  * reasons only: no titles, device names or personal data.
  */
@@ -65,6 +73,16 @@ export const PCM_CONSUMER_LEASE_MS = 5_000;
 export const PCM_CONSUMER_BAD_FRAMES = 20;
 export const PCM_CONSUMER_UNACKED_FRAMES = 8;
 export const PCM_STALE_CLAIM_MS = 10_000;
+/** Bad-ack evidence separated by more than this on the 5 ms
+ * send buses is not one continuous dead-consumer span: the
+ * 2026-12-18 .88 device log had only 185 no-subscriber bus-1
+ * frames (~0.9 s of flow) yet a >=5 s 'bad span', i.e. streaks
+ * from before an idle/leave gap and the next join's start-up
+ * were stitched across the gap and disqualified the sole
+ * consumer at join. A live send bus acks every few ms, so a
+ * >1 s silence in bad acks starts fresh evidence. Bus 252
+ * (speech-paced receive) is deliberately not reset here. */
+export const PCM_CONSUMER_BAD_EVIDENCE_GAP_MS = 1_000;
 /** C-2 explicit recovery: while a disqualified consumer is
  * re-elected by an explicit user operation, only a throttled
  * silent probe on its PRIMARY bus may cross IPC until an
@@ -74,12 +92,26 @@ export const PCM_STALE_CLAIM_MS = 10_000;
  * subscribes after the operation (voice bridge start) still
  * prove itself, without forwarding audio to a dead one. */
 export const PCM_EXPLICIT_PROBE_INTERVAL_MS = 100;
+/** Finite provisional deadline: an explicit episode that
+ * produces no primary-bus accepted proof within this span
+ * ends (claim expired, standby promoted, disqualification
+ * KEPT, counted/named) instead of holding the bus in
+ * probe-only limbo forever when no frames/acks ever arrive
+ * to trip the frame-measured lease. 15 s = stale-claim
+ * 10 s + consumer-lease 5 s: past bridge start/verify and
+ * the Discord join that may precede first receive frames,
+ * still finite. The 1 Hz watchdog (evaluate) formalizes
+ * expiry; forwarding stops probing at the deadline even
+ * before that tick. Badge becomes recoverable again for a
+ * sole consumer; nothing auto-clears. */
+export const PCM_PROVISIONAL_DEADLINE_MS = 15_000;
 export type PcmExplicitOperation =
 	| 'voice-join'
 	| 'mic-test-start'
 	| 'share-start'
 	| 'discord-join'
-	| 'discord-receiving-on';
+	| 'discord-receiving-on'
+	| 'claim-recovery';
 export interface PcmExplicitEpisode {
 	readonly kind: PcmTargetClaimKind;
 	readonly webContentsId: number;
@@ -90,6 +122,153 @@ export interface PcmExplicitEpisode {
 	readonly provisional: boolean;
 	readonly started: boolean;
 }
+
+export interface PcmClaimRecoveryReply {
+	readonly ok: boolean;
+	readonly error?: string;
+	readonly episode: PcmExplicitEpisode;
+	readonly pcmClaim: PcmTargetClaimResult | null;
+	readonly pcmClaimRecovery: unknown;
+	/** True when a denied claim rolled the provisional
+	 * episode back (disqualification kept, retryable). */
+	readonly rolledBack: boolean;
+}
+
+/** Badge-recovery reply truth: opening a provisional
+ * episode is not claiming the bus. A mic-test recovery
+ * while another window holds voice starts the episode but
+ * the claim is denied by voice priority, so `ok` must
+ * follow `pcmClaim.claimed`, never the episode alone
+ * (claimed:false with ok:true read as a successful
+ * recovery). A claimed provisional reply is still only
+ * awaiting consumer proof (`pcmClaim.provisional`). */
+export function pcmClaimRecoveryReply(
+	episode: PcmExplicitEpisode,
+	pcmClaim: PcmTargetClaimResult | null,
+	pcmClaimRecovery: unknown,
+	rolledBack = false,
+): PcmClaimRecoveryReply {
+	const claimed = pcmClaim?.claimed === true;
+	return {
+		ok: claimed,
+		...(claimed ? {} : {error: pcmClaim?.reason ?? 'claim-recovery-not-claimed'}),
+		episode,
+		pcmClaim,
+		pcmClaimRecovery,
+		rolledBack: !claimed && rolledBack,
+	};
+}
+
+/**
+ * One badge-recovery attempt, exception-safe. The provisional
+ * episode must be opened before the claim (the claim needs it
+ * to re-elect), so every way the attempt can fail AFTER that
+ * point owes a conditional rollback: a denied claim, and
+ * equally a THROW from the claim wiring (window-lifecycle
+ * binding, lane forgetting, reconcile, lease-event broadcast).
+ * The old handler rolled back only on a returned denial, so
+ * an exception propagated out of the IPC handler with the
+ * provisional still open: the renderer named
+ * claim-recovery-ipc-error, then the next poll showed
+ * proof-waiting, non-clickable, until the 15 s deadline --
+ * the fixed 15 s lock the denial rollback was built to end,
+ * back through the exception path.
+ *
+ * Here a throw is caught, THIS episode is rolled back
+ * (conditional in the lease: a newer episode or a proof is
+ * never undone), the disqualification is KEPT (no automatic
+ * clear, 04 ruling), the failure is named
+ * `claim-recovery-exception` in the reply the badge renders,
+ * and the reply snapshot already shows the retryable state,
+ * so the next click works at once. The exception itself goes
+ * to `onException` (main log), never into the renderer reply.
+ * Returns null only when no episode could open (not
+ * disqualified / already provisional / another claimant
+ * serving); the caller names that refusal.
+ */
+export function executePcmClaimRecovery(args: {
+	readonly lease: PcmConsumerLease;
+	readonly kind: PcmTargetClaimKind;
+	readonly webContentsId: number;
+	/** Monotonic now (performance.now() in main). */
+	readonly nowMs: number;
+	/** Claim + reconcile wiring; may throw. */
+	readonly claim: () => PcmTargetClaimResult | null;
+	/** Re-enrich a denied claim after rollback; may throw. */
+	readonly refreshDenied?: (claim: PcmTargetClaimResult) => PcmTargetClaimResult;
+	readonly onException?: (error: unknown) => void;
+}): PcmClaimRecoveryReply | null {
+	const {lease, kind, webContentsId, nowMs} = args;
+	const episode = lease.beginExplicitClaimRecovery(kind, webContentsId, nowMs);
+	if (episode == null) return null;
+	// Single-owner settle (06 audit 2026-12-18): every exit
+	// after the episode opens passes through here. The old
+	// catch called onException BEFORE the rollback, so a
+	// throwing logger stranded the provisional for the 15 s
+	// deadline; a throwing recoveryStateForWindow after a
+	// CLAIMED claim rolled the claimed episode back; and a
+	// throwing refreshDenied after the denial rollback
+	// reported rolledBack:false for a rollback that ran.
+	let claimed = false;
+	let rolledBack = false;
+	const settleRollback = (): void => {
+		if (claimed || rolledBack) return;
+		try {
+			rolledBack = lease.rollbackExplicitClaimRecovery(kind, webContentsId, episode.episode);
+		} catch {
+			// One retry: a transient fault in the rollback
+			// itself must not strand the episode either.
+			try {
+				rolledBack = lease.rollbackExplicitClaimRecovery(kind, webContentsId, episode.episode);
+			} catch {
+				rolledBack = false;
+			}
+		}
+	};
+	const snapshot = (): unknown => {
+		try {
+			return lease.recoveryStateForWindow(webContentsId, nowMs);
+		} catch {
+			// The badge re-reads state on its poll; a snapshot
+			// fault must not undo a claim or a rollback.
+			return null;
+		}
+	};
+	try {
+		let pcmClaim = args.claim();
+		claimed = pcmClaim?.claimed === true;
+		// ok follows the claim, not the episode: a denial
+		// rolls THAT episode back instead of leaving the
+		// badge proof-waiting until the deadline. A claimed
+		// episode is never rolled back.
+		settleRollback();
+		if (rolledBack && pcmClaim != null && args.refreshDenied != null) {
+			pcmClaim = args.refreshDenied(pcmClaim);
+		}
+		return pcmClaimRecoveryReply(episode, pcmClaim, snapshot(), rolledBack);
+	} catch (error) {
+		try {
+			args.onException?.(error);
+		} catch {
+			// Logging must never block the rollback.
+		}
+		try {
+			lease.noteClaimRecoveryException();
+		} catch {
+			// Counting must never block the rollback either.
+		}
+		settleRollback();
+		return {
+			ok: false,
+			error: 'claim-recovery-exception',
+			episode,
+			pcmClaim: null,
+			pcmClaimRecovery: snapshot(),
+			rolledBack,
+		};
+	}
+}
+
 export type PcmForwardingDecision = 'forward' | 'probe' | 'drop-pre-proof';
 
 const BUSES: ReadonlyArray<PcmRendererBus> = [1, 2, 252];
@@ -320,12 +499,41 @@ export class PcmConsumerLease {
 	 * permits re-election + probes, never validity by wiring. */
 	private readonly provisional = new Map<
 		string,
-		{operation: PcmExplicitOperation; episode: number; atMs: number; lastProbeAtMs: number | null; probesSent: number}
+		{
+			operation: PcmExplicitOperation;
+			episode: number;
+			atMs: number;
+			deadlineAtMs: number;
+			lastProbeAtMs: number | null;
+			probesSent: number;
+		}
 	>();
 	private readonly explicitEpisodeSeq = new Map<string, number>();
 	private explicitEpisodes = 0;
 	private provisionalEpisodes = 0;
 	private provisionalProofs = 0;
+	private explicitClaimRecoveries = 0;
+	private explicitClaimRecoveryRollbacks = 0;
+	private claimRecoveryExceptions = 0;
+	private explicitEpisodeRollbacks = 0;
+	private provisionalEpisodeEnds = 0;
+	private provisionalDeadlineExpirations = 0;
+	private lastProvisionalDeadlineExpiry: {
+		kind: PcmTargetClaimKind;
+		webContentsId: number;
+		operation: PcmExplicitOperation;
+		episode: number;
+		probesSent: number;
+		atMs: number;
+	} | null = null;
+	/** Automatic refusals already counted per disqualification
+	 * episode (`${kind}:${id}` -> disqualified atMs). Periodic
+	 * reports that must continue for other reasons (Discord
+	 * state poll, share lease renewal) return the same named
+	 * refusal without inflating the count/log every tick;
+	 * repeats are counted apart as evidence. */
+	private readonly automaticRefusalCountedFor = new Map<string, number>();
+	private automaticClaimRefusalRepeats = 0;
 	private lastAutomaticClaimRefusal: {kind: PcmTargetClaimKind; webContentsId: number; atMs: number} | null = null;
 	private eventCounts: Record<string, number> = {};
 
@@ -399,10 +607,187 @@ export class PcmConsumerLease {
 	}
 
 	/** Automatic claim attempt by a disqualified window: refuse
-	 * and count, so the bypass attempt itself is evidence. */
-	noteAutomaticClaimRefused(kind: PcmTargetClaimKind, id: number, nowMs: number): void {
+	 * and count, so the bypass attempt itself is evidence.
+	 * Counted once per disqualification episode; repeats of
+	 * the same episode (periodic poll/renewal reports that
+	 * cannot stop without losing other state) count apart
+	 * and report denialRepeated so callers log once. Returns
+	 * true when this attempt is a repeat. */
+	noteAutomaticClaimRefused(kind: PcmTargetClaimKind, id: number, nowMs: number): boolean {
+		const key = `${kind}:${id}`;
+		const disqualifiedAtMs = this.disqualified.get(key)?.atMs;
+		if (disqualifiedAtMs != null && this.automaticRefusalCountedFor.get(key) === disqualifiedAtMs) {
+			this.automaticClaimRefusalRepeats += 1;
+			return true;
+		}
+		if (disqualifiedAtMs != null) this.automaticRefusalCountedFor.set(key, disqualifiedAtMs);
 		this.automaticClaimRefusals += 1;
 		this.lastAutomaticClaimRefusal = {kind, webContentsId: id, atMs: nowMs};
+		return false;
+	}
+
+	/**
+	 * Named automatic-refusal result carried to the renderer
+	 * (never pcmClaim:null): claimed:false with the
+	 * disqualification reason, whether this window may start
+	 * the one-click explicit recovery, and provisional:false
+	 * (no episode is open). The renderer stops its automatic
+	 * re-assert/self-recovery loop for this episode on this
+	 * reply; explicit join/mic-test/share/Discord entries and
+	 * the badge click remain the only recovery paths (04
+	 * ruling: automatic recovery prohibited even sole).
+	 * countAttempt:false refreshes owner/standby truth after
+	 * reconcile without counting the same refusal twice.
+	 */
+	automaticClaimRefusal(
+		kind: PcmTargetClaimKind,
+		id: number,
+		nowMs: number,
+		options?: {readonly countAttempt?: boolean},
+	): PcmTargetClaimResult {
+		const repeated =
+			options?.countAttempt === false
+				? this.automaticRefusalCountedFor.get(`${kind}:${id}`) ===
+					this.disqualified.get(`${kind}:${id}`)?.atMs
+				: this.noteAutomaticClaimRefused(kind, id, nowMs);
+		const claimant = this.claim.claimantId(kind);
+		const standby = this.claim.standbyId(kind);
+		return {
+			claimed: false,
+			reason: 'pcm-target-consumer-disqualified',
+			denialRepeated: repeated,
+			targetWebContentsId: this.claim.targetWebContentsId,
+			targetKind: this.claim.targetKind,
+			destinations: this.claim.destinations(),
+			kind,
+			requestedWebContentsId: id,
+			ownerWebContentsId: claimant,
+			standbyWebContentsId: standby,
+			standby: standby === id,
+			// A disqualified claimant serving by promotion still
+			// occupies the kind; named, not inferred.
+			occupancy:
+				claimant === id
+					? kind === 'mic-test' &&
+							this.claim.claimantId('voice') != null &&
+							this.claim.claimantId('voice') !== id
+						? 'claimant-denied-voice-priority'
+						: 'claimant'
+					: standby === id
+						? 'standby'
+						: 'none',
+			displacedStandbyWebContentsId: null,
+			consumerDisqualified: true,
+			disqualifiedReason: this.disqualified.get(`${kind}:${id}`)?.reason ?? null,
+			provisional: this.provisional.has(`${kind}:${id}`),
+			recoverable:
+				!this.provisional.has(`${kind}:${id}`) && (claimant == null || claimant === id),
+			explicitRecoveryRequired: true,
+		};
+	}
+
+	/** Sender-scoped recovery state for the normal UI badge.
+	 * No window ids leave main: only kind, named reason, age,
+	 * whether another consumer is serving, and whether this
+	 * window may start the one-click explicit recovery. */
+	recoveryStateForWindow(id: number, nowMs: number): unknown {
+		const kinds = KINDS.flatMap((kind) => {
+			const key = `${kind}:${id}`;
+			const disqualified = this.disqualified.get(key);
+			if (disqualified == null) return [];
+			const provisional = this.provisional.get(key);
+			const claimant = this.claim.claimantId(kind);
+			const standby = this.claim.standbyId(kind);
+			return [{
+				kind,
+				reason: disqualified.reason,
+				ageMs: Math.max(0, nowMs - disqualified.atMs),
+				provisional: provisional != null,
+				operation: provisional?.operation ?? null,
+				episode: provisional?.episode ?? null,
+				probesSent: provisional?.probesSent ?? 0,
+				provisionalDeadlineRemainingMs:
+					provisional == null ? null : Math.max(0, provisional.deadlineAtMs - nowMs),
+				claimantServing: claimant != null && claimant !== id,
+				standbyServing: standby != null && standby !== id,
+				recoverable: provisional == null && (claimant == null || claimant === id),
+			}];
+		});
+		return {
+			kinds,
+			automaticClaimRefusals: this.automaticClaimRefusals,
+			automaticClaimRefusalRepeats: this.automaticClaimRefusalRepeats,
+			provisionalDeadlineExpirations: this.provisionalDeadlineExpirations,
+			explicitClaimRecoveries: this.explicitClaimRecoveries,
+			explicitClaimRecoveryRollbacks: this.explicitClaimRecoveryRollbacks,
+			claimRecoveryExceptions: this.claimRecoveryExceptions,
+			explicitEpisodeRollbacks: this.explicitEpisodeRollbacks,
+			preProofDroppedFrames: BUSES.reduce((sum, bus) => sum + this.buses[bus].preProofDroppedFrames, 0),
+			noTargetDroppedFrames: BUSES.reduce((sum, bus) => sum + this.buses[bus].droppedByReason['no-target'], 0),
+		};
+	}
+
+	/** One-click explicit recovery is the ONLY sole-consumer
+	 * path out of disqualification (04 ruling): no automatic
+	 * episode is ever opened by activity/poll/retry. The click
+	 * starts the same provisional discipline as other explicit
+	 * operations; validity still requires primary-bus proof. */
+	beginExplicitClaimRecovery(kind: PcmTargetClaimKind, id: number, nowMs: number): PcmExplicitEpisode | null {
+		const key = `${kind}:${id}`;
+		const claimant = this.claim.claimantId(kind);
+		if (!this.disqualified.has(key) || this.provisional.has(key) || (claimant != null && claimant !== id)) return null;
+		this.explicitClaimRecoveries += 1;
+		return this.beginExplicitEpisode(kind, id, 'claim-recovery', nowMs);
+	}
+
+	/** Denied badge claim rollback: the provisional episode
+	 * is opened before the claim result is known (the claim
+	 * itself needs the episode to re-elect), so a denial
+	 * (e.g. mic-test behind another window's voice) must not
+	 * leave the badge in proof-waiting limbo until the 15 s
+	 * deadline for a claim that can never prove itself.
+	 * Conditional on THIS episode still being the live
+	 * claim-recovery provisional: a newer episode, a proof,
+	 * or a reconcile-cleared state is never rolled back.
+	 * Disqualification is kept; the attempt counters stay
+	 * (the click did happen) and the rollback is counted. */
+	rollbackExplicitClaimRecovery(kind: PcmTargetClaimKind, id: number, episode: number): boolean {
+		const key = `${kind}:${id}`;
+		const provisional = this.provisional.get(key);
+		if (provisional == null || provisional.operation !== 'claim-recovery' || provisional.episode !== episode) return false;
+		this.provisional.delete(key);
+		this.explicitClaimRecoveryRollbacks += 1;
+		return true;
+	}
+
+	/** A badge-recovery attempt threw after its episode opened
+	 * (executePcmClaimRecovery): counted apart from denials so
+	 * wiring faults stay visible beside the rollback count. */
+	noteClaimRecoveryException(): void {
+		this.claimRecoveryExceptions += 1;
+	}
+
+	/** Denied / throwing NON-badge explicit episode rollback
+	 * (voice join, mic-test start, share start, Discord join /
+	 * receiving-on): the same fixed-15 s lock the badge denial
+	 * rollback ended also sat on every other explicit entry --
+	 * a provisional opened, then the claim was denied (another
+	 * window owns the kind, voice priority) or the claim wiring
+	 * threw, and the window proof-waited for a bus it could
+	 * never prove itself on until the deadline. Conditional on
+	 * THIS episode still being live (a newer episode, a proof
+	 * or a reconcile-cleared state is never undone);
+	 * disqualification kept, counted. Callers roll back only an
+	 * episode they themselves started, so a badge episode
+	 * already open when an activity report lands stays the
+	 * badge attempt's to settle. */
+	rollbackProvisionalEpisode(kind: PcmTargetClaimKind, id: number, episode: number): boolean {
+		const key = `${kind}:${id}`;
+		const provisional = this.provisional.get(key);
+		if (provisional == null || provisional.episode !== episode) return false;
+		this.provisional.delete(key);
+		this.explicitEpisodeRollbacks += 1;
+		return true;
 	}
 
 	/**
@@ -437,11 +822,13 @@ export class PcmConsumerLease {
 		this.explicitEpisodes += 1;
 		const provisional = this.disqualified.has(key);
 		if (provisional) {
-			this.provisional.set(key, {operation, episode, atMs: nowMs, lastProbeAtMs: null, probesSent: 0});
-			this.provisionalEpisodes += 1;
 			// New episode hops: pre-proof zeros must not be
 			// masked by the dead episode's cumulative proof.
+			// Reset BEFORE the provisional lands so a fault
+			// here cannot strand an episode nobody owns.
 			this.resetBusEpisode(PRIMARY_BUS[kind]);
+			this.provisional.set(key, {operation, episode, atMs: nowMs, deadlineAtMs: nowMs + PCM_PROVISIONAL_DEADLINE_MS, lastProbeAtMs: null, probesSent: 0});
+			this.provisionalEpisodes += 1;
 		}
 		return {kind, webContentsId: id, operation, episode, provisional, started: true};
 	}
@@ -454,7 +841,7 @@ export class PcmConsumerLease {
 	 * join/receiving failure): provisional ends, the
 	 * disqualification remains for the next explicit attempt. */
 	endExplicitEpisode(kind: PcmTargetClaimKind, id: number): void {
-		this.provisional.delete(`${kind}:${id}`);
+		if (this.provisional.delete(`${kind}:${id}`)) this.provisionalEpisodeEnds += 1;
 	}
 
 	/** Global episode end for a kind (Discord leave /
@@ -462,7 +849,7 @@ export class PcmConsumerLease {
 	 * with it; disqualifications are reconcile's to clear. */
 	endExplicitEpisodesForKind(kind: PcmTargetClaimKind): void {
 		for (const key of [...this.provisional.keys()]) {
-			if (key.startsWith(`${kind}:`)) this.provisional.delete(key);
+			if (key.startsWith(`${kind}:`) && this.provisional.delete(key)) this.provisionalEpisodeEnds += 1;
 		}
 	}
 
@@ -483,7 +870,26 @@ export class PcmConsumerLease {
 	): PcmForwardingDecision {
 		if (kind == null || kind === 'monitor') return 'forward';
 		const state = this.provisional.get(`${kind}:${id}`);
-		if (state == null) return 'forward';
+		if (state == null) {
+			// Disqualified claimant serving again (promotion /
+			// restore / deadline-expired claim not yet
+			// formalized): zero real audio, counted, until an
+			// explicit episode proves consumption. Wiring a
+			// destination is never proof (04 ruling).
+			if (this.disqualified.has(`${kind}:${id}`)) {
+				this.buses[bus].preProofDroppedFrames += 1;
+				this.noteDrop(bus, 'pre-proof');
+				return 'drop-pre-proof';
+			}
+			return 'forward';
+		}
+		// Past the finite deadline no new probe crosses, even
+		// before the watchdog tick formalizes expiry.
+		if (nowMs >= state.deadlineAtMs) {
+			this.buses[bus].preProofDroppedFrames += 1;
+			this.noteDrop(bus, 'pre-proof');
+			return 'drop-pre-proof';
+		}
 		if (
 			bus === PRIMARY_BUS[kind] &&
 			(state.lastProbeAtMs == null || nowMs - state.lastProbeAtMs >= PCM_EXPLICIT_PROBE_INTERVAL_MS)
@@ -664,6 +1070,14 @@ export class PcmConsumerLease {
 				state.badSinceMs = null;
 				state.lastBadAtMs = null;
 			} else if (bad > 0) {
+				if (
+					bus !== 252 &&
+					state.lastBadAtMs != null &&
+					nowMs - state.lastBadAtMs > PCM_CONSUMER_BAD_EVIDENCE_GAP_MS
+				) {
+					state.badFrames = 0;
+					state.badSinceMs = null;
+				}
 				if (state.badFrames === 0) state.badSinceMs = nowMs;
 				state.badFrames += bad;
 				state.lastBadAtMs = nowMs;
@@ -809,10 +1223,70 @@ export class PcmConsumerLease {
 		);
 	}
 
+	/**
+	 * Finite provisional deadline (watchdog/evaluate-owned):
+	 * an explicit episode with no primary-bus proof by its
+	 * deadline ends here. The claim expires (standby
+	 * promoted, never stolen back automatically), the
+	 * disqualification is KEPT (no auto clear), the expiry
+	 * is counted and named, and the badge is recoverable
+	 * again when no other claimant serves. Bad-evidence for
+	 * the dead episode resets so the next explicit episode
+	 * is judged on fresh frames, not this episode's probes.
+	 */
+	expireProvisionalDeadlines(nowMs: number): Array<PcmLeaseEvent> {
+		const changed: Array<PcmLeaseEvent> = [];
+		for (const [key, state] of [...this.provisional.entries()]) {
+			if (nowMs < state.deadlineAtMs) continue;
+			const separator = key.indexOf(':');
+			const kind = key.slice(0, separator) as PcmTargetClaimKind;
+			const id = Number(key.slice(separator + 1));
+			this.provisional.delete(key);
+			const promoted =
+				this.claim.claimantId(kind) === id ? this.claim.expireKind(kind, id) : null;
+			this.provisionalDeadlineExpirations += 1;
+			this.lastProvisionalDeadlineExpiry = {
+				kind,
+				webContentsId: id,
+				operation: state.operation,
+				episode: state.episode,
+				probesSent: state.probesSent,
+				atMs: nowMs,
+			};
+			const lane = this.windowBuses.get(`${id}:${PRIMARY_BUS[kind]}`);
+			if (lane != null) {
+				lane.badFrames = 0;
+				lane.badSinceMs = null;
+				lane.lastBadAtMs = null;
+				lane.badSinceAccepted = 0;
+				lane.unprovenSinceAccepted = 0;
+				lane.sentSinceAccepted = 0;
+			}
+			const window = this.windows.get(id);
+			if (window != null) {
+				window.badFrames = 0;
+				window.badSinceMs = null;
+				window.lastBadAtMs = null;
+			}
+			changed.push(
+				this.note({
+					scope: 'kind',
+					kind,
+					bus: PRIMARY_BUS[kind],
+					webContentsId: id,
+					reason: 'explicit-episode-provisional-deadline-expired',
+					promotedWebContentsId: promoted,
+					atMs: nowMs,
+				}),
+			);
+		}
+		return changed;
+	}
+
 	/** Expire proven-dead consumers; returns what changed so the
 	 * caller can broadcast and forget credit lanes. */
 	evaluate(nowMs: number): Array<PcmLeaseEvent> {
-		const changed: Array<PcmLeaseEvent> = [];
+		const changed: Array<PcmLeaseEvent> = [...this.expireProvisionalDeadlines(nowMs)];
 		const holders = new Set<number>();
 		for (const kind of KINDS) {
 			const id = this.claim.claimantId(kind);
@@ -1194,6 +1668,7 @@ export class PcmConsumerLease {
 								episode: value.episode,
 								ageMs: Math.max(0, nowMs - value.atMs),
 								probesSent: value.probesSent,
+								deadlineRemainingMs: Math.max(0, value.deadlineAtMs - nowMs),
 							})),
 						disqualified: [...this.disqualified.entries()]
 								.filter(([key]) => key.startsWith(`${kind}:`))
@@ -1208,9 +1683,24 @@ export class PcmConsumerLease {
 			),
 			claimExpiryCounters: this.claim.expiryCounters(),
 			automaticClaimRefusals: this.automaticClaimRefusals,
+			automaticClaimRefusalRepeats: this.automaticClaimRefusalRepeats,
+			provisionalDeadlineMs: PCM_PROVISIONAL_DEADLINE_MS,
+			provisionalDeadlineExpirations: this.provisionalDeadlineExpirations,
+			lastProvisionalDeadlineExpiry:
+				this.lastProvisionalDeadlineExpiry == null
+					? null
+					: {
+							...this.lastProvisionalDeadlineExpiry,
+							ageMs: Math.max(0, nowMs - this.lastProvisionalDeadlineExpiry.atMs),
+						},
 			explicitEpisodes: this.explicitEpisodes,
 			provisionalEpisodes: this.provisionalEpisodes,
 			provisionalProofs: this.provisionalProofs,
+			explicitClaimRecoveries: this.explicitClaimRecoveries,
+			explicitClaimRecoveryRollbacks: this.explicitClaimRecoveryRollbacks,
+			claimRecoveryExceptions: this.claimRecoveryExceptions,
+			explicitEpisodeRollbacks: this.explicitEpisodeRollbacks,
+			provisionalEpisodeEnds: this.provisionalEpisodeEnds,
 			lastAutomaticClaimRefusal:
 				this.lastAutomaticClaimRefusal == null
 					? null
