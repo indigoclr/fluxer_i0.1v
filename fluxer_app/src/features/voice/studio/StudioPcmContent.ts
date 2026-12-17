@@ -10,7 +10,7 @@
  * carries content evidence from this meter — frames and
  * samples actually received, silent vs non-silent frames,
  * non-finite samples, peak, inter-frame gaps (jitter) and
- * the measured sample rate over a wall-clock window — plus
+ * the measured sample rate over a monotonic-clock window — plus
  * the AudioContext's ACTUAL sampleRate/state. A context
  * requested at 48 kHz may run at the device rate (44.1 kHz);
  * feeding it 48 kHz PCM unproven would play/send at the
@@ -169,7 +169,7 @@ export class StudioPcmContentMeter {
 	 * charged a gap against the previous episode (flip). */
 	private episodeResetPending = false;
 
-	note(samples: Float32Array, channels: number, nowMs: number = Date.now()): void {
+	note(samples: Float32Array, channels: number, nowMs: number = performance.now()): void {
 		if (channels <= 0 || samples.length === 0) return;
 		const perChannel = Math.floor(samples.length / channels);
 		if (perChannel <= 0) return;
@@ -447,7 +447,7 @@ export function evaluateStudioAudioContextProof(input: {
 
 /**
  * True only when PCM proof was earned in the current
- * episode: at least one frame arrived after `proofStartMs`
+ * episode: at least one frame arrived after `proofStartMonoMs`
  * (frames counter past the episode baseline) AND a measured
  * rate/jitter window completed after it. A verdict measured
  * while the track was undesired/suppressed, or before an
@@ -455,14 +455,14 @@ export function evaluateStudioAudioContextProof(input: {
  */
 export function isStudioPcmProofCurrent(
 	content: StudioPcmContentCounters | null,
-	proofStartMs: number,
+	proofStartMonoMs: number,
 	framesAtProofStart: number,
 ): boolean {
 	if (content == null) return false;
 	return (
 		content.frames > framesAtProofStart &&
-		content.lastFrameAtMs > proofStartMs &&
-		content.windowCompletedAtMs > proofStartMs
+		content.lastFrameAtMs > proofStartMonoMs &&
+		content.windowCompletedAtMs > proofStartMonoMs
 	);
 }
 
