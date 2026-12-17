@@ -367,7 +367,16 @@ export type StudioPcmContentAdvanceReason =
 export function studioPcmContentAdvanceReason(
 	baseline: StudioPcmContentCounters | null,
 	current: StudioPcmContentCounters | null,
-	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+	options?: {
+		readonly allowSilence?: boolean;
+		readonly requireAudible?: boolean;
+		/** Master reachability proof: jitter is quality
+		 * evidence (counted/exposed), not arrival. Drawn
+		 * frames + sender bytes prove the hop; a severe IPC
+		 * gap must not erase a proven send. Default keeps
+		 * the named jitter failure (share/monitor). */
+		readonly allowJitterInvalid?: boolean;
+	},
 ): StudioPcmContentAdvanceReason | null {
 	if (baseline == null || current == null) return 'content-missing';
 	if (
@@ -380,8 +389,10 @@ export function studioPcmContentAdvanceReason(
 	if (current.nonFiniteSamples > baseline.nonFiniteSamples) return 'content-invalid';
 	if (current.rateValid == null) return 'pcm-rate-unmeasured';
 	if (current.rateValid === false) return 'pcm-rate-invalid';
-	if (current.jitterValid == null) return 'pcm-jitter-unmeasured';
-	if (current.jitterValid === false) return 'pcm-jitter-invalid';
+	if (options?.allowJitterInvalid !== true) {
+		if (current.jitterValid == null) return 'pcm-jitter-unmeasured';
+		if (current.jitterValid === false) return 'pcm-jitter-invalid';
+	}
 	// Silence alone is empty-but-valid (a quiet user / paused
 	// designated output), not a dead path: frames advancing at
 	// a measured-valid rate/jitter prove liveness. Audible
@@ -397,7 +408,11 @@ export function studioPcmContentAdvanceReason(
 export function studioPcmContentAdvanced(
 	baseline: StudioPcmContentCounters | null,
 	current: StudioPcmContentCounters | null,
-	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+	options?: {
+		readonly allowSilence?: boolean;
+		readonly requireAudible?: boolean;
+		readonly allowJitterInvalid?: boolean;
+	},
 ): boolean {
 	return studioPcmContentAdvanceReason(baseline, current, options) == null;
 }
