@@ -24,6 +24,7 @@ import {
 	TransferOwnershipIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
 import {DataMenuRenderer} from '@app/features/ui/action_menu/DataMenuRenderer';
+import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import {StartVoiceCallMenuItem} from '@app/features/ui/action_menu/items/CallMenuItems';
 import {CopyUserIdMenuItem} from '@app/features/ui/action_menu/items/CopyMenuItems';
 import {DebugUserMenuItem} from '@app/features/ui/action_menu/items/DebugMenuItems';
@@ -255,6 +256,8 @@ export const GroupDMMemberContextMenu: React.FC<GroupDMMemberContextMenuProps> =
 						data-flx="ui.action-menu.group-dm-context-menu.group-dm-member-context-menu.debug-user-menu-item"
 					/>
 				)}
+				{/* 音声デバッグ: developer mode不要（個人情報なし）。Debug userだけ開発者モード限定。 */}
+				<AudioDebugMenuSection onClose={onClose} data-flx="ui.action-menu.group-dm-context-menu.group-dm-member-context-menu.audio-debug" />
 				<CopyUserIdMenuItem
 					user={user}
 					onClose={onClose}
