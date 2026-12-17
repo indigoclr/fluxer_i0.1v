@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {describe, expect, it} from 'vitest';
 import {
 	emptyVst3ScanCache,
 	lookupVst3ScanCache,
 	mergeVst3ScanCaches,
 	parseVst3ScanCache,
+	saveVst3ScanCache,
 	storeVst3ScanCache,
+	vst3RepointedPath,
+	type Vst3ScanCache,
 } from './Vst3Host';
 import {lowSpecHooks, resolveQualityTier} from './QualityTier';
 import {defaultStudioProfile} from './Types';
@@ -79,6 +85,53 @@ describe('vst3 scan cache (path+size+mtime)', () => {
 		expect(lookupVst3ScanCache(merged, 'C:/VST3/A.vst3', {size: 1, mtimeMs: 1})).not.toBeNull();
 		expect(lookupVst3ScanCache(merged, 'C:/VST3/B.vst3', {size: 3, mtimeMs: 3})).not.toBeNull();
 		expect(lookupVst3ScanCache(merged, 'C:/VST3/B.vst3', {size: 2, mtimeMs: 2})).toBeNull();
+	});
+
+	it('a rescanned module is newest, not the cap-eviction victim', () => {
+		const entries: Record<string, Vst3ScanCache['entries'][string]> = {};
+		for (let i = 0; i < 4096; i++) {
+			entries[`C:/VST3/M${i}.vst3`] = {path: `C:/VST3/M${i}.vst3`, size: 1, mtimeMs: 1, plugins};
+		}
+		const full: Vst3ScanCache = {version: 3, entries};
+		// Store: rescan the oldest, then one new module.
+		const stored = storeVst3ScanCache(
+			storeVst3ScanCache(full, 'C:/VST3/M0.vst3', {size: 2, mtimeMs: 2}, plugins),
+			'C:/VST3/New.vst3', {size: 1, mtimeMs: 1}, plugins,
+		);
+		expect(lookupVst3ScanCache(stored, 'C:/VST3/M0.vst3', {size: 2, mtimeMs: 2})).not.toBeNull();
+		expect(lookupVst3ScanCache(stored, 'C:/VST3/M1.vst3', {size: 1, mtimeMs: 1})).toBeNull();
+		// Merge: same via an overlay that produced M0 + New.
+		const overlay = storeVst3ScanCache(
+			storeVst3ScanCache(emptyVst3ScanCache(), 'C:/VST3/M0.vst3', {size: 2, mtimeMs: 2}, plugins),
+			'C:/VST3/New.vst3', {size: 1, mtimeMs: 1}, plugins,
+		);
+		const merged = mergeVst3ScanCaches(full, overlay);
+		expect(lookupVst3ScanCache(merged, 'C:/VST3/M0.vst3', {size: 2, mtimeMs: 2})).not.toBeNull();
+		expect(lookupVst3ScanCache(merged, 'C:/VST3/M1.vst3', {size: 1, mtimeMs: 1})).toBeNull();
+	});
+
+	it('save reports failure instead of swallowing it', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vst3-cache-'));
+		try {
+			expect(saveVst3ScanCache(dir, emptyVst3ScanCache())).toBe(true);
+			const file = path.join(dir, 'not-a-dir');
+			fs.writeFileSync(file, 'x');
+			expect(saveVst3ScanCache(file, emptyVst3ScanCache())).toBe(false);
+		} finally {
+			fs.rmSync(dir, {recursive: true, force: true});
+		}
+	});
+
+	it('duplicate classId copies never move a still-catalogued slot', () => {
+		const catalog = [
+			{classId: 'AAA', path: 'C:/Old/WaveShell.vst3'},
+			{classId: 'aaa', path: 'C:/VST3/WaveShell.vst3'},
+		];
+		expect(vst3RepointedPath({classId: 'aaa', path: 'C:/VST3/WaveShell.vst3'}, catalog)).toBeNull();
+		// Vanished path still re-points; unknown/empty stays.
+		expect(vst3RepointedPath({classId: 'aaa', path: 'D:/gone.vst3'}, catalog)).toBe('C:/Old/WaveShell.vst3');
+		expect(vst3RepointedPath({classId: 'zzz', path: 'D:/gone.vst3'}, catalog)).toBeNull();
+		expect(vst3RepointedPath({classId: null, path: 'D:/gone.vst3'}, catalog)).toBeNull();
 	});
 
 	it('corrupt cache parses to empty', () => {
