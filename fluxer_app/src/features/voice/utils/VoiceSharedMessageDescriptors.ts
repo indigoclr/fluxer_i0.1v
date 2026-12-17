@@ -149,31 +149,6 @@ export const CAMERA_OFF_DESCRIPTOR = msg({
 	comment: 'Camera toggle button label in the mobile direct-call lobby bottom sheet (currently on).',
 });
 
-export const PING_DESCRIPTOR = msg({
-	message: 'Ping',
-	comment: 'Voice stats field label (mobile voice lobby). Shows current latency in ms.',
-});
-
-export const ENDPOINT_DESCRIPTOR = msg({
-	message: 'Endpoint',
-	comment: 'Voice stats field label (mobile voice lobby). Shows the voice server endpoint hostname.',
-});
-
-export const CONNECTION_ID_DESCRIPTOR = msg({
-	message: 'Connection ID',
-	comment: 'Voice stats field label (mobile lobby). Shows the voice connection identifier. Developer / debug surface.',
-});
-
-export const PACKET_LOSS_DESCRIPTOR = msg({
-	message: 'Packet loss',
-	comment: 'Voice stats field label (mobile voice lobby). Shows packet loss percentage.',
-});
-
-export const JITTER_DESCRIPTOR = msg({
-	message: 'Jitter',
-	comment: 'Voice stats field label (mobile voice lobby). Shows network jitter in ms.',
-});
-
 export const UNMUTE_DESCRIPTOR_2 = msg({
 	message: 'Unmute',
 	context: 'playback-control-action',
