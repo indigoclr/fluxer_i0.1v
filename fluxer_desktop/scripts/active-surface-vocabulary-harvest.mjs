@@ -82,10 +82,33 @@ export function isHarvestSource(file, readSource) {
 	}
 }
 
+/**
+ * Bounded child process, same discipline as the scan: a hung
+ * git must fail by name at a finite deadline (child killed,
+ * code ETIMEDOUT rethrown as "label timed out after Nms"),
+ * never wait forever. 30 s is load headroom for a
+ * milliseconds-idle ls-files and stays inside the gate
+ * test's 60 s budget.
+ */
+export function runBoundedSync(file, args, {timeoutMs, label}) {
+	try {
+		return execFileSync(file, args, {encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGTERM'});
+	} catch (error) {
+		if (error?.code === 'ETIMEDOUT') {
+			throw new Error(`${label} timed out after ${timeoutMs}ms (child killed)`, {cause: error});
+		}
+		throw new Error(`${label} failed: ${error instanceof Error ? error.message : String(error)}`, {
+			cause: error,
+		});
+	}
+}
+
+export const GIT_LS_FILES_TIMEOUT_MS = 30_000;
+
 export function discoverHarvestSources(listFiles, readSource) {
 	const files =
 		listFiles ??
-		execFileSync(
+		runBoundedSync(
 			'git',
 			[
 				'-C',
@@ -96,7 +119,7 @@ export function discoverHarvestSources(listFiles, readSource) {
 				'fluxer_desktop/src/studio/',
 				'fluxer_desktop/src/main/',
 			],
-			{encoding: 'utf8'},
+			{timeoutMs: GIT_LS_FILES_TIMEOUT_MS, label: 'vocabulary harvest git ls-files'},
 		)
 			.split('\n')
 			.filter(Boolean);
