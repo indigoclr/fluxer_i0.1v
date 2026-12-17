@@ -25,7 +25,6 @@ import {HideOwnCameraConfirmModal} from '@app/features/voice/components/modals/H
 import styles from '@app/features/voice/components/VoiceSettingsMenus.module.css';
 import MediaEngine, {useMediaEngineVersion} from '@app/features/voice/engine/MediaEngineFacade';
 import {
-	formatVoiceInputLevelReasonCounters,
 	VOICE_INPUT_LEVEL_REASON_LABELS,
 } from '@app/features/voice/components/VoiceInputLevelReason';
 import {useVoiceInputLevel} from '@app/features/voice/components/useVoiceInputLevel';
@@ -198,7 +197,7 @@ const VoiceAudioDeviceSubmenu: React.FC<VoiceAudioDeviceSubmenuProps> = observer
 
 const VoiceInputLevelItem: React.FC = () => {
 	const {i18n} = useLingui();
-	const {level, reason, reasonCounters} = useVoiceInputLevel();
+	const {level, reason} = useVoiceInputLevel();
 	const label = i18n._(INPUT_LEVEL_DESCRIPTOR);
 	const reasonLabel = VOICE_INPUT_LEVEL_REASON_LABELS[reason];
 	return (
@@ -221,12 +220,7 @@ const VoiceInputLevelItem: React.FC = () => {
 				aria-valuetext={reasonLabel}
 				data-flx="voice.voice-settings-menus.voice-input-level-item.input-level-meter"
 			/>
-			<div
-				className={styles.inputLevelLabel}
-				data-flx="voice.voice-settings-menus.voice-input-level-item.input-level-reason-counters"
-			>
-				{formatVoiceInputLevelReasonCounters(reasonCounters)}
-			</div>
+			{/* Per-reason counters: 音声デバッグ only (04 ruling); this menu names the reason. */}
 		</div>
 	);
 };
