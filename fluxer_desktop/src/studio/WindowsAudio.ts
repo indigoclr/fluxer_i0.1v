@@ -44,6 +44,11 @@ export interface ClassifiedEndpoint extends WindowsCaptureEndpoint {
 	readonly hearsExclusiveDaw: boolean;
 	readonly stereo: boolean;
 	readonly note: string;
+	/** 04 ruling: brand-unknown stereo capture stays a
+	 * share candidate WITH this warning (proof/silence gates
+	 * still apply); only impossible endpoints (mic-named,
+	 * virtual, mono) are excluded fail-closed. */
+	readonly shareCandidateWarning?: string;
 }
 
 // Interface-brand hints require a word boundary: bare substrings
@@ -136,6 +141,25 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 	// loopback-pair candidate (channel pair applies); a mic-named
 	// endpoint never reaches here, so ordinary microphones are
 	// not promoted to designated outputs.
+	// Known interface brand, ordinary pair name: TotalMix (and
+	// MOTU/Focusrite/...) loopback does NOT rename the WDM
+	// endpoint -- enabling Loopback in TotalMix feeds the same
+	// stereo input pair (e.g. 'Analog 1+2 (RME Fireface UCX)',
+	// 2 ch, no 'loopback' in the name). Classifying it 'other'
+	// dropped it from the audio-share candidates entirely
+	// (renderer capture filter), leaving the user only the
+	// proof-blocked default output or an ASIO-silent app
+	// process. It is a selectable IF loopback-pair candidate;
+	// the note says loopback must be enabled interface-side.
+	if (INTERFACE_BRAND_PATTERN.test(name)) {
+		return {
+			...base,
+			kind: 'wasapi-loopback',
+			inputKind: 'hardware-loopback',
+			hearsExclusiveDaw: false,
+			note: 'IF入力ペア（TotalMix等のループバックはこの通常名の入力ペアに現れます）。IFミキサー側でこのペアのLoopbackを有効にしてください。有効でない場合は通常の入力音が共有されます。',
+		};
+	}
 	if (endpoint.channels >= 4) {
 		return {
 			...base,
@@ -145,14 +169,24 @@ export function classifyWindowsEndpoint(endpoint: WindowsCaptureEndpoint): Class
 			note: `マルチチャンネル入力（${endpoint.channels}ch）。IFのループバック入力ペアの候補です。チャンネルペア開始番号でペアを選んでください。`,
 		};
 	}
+	// 04 ruling: a brand-unknown IF (ordinary pair name, 2ch,
+	// no 'loopback') is indistinguishable by name from a line
+	// input, so excluding it removed legitimate IFs entirely.
+	// Stereo non-mic capture stays a candidate with an explicit
+	// warning; separation proof, capture-established and
+	// silence warning still gate the actual share. Mono is
+	// impossible for the stereo direct track: no warning
+	// flag, excluded fail-closed. (Known-brand ordinary pairs
+	// returned above; mic/virtual never reach here.)
 	return {
 		...base,
 		kind: 'other',
 		inputKind: 'hardware-loopback',
 		hearsExclusiveDaw: false,
-		note: INTERFACE_BRAND_PATTERN.test(name)
-			? 'Audio interface input (brand match only). Pick the loopback pair in the interface mixer; a plain line/mic input will not hear exclusive ASIO.'
-			: 'Unclassified input. Verify it carries the intended output before sharing.',
+		note: 'ブランド不明の入力ペア。IFループバック入力の可能性があります。IFミキサー側でLoopbackを有効にし、意図した出力が乗るか無音警告で確認してください。有効でない場合は通常の入力音が共有されます。',
+		...(stereo
+			? {shareCandidateWarning: 'ブランド不明・IF側Loopback要確認'}
+			: {}),
 	};
 }
 
