@@ -656,6 +656,29 @@ describe('startup/live notification badges (module store)', () => {
 		unread = applyDiscordNotificationUnread(unread, {kind: 'mention', guildId: 'g1', channelId: 'ch1'}, {...open, modeOpen: false});
 		expect(unread.get('ch1')?.count).toBe(1);
 	});
+	it('read judgment: read notices never re-badge, unread (incl. logged-out catch-up) do', () => {
+		let unread: DiscordUnreadMap = new Map();
+		// Seen before logout/restart: replayed read notice lists
+		// only, no badge — judgment survives the logged-out span.
+		unread = applyDiscordNotificationUnread(unread,
+			{kind: 'mention', guildId: 'g1', channelId: 'ch1', read: true, replayedHistory: true}, closed);
+		unread = applyDiscordNotificationUnread(unread,
+			{kind: 'dm', guildId: null, channelId: 'dm1', authorId: 'u9', read: true, replayedHistory: true}, closed);
+		expect(discordUnreadTotal(unread)).toBe(0);
+		// Arrived while logged out, found by catch-up as unread:
+		// badges at its exact location until opened.
+		unread = applyDiscordNotificationUnread(unread,
+			{kind: 'mention', guildId: 'g1', channelId: 'ch1', read: false, replayedHistory: true}, closed);
+		unread = applyDiscordNotificationUnread(unread,
+			{kind: 'guild', guildId: 'g2', channelId: null, read: false, replayedHistory: true}, closed);
+		expect(unread.get('ch1')?.count).toBe(1);
+		expect(discordGuildUnread(unread, 'g2')).toBe(1);
+		// Voice non-retention is separate: a read flag never
+		// resurrects or retains a VC badge.
+		unread = applyDiscordNotificationUnread(unread,
+			{kind: 'voice', guildId: 'g1', channelId: 'vc1', read: false, replayedHistory: true}, closed);
+		expect(unread.has('vc1')).toBe(false);
+	});
 	it('DM without a channel id still badges its DM row', () => {
 		const unread = applyDiscordNotificationUnread(new Map(), {kind: 'dm', guildId: null, channelId: null, authorId: 'u7', authorName: '七'}, closed);
 		expect(discordDmUnread(unread, 'u7')).toBe(1);
