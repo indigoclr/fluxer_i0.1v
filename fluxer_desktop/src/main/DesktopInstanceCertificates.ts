@@ -35,6 +35,7 @@ const MAX_TRUSTED_CERTIFICATES = 64;
 const PROBLEM_TTL_MS = 15 * 60 * 1000;
 const CHROMIUM_VERIFICATION_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_CHROMIUM_REJECTIONS = 256;
+const MAX_RECORDED_PROBLEMS = 256;
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 const FINGERPRINT_256 = /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/u;
 
@@ -197,7 +198,16 @@ export class DesktopInstanceCertificates {
 	}
 
 	public recordFinding(finding: InstanceCertificateFinding): void {
+		// TTL expiry only runs when the same origin is looked up again, so
+		// cap the map like chromiumRejections or distinct origins accumulate
+		// (with their PEMs) for the life of the process.
+		this.problems.delete(finding.problem.origin);
 		this.problems.set(finding.problem.origin, {finding, recordedAt: Date.now()});
+		while (this.problems.size > MAX_RECORDED_PROBLEMS) {
+			const oldest = this.problems.keys().next().value;
+			if (oldest === undefined) break;
+			this.problems.delete(oldest);
+		}
 	}
 
 	private findingFor(origin: string): InstanceCertificateFinding | null {
