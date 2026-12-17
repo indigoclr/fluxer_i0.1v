@@ -912,7 +912,7 @@ describe('C-2 explicit operation binding: new episode -> re-election -> proof th
 		expect(ipc).not.toContain('clearDisqualification');
 		expect(ipc).not.toContain('{explicit: true}');
 		// Pre-proof gate + silent probe + forwarded exclusion.
-		expect(ipc).toContain('pcmConsumerLease.forwardingDecision(bus, destination.kind, target.webContents.id, Date.now())');
+		expect(ipc).toContain('pcmConsumerLease.forwardingDecision(bus, destination.kind, target.webContents.id, leaseNowMs())');
 		expect(ipc).toContain("if (forwarding === 'drop-pre-proof') return false;");
 		expect(ipc).toContain('samples: probe ? new Float32Array(samples.length) : samples');
 		expect(ipc).toContain('if (frame.preProofProbe === true) return;');
