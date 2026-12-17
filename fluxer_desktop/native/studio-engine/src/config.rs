@@ -2307,17 +2307,25 @@ pub fn validate_process_loopback_target(
     own_pid: Option<u32>,
     processes: &[ProcessInfo],
 ) -> Result<(), String> {
+    validate_process_loopback_target_coded(target_pid, expected_name, own_pid, processes)
+        .map_err(|(_, message)| message)
+}
+
+/// Same validation with the refusal kind named (counting
+/// only; the message stays the user-facing text).
+pub fn validate_process_loopback_target_coded(
+    target_pid: u32,
+    expected_name: Option<&str>,
+    own_pid: Option<u32>,
+    processes: &[ProcessInfo],
+) -> Result<(), (&'static str, String)> {
     let Some(own_pid) = own_pid.filter(|pid| *pid != 0) else {
-        return Err(
-            "アプリ出力の自プロセス除外を確認できないため取得しません。Fluxerを再起動してアプリを選び直してください。"
-                .to_string(),
-        );
+        return Err(("target-identity-unverified", "アプリ出力の自プロセス除外を確認できないため取得しません。Fluxerを再起動してアプリを選び直してください。"
+                .to_string(),));
     };
     if target_pid == 0 || target_pid == own_pid {
-        return Err(
-            "アプリ出力の対象がFluxer自身のため取得しません（エコー防止）。別のアプリを選んでください。"
-                .to_string(),
-        );
+        return Err(("target-own-tree", "アプリ出力の対象がFluxer自身のため取得しません（エコー防止）。別のアプリを選んでください。"
+                .to_string(),));
     }
     let parent_of = |pid: u32| {
         processes
@@ -2347,29 +2355,21 @@ pub fn validate_process_loopback_target(
         false
     };
     if has_ancestor(target_pid, own_pid) {
-        return Err(
-            "アプリ出力の対象がFluxerの子プロセスのため取得しません（相手の声のエコー防止）。別のアプリを選んでください。"
-                .to_string(),
-        );
+        return Err(("target-own-tree", "アプリ出力の対象がFluxerの子プロセスのため取得しません（相手の声のエコー防止）。別のアプリを選んでください。"
+                .to_string(),));
     }
     if has_ancestor(own_pid, target_pid) {
-        return Err(
-            "アプリ出力の対象がFluxerの親プロセスのため取得しません（対象のツリーにFluxerが含まれ、相手の声を拾います）。別のアプリを選んでください。"
-                .to_string(),
-        );
+        return Err(("target-own-tree", "アプリ出力の対象がFluxerの親プロセスのため取得しません（対象のツリーにFluxerが含まれ、相手の声を拾います）。別のアプリを選んでください。"
+                .to_string(),));
     }
     let Some(target) = processes.iter().find(|proc| proc.pid == target_pid) else {
-        return Err(
-            "選択したアプリが見つかりません（終了したかPIDが変わりました）。アプリ出力を選び直してください。"
-                .to_string(),
-        );
+        return Err(("target-exited", "選択したアプリが見つかりません（終了したかPIDが変わりました）。アプリ出力を選び直してください。"
+                .to_string(),));
     };
     let expected = expected_name.map(str::trim).filter(|name| !name.is_empty());
     let Some(expected) = expected else {
-        return Err(
-            "選択したアプリの名前が保存されていないため、PID再利用を確認できません。アプリ出力を選び直してください。"
-                .to_string(),
-        );
+        return Err(("target-name-missing", "選択したアプリの名前が保存されていないため、PID再利用を確認できません。アプリ出力を選び直してください。"
+                .to_string(),));
     };
     if !target.name.eq_ignore_ascii_case(expected)
         && !target
@@ -2377,10 +2377,10 @@ pub fn validate_process_loopback_target(
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(expected))
     {
-        return Err(format!(
+        return Err(("target-name-mismatch", format!(
             "選択したアプリのPIDが別のプロセス（{}）に再利用されているため取得しません。アプリ出力を選び直してください。",
             target.name
-        ));
+        )));
     }
     Ok(())
 }
