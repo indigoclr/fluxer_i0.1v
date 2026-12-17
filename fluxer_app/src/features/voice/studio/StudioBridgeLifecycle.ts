@@ -112,6 +112,11 @@ export interface StudioVoiceHopCounters {
 	/** Stale publications cleared + republished (bridge). */
 	readonly staleRepublishes: number;
 	readonly selfRecoveryTicks: number;
+	/** Self-recovery ticks where a (muted M1) Master
+	 * publication existed but bus-1 PCM was absent/stale:
+	 * publication existence must not stop upstream
+	 * activity/claim/engine re-drive. */
+	readonly pcmStaleSelfRecoveryTicks: number;
 	readonly getStateRefetches: number;
 	readonly getStateRefetchFailures: number;
 	/** Forced bridge restarts after sustained no-publication:
@@ -141,6 +146,7 @@ const hopCounters = {
 	bus1Frames: 0,
 	gateRefusalsByReason: {} as Record<string, number>,
 	selfRecoveryTicks: 0,
+	pcmStaleSelfRecoveryTicks: 0,
 	getStateRefetches: 0,
 	getStateRefetchFailures: 0,
 	forceBridgeRestarts: 0,
@@ -209,13 +215,26 @@ export function studioBridgeNotWantedReason(
  * `masterPublished: null` = presence unknown (no bridge
  * handle accessor); recover only when the bridge is not
  * even wanted, since a wanted bridge is watchdog-owned.
+ *
+ * A published-but-PCM-stale Master recovers too: the M1
+ * muted pre-publish makes masterPublished true while the
+ * broken hop is upstream (activity aggregate, PCM target
+ * claim, engine activity), and gating recovery on
+ * no-publication alone left that call at explicit no-send
+ * forever — the watchdog only names the block, it never
+ * re-drives upstream. PCM freshness is the evidence, not
+ * publication existence. `masterPcmFresh: null` = unknown
+ * (no handle), which keeps the old decision.
  */
 export function shouldStudioSelfRecover(input: {
 	readonly hasParticipant: boolean;
 	readonly masterPublished: boolean | null;
 	readonly bridgeWanted: boolean;
+	readonly publishMaster?: boolean;
+	readonly masterPcmFresh?: boolean | null;
 }): boolean {
 	if (!input.hasParticipant) return false;
+	if (input.publishMaster === true && input.masterPcmFresh === false) return true;
 	if (input.masterPublished === false) return true;
 	return input.masterPublished === null && !input.bridgeWanted;
 }
@@ -261,7 +280,11 @@ function reportCallActivity(inCall: boolean, retry = false): void {
 		hopCounters.activityAckAttempts += 1;
 		if (retry) hopCounters.activityAckRetries += 1;
 		void api
-			.updateActivity({inCall, source: 'voice'})
+			// A retry is a re-drive, not a replay: main/engine
+			// dedupe would otherwise swallow it exactly when
+			// their applied activity desynced from the call
+			// (PCM absent while every local flag says inCall).
+			.updateActivity({inCall, source: 'voice', ...(retry ? {forceActivityRedrive: true} : {})})
 			.then(() => {
 				hopCounters.activityAckSuccesses += 1;
 			})
@@ -1249,7 +1272,13 @@ export function studioSenderAbnormalReason(
 		return `${p}-sender-track-disabled`;
 	}
 	if (proof.content?.rateValid === false) return `${p}-pcm-rate-invalid`;
-	if (proof.content?.jitterValid === false) return `${p}-pcm-jitter-invalid`;
+	// Master jitter is quality evidence, not reachability:
+	// drawn frames + sender bytes + advancing content prove
+	// arrival, and cancelling a claimed Master for one
+	// severe IPC gap turned a ~10 ms ring underrun into
+	// seconds of no-send + re-proof. Share keeps the named
+	// jitter failure (its claim has no gate-open re-proof).
+	if (p === 'share' && proof.content?.jitterValid === false) return `${p}-pcm-jitter-invalid`;
 	if (options.expectActive && (proof.worklet == null || proof.atMs - proof.worklet.lastReportAtMs > 750)) {
 		return `${p}-worklet-not-drawing`;
 	}
@@ -2083,9 +2112,15 @@ function masterActivationBlockReasonInner(
 	if (typeof started.masterContentCounters === 'function') {
 		const content = started.masterContentCounters();
 		if (content.rateValid === false) return 'studio-pcm-rate-invalid';
-		if (content.jitterValid === false) return 'studio-pcm-jitter-invalid';
 		if (content.rateValid == null) return 'studio-pcm-rate-unmeasured';
-		if (content.jitterValid == null) return 'studio-pcm-jitter-unmeasured';
+		// Jitter invalid/unmeasured does not block Master
+		// activation: sustained main-thread/IPC gaps (the
+		// settings-jank symptom) otherwise pin a PCM-flowing
+		// call at no-send while drawn+sender proof could
+		// prove arrival. Jitter stays counted/exposed
+		// (invalidJitterGaps, pcmJitterValid) as quality
+		// evidence; rate validity still gates (wrong rate
+		// is wrong pitch, not degraded Master).
 	}
 	if (options.requirePcmFresh) {
 		const lastPcmAtMs = started.lastMasterPcmAtMs();
@@ -2439,7 +2474,7 @@ async function proveMasterSender(
 					baseline = proof;
 				}
 			} else {
-				const evaluation = evaluateStudioSenderProof(baseline, proof);
+				const evaluation = evaluateStudioSenderProof(baseline, proof, {allowJitterInvalid: true});
 				lastProofReason = evaluation.advanced ? null : evaluation.reason;
 				if (evaluation.advanced) {
 					senderAdvanced = true;
@@ -3060,7 +3095,7 @@ function watchVoicePcm(started: StudioBridgeHandle): void {
 					}
 					// Liveness after the audible claim: quiet is
 					// valid, drawn/rate/jitter/counters must move.
-					if (evaluateStudioSenderProof(previous, proof).advanced) {
+					if (evaluateStudioSenderProof(previous, proof, {allowJitterInvalid: true}).advanced) {
 						lastSenderAdvancedAtMs = Date.now();
 						if (!masterGateClosed() && studioSenderProofAudible(previous, proof)) {
 							masterAudibleProven = true;
@@ -4159,8 +4194,10 @@ ensureShareProofTimer();
 // exists and no Master publication is live, re-report the
 // activity (ack counted) and refetch bridge state every
 // second and reconcile it; reconcile coalescing and the
-// single-flight refetch bound the work, and the timer is a
-// no-op once Master is published.
+// single-flight refetch bound the work. A muted M1
+// publication with absent/stale PCM keeps recovering:
+// existence is not arrival, and the upstream hops
+// (activity, PCM claim, engine) only re-drive from here.
 export const STUDIO_SELF_RECOVERY_INTERVAL_MS = 1_000;
 let selfRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 let selfRecoveryRefetchInFlight = false;
@@ -4176,18 +4213,28 @@ function ensureSelfRecoveryTimer(): void {
 					: masterReady
 						? true
 						: null;
+		const masterPcmFresh =
+			handle == null
+				? null
+				: handle.lastMasterPcmAtMs() > 0 &&
+					Date.now() - handle.lastMasterPcmAtMs() <= STUDIO_MASTER_PCM_FRESH_MS;
 		if (
 			!shouldStudioSelfRecover({
 				hasParticipant: true,
 				masterPublished,
 				bridgeWanted: bridgeWanted(latestState),
+				publishMaster: handle?.publishMaster === true,
+				masterPcmFresh,
 			})
 		) {
 			consecutiveUnpublishedTicks = 0;
 			return;
 		}
 		hopCounters.selfRecoveryTicks += 1;
-		consecutiveUnpublishedTicks += 1;
+		if (masterPublished === true && masterPcmFresh === false) {
+			hopCounters.pcmStaleSelfRecoveryTicks += 1;
+		}
+		consecutiveUnpublishedTicks = masterPublished === false ? consecutiveUnpublishedTicks + 1 : 0;
 		reportCallActivity(true, true);
 		// Escalation: sustained no-publication despite replayed
 		// intents means a hop is wedged (bridge/context/track/
