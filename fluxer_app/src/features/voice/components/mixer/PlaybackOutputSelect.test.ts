@@ -24,10 +24,10 @@ import {
  * the Master OUT send signal.
  */
 
-const selectSource = () => readFileSync(new URL('./PlaybackOutputSelect.tsx', import.meta.url), 'utf8');
-const panelSource = () => readFileSync(new URL('./StudioMixerPanel.tsx', import.meta.url), 'utf8');
+const selectSource = () => readFileSync(new URL('./PlaybackOutputSelect.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const panelSource = () => readFileSync(new URL('./StudioMixerPanel.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const voiceTabSource = () =>
-	readFileSync(new URL('../../../user/components/modals/tabs/UserVoiceTab.tsx', import.meta.url), 'utf8');
+	readFileSync(new URL('../../../user/components/modals/tabs/UserVoiceTab.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 // Localized labels as SettingsDeviceOptions injects them; the
 // audio formatter stand-in keeps the device label or the
@@ -135,10 +135,10 @@ describe('playback output wiring (single truth, distinct concepts)', () => {
 	});
 
 	it('the localized wrapper delegates to the tested pure model', () => {
-		const wrapper = readFileSync(new URL('../../utils/SettingsDeviceOptions.ts', import.meta.url), 'utf8');
+		const wrapper = readFileSync(new URL('../../utils/SettingsDeviceOptions.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(wrapper).toContain('buildDeviceOptions(deviceState, kind,');
 		expect(wrapper).toContain('formatVoiceAudioDeviceLabel(i18n, device, fallbackLabel)');
-		const manager = readFileSync(new URL('../../utils/VoiceDeviceManager.ts', import.meta.url), 'utf8');
+		const manager = readFileSync(new URL('../../utils/VoiceDeviceManager.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(manager).toContain("isStoredDeviceIdStale,");
 		expect(manager).toContain("STALE_OUTPUT_DEVICE_NOTICE,");
 		expect(manager).toContain("from '@app/features/voice/utils/DeviceOptionModel'");
@@ -191,7 +191,7 @@ describe('stale playback output selection (preserved, explicit)', () => {
 		const tab = voiceTabSource();
 		expect(tab).toContain('isStoredDeviceIdStale(outputDeviceId, outputDevices)');
 		expect(tab).toContain('STALE_OUTPUT_DEVICE_NOTICE');
-		const menu = readFileSync(new URL('../VoiceSettingsMenus.tsx', import.meta.url), 'utf8');
+		const menu = readFileSync(new URL('../VoiceSettingsMenus.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(menu).toContain('isStoredDeviceIdStale(storedDeviceId, devices)');
 		expect(menu).toContain('STALE_OUTPUT_DEVICE_NOTICE');
 		expect(STALE_OUTPUT_DEVICE_NOTICE).toContain('未検出');
@@ -199,7 +199,7 @@ describe('stale playback output selection (preserved, explicit)', () => {
 		// Playback sync falls back effectively only: no silent
 		// rewrite of the stored selection to Default, and a
 		// device-list change re-applies the preserved selection.
-		const sync = readFileSync(new URL('../../engine/VoiceOutputDeviceSync.ts', import.meta.url), 'utf8');
+		const sync = readFileSync(new URL('../../engine/VoiceOutputDeviceSync.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 		expect(sync).not.toContain("updateSettings({outputDeviceId: 'default'})");
 		expect(sync).toContain('selection preserved');
 		expect(sync).toContain('voiceDeviceManager.subscribe');
