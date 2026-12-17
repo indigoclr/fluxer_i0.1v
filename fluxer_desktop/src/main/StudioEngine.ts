@@ -2922,6 +2922,11 @@ export class StudioEngine {
 	private restartCount = 0;
 	private restartBudgetRetries = 0;
 	private droppedPcmFrames = 0;
+	/** Bus-1 frames dropped in main's parser (non-stereo,
+	 * duplicate/out-of-order seq): share drops were counted,
+	 * Master drops were silent, so engine-emitted vs
+	 * renderer-received could not be reconciled. */
+	private masterPcmDroppedFrames = 0;
 
 	private profile: StudioProfile | null = null;
 	private activity: ActivityState = IDLE_ACTIVITY;
@@ -3297,6 +3302,11 @@ export class StudioEngine {
 		return this.child != null;
 	}
 
+	/** Bus-1 parser drops (hop evidence for pcmRouting). */
+	public getMasterPcmDroppedFrames(): number {
+		return this.masterPcmDroppedFrames;
+	}
+
 	public getStatus(): StudioEngineStatus {
 		const binaryPath = this.child != null ? this.binaryPath : locateStudioEngineBinary();
 		return {
@@ -3347,7 +3357,7 @@ export class StudioEngine {
 	 * sends the activity update (engine stops capture / unloads plugins)
 	 * and shuts the process down after the profile grace period.
 	 */
-	public setActivity(activityInput: ActivityState, profile: StudioProfile): void {
+	public setActivity(activityInput: ActivityState, profile: StudioProfile, forceRedrive = false): void {
 		// Gate < 4: Discord voice send is not wired, so a stale
 		// bot state / direct IPC report must
 		// not start Discord sending or hold the engine for it.
@@ -3365,6 +3375,7 @@ export class StudioEngine {
 		// A stopped/stopping engine never takes this path — spawn and
 		// restart logic below must still run for it.
 		if (
+			!forceRedrive &&
 			!activityChanged &&
 			profile === this.profile &&
 			this.child != null &&
@@ -3407,6 +3418,11 @@ export class StudioEngine {
 				// profile/activity on spawn.
 			} else {
 				this.sendConfigure();
+				// Forced re-drive resends activity even when the
+				// JSON dedupe matches: the engine's applied
+				// activity is the suspect hop (PCM absent in a
+				// live call), not the renderer's intent.
+				if (forceRedrive) this.lastActivityJson = null;
 				this.sendActivity();
 			}
 			return;
@@ -6455,7 +6471,9 @@ export class StudioEngine {
 				// mask a wedged Master path as a live engine. An
 				// empty share-containing frame is still a dropped
 				// share frame and counts as one.
-				if (frames === 0 && bus === PCM_BUS_SHARE_DIRECT) {
+				if (frames === 0 && bus === PCM_BUS_MASTER) {
+					this.masterPcmDroppedFrames += 1;
+				} else if (frames === 0 && bus === PCM_BUS_SHARE_DIRECT) {
 					this.shareDirectPcmDroppedEvents += 1;
 				} else if (frames === 0 && bus === PCM_BUS_DISCORD_WITH_SHARE) {
 					this.discordSharePcmDroppedEvents += 1;
@@ -6465,7 +6483,8 @@ export class StudioEngine {
 			if (channels !== 2) {
 				// Every live bus is stereo. A non-stereo share frame
 				// is dropped+counted, never forwarded mis-shaped.
-				if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
+				if (bus === PCM_BUS_MASTER) this.masterPcmDroppedFrames += 1;
+				else if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
 				else if (bus === PCM_BUS_DISCORD_WITH_SHARE) this.discordSharePcmDroppedEvents += 1;
 				continue;
 			}
@@ -6484,7 +6503,8 @@ export class StudioEngine {
 					// counted, like every other share drop: an
 					// uncounted replay hole understated the
 					// stop evidence.
-					if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
+					if (bus === PCM_BUS_MASTER) this.masterPcmDroppedFrames += 1;
+					else if (bus === PCM_BUS_SHARE_DIRECT) this.shareDirectPcmDroppedEvents += 1;
 					else if (bus === PCM_BUS_DISCORD_WITH_SHARE) {
 						this.discordSharePcmDroppedEvents += 1;
 					}
