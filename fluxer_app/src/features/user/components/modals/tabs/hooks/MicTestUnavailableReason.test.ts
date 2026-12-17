@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 
 import {
+	micTestGateClosedWording,
 	micTestUnavailableWording,
 	type MicTestUnavailableReason,
 } from './MicTestUnavailableReason';
@@ -46,6 +47,19 @@ describe('mic-test unavailable reasons', () => {
 		for (const wording of wordings.filter((_, i) => reasons[i] !== 'mic-test-standard-input-unavailable')) {
 			expect(wording).toContain('標準マイクで代替しません');
 		}
+	});
+
+	it('gate-closed warning says an audible return does not mean the call sends, naming each reason', () => {
+		expect(micTestGateClosedWording([])).toBeNull();
+		expect(micTestGateClosedWording(['muted'])).toBe(
+			'返しが聞こえても通話には送信されません（ミュート中）',
+		);
+		expect(micTestGateClosedWording(['push-to-talk'])).toContain('PTT未押下');
+		expect(micTestGateClosedWording(['master-send-blocked'])).toContain('送信ブロック中');
+		expect(micTestGateClosedWording(['gate-ack-failed'])).toContain('ゲート未確認');
+		expect(micTestGateClosedWording(['muted', 'gate-ack-failed'])).toBe(
+			'返しが聞こえても通話には送信されません（ミュート中・ゲート未確認）',
+		);
 	});
 
 	it('ready deadline exceeds the engine cold-start timeout', () => {
