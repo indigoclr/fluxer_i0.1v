@@ -96,6 +96,10 @@ import {
 	emitDiscordNotification,
 	setDiscordNotificationSink,
 	setDiscordNotificationsEnabled,
+	markDiscordNotificationsRead,
+	clearDiscordNotificationLedger,
+	discordSnowflakeAfter,
+	selectDiscordCatchupNotices,
 	evaluateDiscordReceiveArrival,
 	normalizeDiscordReceiveUserVolume,
 	setDiscordReceiveUserVolume,
@@ -907,14 +911,57 @@ describe('Discord fix regressions (function first)', () => {
 		expect(plainDiscordError(new Error('Discord login timed out'))).toContain('ログインが時間内');
 		await expect(withDiscordLoginTimeout(Promise.resolve('ok'), 1000)).resolves.toBe('ok');
 	});
-	it('disconnect clears notification history and last error', () => {
+	it('disconnect keeps read/unread judgment across the logged-out span', () => {
+		clearDiscordNotificationLedger();
+		setDiscordNotificationsEnabled(true);
+		emitDiscordNotification({kind: 'mention', title: 'Discord メンション', body: '未読分', guildId: 'g1', channelId: 'ch1', authorId: 'u1', messageId: '100000000000000001'});
+		emitDiscordNotification({kind: 'dm', title: 'Discord DM: 相手', body: '既読分', guildId: null, channelId: 'dm1', authorId: 'u9', messageId: '100000000000000002'});
+		expect(markDiscordNotificationsRead({authorId: 'u9'})).toBe(1);
 		disconnectDiscordBot();
-		expect(getDiscordNotifications()).toEqual([]);
+		// Logout does not erase judgment: unread stays unread,
+		// read stays read (VC non-retention is separate).
+		const notices = getDiscordNotifications();
+		expect(notices.map((notice) => [notice.kind, notice.read])).toEqual([['dm', true], ['mention', false]]);
 		expect(getDiscordBotState().error).toBeNull();
 		expect(getDiscordBotState().loggedIn).toBe(false);
+		// Same message re-found by catch-up never duplicates.
+		emitDiscordNotification({kind: 'mention', title: 'Discord メンション', body: '未読分', guildId: 'g1', channelId: 'ch1', authorId: 'u1', messageId: '100000000000000001'});
+		expect(getDiscordNotifications()).toHaveLength(2);
+		// Opening the channel flips only its notices.
+		expect(markDiscordNotificationsRead({channelId: 'ch1'})).toBe(1);
+		expect(getDiscordNotifications().every((notice) => notice.read === true)).toBe(true);
+		clearDiscordNotificationLedger();
+		expect(getDiscordNotifications()).toEqual([]);
+	});
+	it('catch-up judgment selects only logged-out arrivals that would have notified', () => {
+		const msg = (id: string, over: Partial<{authorId: string; authorBot: boolean; mentionsBot: boolean}> = {}) => ({
+			id, authorId: over.authorId ?? 'u1', authorName: '相手',
+			authorBot: over.authorBot ?? false, mentionsBot: over.mentionsBot ?? false,
+			content: 'x', createdAt: null,
+		});
+		expect(discordSnowflakeAfter('100000000000000010', '100000000000000009')).toBe(true);
+		expect(discordSnowflakeAfter('100000000000000009', '100000000000000010')).toBe(false);
+		expect(discordSnowflakeAfter('not-a-snowflake', null)).toBe(false);
+		// Guild: only post-watermark Bot mentions, watermark
+		// advances past every fresh message (judged once).
+		const guild = selectDiscordCatchupNotices([
+			msg('100000000000000001', {mentionsBot: true}),
+			msg('100000000000000003', {mentionsBot: true}),
+			msg('100000000000000004'),
+			msg('100000000000000005', {mentionsBot: true, authorBot: true}),
+			msg('100000000000000006', {mentionsBot: true, authorId: 'bot1'}),
+		], '100000000000000002', 'bot1', false);
+		expect(guild.notices.map((notice) => notice.id)).toEqual(['100000000000000003']);
+		expect(guild.watermark).toBe('100000000000000006');
+		// DM: any human author after the watermark notifies.
+		const dm = selectDiscordCatchupNotices([
+			msg('100000000000000003'), msg('100000000000000004', {authorBot: true}),
+		], '100000000000000002', 'bot1', true);
+		expect(dm.notices.map((notice) => notice.id)).toEqual(['100000000000000003']);
 	});
 	it('voice (VC) notifications are live-only and never retained in replayable history', () => {
 		disconnectDiscordBot();
+		clearDiscordNotificationLedger();
 		setDiscordNotificationsEnabled(true);
 		const delivered: Array<string> = [];
 		setDiscordNotificationSink((notice) => delivered.push(notice.kind));
@@ -926,14 +973,20 @@ describe('Discord fix regressions (function first)', () => {
 			expect(delivered).toEqual(['voice', 'mention']);
 			expect(getDiscordNotifications().map((notice) => notice.kind)).toEqual(['mention']);
 			// Leaving voice does not resurrect or retain the VC
-			// notice; disconnect clears the rest.
+			// notice. Disconnect keeps the mention's read/unread
+			// judgment (separate from VC non-retention); only
+			// ledger clear (token replace/delete) empties it.
 			leaveDiscordVoice();
 			expect(getDiscordNotifications().map((notice) => notice.kind)).toEqual(['mention']);
 			disconnectDiscordBot();
+			expect(getDiscordNotifications().map((notice) => [notice.kind, notice.read]))
+				.toEqual([['mention', false]]);
+			clearDiscordNotificationLedger();
 			expect(getDiscordNotifications()).toEqual([]);
 		} finally {
 			setDiscordNotificationSink(null);
 			disconnectDiscordBot();
+			clearDiscordNotificationLedger();
 		}
 	});
 });
