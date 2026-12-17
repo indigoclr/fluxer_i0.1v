@@ -50,7 +50,7 @@ import {
 	discordHistoryProofState, discordHistoryQuietWaitMs, isDiscordHistoryGenerationCurrent,
 	canEditDiscordMessage, discordMessageContentError, discordMessageEditDisabledReason,
 	DISCORD_MESSAGE_MAX_LENGTH, DiscordMessageSendTracker, withDiscordMessageSendDeadline,
-	normalizeDiscordContextMenuItems,
+	normalizeDiscordContextMenuItems, formatDiscordNotificationLedgerDiagnostics,
 	shouldShowDiscordMessageContentNote, splitDiscordEmoji, touchDiscordLru,
 	type DiscordHistoryFetchProof, type DiscordHistoryRenderProof,
 	type DiscordUnreadMap,
@@ -221,6 +221,17 @@ interface DiscordBotStateInfo {
 	historyGlobalRateLimitEvents?: number;
 	globalRateLimitRemainingMs?: number;
 	globalRateLimitBlockedSends?: number;
+	/** Main-process channel prefetch counters (queue cap /
+	 * session discards and warming failures, never silent). */
+	prefetchQueuedCount?: number;
+	prefetchDiscardedCount?: number;
+	prefetchFailureCount?: number;
+	/** History gate retained failure rows + cap evictions;
+	 * collapsed active-429 rows are not GLOBAL 429 events. */
+	historyFailureRowsRetained?: number;
+	historyFailureRowsEvicted?: number;
+	historyRateLimitRowsCollapsed?: number;
+	swrBackgroundRefreshFailures?: number;
 	sentPcmBytes?: number;
 	playerStatus?: string | null;
 	lastSpeakerId?: string | null;
@@ -267,6 +278,7 @@ interface DiscordBotStateInfo {
 	receiveSanitizedClippedSamples?: number;
 	receiveArrivalStage?: string;
 	receiveUserVolumes?: Record<string, number>;
+	notificationLedger?: Record<string, number>;
 	connectionStatus?: string;
 	rejoinAttempts?: number;
 	botSelfMute?: boolean;
@@ -912,6 +924,11 @@ function setHistoryCache(channelId:string,entry:HistoryCacheEntry):void{setDisco
 // In-flight dedupe entries delete themselves on settle, so this
 // map is bounded by concurrent loads, not by history.
 const inflight=new Map<string,Promise<unknown>>();
+// Hover/focus channel prefetch failures ({ok:false} or reject):
+// warming stays best-effort and the click path still loads and
+// surfaces its own error, but the discard is counted and shown
+// in the diagnostics line instead of vanishing.
+let hoverPrefetchFailureCount=0;
 function dedupe<T>(key:string,fn:()=>Promise<T>):Promise<T>{const e=inflight.get(key) as Promise<T>|undefined;if(e)return e;const pr=fn().finally(()=>{if(inflight.get(key)===pr)inflight.delete(key);});inflight.set(key,pr);return pr;}
 function capAvailable(overview: DiscordOverviewInfo | null, id: string): boolean {
 	// Fail closed: unknown capability (overview not loaded yet, or id
@@ -1469,14 +1486,18 @@ function DiscordModeScreen() {
 		if (api == null || !guildId) return;
 		const cached = getGuildCache(guildId);
 		if (cached != null && Date.now() - cached.channelsAt <= CHANNEL_FRESH_MS) return;
+		// A channels load already in flight (click refresh or an
+		// earlier hover) owns the cache write; attaching a second
+		// handler would double-count its failure.
+		if (inflight.has(`channels:${guildId}`)) return;
 		void dedupe(`channels:${guildId}`, () => api.discordChannels(guildId)).then((next) => {
-			if (!next.ok) return;
+			if (!next.ok) { hoverPrefetchFailureCount += 1; return; }
 			const current = getGuildCache(guildId);
 			setGuildCache(guildId, {
 				channels: next.data ?? [], channelsWarning: next.warning ?? null, members: current?.members ?? [],
 				overview: current?.overview ?? null, channelsAt: Date.now(), metaAt: current?.metaAt ?? 0,
 			});
-		}).catch(() => undefined);
+		}).catch(() => { hoverPrefetchFailureCount += 1; });
 	}, [api]);
 
 	// Member sync: gateway events invalidate the main-process cache;
@@ -3438,7 +3459,7 @@ function DiscordModeScreen() {
 						<details className={styles.details} open={persistedDetailsOpen('dm') || activeDm !== ''} onToggle={(e) => persistDetailsOpen('dm', e)} data-flx="discord.mode.dm">
 							<summary className={styles.cardTitle}>DM</summary>
 						<p className={styles.note} role="status" data-flx="discord.mode.dm-resolve-counters">
-							宛先解決: 試行{bot?.dmResolveAttempts ?? 0}／成功{bot?.dmResolveSuccesses ?? 0}／失敗{bot?.dmResolveFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveFailuresByCode)}）／探査失敗{bot?.dmResolveProbeFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveProbeFailuresByCode)}）{bot?.dmResolveLastFailureStage ? `／最終失敗: ${bot.dmResolveLastFailureStage}${bot.dmResolveLastFailureCode != null ? `（${bot.dmResolveLastFailureCode}）` : ''}` : ''}／履歴劣化 {bot?.historyDegradedMessages ?? 0}件（{formatDmResolveByCode(bot?.historyDegradedFieldsByField)}）／全体レート制限 {bot?.historyGlobalRateLimitEvents ?? 0}回（残り{Math.ceil((bot?.globalRateLimitRemainingMs ?? 0) / 1000)}秒／送信遮断{bot?.globalRateLimitBlockedSends ?? 0}件）
+							宛先解決: 試行{bot?.dmResolveAttempts ?? 0}／成功{bot?.dmResolveSuccesses ?? 0}／失敗{bot?.dmResolveFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveFailuresByCode)}）／探査失敗{bot?.dmResolveProbeFailures ?? 0}（コード別 {formatDmResolveByCode(bot?.dmResolveProbeFailuresByCode)}）{bot?.dmResolveLastFailureStage ? `／最終失敗: ${bot.dmResolveLastFailureStage}${bot.dmResolveLastFailureCode != null ? `（${bot.dmResolveLastFailureCode}）` : ''}` : ''}／履歴劣化 {bot?.historyDegradedMessages ?? 0}件（{formatDmResolveByCode(bot?.historyDegradedFieldsByField)}）／全体レート制限 {bot?.historyGlobalRateLimitEvents ?? 0}回（残り{Math.ceil((bot?.globalRateLimitRemainingMs ?? 0) / 1000)}秒／送信遮断{bot?.globalRateLimitBlockedSends ?? 0}件）／先読み（main）待機{bot?.prefetchQueuedCount ?? 0}・破棄{bot?.prefetchDiscardedCount ?? 0}・失敗{bot?.prefetchFailureCount ?? 0}／先読み（画面）失敗{hoverPrefetchFailureCount}／履歴失敗保持行{bot?.historyFailureRowsRetained ?? 0}（破棄{bot?.historyFailureRowsEvicted ?? 0}・429全体統合{bot?.historyRateLimitRowsCollapsed ?? 0}）／SWR背景更新失敗{bot?.swrBackgroundRefreshFailures ?? 0}
 						</p>
 							{activeDm || selMember ? (
 								<div className={styles.dmRecipient} data-flx="discord.mode.dm-recipient">
@@ -3625,6 +3646,7 @@ function DiscordModeScreen() {
 								}} data-flx="discord.settings.notifications-toggle" /> 通知・自動ログイン（バッジ・トースト／起動時ログイン）</span>
 						</label>
 						<p className={styles.note}>OFFで通知・自動ログインとも停止（手動ログイン可）。参加・送信・投稿は明示操作のみ。切断で自動ログイン抑制。</p>
+					{formatDiscordNotificationLedgerDiagnostics(bot?.notificationLedger) !== '' && <p className={styles.note} role="status">{formatDiscordNotificationLedgerDiagnostics(bot?.notificationLedger)}</p>}
 					</section>
 				)}
 				{settingsCategory === 'guide' && (
