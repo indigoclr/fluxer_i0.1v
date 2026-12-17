@@ -70,7 +70,7 @@ describe('mixer meter proof counters (per surface)', () => {
 // on every root branch — a mount-effect bind over ref.current is
 // the exact latch that killed the settings meter.
 describe('settings/call meter visibility wiring', () => {
-	const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8');
+	const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 	const studioTab = () => read('../../../user/components/modals/tabs/StudioTab.tsx');
 	const panel = () => read('./StudioMixerPanel.tsx');
 	const channelStrip = () => read('./ChannelStrip.tsx');
