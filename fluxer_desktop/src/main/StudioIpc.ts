@@ -662,9 +662,13 @@ function registerStudioWindow(webContentsId: number, claimPcmTarget = false): vo
 	// Settings/mixer/DM/auxiliary windows registering later
 	// used to steal Master + Discord-receive PCM into a
 	// window with no bridge/worklet: silent loss (M2/D5).
-	// An unclaimed target is claimed by the first registrant
-	// (Discord-only use before any Fluxer call).
-	if (claimPcmTarget || pcmTargetWebContentsId == null) {
+	// A8/B5: first-registrant claim was itself the misroute:
+	// bridgeState from settings/DM/aux windows claimed before
+	// the voice owner ever reported, and PCM then flowed to a
+	// window with no bridge/worklet (silent loss). Only the
+	// voice-activity owner claims; until then frames drop
+	// counted (droppedNoTarget) instead of misrouting.
+	if (claimPcmTarget) {
 		pcmTargetWebContentsId = webContentsId;
 	} else if (pcmTargetWebContentsId !== webContentsId) {
 		pcmTargetStealsPrevented += 1;
@@ -725,14 +729,10 @@ function queuePcmForRenderer(
 		pcmDroppedNoTargetFrames += 1;
 		return false;
 	}
-	if (target == null) {
-		// No renderer has registered yet (early startup): legacy
-		// fallback to the first non-settings window.
-		target =
-			BrowserWindow.getAllWindows().find(
-				(win) => !win.isDestroyed() && win.getTitle() !== 'Fluxer Studio 設定',
-			) ?? null;
-	}
+	// A8/B5: no title-guess fallback. An unclaimed target drops
+	// counted below; guessing the first non-settings window
+	// could deliver Master/Discord PCM to a window without the
+	// bridge, which is indistinguishable from silence.
 	if (target == null) {
 		pcmDroppedNoTargetFrames += 1;
 		return false;
