@@ -80,8 +80,8 @@ describe('formatStudioBridgeDiagnostics', () => {
 			{
 				mode: 'failed',
 				reason: 'share-sender-unproven',
-				senderBytesSent: null,
-				senderPacketsSent: null,
+				senderLocalEgressBytesSent: null,
+				senderLocalEgressPacketsSent: null,
 				proofAtMs: null,
 				pcmFrames: 0,
 			},
@@ -123,8 +123,8 @@ describe('formatStudioBridgeDiagnostics', () => {
 			{
 				mode: 'inactive',
 				reason: 'not-wanted',
-				senderBytesSent: null,
-				senderPacketsSent: null,
+				senderLocalEgressBytesSent: null,
+				senderLocalEgressPacketsSent: null,
 				proofAtMs: null,
 				pcmFrames: 0,
 			},
@@ -159,8 +159,8 @@ describe('formatStudioBridgeDiagnostics', () => {
 			{
 				mode: 'inactive',
 				reason: 'not-wanted',
-				senderBytesSent: null,
-				senderPacketsSent: null,
+				senderLocalEgressBytesSent: null,
+				senderLocalEgressPacketsSent: null,
 				proofAtMs: null,
 				pcmFrames: 0,
 			},
@@ -179,8 +179,8 @@ describe('formatStudioBridgeDiagnostics', () => {
 			{
 				mode: 'proven',
 				reason: 'share-sender-proven',
-				senderBytesSent: 10,
-				senderPacketsSent: 2,
+				senderLocalEgressBytesSent: 10,
+				senderLocalEgressPacketsSent: 2,
 				proofAtMs: 98_500,
 				pcmFrames: 10,
 			},
@@ -326,8 +326,8 @@ describe('diagnostics freshness and read-hop failures', () => {
 	const share = {
 		mode: 'proven' as const,
 		reason: 'share-sender-proven',
-		senderBytesSent: 10,
-		senderPacketsSent: 2,
+		senderLocalEgressBytesSent: 10,
+		senderLocalEgressPacketsSent: 2,
 		proofAtMs: 98_500,
 		pcmFrames: 10,
 		publishedAtMs: 90_000,
@@ -597,7 +597,7 @@ describe('chip/report expiry by effective age', () => {
 		expect(studioBridgeDiagnosticsReadExpired(read, 92_501)).toBe(true);
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'master', reason: 'master-proven', senderProofAtMs: 99_000, publishedAtMs: 99_000},
-			{mode: 'proven', reason: 'share-sender-proven', senderBytesSent: 1, senderPacketsSent: 1, proofAtMs: 99_000, pcmFrames: 1, publishedAtMs: 99_000},
+			{mode: 'proven', reason: 'share-sender-proven', senderLocalEgressBytesSent: 1, senderLocalEgressPacketsSent: 1, proofAtMs: 99_000, pcmFrames: 1, publishedAtMs: 99_000},
 			{shareProof: freshProven, shareProofRead: read, nowMs: 100_000},
 		);
 		expect(text).toContain('分離証明 不明（報告が古い）');
@@ -610,7 +610,7 @@ describe('chip/report expiry by effective age', () => {
 	it('read ok but nothing reported is 報告なし, distinct from 未取得', () => {
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
-			{mode: 'inactive', reason: 'not-wanted', senderBytesSent: null, senderPacketsSent: null, proofAtMs: null, pcmFrames: 0},
+			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
 			{
 				shareProof: null,
 				shareProofRead: {status: 'ok', lastReadAtMs: 99_500, attempts: 2, failures: 0, timeouts: 0, discardedLate: 0},
@@ -795,7 +795,7 @@ describe('not-evaluated deadline reach (surface/unknown/generation churn)', () =
 		expect(warning).toContain('未評価満了1回');
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
-			{mode: 'inactive', reason: 'not-wanted', senderBytesSent: null, senderPacketsSent: null, proofAtMs: null, pcmFrames: 0},
+			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
 			{shareProof: null, notEvaluatedPending: expired, nowMs: 3000},
 		);
 		expect(text).toContain('未評価満了1回');
@@ -1409,20 +1409,20 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 		const text = formatStudioBridgeDiagnostics(
 			{
 				mode: 'master', reason: 'master-proven', senderProofAtMs: 99_000, publishedAtMs: 99_500,
-				senderBytesSent: 101, senderPacketsSent: 102,
+				senderLocalEgressBytesSent: 101, senderLocalEgressPacketsSent: 102,
 				pcmFrames: 103, pcmSilentFrames: 104, pcmNonSilentFrames: 105, pcmNonFiniteSamples: 106,
 				pcmRateHz: 48001, pcmRateValid: true, contextSampleRate: 48002,
 				pcmJitterValid: false, pcmInvalidJitterGaps: 107, pcmGapsOver50Ms: 108, pcmMaxGapMs: 109, pcmLastGapMs: 110,
-				workletProcessFrames: 111, workletDrawnFrames: 112, workletDrawnNonSilentFrames: 113, workletUnderrunFrames: 114,
+				workletProcessFrames: 111, workletDrawnFrames: 112, workletDrawnNonSilentFrames: 113, workletRenderedFrames: 115, workletRenderedAudibleFrames: 116, workletRenderedPeak: 0.125, workletUnderrunFrames: 114, destinationTrackMuted: false, contextCurrentTimeSec: 12.34,
 				gateOpenProofCounters: {proofs: 2, failures: 1, lastFailureReason: 'gate-fail-x', quietAlive: 7, churnTransitions: 9, gateCloses: 5, gateOpens: 4, reproofAttempts: 4, accumulatedOpenMismatchMs: 300, totalOpenMs: 5000, lastMismatchReason: 'master-worklet-content-silent'},
 			},
 			{
 				mode: 'proven', reason: 'share-sender-proven', proofAtMs: 98_500, publishedAtMs: 99_000,
-				senderBytesSent: 201, senderPacketsSent: 202,
+				senderLocalEgressBytesSent: 201, senderLocalEgressPacketsSent: 202,
 				pcmFrames: 203, pcmSilentFrames: 204, pcmNonSilentFrames: 205, pcmNonFiniteSamples: 206,
 				pcmRateHz: 47901, pcmRateValid: false, contextSampleRate: 47902,
 				pcmJitterValid: true, pcmInvalidJitterGaps: 207, pcmGapsOver50Ms: 208, pcmMaxGapMs: 209, pcmLastGapMs: 210,
-				workletProcessFrames: 211, workletDrawnFrames: 212, workletDrawnNonSilentFrames: 213, workletUnderrunFrames: 214,
+				workletProcessFrames: 211, workletDrawnFrames: 212, workletDrawnNonSilentFrames: 213, workletRenderedFrames: 215, workletRenderedAudibleFrames: 216, workletRenderedPeak: 0.25, workletUnderrunFrames: 214, destinationTrackMuted: true, contextCurrentTimeSec: 56.78,
 			},
 			{
 				reconcileCounters: {...reconcileCounters, coalesced: 301, listenerCoalesced: 302, activationCoalesced: 303, stopFailures: 304, orphanStopFailures: 305},
@@ -1451,10 +1451,10 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 		for (const needle of [
 			'MasterPCM フレーム103・無音104・有音105・非有限106', 'rate 48001Hz（正常）・context 48002Hz',
 			'jitter 異常・不正gap107・50ms超gap108・最大gap109ms・直近gap110ms',
-			'worklet process111・drawn112・drawn有音113・underrun114', 'sender bytes101・packets102',
+			'worklet process111・drawn112・drawn有音113・rendered115・rendered有音116・renderedPeak0.125・underrun114', 'destination live・contextClock 12.34s', 'sender local-egress bytes101・packets102（SFU受信確認ではない）',
 			'共有PCM フレーム203・無音204・有音205・非有限206', 'rate 47901Hz（異常）・context 47902Hz',
 			'jitter 正常・不正gap207・50ms超gap208・最大gap209ms・直近gap210ms',
-			'worklet process211・drawn212・drawn有音213・underrun214', 'sender bytes201・packets202',
+			'worklet process211・drawn212・drawn有音213・rendered215・rendered有音216・renderedPeak0.250・underrun214', 'destination muted・contextClock 56.78s', 'sender local-egress bytes201・packets202（SFU受信確認ではない）',
 			'listener合流302・activation合流303・stop失敗304',
 			`合流総数${301 + 302 + 303 + 306 + 307}`, `stop失敗総数${304 + 305}`,
 			'フリップ合流306・active合流307',
@@ -1469,12 +1469,14 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 		// Absent gate ack / PCM evidence reads 不明, never 0.
 		const missing = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
-			{mode: 'inactive', reason: 'not-wanted', senderBytesSent: null, senderPacketsSent: null, proofAtMs: null, pcmFrames: 0},
+			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
 			{shareProof: null, nowMs: 100_000},
 		);
 		expect(missing).toContain('gate ack 不明');
 		expect(missing).toContain('MasterPCM フレーム不明');
-		expect(missing).toContain('sender bytes不明・packets不明');
+		expect(missing).toContain('sender local-egress bytes不明・packets不明（SFU受信確認ではない）');
+		expect(missing).toContain('rendered不明・rendered有音不明・renderedPeak不明');
+		expect(missing).toContain('destination 不明・contextClock 不明');
 		expect(missing).toContain('worklet process不明');
 	});
 
@@ -1494,7 +1496,7 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 		expect(studioAudioShareProofChipVisible(null, 0, expired)).toBe(false);
 		const text = formatStudioBridgeDiagnostics(
 			{mode: 'inactive', reason: 'not-connected'},
-			{mode: 'inactive', reason: 'not-wanted', senderBytesSent: null, senderPacketsSent: null, proofAtMs: null, pcmFrames: 0},
+			{mode: 'inactive', reason: 'not-wanted', senderLocalEgressBytesSent: null, senderLocalEgressPacketsSent: null, proofAtMs: null, pcmFrames: 0},
 			{shareProof: null, notEvaluatedPending: expired, nowMs: 12_501},
 		);
 		expect(text).toContain('proof-not-evaluated-timeout');
@@ -1584,8 +1586,8 @@ describe('audit residual 5: wanted single-owner consumption', () => {
 		const share = {
 			mode: 'inactive' as const,
 			reason: 'not-wanted',
-			senderBytesSent: null,
-			senderPacketsSent: null,
+			senderLocalEgressBytesSent: null,
+			senderLocalEgressPacketsSent: null,
 			proofAtMs: null,
 			pcmFrames: 0,
 		};
