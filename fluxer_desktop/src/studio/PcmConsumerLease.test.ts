@@ -446,7 +446,7 @@ describe('H-6/H-7 chain diagnostics', () => {
 		expect(ackRegistry).toContain("'allExceptions'");
 		expect(ackRegistry).toContain("'allRejected'");
 		expect(ackRegistry).toContain("'unprovenVoid'");
-		expect(ipc).toContain('pcmConsumerDebug: pcmConsumerDebugSnapshot()');
+		expect(ipc).toContain('pcmConsumerDebug: pcmConsumerDebugSnapshot(discord)');
 		expect(ipc).toContain('return {...plan, pcmClaim};');
 		expect(ipc).toContain("pcmTargetClaim.status('discord', event.sender.id)");
 		expect(ipc).toContain('bus2ShareGate.evaluate(');
