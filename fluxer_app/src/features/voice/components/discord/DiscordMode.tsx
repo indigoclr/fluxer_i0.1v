@@ -798,10 +798,21 @@ function ensureNotificationSubscription(): void {
 		}
 		return;
 	}
+	// Latch only after subscribing succeeds: a throwing bridge
+	// must fall into the same bounded retry as a missing one,
+	// not silently lose live badges for the whole session.
+	try {
+		api.onDiscordNotification((notification) => {
+			if (notification != null && typeof notification.id === 'string') pushNotification(notification);
+		});
+	} catch {
+		subscriptionAttempts += 1;
+		if (subscriptionAttempts <= 30) {
+			window.setTimeout(ensureNotificationSubscription, 1000);
+		}
+		return;
+	}
 	subscribed = true;
-	api.onDiscordNotification((notification) => {
-		if (notification != null && typeof notification.id === 'string') pushNotification(notification);
-	});
 	const loadHistory = (attempt: number): void => {
 		void api
 			.discordStatus()
