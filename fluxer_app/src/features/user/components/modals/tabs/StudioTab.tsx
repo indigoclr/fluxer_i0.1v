@@ -51,7 +51,6 @@ import {
 	isStudioSettingsSectionVisible,
 } from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
-import {StudioBridgeDiagnostics} from '@app/features/voice/studio/StudioBridgeDiagnostics';
 import {getNativePlatformSync, isLinuxWaylandDesktopSession} from '@app/features/ui/utils/NativeUtils';
 import type React from 'react';
 import {useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
@@ -1108,17 +1107,9 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 		void detectMachineRef.current(true);
 	}, [profile]);
 
-	// Diagnostics render in every branch (no api / load error /
-	// loading / normal) and start expanded: they are the
-	// evidence for exactly the failures that land the user in
-	// the error branches, and a collapsed accordion does not
-	// mount its children, so the 1 s counter read never ran
-	// until a click the user had no reason to make.
-	const bridgeDiagnosticsSection = (
-		<Section id="studio-bridge-diagnostics" title="音声ブリッジ診断" defaultOpen>
-			<StudioBridgeDiagnostics />
-		</Section>
-	);
+	// Internal debug (bridge counters etc.) is consolidated in
+	// the 音声デバッグ popup (2026-12-17); latency alone stays
+	// in settings below.
 	// Stable bank props: fresh arrays/objects here re-rendered
 	// every strip on each tab render even when nothing material
 	// changed. Identity now follows the (material-gated) engine
@@ -1177,7 +1168,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<p className={styles.err}>スタジオ未読込。標準の音声・ビデオ設定は使用可。</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
-					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1190,7 +1180,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<p className={styles.err}>{loadError}</p>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
-					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1203,7 +1192,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 					<Note>スタジオ読み込み中…</Note>
 					<AudioSettingsSection data-flx="user.studio-tab.audio-settings-section" />
 					<VideoSettingsSection data-flx="user.studio-tab.video-settings-section" />
-					{bridgeDiagnosticsSection}
 					<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 				</div>
 			</SettingsTabContainer>
@@ -1675,7 +1663,6 @@ export default function StudioTab(props: {embedded?: boolean} = {}): React.React
 				</Section>
 				</>}
 				/>
-				{bridgeDiagnosticsSection}
 				<InCallSettingsSection data-flx="user.studio-tab.in-call-settings-section" />
 			</div>
 		</SettingsTabContainer>
