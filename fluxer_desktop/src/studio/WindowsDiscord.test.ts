@@ -369,3 +369,15 @@ describe('Discord Bot capabilities', () => {
 		).toBe(false);
 	});
 });
+
+describe('brand-unknown IF candidate (04)', () => {
+	it('stereo ordinary pair warns, mono/mic/virtual impossible', () => {
+		const unknown = classifyWindowsEndpoint({id: 'u', name: 'Analog 1+2 (XYZ Interface)', channels: 2});
+		expect(unknown.kind).toBe('other');
+		expect(unknown.shareCandidateWarning).toBeTruthy();
+		expect(unknown.hearsExclusiveDaw).toBe(false);
+		expect(classifyWindowsEndpoint({id: 'm', name: 'Analog 1 (XYZ)', channels: 1}).shareCandidateWarning).toBeUndefined();
+		expect(classifyWindowsEndpoint({id: 'mic', name: 'Microphone (XYZ)', channels: 2}).shareCandidateWarning).toBeUndefined();
+		expect(classifyWindowsEndpoint({id: 'v', name: 'VB-Cable Output', channels: 2}).shareCandidateWarning).toBeUndefined();
+	});
+});
