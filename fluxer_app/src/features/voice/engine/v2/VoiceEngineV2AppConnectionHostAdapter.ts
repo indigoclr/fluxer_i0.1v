@@ -2,6 +2,8 @@
 
 import assert from 'node:assert/strict';
 import Authentication from '@app/features/auth/state/Authentication';
+import Channels from '@app/features/channel/state/Channels';
+import Guilds from '@app/features/guild/state/Guilds';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {
 	createVoiceMeshRoom,
@@ -49,6 +51,7 @@ import {
 } from '@app/features/voice/engine/v2/VoiceEngineV2AppAdapterAssertions';
 import {VoiceEngineV2AppReconnectPolicy} from '@app/features/voice/engine/v2/VoiceEngineV2AppReconnectPolicy';
 import VoiceRegionTeleport from '@app/features/voice/state/VoiceRegionTeleport';
+import {resolveVoiceChannelBitrate} from '@fluxer/constants/src/GuildConstants';
 import {
 	notifyStudioRoomConnected,
 	notifyStudioRoomDisconnected,
@@ -476,9 +479,17 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.runConnectionCleanupStep('notify-studio-disconnected', () => notifyStudioRoomDisconnected());
 	}
 
+	/** Channel audio bitrate cap for the studio publish plan
+	 * (A-7): same resolution the standard mic obeys. */
+	private studioChannelBitrateCapBps(channelId: string | null = this.channelId): number {
+		const channel = channelId ? Channels.getChannel(channelId) : null;
+		const guild = channel?.guildId ? Guilds.getGuild(channel.guildId) : null;
+		return resolveVoiceChannelBitrate(channel?.bitrate, guild?.features);
+	}
+
 	private notifyStudioConnectedSafely(room: Room): void {
 		this.runConnectionCleanupStep('notify-studio-connected', () =>
-			notifyStudioRoomConnected(room.localParticipant),
+			notifyStudioRoomConnected(room.localParticipant, this.studioChannelBitrateCapBps()),
 		);
 	}
 
@@ -984,7 +995,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 				// Studio PCM bridge moves to the new room's participant
 				// (restart with fresh tracks; old bridge unpublishes from
 				// the previous participant before it disconnects below).
-				notifyStudioRoomConnected(newRoom.localParticipant);
+				notifyStudioRoomConnected(newRoom.localParticipant, this.studioChannelBitrateCapBps(channelId));
 				onHotSwapComplete?.(newRoom, attemptId, guildId, channelId);
 				await this.drainHotSwapQueue();
 				try {
