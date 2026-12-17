@@ -126,7 +126,15 @@ describe('studioRingWorkletSource', () => {
 			processFrames: 4800,
 			drawnFrames: 480,
 			drawnNonSilentFrames: 480,
+			// Rendered: every output frame, incl. underrun fade.
+			// 480 drawn at 0.25 plus fade tail above -80 dBFS.
+			renderedFrames: 4800,
+			renderedPeak: 0.25,
+			renderedPeakSinceReport: 0.25,
 		});
+		// 480 drawn + 127 non-zero fade-tail frames.
+		expect(posted[0]!.renderedAudibleFrames).toBe(607);
+		expect(posted[0]!.renderedNonSilentFrames).toBe(607);
 	});
 
 	it('unprimed ring reports drawnFrames 0 (silence is not proof)', () => {
@@ -142,6 +150,52 @@ describe('studioRingWorkletSource', () => {
 			processFrames: 4800,
 			drawnFrames: 0,
 			drawnNonSilentFrames: 0,
+			// Unprimed silence renders, but is not audible proof.
+			renderedFrames: 4800,
+			renderedNonSilentFrames: 0,
+			renderedAudibleFrames: 0,
+			renderedPeak: 0,
+		});
+	});
+
+	it('rendered peak/audible counters measure the output, not the ring', () => {
+		const {processor, posted} = createProcessor(
+			{processorName: 'test-rendered', defaultChannels: 1},
+			1,
+		);
+		// Near-zero drawn non-silence: drawn counts it,
+		// rendered audible (-80 dBFS) must not.
+		for (let i = 0; i < 5; i++) {
+			feed(processor, new Array(960).fill(0.00001));
+			render(processor, 1, 960);
+		}
+		expect(posted.at(-1)).toMatchObject({
+			drawnNonSilentFrames: 4800,
+			renderedFrames: 4800,
+			renderedNonSilentFrames: 4800,
+			renderedAudibleFrames: 0,
+		});
+		expect(posted.at(-1)!.renderedPeak as number).toBeCloseTo(0.00001, 8);
+		// Audible content: peak and audible frames advance,
+		// per-report peak resets between reports.
+		for (let i = 0; i < 5; i++) {
+			feed(processor, new Array(960).fill(0.5));
+			render(processor, 1, 960);
+		}
+		expect(posted.at(-1)).toMatchObject({
+			renderedFrames: 9600,
+			renderedAudibleFrames: 4800,
+			renderedPeak: 0.5,
+			renderedPeakSinceReport: 0.5,
+		});
+		for (let i = 0; i < 5; i++) {
+			feed(processor, new Array(960).fill(0));
+			render(processor, 1, 960);
+		}
+		expect(posted.at(-1)).toMatchObject({
+			renderedPeak: 0.5,
+			renderedPeakSinceReport: 0,
+			renderedAudibleFrames: 4800,
 		});
 	});
 
@@ -265,7 +319,7 @@ describe('studioRingWorkletSource jitter buffer (Discord receive)', () => {
 		const [out] = render(processor, 1, 3);
 		expect([...out!]).toEqual([0, 0, 0.5]);
 		render(processor, 1, 4800);
-		expect(posted.at(-1)).toMatchObject({nonFiniteSamples: 2});
+		expect(posted.at(-1)).toMatchObject({nonFiniteSamples: 2, nonFiniteSamplesDelta: 2});
 	});
 
 	it('outputs beyond two channels never read past the fade state (no NaN)', () => {
