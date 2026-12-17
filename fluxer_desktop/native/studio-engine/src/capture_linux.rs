@@ -48,16 +48,37 @@
 //!   latency and drift does not turn into periodic drops/underruns.
 //! - ProcessLoopback (app output): PipeWire per-node capture via
 //!   `pw-record --target <object.serial>` after a `pw-dump` lookup of
-//!   the target pid's `Stream/Output/Audio` node. If the tools or the
-//!   node are missing this reports an honest error and retries; it
-//!   never falls back to a sink monitor (that would capture Fluxer's
-//!   own playback and echo the other participants back). Targeting
-//!   Fluxer's own process tree is refused outright.
+//!   the target pid's `Stream/Output/Audio` node. Only the serial is
+//!   a target: a node name or object id can be reused by a restarted
+//!   or different app (VM-proven), so a stream without a serial is
+//!   refused by name instead. `node.dont-reconnect=true` is set on
+//!   the capture stream: without it `pw-record` never exits when
+//!   the target dies — it streams silence, then the session manager
+//!   relinks it to the default source (the mic, or a sink monitor
+//!   carrying Fluxer's own playback), silently capturing the wrong
+//!   thing (VM-proven, round 23). With it, target death is a prompt
+//!   `pw-record` exit. As a backstop for a PipeWire that ignores
+//!   the property, a validator thread re-checks every second that
+//!   the exact serial+pid node still exists, that the pid is still
+//!   the same process (start-time identity, so a reused pid is
+//!   never captured) and still outside Fluxer's own tree; audio is
+//!   not pushed or announced healthy until its first check passes,
+//!   and a vanished/replaced target ends the session with a named
+//!   error. The retry loop then re-resolves the same pid (an app
+//!   that closed and reopened its stream recovers); an app that
+//!   exited and restarted under a new pid is named as such and is
+//!   never auto-captured — the user reselects it. If the tools or
+//!   the node are missing this reports an honest error and retries;
+//!   it never falls back to a sink monitor. Targeting Fluxer's own
+//!   process tree is refused outright, at start and on every retry.
 //!
 //! Establishment proof is a real signal, not intent: an endpoint
 //! announces `capture-recovered` only after its first frame lands
 //! in the ring (as Windows does on its first packet), and
-//! per-app capture only after its first complete frame. A sink
+//! per-app capture only after its first complete frame *and* a
+//! graph check confirming the exact target node still exists (a
+//! `pw-record` whose target died before it linked streams silence
+//! frames that prove nothing). A sink
 //! monitor is the one exception: an idle sink legitimately
 //! delivers no frames, so its opened stream is the proof
 //! (empty-but-valid, distinct from a stalled endpoint, which
@@ -96,7 +117,7 @@ use super::{
     Ring, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
 };
 use crate::dsp::{DriftController, Resampler};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
 use std::path::PathBuf;
@@ -545,11 +566,28 @@ struct RetryState {
     backoff_ms: u64,
     last_error: Option<String>,
     health: CaptureHealthAnnouncer,
+    /// ProcessLoopback only: the target process identity
+    /// snapshotted when this capture generation started. Every
+    /// retry and every validator tick must still see this exact
+    /// process (pid + start time) or capture nothing: the retry
+    /// loop re-resolves by pid alone, so without this a pid
+    /// reused after the target exited would capture whatever
+    /// app (or Fluxer helper) now owns it.
+    process_identity: Option<ProcessIdentity>,
+    /// Last multi-stream count warned about, so a flapping
+    /// session does not re-emit the same warning every retry.
+    warned_stream_count: Option<usize>,
 }
 
 impl RetryState {
     fn new() -> Self {
-        Self { backoff_ms: 250, last_error: None, health: CaptureHealthAnnouncer::new() }
+        Self {
+            backoff_ms: 250,
+            last_error: None,
+            health: CaptureHealthAnnouncer::new(),
+            process_identity: None,
+            warned_stream_count: None,
+        }
     }
     /// A stream opened and is delivering: clear retry state so a
     /// later failure is reported again even if it repeats
@@ -582,13 +620,36 @@ pub fn run_capture(
     // full-layout extraction, or refused explicitly per attempt in
     // capture_once when the layout cannot be verified, retrying so
     // a device that appears later recovers without a restart.)
+    let mut process_identity = None;
     if let CaptureKind::ProcessLoopback { target_process_id } = kind {
+        // Snapshot the target identity first: upstream validation
+        // (name + own-tree against the live process table) ran
+        // just before this thread spawned, so the process seen
+        // here is the validated one. Every later retry must see
+        // this exact process, never a pid reuser.
+        process_identity = if target_process_id == 0 {
+            None
+        } else {
+            process_identity_of(target_process_id)
+        };
         let refusal = if target_process_id == 0 {
             Some("app-output capture has no target process selected".to_string())
         } else if is_own_tree(target_process_id) {
             Some(format!(
                 "app-output target pid {target_process_id} is Fluxer's own process tree; \
                  refusing (echo prevention)"
+            ))
+        } else if process_identity.is_none() {
+            // Already gone (or not in this pid namespace): any
+            // node that later appears for this pid belongs to a
+            // different process that reused it. Capturing it
+            // would send the wrong app; reselecting creates a
+            // fresh, validated capture generation.
+            Some(format!(
+                "app-output target pid {target_process_id} was not found in /proc \
+                 when capture started (the app exited, or its pid is not in this \
+                 namespace); refusing to capture whatever later reuses that pid — \
+                 reselect the app output"
             ))
         } else {
             None
@@ -605,6 +666,7 @@ pub fn run_capture(
     }
 
     let mut state = RetryState::new();
+    state.process_identity = process_identity;
     while !stop.load(Ordering::SeqCst) {
         // Same activity proof as Windows: Opening bounds a
         // wedged open by the stall grace; Retrying (named
@@ -621,12 +683,20 @@ pub fn run_capture(
                 // Dedupe consecutive identical errors: a missing
                 // server/tool is reported once, not every backoff.
                 if state.last_error.as_deref() != Some(error.as_str()) {
+                    // Reselect errors (target exited / pid reused)
+                    // are complete as named; appending server
+                    // guidance would misdirect the user.
+                    let guidance = if error.contains("reselect") {
+                        ""
+                    } else {
+                        "; retrying — check PipeWire/PulseAudio server and \
+                         device selection"
+                    };
                     events(serde_json::json!({
                         "type": "error",
                         "source": source_name,
                         "message": format!(
-                            "capture '{source_name}' failed ({error}); retrying — \
-                             check PipeWire/PulseAudio server and device selection"
+                            "capture '{source_name}' failed ({error}){guidance}"
                         ),
                     }));
                     state.last_error = Some(error);
@@ -1212,6 +1282,339 @@ fn pulse_reader(
 // Per-app capture via PipeWire tools (pw-dump lookup + pw-record)
 // ---------------------------------------------------------------------
 
+/// How often the target validator re-checks the graph while a
+/// `pw-record` session runs. This bounds wrong-target capture on
+/// a PipeWire that ignores `node.dont-reconnect` (the orphaned
+/// stream relinks to the default source) to about one interval,
+/// at the cost of one `pw-dump` (~10 ms, tens of KB in the VM
+/// env) per second, only while app-output capture is active.
+const TARGET_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// Consecutive validator tool failures (pw-dump wedged/missing/
+/// unparseable) that end the session. One transient failure must
+/// not kill a healthy capture; a persistently broken validator
+/// must not leave capture unguarded either — the session ends
+/// with a named error and the retry loop re-resolves from
+/// scratch, where a broken pw-dump is itself the named error.
+const TARGET_WATCH_MAX_TOOL_FAILURES: usize = 3;
+/// Consecutive validator checks where our capture stream is
+/// identifiable in the graph but not linked to the target node
+/// (relinked to the default source, or unlinked by a graph
+/// change) before the session ends. Two checks give link
+/// establishment / graph transitions a grace interval; a
+/// stream that is merely not identifiable yet (node not yet
+/// created, or a PipeWire without `target.object`) is unknown,
+/// never a miss, so older PipeWire keeps working.
+const TARGET_WATCH_MAX_LINK_MISSES: usize = 2;
+/// Pre-confirmation audio held while the validator's first graph
+/// check runs: bounded, oldest dropped. At 8192-byte pipe chunks
+/// this is ~0.7 s; a normal first check lands in tens of ms, so
+/// nothing is lost, and unconfirmed (possibly wrong-target)
+/// audio is never pushed into the ring.
+const MAX_PENDING_PW_CHUNKS: usize = 32;
+
+/// A target process identity: pid plus its `/proc` start time.
+/// The start time distinguishes the validated process from a
+/// later process that reused its pid after it exited.
+#[derive(Clone, Debug, PartialEq)]
+struct ProcessIdentity {
+    pid: u32,
+    start_time: u64,
+    comm: String,
+}
+
+fn display_comm(comm: &str) -> String {
+    // comm is process-controlled; keep control characters out of
+    // error events.
+    comm.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Start time (field 22) from `/proc/<pid>/stat` text. Fields
+/// after comm start at field 3 (state), so starttime is index
+/// 19 of the post-comm fields.
+fn parse_proc_start_time(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+fn process_identity_of(pid: u32) -> Option<ProcessIdentity> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (comm, _) = parse_proc_stat(&stat)?;
+    Some(ProcessIdentity {
+        pid,
+        start_time: parse_proc_start_time(&stat)?,
+        comm: display_comm(&comm),
+    })
+}
+
+/// The snapshotted target must still be the same process.
+/// Exited and pid-reused are distinct named errors; neither is
+/// ever captured, and a restarted app (new pid, same name) is
+/// not auto-captured — capture is pid-bound by design, because
+/// a same-name instance need not be the selected one.
+fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), String> {
+    match process_identity_of(snapshot.pid) {
+        None => Err(format!(
+            "app-output target pid {} ('{}') has exited; no audio is captured. \
+             If the app restarted it has a new pid and is not captured \
+             automatically — reselect the app output",
+            snapshot.pid, snapshot.comm
+        )),
+        Some(current) if current.start_time != snapshot.start_time => Err(format!(
+            "app-output target pid {} was reused by a different process ('{}') \
+             after '{}' exited; refusing to capture the wrong app — reselect \
+             the app output",
+            snapshot.pid, current.comm, snapshot.comm
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Own-tree exclusion is re-checked on every attempt and every
+/// validator tick, not only when the capture generation started:
+/// a target reparented under Fluxer (or a pid reused by a Fluxer
+/// helper, already caught by identity) must stop being captured.
+fn check_not_own_tree(pid: u32) -> Result<(), String> {
+    if is_own_tree(pid) {
+        Err(format!(
+            "app-output target pid {pid} is now in Fluxer's own process tree; \
+             refusing (echo prevention)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// One multi-stream warning per distinct count: a session that
+/// flaps (target stream closing/reopening) must not re-emit the
+/// identical warning on every retry.
+fn should_warn_stream_count(state: &mut RetryState, stream_count: usize) -> bool {
+    if stream_count <= 1 {
+        state.warned_stream_count = None;
+        false
+    } else if state.warned_stream_count == Some(stream_count) {
+        false
+    } else {
+        state.warned_stream_count = Some(stream_count);
+        true
+    }
+}
+
+/// A `pw-record` child that is always reaped: every return path
+/// (stop, target vanished, reader failure, panic unwind) kills
+/// and waits it, so retries cannot accumulate orphaned capture
+/// processes or zombies.
+struct PwRecordChild {
+    child: Option<std::process::Child>,
+}
+
+impl PwRecordChild {
+    fn kill_and_wait(&mut self) -> Option<std::process::ExitStatus> {
+        let mut child = self.child.take()?;
+        let _ = child.kill();
+        child.wait().ok()
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for PwRecordChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+enum TargetWatchError {
+    /// The target is definitively gone/replaced/forbidden: end
+    /// the session now with this named error.
+    Invalid(String),
+    /// The validation tool itself failed: bounded retries, then
+    /// the session ends rather than running unguarded.
+    Tool(String),
+}
+
+/// Background graph validator for one `pw-record` session. The
+/// capture loop only reads atomics, so a `pw-dump` (~10 ms, up
+/// to its 3 s timeout when wedged) never stalls audio delivery
+/// the way an in-loop dump would. Dropping the watch stops and
+/// joins the thread; the dump tool is stoppable through the
+/// same flag, so the join is bounded and watches cannot
+/// accumulate across retries.
+struct TargetWatch {
+    confirmed: Arc<AtomicBool>,
+    invalid: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TargetWatch {
+    fn is_confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::SeqCst)
+    }
+    fn invalid_reason(&self) -> Option<String> {
+        self.invalid.lock().ok().and_then(|reason| reason.clone())
+    }
+}
+
+impl Drop for TargetWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn_target_watch(
+    pw_dump: PathBuf,
+    identity: ProcessIdentity,
+    serial: u64,
+    source_name: &str,
+    interval: Duration,
+) -> Result<TargetWatch, String> {
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let invalid = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let confirmed = confirmed.clone();
+        let invalid = invalid.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name(format!("pw-target-watch-{source_name}"))
+            .spawn(move || {
+                let mut tool_failures = 0usize;
+                let mut link_misses = 0usize;
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match validate_target_once(&pw_dump, &identity, serial, &stop) {
+                        Ok(PwLinkState::Linked | PwLinkState::Unknown) => {
+                            tool_failures = 0;
+                            link_misses = 0;
+                            confirmed.store(true, Ordering::SeqCst);
+                        }
+                        Ok(PwLinkState::Unlinked) => {
+                            // Our stream exists in the graph but
+                            // is not linked to the target: it is
+                            // capturing silence or the default
+                            // source. Do not confirm, and end the
+                            // session after the grace misses.
+                            tool_failures = 0;
+                            link_misses += 1;
+                            if link_misses >= TARGET_WATCH_MAX_LINK_MISSES {
+                                if let Ok(mut slot) = invalid.lock() {
+                                    *slot = Some(format!(
+                                        "app-output capture stream is no longer \
+                                         linked to its target (pid {} '{}', \
+                                         object.serial {serial}); the graph \
+                                         changed or it was relinked — ending \
+                                         the pw-record session and re-resolving \
+                                         rather than capturing the wrong source",
+                                        identity.pid, identity.comm
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                        Err(TargetWatchError::Invalid(reason)) => {
+                            if let Ok(mut slot) = invalid.lock() {
+                                *slot = Some(reason);
+                            }
+                            break;
+                        }
+                        Err(TargetWatchError::Tool(detail)) => {
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tool_failures += 1;
+                            if tool_failures >= TARGET_WATCH_MAX_TOOL_FAILURES {
+                                if let Ok(mut slot) = invalid.lock() {
+                                    *slot = Some(format!(
+                                        "app-output target validation failed \
+                                         {tool_failures} times ({detail}); ending \
+                                         the capture session rather than capturing \
+                                         unguarded — retrying"
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    // Interruptible interval sleep.
+                    let mut waited = Duration::ZERO;
+                    while waited < interval && !stop.load(Ordering::SeqCst) {
+                        let step = Duration::from_millis(25).min(interval - waited);
+                        std::thread::sleep(step);
+                        waited += step;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn pw-record target validator thread: {e}"))?
+    };
+    Ok(TargetWatch { confirmed, invalid, stop, thread: Some(thread) })
+}
+
+fn validate_target_once(
+    pw_dump: &PathBuf,
+    identity: &ProcessIdentity,
+    serial: u64,
+    watch_stop: &AtomicBool,
+) -> Result<PwLinkState, TargetWatchError> {
+    check_process_identity(identity).map_err(TargetWatchError::Invalid)?;
+    check_not_own_tree(identity.pid).map_err(TargetWatchError::Invalid)?;
+    let dump = run_tool_stoppable(pw_dump, &[], Duration::from_secs(3), Some(watch_stop))
+        .map_err(TargetWatchError::Tool)?;
+    if !dump.status_success {
+        return Err(TargetWatchError::Tool(format!(
+            "pw-dump failed: {}",
+            first_line(&dump.stderr)
+        )));
+    }
+    let parsed = parse_pw_dump(&dump.stdout).map_err(TargetWatchError::Tool)?;
+    if pw_target_still_present(&parsed, identity.pid, serial) {
+        Ok(pw_target_link_state(&parsed, identity.pid, serial))
+    } else {
+        Err(TargetWatchError::Invalid(format!(
+            "app-output target stream (pid {} '{}', object.serial {serial}) \
+             disappeared (the app stopped playing, closed its stream, or \
+             exited); ending the pw-record session and re-resolving the same \
+             pid — a restarted app with a new pid is not captured automatically",
+            identity.pid, identity.comm
+        )))
+    }
+}
+
+/// Push pre-confirmation chunks, bounded: oldest audio is
+/// dropped past the cap, never accumulated without bound while
+/// validation is slow or failing.
+fn push_pending(pending: &mut VecDeque<Vec<u8>>, bytes: Vec<u8>) {
+    pending.push_back(bytes);
+    while pending.len() > MAX_PENDING_PW_CHUNKS {
+        pending.pop_front();
+    }
+}
+
+/// Drift-correct one pipe chunk into the ring. Returns whether
+/// a complete frame landed (the establishment proof, once the
+/// validator has confirmed the target).
+fn push_pw_bytes(
+    bytes: &[u8],
+    carry: &mut Vec<u8>,
+    corrector: &mut DriftCorrector,
+    ring: &Ring,
+) -> bool {
+    let samples = bytes_to_stereo_f32(carry, bytes);
+    if samples.is_empty() {
+        return false;
+    }
+    corrector.push_to_ring(&samples, ring);
+    true
+}
+
 fn process_session(
     target_pid: u32,
     ring: &Arc<Ring>,
@@ -1220,6 +1623,19 @@ fn process_session(
     stop: &Arc<AtomicBool>,
     state: &mut RetryState,
 ) -> Result<(), String> {
+    let Some(identity) = state.process_identity.clone() else {
+        return Err(
+            "app-output target identity was not verified; refusing to capture \
+             by pid alone"
+                .to_string(),
+        );
+    };
+    // Re-validate the process itself on every attempt, before
+    // any graph lookup: exited / pid-reused / now-own-tree are
+    // named errors with no capture, distinct from "running but
+    // not playing" below.
+    check_process_identity(&identity)?;
+    check_not_own_tree(target_pid)?;
     let pw_record = find_in_path("pw-record");
     let pw_dump = find_in_path("pw-dump");
     let (Some(pw_record), Some(pw_dump)) = (pw_record, pw_dump) else {
@@ -1235,35 +1651,67 @@ fn process_session(
         return Err(format!("pw-dump failed: {}", first_line(&dump.stderr)));
     }
     let parsed = parse_pw_dump(&dump.stdout)?;
-    let Some((target, stream_count)) = find_pw_node_target(&parsed, target_pid) else {
-        return Err(format!(
-            "no PipeWire audio output node for pid {target_pid} \
-             (app is not playing audio, or is not on PipeWire); \
-             not falling back to a sink monitor"
-        ));
+    let lookup = find_pw_node_target(&parsed, target_pid);
+    let Some(serial) = lookup.serial else {
+        return Err(if lookup.stream_count == 0 {
+            format!(
+                "pid {target_pid} ('{}') is running but has no PipeWire audio \
+                 output node (the app is not playing audio, or is not on \
+                 PipeWire); retrying and re-resolving if it starts playing — \
+                 not falling back to a sink monitor",
+                identity.comm
+            )
+        } else {
+            format!(
+                "pid {target_pid} ('{}') has {} audio output stream(s) without \
+                 an object.serial; refusing a node.name/object-id target (both \
+                 can be reused by a restarted or different app) — no audio \
+                 captured",
+                identity.comm, lookup.stream_count
+            )
+        });
     };
-    if stream_count > 1 {
+    if should_warn_stream_count(state, lookup.stream_count) {
         events(serde_json::json!({
             "type": "error",
             "source": source_name,
             "message": format!(
-                "capture '{source_name}': pid {target_pid} has {stream_count} audio \
-                 output streams; capturing the first one only"
+                "capture '{source_name}': pid {target_pid} has {} audio \
+                 output streams; capturing the oldest one only \
+                 (object.serial {serial})",
+                lookup.stream_count
             ),
         }));
     }
+    // Narrow the dump-to-spawn race: the process must still be
+    // the validated one, outside Fluxer's tree, at spawn time.
+    // The validator's first check and dont-reconnect cover the
+    // remaining window.
+    check_process_identity(&identity)?;
+    check_not_own_tree(target_pid)?;
 
-    let mut child = std::process::Command::new(&pw_record)
+    let mut spawned = std::process::Command::new(&pw_record)
         // No --raw: PipeWire 1.0 pw-record rejects it (field-test
         // proven); stdout "-" with explicit rate/channels/format
         // is raw PCM.
+        // node.dont-reconnect=true: without it, target death does
+        // not end pw-record — it streams silence and the session
+        // manager relinks it to the default source (mic / sink
+        // monitor), silently capturing the wrong thing and even
+        // a restarted app playing to that sink (VM-proven). With
+        // it, a dead or nonexistent target is a prompt exit with
+        // "target not found" on stderr, and the retry loop
+        // re-resolves. A target stream moving between sinks does
+        // not trip it (VM-proven).
         .args([
             "--rate=48000",
             "--channels=2",
             "--channel-map=stereo",
             "--format=f32",
             "--latency=20ms",
-            &format!("--target={target}"),
+            &format!("--target={serial}"),
+            "-P",
+            "{ node.dont-reconnect=true }",
             "-",
         ])
         .stdin(std::process::Stdio::null())
@@ -1271,6 +1719,10 @@ fn process_session(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn pw-record: {e}"))?;
+    let stdout_pipe = spawned.stdout.take();
+    let stderr_pipe = spawned.stderr.take();
+    // From here the guard reaps the child on every return path.
+    let mut child = PwRecordChild { child: Some(spawned) };
 
     // Bounded queue: a flooding pw-record backpressures into
     // its pipe instead of accumulating unbounded chunks here.
@@ -1280,140 +1732,187 @@ fn process_session(
     // on return (a blocked send then errors); stderr on pipe EOF,
     // draining with a capped buffer. Neither can accumulate.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
-    let stdout_thread = match child.stdout.take() {
-        Some(mut stdout) => std::thread::Builder::new()
-            .name(format!("pw-record-{source_name}"))
-            .spawn(move || {
-                let mut buf = vec![0u8; 8192];
-                loop {
-                    match stdout.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx.send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
+    let Some(mut stdout) = stdout_pipe else {
+        return Err("pw-record stdout pipe missing".to_string());
+    };
+    std::thread::Builder::new()
+        .name(format!("pw-record-{source_name}"))
+        .spawn(move || {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
                         }
                     }
                 }
-            })
-            .map_err(|e| format!("spawn pw-record reader thread: {e}")),
-        None => Err("pw-record stdout pipe missing".to_string()),
-    };
-    if let Err(error) = stdout_thread {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+            }
+        })
+        .map_err(|e| format!("spawn pw-record reader thread: {e}"))?;
+    // Stderr is retained incrementally (capped) so the exit
+    // detail is available without racing the thread's EOF.
     let stderr_text = Arc::new(Mutex::new(String::new()));
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(mut stderr) = stderr_pipe {
         let stderr_text = stderr_text.clone();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("pw-record-stderr-{source_name}"))
             .spawn(move || {
                 // Cap what is retained while draining: a chatty
                 // child must neither block on a full pipe nor
                 // grow this buffer without bound.
-                let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
                     match stderr.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if buf.len() < 4096 {
-                                buf.extend_from_slice(&chunk[..n.min(4096 - buf.len())]);
+                            if let Ok(mut guard) = stderr_text.lock() {
+                                let room = 4096usize.saturating_sub(guard.len());
+                                guard.push_str(&String::from_utf8_lossy(
+                                    &chunk[..n.min(room)],
+                                ));
                             }
                         }
                     }
                 }
-                if let Ok(mut guard) = stderr_text.lock() {
-                    *guard = String::from_utf8_lossy(&buf).into_owned();
-                }
-            });
-        if let Err(error) = spawned {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("spawn pw-record stderr thread: {error}"));
-        }
+            })
+            .map_err(|e| format!("spawn pw-record stderr thread: {e}"))?;
     }
+    // Validator after the child: its first check confirms the
+    // exact target node still exists before any audio is pushed
+    // or recovery announced. If it cannot even spawn, fail
+    // closed (the child guard reaps pw-record) rather than
+    // capturing unguarded.
+    let watch = spawn_target_watch(
+        pw_dump,
+        identity.clone(),
+        serial,
+        source_name,
+        TARGET_WATCH_INTERVAL,
+    )?;
 
     let mut carry: Vec<u8> = Vec::new();
+    let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
     let mut healthy = false;
     // Same clock-drift correction as the Pulse/Windows paths:
     // pw-record's nominal 48 kHz still drifts against the engine
     // tick, and its quantum-sized packets must not become
     // standing latency.
     let mut corrector = DriftCorrector::new(TrimMode::Process);
+    // Flush buffered pre-confirmation audio in order, then
+    // announce recovery on the first real frame. Only called
+    // once the validator has confirmed the target.
+    macro_rules! flush_pending {
+        () => {
+            while let Some(bytes) = pending.pop_front() {
+                if push_pw_bytes(&bytes, &mut carry, &mut corrector, ring) && !healthy {
+                    healthy = true;
+                    ring.set_activity(CaptureActivity::Running);
+                    if state.mark_healthy() {
+                        emit_capture_recovered(events, source_name);
+                    }
+                }
+            }
+        };
+    }
     loop {
+        // Target vanished/replaced/forbidden, or validation is
+        // persistently broken: end the session (child reaped by
+        // the guard) and let the retry loop re-resolve the same
+        // pid. Checked before pushing any further audio.
+        if let Some(reason) = watch.invalid_reason() {
+            return Err(reason);
+        }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(bytes) => {
                 // Check stop here too: with audio flowing the
                 // timeout branch may never run.
                 if stop.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Ok(());
                 }
-                let samples = bytes_to_stereo_f32(&mut carry, &bytes);
-                if !samples.is_empty() {
-                    // Re-check stop immediately before pushing so
-                    // a stopped generation adds no further audio.
-                    if stop.load(Ordering::SeqCst) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Ok(());
-                    }
-                    corrector.push_to_ring(&samples, ring);
-                    if !healthy {
-                        // Proof is a real frame in the ring, not
-                        // the first pipe bytes (a partial frame
-                        // proves nothing yet).
-                        healthy = true;
-                        ring.set_activity(CaptureActivity::Running);
-                        if state.mark_healthy() {
-                            emit_capture_recovered(events, source_name);
-                        }
+                if let Some(reason) = watch.invalid_reason() {
+                    return Err(reason);
+                }
+                if !watch.is_confirmed() {
+                    // Unconfirmed audio may be silence from a
+                    // target that died before linking, or (on a
+                    // PipeWire ignoring dont-reconnect) the
+                    // default source. Hold it, bounded, until
+                    // the graph check passes; discard it if the
+                    // session ends first.
+                    push_pending(&mut pending, bytes);
+                    continue;
+                }
+                flush_pending!();
+                if push_pw_bytes(&bytes, &mut carry, &mut corrector, ring) && !healthy {
+                    // Proof is a confirmed target plus a real
+                    // frame in the ring, not the first pipe
+                    // bytes (a partial frame, or silence from a
+                    // dead target, proves nothing).
+                    healthy = true;
+                    ring.set_activity(CaptureActivity::Running);
+                    if state.mark_healthy() {
+                        emit_capture_recovered(events, source_name);
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return Ok(());
+                }
+                if let Some(reason) = watch.invalid_reason() {
+                    return Err(reason);
+                }
+                // Confirmation landed while the stream was idle:
+                // buffered audio still goes out.
+                if watch.is_confirmed() {
+                    flush_pending!();
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        if stop.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         // Give the stderr thread a moment to land.
                         std::thread::sleep(Duration::from_millis(50));
-                        let detail = stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
-                        return Err(format!("pw-record exited ({status}): {detail}"));
+                        let detail =
+                            stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
+                        return Err(format!(
+                            "pw-record exited ({status}) for pid {target_pid} \
+                             object.serial {serial}: {detail}"
+                        ));
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        // Never leave the child (and its reader
-                        // threads) behind on an error return; the
-                        // retry loop would accumulate them.
-                        let _ = child.kill();
-                        let _ = child.wait();
                         return Err(format!("pw-record wait: {e}"));
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Output ended: the capture is dead either way.
-                // Kill before waiting — a child that closed stdout
-                // but hung would otherwise block this thread (and
-                // the capture stop join) in wait() forever, and
-                // stop would never be observed.
-                let _ = child.kill();
-                let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
+                // The guard kills before waiting — a child that
+                // closed stdout but hung would otherwise block
+                // this thread (and the capture stop join) in
+                // wait() forever, and stop would never be
+                // observed.
+                let status = child
+                    .kill_and_wait()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
+                }
+                if let Some(reason) = watch.invalid_reason() {
+                    return Err(reason);
                 }
                 // Give the stderr thread a moment to land.
                 std::thread::sleep(Duration::from_millis(50));
                 let detail = stderr_text.lock().map(|g| first_line(&g)).unwrap_or_default();
-                return Err(format!("pw-record output ended ({status}): {detail}"));
+                return Err(format!(
+                    "pw-record output ended ({status}) for pid {target_pid} \
+                     object.serial {serial}: {detail}"
+                ));
             }
         }
     }
@@ -1433,10 +1932,6 @@ fn bytes_to_stereo_f32(carry: &mut Vec<u8>, bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-/// Find the pw-record `--target` value for a pid's audio output node:
-/// `object.serial` (current pw-record), else `node.name`, else the
-/// object id (older pw-record). Returns the target and how many
-/// output streams that pid has.
 /// Parse pw-dump stdout. pw-dump can append a second JSON array
 /// when the graph changes while it prints; parse the first value
 /// only (field-test proven: "trailing characters" refused every
@@ -1449,50 +1944,140 @@ fn parse_pw_dump(stdout: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("parse pw-dump output: {e}"))
 }
 
-fn find_pw_node_target(dump: &serde_json::Value, pid: u32) -> Option<(String, usize)> {
-    let objects = dump.as_array()?;
-    let mut found: Option<String> = None;
-    let mut count = 0;
+/// The `pw-record --target` resolution for a pid: the oldest
+/// (lowest `object.serial`, deterministic across dump orderings
+/// and re-resolutions) audio output stream, plus how many such
+/// streams the pid has. `serial` is `None` when no stream has a
+/// usable serial — node name and object id are never targets,
+/// because both are reused by a restarted/different app and
+/// `pw-record` would then capture it silently (VM-proven: the
+/// restarted player's node reused the dead node's id and name).
+/// Serial 0 is refused too: `--target=0` means "don't link".
+#[derive(Debug, PartialEq)]
+struct PwTargetLookup {
+    serial: Option<u64>,
+    stream_count: usize,
+}
+
+fn prop_serial(value: Option<&serde_json::Value>) -> Option<u64> {
+    let serial = match value? {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    (serial > 0).then_some(serial)
+}
+
+/// True when `object` is a `Stream/Output/Audio` node owned by
+/// `pid`. Exact audio class: the same pid's camera node
+/// (`Stream/Output/Video`) must never be counted or targeted.
+fn is_pid_audio_output(object: &serde_json::Value, pid: u32) -> Option<&serde_json::Value> {
+    if object.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
+        return None;
+    }
+    let props = object.get("info").and_then(|info| info.get("props"))?;
+    if props.get("media.class").and_then(|v| v.as_str()) != Some("Stream/Output/Audio") {
+        return None;
+    }
+    (prop_pid(props.get("application.process.id")) == Some(pid)).then_some(props)
+}
+
+fn find_pw_node_target(dump: &serde_json::Value, pid: u32) -> PwTargetLookup {
+    let mut lookup = PwTargetLookup { serial: None, stream_count: 0 };
+    let Some(objects) = dump.as_array() else { return lookup };
     for object in objects {
+        let Some(props) = is_pid_audio_output(object, pid) else { continue };
+        lookup.stream_count += 1;
+        if let Some(serial) = prop_serial(props.get("object.serial")) {
+            lookup.serial = Some(match lookup.serial {
+                Some(current) => current.min(serial),
+                None => serial,
+            });
+        }
+    }
+    lookup
+}
+
+/// Validator snapshot check: the exact node the session is
+/// capturing (same serial, same pid, still an audio output)
+/// must still be in the graph. A stream the app closed and
+/// reopened has a new serial, so the old session ends and the
+/// retry loop re-resolves to the new one instead of staying
+/// linked to whatever replaced it.
+fn pw_target_still_present(dump: &serde_json::Value, pid: u32, serial: u64) -> bool {
+    let Some(objects) = dump.as_array() else { return false };
+    objects.iter().any(|object| {
+        is_pid_audio_output(object, pid)
+            .is_some_and(|props| prop_serial(props.get("object.serial")) == Some(serial))
+    })
+}
+
+/// Whether our `pw-record` stream is linked to the target node
+/// in this graph snapshot.
+#[derive(Debug, PartialEq)]
+enum PwLinkState {
+    /// A link from the target node to a `pw-record` capture
+    /// stream targeting its serial exists.
+    Linked,
+    /// Such a capture stream is identifiable but no link from
+    /// the target reaches it: it hears silence or another
+    /// source (the orphan-relink failure mode).
+    Unlinked,
+    /// No capture stream is identifiable (not yet created, or
+    /// this PipeWire does not expose `target.object`): no
+    /// evidence either way, never treated as a failure.
+    Unknown,
+}
+
+fn pw_target_link_state(dump: &serde_json::Value, pid: u32, serial: u64) -> PwLinkState {
+    let Some(objects) = dump.as_array() else { return PwLinkState::Unknown };
+    let mut target_ids: Vec<u64> = Vec::new();
+    let mut capture_ids: Vec<u64> = Vec::new();
+    for object in objects {
+        let Some(id) = object.get("id").and_then(|v| v.as_u64()) else { continue };
+        if let Some(props) = is_pid_audio_output(object, pid) {
+            if prop_serial(props.get("object.serial")) == Some(serial) {
+                target_ids.push(id);
+            }
+            continue;
+        }
         if object.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
             continue;
         }
-        let Some(props) = object
-            .get("info")
-            .and_then(|info| info.get("props"))
-        else {
+        let Some(props) = object.get("info").and_then(|info| info.get("props")) else {
             continue;
         };
-        let media_class = props.get("media.class").and_then(|v| v.as_str()).unwrap_or("");
-        // Exact audio class: Stream/Output/Video (camera) of
-        // the same pid must not be counted or targeted as the
-        // app's audio output.
-        if media_class != "Stream/Output/Audio" {
-            continue;
-        }
-        if prop_pid(props.get("application.process.id")) != Some(pid) {
-            continue;
-        }
-        count += 1;
-        if found.is_none() {
-            found = props
-                .get("object.serial")
-                .and_then(|v| match v {
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-                    _ => None,
-                })
-                .or_else(|| {
-                    props
-                        .get("node.name")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .or_else(|| object.get("id").and_then(|v| v.as_u64()).map(|id| id.to_string()));
+        // Our stream: pw-record's default node name, targeting
+        // exactly this serial. Another capture app targeting
+        // the same node is not evidence about our link; a
+        // second Fluxer capture of the same app can only turn
+        // Unlinked into Linked (a missed detection), never a
+        // false kill.
+        if props.get("media.class").and_then(|v| v.as_str()) == Some("Stream/Input/Audio")
+            && props.get("node.name").and_then(|v| v.as_str()) == Some("pw-record")
+            && prop_serial(props.get("target.object")) == Some(serial)
+        {
+            capture_ids.push(id);
         }
     }
-    found.map(|target| (target, count))
+    if capture_ids.is_empty() || target_ids.is_empty() {
+        return PwLinkState::Unknown;
+    }
+    let linked = objects.iter().any(|object| {
+        if object.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Link") {
+            return false;
+        }
+        let Some(info) = object.get("info") else { return false };
+        let output = info.get("output-node-id").and_then(|v| v.as_u64());
+        let input = info.get("input-node-id").and_then(|v| v.as_u64());
+        output.is_some_and(|id| target_ids.contains(&id))
+            && input.is_some_and(|id| capture_ids.contains(&id))
+    });
+    if linked {
+        PwLinkState::Linked
+    } else {
+        PwLinkState::Unlinked
+    }
 }
 
 fn prop_pid(value: Option<&serde_json::Value>) -> Option<u32> {
@@ -1655,10 +2240,52 @@ struct ToolOutput {
     stderr: String,
 }
 
+/// Retained-output ceilings for short-lived enumeration tools.
+/// A wedged/chatty pactl or pw-dump can emit gigabytes inside
+/// its 3 s timeout; `read_to_string` retained all of it, so a
+/// broken audio server could OOM the engine it was only being
+/// enumerated by. 64 MiB is orders above any real pw-dump;
+/// stderr is only ever read for its first line.
+const TOOL_STDOUT_CAP_BYTES: usize = 64 * 1024 * 1024;
+const TOOL_STDERR_CAP_BYTES: usize = 64 * 1024;
+
+/// Drain `reader` to EOF (so the child never blocks on a full
+/// pipe), retaining at most `cap` bytes. Returns the retained
+/// text (lossy: one device name with invalid UTF-8 must not
+/// discard the whole enumeration, as `read_to_string` did) and
+/// whether anything was dropped past the cap.
+fn read_capped(reader: &mut impl Read, cap: usize) -> (String, bool) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+                truncated |= n > room;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&kept).into_owned(), truncated)
+}
+
 fn find_in_path(tool: &str) -> Option<PathBuf> {
+    find_in_path_in(&std::env::var_os("PATH")?, tool)
+}
+
+fn find_in_path_in(path_var: &std::ffi::OsStr, tool: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
+        // Empty and relative PATH entries mean the current
+        // directory in shell semantics. The engine's cwd is not
+        // a trusted tool location (a stray ./pw-record or
+        // ./pactl there must never be executed as the audio
+        // tool), so only absolute entries are searched.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(tool);
         if let Ok(meta) = std::fs::metadata(&candidate) {
             if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
@@ -1696,31 +2323,36 @@ fn run_tool_stoppable(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", path.display()))?;
+    // Readers report over channels, never joined unbounded:
+    // the tool itself can exit while a helper/wrapper it
+    // spawned keeps the pipe open, and join() then hung the
+    // enumeration (or a capture stop behind it) long past the
+    // timeout this function promises.
+    let (stdout_tx, stdout_rx) = mpsc::channel();
     let stdout_thread = {
         let pipe = child.stdout.take();
         std::thread::Builder::new()
             .name("tool-stdout".into())
             .spawn(move || {
-                let mut buf = String::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_string(&mut buf);
-                }
-                buf
+                let _ = stdout_tx.send(match pipe {
+                    Some(mut pipe) => read_capped(&mut pipe, TOOL_STDOUT_CAP_BYTES),
+                    None => (String::new(), false),
+                });
             })
     };
+    let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_thread = {
         let pipe = child.stderr.take();
         std::thread::Builder::new()
             .name("tool-stderr".into())
             .spawn(move || {
-                let mut buf = String::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_string(&mut buf);
-                }
-                buf
+                let _ = stderr_tx.send(match pipe {
+                    Some(mut pipe) => read_capped(&mut pipe, TOOL_STDERR_CAP_BYTES).0,
+                    None => String::new(),
+                });
             })
     };
-    let (stdout_thread, stderr_thread) = match (stdout_thread, stderr_thread) {
+    let (_stdout_thread, _stderr_thread) = match (stdout_thread, stderr_thread) {
         (Ok(stdout_thread), Ok(stderr_thread)) => (stdout_thread, stderr_thread),
         (stdout_result, stderr_result) => {
             let _ = child.kill();
@@ -1750,13 +2382,73 @@ fn run_tool_stoppable(
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("wait {}: {e}", path.display())),
+            Err(e) => {
+                // Never leave the tool behind unreaped on an
+                // error return; retries would accumulate them.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait {}: {e}", path.display()));
+            }
         }
     };
+    // Child exited: its pipes EOF at once unless a spawned
+    // helper holds them. Wait only to the deadline plus a
+    // short drain grace, then fail explicitly; the detached
+    // reader threads end on pipe EOF and retain capped output
+    // only. Never serve the partial output as complete. The
+    // drain wait itself respects stop, so a capture stop (or a
+    // validator join) is never held to the deadline by a
+    // helper-held pipe.
+    let drain_until =
+        deadline.max(std::time::Instant::now() + Duration::from_millis(250));
+    fn recv_until<T>(
+        rx: &mpsc::Receiver<T>,
+        until: std::time::Instant,
+        stop: Option<&AtomicBool>,
+    ) -> Option<T> {
+        loop {
+            if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+                return None;
+            }
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(value) => return Some(value),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+    let Some((stdout, stdout_truncated)) = recv_until(&stdout_rx, drain_until, stop) else {
+        return Err(if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+            format!("{} stopped", path.display())
+        } else {
+            format!(
+                "{} exited but its output pipe stayed open (helper process?); \
+                 refusing a partial enumeration",
+                path.display()
+            )
+        });
+    };
+    if stdout_truncated {
+        // Never parse a truncated enumeration as if it were
+        // complete (a partial device list looks exactly like
+        // devices vanishing); the caller reports this and the
+        // next enumeration retries.
+        return Err(format!(
+            "{} output exceeded {} MiB; refusing a truncated enumeration",
+            path.display(),
+            TOOL_STDOUT_CAP_BYTES / (1024 * 1024)
+        ));
+    }
     Ok(ToolOutput {
         status_success: status.success(),
-        stdout: stdout_thread.join().unwrap_or_default(),
-        stderr: stderr_thread.join().unwrap_or_default(),
+        stdout,
+        // stderr is first-line diagnostics only: a held-open
+        // stderr pipe degrades to empty, never a hang.
+        stderr: recv_until(&stderr_rx, drain_until, stop).unwrap_or_default(),
     })
 }
 
@@ -1969,7 +2661,19 @@ fn pw_dump_processes(timeout: Duration) -> Option<Vec<serde_json::Value>> {
     if !out.status_success {
         return None;
     }
-    let parsed = serde_json::from_str::<serde_json::Value>(&out.stdout).ok()?;
+    pw_dump_processes_from_stdout(&out.stdout)
+}
+
+/// Processes from pw-dump stdout. Must go through
+/// `parse_pw_dump`, not a plain `serde_json::from_str`: pw-dump
+/// can append a second JSON array when the graph changes while
+/// it prints, and the plain parse rejected the whole dump
+/// ("trailing characters") in exactly that race -- the
+/// per-app capture lookup was fixed for it, this fallback
+/// enumeration was not, so apps vanished from the picker
+/// whenever the graph moved during the dump.
+fn pw_dump_processes_from_stdout(stdout: &str) -> Option<Vec<serde_json::Value>> {
+    let parsed = parse_pw_dump(stdout).ok()?;
     Some(processes_json(parse_pw_dump_processes(&parsed)))
 }
 
@@ -2157,6 +2861,26 @@ mod tests {
     }
 
     #[test]
+    fn tool_run_does_not_hang_on_pipe_held_open_by_helper() {
+        // The tool exits at once; its background helper keeps
+        // stdout open for 5 s. join() used to wait the helper
+        // out, past the promised timeout.
+        let started = std::time::Instant::now();
+        let result = run_tool(
+            &PathBuf::from("/bin/sh"),
+            &["-c", "sleep 5 & echo hi"],
+            Duration::from_millis(300),
+        );
+        assert!(result.is_err(), "partial output must not be served");
+        assert!(started.elapsed() < Duration::from_secs(3),
+            "took {:?}", started.elapsed());
+        // Ordinary tools still return their output.
+        let ok = run_tool(&PathBuf::from("/bin/sh"), &["-c", "echo hi"], Duration::from_secs(3))
+            .expect("plain tool");
+        assert!(ok.status_success && ok.stdout.contains("hi"));
+    }
+
+    #[test]
     fn byte_stream_carry_keeps_frame_alignment() {
         let mut carry = Vec::new();
         let frame = [1.0f32, -1.0f32];
@@ -2266,12 +2990,52 @@ Sink Input #10
                  "media.class": "Audio/Sink",
                  "application.process.id": "4242",
                  "node.name": "alsa_output.pci"}}},
+            // Older stream listed last: selection is the lowest
+            // serial, deterministic across dump orderings, not
+            // whichever stream the dump happened to list first.
+            {"id": 74, "type": "PipeWire:Interface:Node",
+             "info": {"props": {
+                 "media.class": "Stream/Output/Audio",
+                 "application.process.id": "4242",
+                 "node.name": "REAPER",
+                 "object.serial": "1000"}}},
         ]);
-        assert_eq!(find_pw_node_target(&dump, 4242), Some(("1234".to_string(), 2)));
-        assert_eq!(find_pw_node_target(&dump, 9999), None);
+        assert_eq!(
+            find_pw_node_target(&dump, 4242),
+            PwTargetLookup { serial: Some(1000), stream_count: 3 }
+        );
+        assert_eq!(
+            find_pw_node_target(&dump, 9999),
+            PwTargetLookup { serial: None, stream_count: 0 }
+        );
+        // Name/id-only streams are never targets: both are
+        // reused by a restarted app (VM-proven), so capturing
+        // by them can silently capture the wrong instance.
+        // Serial 0 means "don't link" to pw-record: refused too.
+        let unserialled = serde_json::json!([
+            {"id": 40, "type": "PipeWire:Interface:Node",
+             "info": {"props": {
+                 "media.class": "Stream/Output/Audio",
+                 "application.process.id": 4242,
+                 "node.name": "paplay"}}},
+            {"id": 41, "type": "PipeWire:Interface:Node",
+             "info": {"props": {
+                 "media.class": "Stream/Output/Audio",
+                 "application.process.id": 4242,
+                 "node.name": "paplay",
+                 "object.serial": 0}}},
+        ]);
+        assert_eq!(
+            find_pw_node_target(&unserialled, 4242),
+            PwTargetLookup { serial: None, stream_count: 2 }
+        );
         assert_eq!(
             parse_pw_dump_processes(&dump),
-            vec![(4242, "REAPER".to_string()), (4242, "REAPER-2".to_string())]
+            vec![
+                (4242, "REAPER".to_string()),
+                (4242, "REAPER-2".to_string()),
+                (4242, "REAPER".to_string())
+            ]
         );
     }
 
@@ -2617,5 +3381,270 @@ Source #55\n\
         assert!(!gate.push_if_active(&ring, &[2.0, -2.0], 480));
         assert_eq!(ring.fill_frames(), 1);
         assert!(gate.is_stopped());
+    }
+
+    #[test]
+    fn pw_dump_process_fallback_survives_appended_second_array() {
+        let node = r#"[{"id":40,"type":"PipeWire:Interface:Node","info":{"props":{
+            "media.class":"Stream/Output/Audio","application.process.id":4242,
+            "application.name":"DAW"}}}]"#;
+        // Graph changed mid-dump: a second array is appended.
+        let raced = format!("{node}\n[{{\"id\":99}}]\n");
+        let processes = pw_dump_processes_from_stdout(&raced).expect("first array used");
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0]["pid"], 4242);
+        assert_eq!(processes[0]["name"], "DAW");
+        assert!(pw_dump_processes_from_stdout("not json").is_none());
+    }
+
+    #[test]
+    fn tool_output_is_capped_drained_and_lossy() {
+        // 1 MiB through a 4 KiB cap: retained text is bounded,
+        // truncation is reported, and the reader is drained to
+        // EOF (a child writing past the cap never wedges).
+        let mut source = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+        let (text, truncated) = read_capped(&mut source, 4096);
+        assert_eq!(text.len(), 4096);
+        assert!(truncated);
+        assert_eq!(source.position(), 1024 * 1024, "drained to EOF");
+        // Exact fit is not truncation; invalid UTF-8 degrades
+        // lossily instead of discarding the enumeration.
+        let mut exact = std::io::Cursor::new(b"ok\xffname".to_vec());
+        let (text, truncated) = read_capped(&mut exact, 7);
+        assert!(!truncated);
+        assert!(text.starts_with("ok") && text.ends_with("name"), "{text:?}");
+    }
+
+    #[test]
+    fn pw_target_presence_requires_exact_serial_pid_and_class() {
+        let dump = serde_json::json!([
+            {"id": 40, "type": "PipeWire:Interface:Node",
+             "info": {"props": {
+                 "media.class": "Stream/Output/Audio",
+                 "application.process.id": 4242,
+                 "object.serial": 77}}},
+        ]);
+        assert!(pw_target_still_present(&dump, 4242, 77));
+        // Stream closed/reopened (new serial), pid changed, or
+        // node gone: the old session must end and re-resolve.
+        assert!(!pw_target_still_present(&dump, 4242, 78));
+        assert!(!pw_target_still_present(&dump, 4243, 77));
+        assert!(!pw_target_still_present(&serde_json::json!([]), 4242, 77));
+        assert!(!pw_target_still_present(&serde_json::json!({}), 4242, 77));
+    }
+
+    #[test]
+    fn pw_link_state_distinguishes_linked_unlinked_unknown() {
+        let target = serde_json::json!({"id": 38, "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Stream/Output/Audio",
+                "application.process.id": 4242, "object.serial": 77}}});
+        let ours = serde_json::json!({"id": 51, "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Stream/Input/Audio",
+                "node.name": "pw-record", "target.object": 77}}});
+        let link = |out: u64, input: u64| serde_json::json!(
+            {"id": 60, "type": "PipeWire:Interface:Link",
+             "info": {"output-node-id": out, "input-node-id": input, "state": "active"}});
+        // Linked to the target.
+        let dump = serde_json::json!([target.clone(), ours.clone(), link(38, 51)]);
+        assert_eq!(pw_target_link_state(&dump, 4242, 77), PwLinkState::Linked);
+        // Identifiable but linked from the monitor (id 49), not
+        // the target: the orphan-relink failure mode.
+        let dump = serde_json::json!([target.clone(), ours.clone(), link(49, 51)]);
+        assert_eq!(pw_target_link_state(&dump, 4242, 77), PwLinkState::Unlinked);
+        // Identifiable, no link at all.
+        let dump = serde_json::json!([target.clone(), ours.clone()]);
+        assert_eq!(pw_target_link_state(&dump, 4242, 77), PwLinkState::Unlinked);
+        // Capture stream not yet created / not identifiable:
+        // unknown, never a failure (older PipeWire included).
+        let dump = serde_json::json!([target.clone(), link(38, 51)]);
+        assert_eq!(pw_target_link_state(&dump, 4242, 77), PwLinkState::Unknown);
+        // Another app's capture of the same target is not
+        // evidence about our link.
+        let other = serde_json::json!({"id": 52, "type": "PipeWire:Interface:Node",
+            "info": {"props": {"media.class": "Stream/Input/Audio",
+                "node.name": "OBS", "target.object": 77}}});
+        let dump = serde_json::json!([target, other, link(38, 52)]);
+        assert_eq!(pw_target_link_state(&dump, 4242, 77), PwLinkState::Unknown);
+    }
+
+    #[test]
+    fn process_identity_distinguishes_exit_and_pid_reuse() {
+        // Start time is field 22, after a comm with parens/spaces.
+        let stat = "4242 (my (odd) app) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999888";
+        assert_eq!(parse_proc_start_time(stat), Some(999888));
+        assert_eq!(parse_proc_start_time("garbage"), None);
+        // Live self: identity matches itself.
+        let me = process_identity_of(std::process::id()).expect("own identity");
+        assert!(me.start_time > 0);
+        assert!(check_process_identity(&me).is_ok());
+        // Same pid, different start time: a reuser, refused by name.
+        let reused = ProcessIdentity { start_time: me.start_time + 1, ..me.clone() };
+        let error = check_process_identity(&reused).unwrap_err();
+        assert!(error.contains("reused"), "{error}");
+        // Dead pid: exited, named, restart not auto-captured.
+        let dead = ProcessIdentity {
+            pid: u32::MAX - 1,
+            start_time: 1,
+            comm: "DAW".to_string(),
+        };
+        let error = check_process_identity(&dead).unwrap_err();
+        assert!(error.contains("exited") && error.contains("reselect"), "{error}");
+        assert!(process_identity_of(u32::MAX - 1).is_none());
+    }
+
+    #[test]
+    fn stream_count_warning_is_deduped_per_count() {
+        let mut state = RetryState::new();
+        assert!(!should_warn_stream_count(&mut state, 1));
+        assert!(should_warn_stream_count(&mut state, 2));
+        assert!(!should_warn_stream_count(&mut state, 2), "flap must not re-warn");
+        assert!(should_warn_stream_count(&mut state, 3));
+        assert!(!should_warn_stream_count(&mut state, 1));
+        assert!(should_warn_stream_count(&mut state, 2), "new episode re-warns");
+    }
+
+    #[test]
+    fn pending_preconfirmation_audio_is_bounded_oldest_first() {
+        let mut pending = VecDeque::new();
+        for index in 0..(MAX_PENDING_PW_CHUNKS + 5) {
+            push_pending(&mut pending, vec![index as u8]);
+        }
+        assert_eq!(pending.len(), MAX_PENDING_PW_CHUNKS);
+        assert_eq!(pending.front().map(|chunk| chunk[0]), Some(5));
+    }
+
+    #[test]
+    fn find_in_path_skips_relative_and_empty_entries() {
+        // A ./pw-record in the engine cwd must never be executed.
+        assert_eq!(
+            find_in_path_in(std::ffi::OsStr::new(".:relative/bin"), "sh"),
+            None
+        );
+        assert_eq!(
+            find_in_path_in(std::ffi::OsStr::new("::/bin"), "sh"),
+            Some(PathBuf::from("/bin/sh"))
+        );
+    }
+
+    #[test]
+    fn pw_record_child_guard_reaps_on_drop() {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        drop(PwRecordChild { child: Some(child) });
+        // Killed and waited: no zombie left in /proc.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} not reaped"
+        );
+    }
+
+    /// A sleep process that is neither descendant, sibling nor
+    /// ancestor of the test process (the validator rightly
+    /// refuses own-tree targets, including test children).
+    fn spawn_detached_sleep() -> u32 {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("spawn detached sleep");
+        let pid: u32 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("detached sleep pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ancestor_pids(pid).contains(&std::process::id()) {
+            assert!(std::time::Instant::now() < deadline, "sleep never detached");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pid
+    }
+
+    fn kill_pid(pid: u32) {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status();
+    }
+
+    #[test]
+    fn target_watch_confirms_then_invalidates_on_target_exit() {
+        // Fake pw-dump emitting one node for a real sleep process;
+        // killing that process must flip the watch to invalid
+        // (identity check), and dropping the watch joins it.
+        use std::os::unix::fs::PermissionsExt;
+        let target_pid = spawn_detached_sleep();
+        let identity = process_identity_of(target_pid).expect("target identity");
+        let script = std::env::temp_dir().join(format!(
+            "fluxer-round23-fake-pw-dump-{}-{}",
+            std::process::id(),
+            target_pid
+        ));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho '[{{\"id\":40,\"type\":\"PipeWire:Interface:Node\",\
+                 \"info\":{{\"props\":{{\"media.class\":\"Stream/Output/Audio\",\
+                 \"application.process.id\":{},\"object.serial\":77}}}}}}]'\n",
+                target_pid
+            ),
+        )
+        .expect("write fake pw-dump");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake pw-dump");
+        let watch = spawn_target_watch(
+            script.clone(),
+            identity,
+            77,
+            "test",
+            Duration::from_millis(10),
+        )
+        .expect("spawn watch");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !watch.is_confirmed() {
+            assert!(std::time::Instant::now() < deadline, "watch never confirmed");
+            assert!(watch.invalid_reason().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_pid(target_pid);
+        while watch.invalid_reason().is_none() {
+            assert!(std::time::Instant::now() < deadline, "watch never invalidated");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reason = watch.invalid_reason().expect("invalid reason");
+        assert!(reason.contains("exited"), "{reason}");
+        drop(watch); // stops + joins; must not hang
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn target_watch_tool_failures_are_bounded_then_invalid() {
+        // /bin/sh with stdin null and no args exits 0 with empty
+        // stdout: unparseable dump = tool failure. After the
+        // bounded count the watch invalidates instead of leaving
+        // capture unguarded forever.
+        let target_pid = spawn_detached_sleep();
+        let identity = process_identity_of(target_pid).expect("target identity");
+        let watch = spawn_target_watch(
+            PathBuf::from("/bin/sh"),
+            identity,
+            77,
+            "test",
+            Duration::from_millis(10),
+        )
+        .expect("spawn watch");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while watch.invalid_reason().is_none() {
+            assert!(std::time::Instant::now() < deadline, "watch never invalidated");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watch.is_confirmed());
+        let reason = watch.invalid_reason().expect("invalid reason");
+        assert!(reason.contains("validation failed"), "{reason}");
+        drop(watch);
+        kill_pid(target_pid);
     }
 }
