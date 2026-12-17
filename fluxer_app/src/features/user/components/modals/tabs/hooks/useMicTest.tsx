@@ -9,6 +9,7 @@ import {
 	type StandardMicTestMonitor,
 } from '@app/features/user/components/modals/tabs/hooks/StandardMicTestMonitor';
 import {startFinalOutputMonitor, type FinalOutputMonitor} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
+import type {MicTestUnavailableReason} from '@app/features/user/components/modals/tabs/hooks/MicTestUnavailableReason';
 import {VOICE_SEND_GATE} from '@app/features/voice/studio/StudioSendPolicy';
 import {ensureFixedTrackInputVolumeMigrated} from '@app/features/voice/studio/FixedInputVolume';
 import {getStandardMicSyncState, verifyStandardMicSync} from '@app/features/voice/studio/MicDeviceSync';
@@ -40,6 +41,8 @@ export const useMicTest = (settings: MicTestSettings) => {
 	const [isTesting, setIsTesting] = useState(false);
 	const [isStarting, setIsStarting] = useState(false);
 	const [sendUnavailable, setSendUnavailable] = useState(false);
+	const [unavailableReason, setUnavailableReason] =
+		useState<MicTestUnavailableReason | null>(null);
 	const [level, setLevel] = useState(0);
 	const [peakLevel, setPeakLevel] = useState(0);
 	const finalMonitorRef = useRef<FinalOutputMonitor | StandardMicTestMonitor | null>(null);
@@ -118,6 +121,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		testingRef.current = false;
 		setIsTesting(false);
 		setSendUnavailable(false);
+		setUnavailableReason(null);
 		setLevel(0);
 		setPeakLevel(0);
 	}, []);
@@ -129,6 +133,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		}
 		stop();
 		setSendUnavailable(false);
+		setUnavailableReason(null);
 		const attempt = ++attemptRef.current;
 		const isCurrent = () => attempt === attemptRef.current;
 		isStartingRef.current = true;
@@ -154,11 +159,18 @@ export const useMicTest = (settings: MicTestSettings) => {
 				await verifyStandardMicSync().catch(() => getStandardMicSyncState());
 				if (!isCurrent()) return;
 				if (getStandardMicSyncState().unresolved) {
-					logger.warn('Mic test: standard input device unresolved; Master OUT unavailable');
+					// Named distinctly from a ready-deadline expiry:
+					// the input hop broke, not engine/PCM delivery.
+					logger.warn('Mic test unavailable', {
+						reason: 'mic-test-standard-input-unresolved',
+						message: getStandardMicSyncState().message,
+					});
+					setUnavailableReason('mic-test-standard-input-unresolved');
 					setSendUnavailable(true);
 					return;
 				}
 			}
+			let startFailureReason: MicTestUnavailableReason | null = null;
 			const finalMonitor =
 				VOICE_SEND_GATE <= 0
 					? await startStandardMicTestMonitor({
@@ -176,8 +188,15 @@ export const useMicTest = (settings: MicTestSettings) => {
 							// stopped) shows Master unavailable;
 							// recovery clears it. Testing continues
 							// so recovery is possible without restart.
-							onPlaybackState: (stalled) => {
-								if (isCurrent()) setSendUnavailable(stalled);
+							onPlaybackState: (stalled, reason) => {
+								if (!isCurrent()) return;
+								setSendUnavailable(stalled);
+								setUnavailableReason(
+									stalled ? (reason as MicTestUnavailableReason) : null,
+								);
+							},
+							onStartFailure: (reason) => {
+								startFailureReason = reason;
 							},
 						});
 			if (!isCurrent()) {
@@ -185,13 +204,22 @@ export const useMicTest = (settings: MicTestSettings) => {
 				return;
 			}
 			if (finalMonitor == null || !(await finalMonitor.ready)) {
+				const readyReason =
+					(finalMonitor as FinalOutputMonitor | null)?.readyReason?.() ?? null;
+				const hopCounters =
+					(finalMonitor as FinalOutputMonitor | null)?.hopCounters?.() ?? null;
 				finalMonitor?.stop();
 				if (!isCurrent()) return;
-				logger.warn(
+				const reason: MicTestUnavailableReason =
 					VOICE_SEND_GATE <= 0
-						? 'Mic test: standard input unavailable'
-						: 'Mic test: Master OUT unavailable (engine down or nothing routed to Master)',
-				);
+						? 'mic-test-standard-input-unavailable'
+						: (startFailureReason ??
+							(readyReason === 'mic-test-ready-deadline-expired' ||
+							readyReason === 'mic-test-stopped-before-ready'
+								? readyReason
+								: 'mic-test-monitor-start-failed'));
+				logger.warn('Mic test unavailable', {reason, hopCounters});
+				setUnavailableReason(reason);
 				setSendUnavailable(true);
 				return;
 			}
@@ -213,6 +241,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 				handleMediaPermissionBlocked('microphone');
 			}
 			stop();
+			setUnavailableReason('mic-test-start-failed');
 			setSendUnavailable(true);
 		} finally {
 			if (isCurrent()) {
@@ -259,6 +288,7 @@ export const useMicTest = (settings: MicTestSettings) => {
 		isTesting,
 		isStarting,
 		sendUnavailable,
+		unavailableReason,
 		level,
 		peakLevel,
 		monitorDelayMs: Math.round(MIC_TEST_MONITOR_DELAY_SECONDS * 1000),
