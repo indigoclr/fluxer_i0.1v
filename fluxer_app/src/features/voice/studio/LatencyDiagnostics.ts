@@ -90,6 +90,14 @@ export interface StudioPathLatencySnapshot {
 	readonly workletMaxStandingMs: number | null;
 	readonly underrunFrames: number | null;
 	readonly reprimes: number | null;
+	/** 'burst-gap-unverified' while the Master reprime premise
+	 * awaits a real-device copy; null = unreported. */
+	readonly reprimePremise: string | null;
+	readonly underrunEpisodesOver480Frames: number | null;
+	readonly maxContinuousUnderrunFrames: number | null;
+	readonly maxInputChunkFrames: number | null;
+	readonly maxFramesBetweenInputChunks: number | null;
+	readonly unprimedFramesAfterReprime: number | null;
 	readonly overflowFrames: number | null;
 	readonly trimmedFrames: number | null;
 	readonly nonFiniteSamples: number | null;
@@ -112,6 +120,12 @@ interface MutablePathState {
 	workletMaxStandingMs: number | null;
 	underrunFrames: number | null;
 	reprimes: number | null;
+	reprimePremise: string | null;
+	underrunEpisodesOver480Frames: number | null;
+	maxContinuousUnderrunFrames: number | null;
+	maxInputChunkFrames: number | null;
+	maxFramesBetweenInputChunks: number | null;
+	unprimedFramesAfterReprime: number | null;
 	overflowFrames: number | null;
 	trimmedFrames: number | null;
 	nonFiniteSamples: number | null;
@@ -148,6 +162,12 @@ function stateFor(path: StudioLatencyPathId): MutablePathState {
 			workletMaxStandingMs: null,
 			underrunFrames: null,
 			reprimes: null,
+			reprimePremise: null,
+			underrunEpisodesOver480Frames: null,
+			maxContinuousUnderrunFrames: null,
+			maxInputChunkFrames: null,
+			maxFramesBetweenInputChunks: null,
+			unprimedFramesAfterReprime: null,
 			overflowFrames: null,
 			trimmedFrames: null,
 			nonFiniteSamples: null,
@@ -208,6 +228,12 @@ export function recordStudioWorkletStats(
 	state.workletMaxStandingMs = record.maxStandingMs;
 	if (isUsableMs(record.underrunFrames)) state.underrunFrames = record.underrunFrames;
 	if (isUsableMs(record.reprimes)) state.reprimes = record.reprimes;
+	if (typeof record.reprimePremise === 'string') state.reprimePremise = record.reprimePremise;
+	if (isUsableMs(record.underrunEpisodesOver480Frames)) state.underrunEpisodesOver480Frames = record.underrunEpisodesOver480Frames;
+	if (isUsableMs(record.maxContinuousUnderrunFrames)) state.maxContinuousUnderrunFrames = record.maxContinuousUnderrunFrames;
+	if (isUsableMs(record.maxInputChunkFrames)) state.maxInputChunkFrames = record.maxInputChunkFrames;
+	if (isUsableMs(record.maxFramesBetweenInputChunks)) state.maxFramesBetweenInputChunks = record.maxFramesBetweenInputChunks;
+	if (isUsableMs(record.unprimedFramesAfterReprime)) state.unprimedFramesAfterReprime = record.unprimedFramesAfterReprime;
 	if (isUsableMs(record.overflowFrames)) state.overflowFrames = record.overflowFrames;
 	if (isUsableMs(record.trimmedFrames)) state.trimmedFrames = record.trimmedFrames;
 	if (isUsableMs(record.nonFiniteSamples)) state.nonFiniteSamples = record.nonFiniteSamples;
@@ -222,6 +248,11 @@ export function recordStudioWorkletStats(
 				`workletStandingMs=${state.workletStandingMs.toFixed(1)} workletMaxStandingMs=${state.workletMaxStandingMs.toFixed(1)} ` +
 				`underrunFramesTotal=${state.underrunFrames ?? 'unmeasured'} ` +
 				`reprimesTotal=${state.reprimes ?? 'unmeasured'} ` +
+				`reprimePremise=${state.reprimePremise ?? 'unmeasured'} ` +
+				`underrunEpisodesOver480Frames=${state.underrunEpisodesOver480Frames ?? 'unmeasured'} ` +
+				`maxInputChunkFrames=${state.maxInputChunkFrames ?? 'unmeasured'} ` +
+				`maxFramesBetweenInputChunks=${state.maxFramesBetweenInputChunks ?? 'unmeasured'} ` +
+				`unprimedFramesAfterReprime=${state.unprimedFramesAfterReprime ?? 'unmeasured'} ` +
 				`overflowFramesTotal=${state.overflowFrames ?? 'unmeasured'} ` +
 				`trimmedFramesTotal=${state.trimmedFrames ?? 'unmeasured'} ` +
 				`nonFiniteSamplesTotal=${state.nonFiniteSamples ?? 'unmeasured'} ` +
@@ -263,6 +294,12 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			workletMaxStandingMs: state.workletMaxStandingMs,
 			underrunFrames: state.underrunFrames,
 			reprimes: state.reprimes,
+			reprimePremise: state.reprimePremise,
+			underrunEpisodesOver480Frames: state.underrunEpisodesOver480Frames,
+			maxContinuousUnderrunFrames: state.maxContinuousUnderrunFrames,
+			maxInputChunkFrames: state.maxInputChunkFrames,
+			maxFramesBetweenInputChunks: state.maxFramesBetweenInputChunks,
+			unprimedFramesAfterReprime: state.unprimedFramesAfterReprime,
 			overflowFrames: state.overflowFrames,
 			trimmedFrames: state.trimmedFrames,
 			nonFiniteSamples: state.nonFiniteSamples,
@@ -273,6 +310,35 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			pcmUpdatedAtMs: state.pcmUpdatedAtMs,
 			workletUpdatedAtMs: state.workletUpdatedAtMs,
 		}));
+}
+
+/**
+ * 音声デバッグ section for the per-path worklet counters
+ * (underrun / overflow / trim / non-finite / reprimes /
+ * partial-frame). The settings latency lines carry latency
+ * values only (04 ruling 2026-12-18: counters to 音声デバッグ),
+ * and these renderer path counters rode no debug section
+ * before, so this is their aggregation home. Route ids are
+ * the fixed path enums / bus numbers, never device or user
+ * identity; unmeasured stays null.
+ */
+export function studioWorkletCounterDebugSection(): ReadonlyArray<Record<string, unknown>> {
+	return getStudioLatencySnapshot().map((entry) => ({
+		route: entry.path,
+		underrunFrames: entry.underrunFrames,
+		reprimes: entry.reprimes,
+		reprimePremise: entry.reprimePremise,
+		underrunEpisodesOver480Frames: entry.underrunEpisodesOver480Frames,
+		maxContinuousUnderrunFrames: entry.maxContinuousUnderrunFrames,
+		maxInputChunkFrames: entry.maxInputChunkFrames,
+		maxFramesBetweenInputChunks: entry.maxFramesBetweenInputChunks,
+		unprimedFramesAfterReprime: entry.unprimedFramesAfterReprime,
+		overflowFrames: entry.overflowFrames,
+		trimmedFrames: entry.trimmedFrames,
+		nonFiniteSamples: entry.nonFiniteSamples,
+		partialFrameSamples: entry.partialFrameSamples,
+		workletUpdatedAtMs: entry.workletUpdatedAtMs,
+	}));
 }
 
 /** Test seam: forget every recorded path. */
@@ -353,17 +419,11 @@ function workletSegment(
 	) {
 		return `ワークレット滞留 未計測（設計目標 約${designMs.toFixed(0)}ms）`;
 	}
-	const discards =
-		entry.overflowFrames == null && entry.trimmedFrames == null && entry.nonFiniteSamples == null
-			? ''
-			: `・破棄累計 overflow ${entry.overflowFrames ?? '未計測'} / trim ${entry.trimmedFrames ?? '未計測'}フレーム` +
-				`・非有限サンプル ${entry.nonFiniteSamples ?? '未計測'}` +
-				`${entry.reprimes == null ? '' : `・再プライム ${entry.reprimes}回`}` +
-				`${entry.partialFrameSamples ? `・部分フレーム破棄 ${entry.partialFrameSamples}サンプル` : ''}`;
+	// Latency values only: underrun/discard/reprime counters
+	// are in 音声デバッグ (studioWorkletCounterDebugSection).
 	return (
 		`ワークレット滞留実測 ${ms1(entry.workletStandingMs)}` +
-		`（区間最大 ${ms1(entry.workletMaxStandingMs ?? entry.workletStandingMs)}` +
-		`${entry.underrunFrames == null ? '' : `・アンダーラン累計 ${entry.underrunFrames}フレーム`}${discards}）`
+		`（区間最大 ${ms1(entry.workletMaxStandingMs ?? entry.workletStandingMs)}）`
 	);
 }
 
@@ -448,12 +508,73 @@ export function formatStudioPluginLatencyBreakdown(
 	return `プラグイン申告レイテンシ内訳: ${parts.join(' ｜ ')}`;
 }
 
+/**
+ * Discord receive latency values (04 ruling 2026-12-18
+ * 01:57 JST ruling 2): the adaptive reorder window and jitter
+ * p95 are latency values, so their home is this settings
+ * latency display group — never 音声デバッグ (the sanitizer
+ * strips adaptiveWindowMs / jitterP95Ms there) and never
+ * without a display destination. Wired from main through
+ * engineStatus.discordReceiveLatency; receiving / voiceStatus
+ * distinguish 未接続 from 未計測 so the adapter's default
+ * window is never shown as a measurement.
+ */
+export interface DiscordReceiveLatencyDisplay {
+	readonly adaptiveWindowMs?: number | null;
+	readonly jitterP95Ms?: number | null;
+	readonly receiving?: boolean | null;
+	readonly voiceStatus?: string | null;
+}
+
+function discordReceiveLatencyLine(
+	discordReceive: DiscordReceiveLatencyDisplay | null | undefined,
+): string {
+	if (discordReceive == null) {
+		return 'Discord受信レイテンシ: 未計測（状態未取得）';
+	}
+	if (discordReceive.receiving !== true) {
+		const status = discordReceive.voiceStatus ? `・${discordReceive.voiceStatus}` : '';
+		return `Discord受信レイテンシ: 未接続（受信なし${status}）`;
+	}
+	const window =
+		discordReceive.adaptiveWindowMs == null || !Number.isFinite(discordReceive.adaptiveWindowMs)
+			? '未計測'
+			: ms1(discordReceive.adaptiveWindowMs);
+	const jitterP95 =
+		discordReceive.jitterP95Ms == null || !Number.isFinite(discordReceive.jitterP95Ms)
+			? '未計測'
+			: ms1(discordReceive.jitterP95Ms);
+	return `Discord受信レイテンシ: 適応窓 ${window}・jitter p95 ${jitterP95}`;
+}
+
+/**
+ * Latency-value lines that must keep a display destination
+ * even when the engine latency object is absent (engine
+ * stopped / not yet reported): Discord receive adaptive
+ * window + jitter p95 and the cumulative tick-late total
+ * (ruling 2). Values only — the tick-late COUNT stays in
+ * 音声デバッグ (tickLateCount evidence there), so no counter
+ * rides this line.
+ */
+export function formatStudioLatencyValueLines(args: {
+	readonly measured?: StudioEngineMeasuredDisplay | null;
+	readonly discordReceive?: DiscordReceiveLatencyDisplay | null;
+}): ReadonlyArray<string> {
+	const tickLateTotal = args.measured?.tickLateTotalMs;
+	return [
+		discordReceiveLatencyLine(args.discordReceive),
+		tickLateTotal == null || !Number.isFinite(tickLateTotal)
+			? 'エンジン ティック遅れ累積 未計測'
+			: `エンジン ティック遅れ累積 ${ms1(tickLateTotal)}（エンジン起動後）`,
+	];
+}
+
 export function formatStudioLatencyDiagnostics(args: {
 	readonly latency: StudioEngineLatencyDisplay;
 	readonly measured?: StudioEngineMeasuredDisplay | null;
+	readonly discordReceive?: DiscordReceiveLatencyDisplay | null;
 	readonly snapshot: ReadonlyArray<StudioPathLatencySnapshot>;
 	readonly slotNameFor?: (slotId: string) => string | undefined;
-	readonly droppedPcmFrames?: number;
 	readonly nowMs?: number;
 }): ReadonlyArray<string> {
 	const {latency} = args;
@@ -475,8 +596,7 @@ export function formatStudioLatencyDiagnostics(args: {
 			: `補正遅延 ${ms1(path.compensationMs)}（追加入力を遅らせて固定チェーンと揃える。固定直行と固定→${STEREO_BUS_DISPLAY_NAME}経由の時間差は表示のみで補正対象外）`;
 	const lines = [
 		`レイテンシ推定合計（設計値ベース。実測断片は重なるため単純加算不可）: ` +
-			`固定 約${(path?.estimatedVoiceMs ?? latency.totalMs).toFixed(0)}ms / Master OUT 約${(path?.estimatedLiveMs ?? latency.totalMs).toFixed(0)}ms` +
-			`${args.droppedPcmFrames == null ? '' : ` / PCM欠落フレーム累計 ${args.droppedPcmFrames}`}`,
+			`固定 約${(path?.estimatedVoiceMs ?? latency.totalMs).toFixed(0)}ms / Master OUT 約${(path?.estimatedLiveMs ?? latency.totalMs).toFixed(0)}ms`,
 		`固定経路: ${captureSegment(measured, captureEstimateMs, 'voice')} → ${engineSegment(measured, blockMs)} → ` +
 			`${voicePlugin} → ${pcmSegment(voiceEntry, nowMs)} → ${workletSegment(voiceEntry, workletDesignMs, nowMs)} → ${outputSegment(voiceEntry, true)}`,
 		`Master OUT経路: ${captureSegment(measured, captureEstimateMs, 'mix')} → ${engineSegment(measured, blockMs)} → ` +
@@ -499,28 +619,14 @@ export function formatStudioLatencyDiagnostics(args: {
 			`追加トラック(${entry.path})経路: ${pcmSegment(entry, nowMs)} → ${workletSegment(entry, workletDesignMs, nowMs)} → ${outputSegment(entry, true)}`,
 		);
 	}
-	// Cumulative engine counters, one line only when something
-	// was actually lost / evicted: healthy or unreported stays
-	// silent (settings concise; these volatile numbers are not
-	// in the material key, so they refresh on the cadence only).
-	// Since engine start, never the per-second window above.
-	const cumulativeParts: Array<string> = [];
-	if ((measured?.tickLateCount ?? 0) > 0) {
-		cumulativeParts.push(
-			`遅れティック ${measured?.tickLateCount}回` +
-				(measured?.tickLateTotalMs == null ? '' : `・喪失 ${ms1(measured.tickLateTotalMs)}`) +
-				(measured?.tickLateLostTicks == null ? '' : `（約${measured.tickLateLostTicks}ティック）`),
-		);
-	}
-	if ((measured?.editorLoadAttemptEvictions ?? 0) > 0) {
-		cumulativeParts.push(
-			`エディタ試行ラッチ追い出し ${measured?.editorLoadAttemptEvictions}件` +
-				(measured?.editorLoadAttempts == null ? '' : `（現在 ${measured.editorLoadAttempts}件）`),
-		);
-	}
-	if (cumulativeParts.length > 0) {
-		lines.push(`エンジン起動後累計: ${cumulativeParts.join('・')}`);
-	}
+	// Cumulative engine counters (late-tick count, editor
+	// latch evictions, dropped PCM) are in 音声デバッグ, whose
+	// engine snapshot carries them; settings keeps latency
+	// values, including the ruling-2 Discord receive window /
+	// jitter p95 and the tick-late total (value only).
+	lines.push(
+		...formatStudioLatencyValueLines({measured, discordReceive: args.discordReceive}),
+	);
 	lines.push(formatStudioPluginLatencyBreakdown(latency.slots, args.slotNameFor));
 	return lines;
 }
