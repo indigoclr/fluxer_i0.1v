@@ -17,6 +17,8 @@ import {
 	getAudioShareArrivalCounters,
 	noteAudioShareAudioPublished,
 	noteAudioShareEnded,
+	noteAudioShareOwnAudioPublished,
+	noteAudioShareOwnVideoPublished,
 	noteAudioShareSubscribed,
 	noteAudioShareTileRendered,
 	noteAudioShareVideoPublished,
@@ -263,6 +265,8 @@ describe('audio-share arrival proof counters', () => {
 			audioPublished: 1,
 			subscribed: 1,
 			tileRendered: 1,
+			ownVideoPublished: 0,
+			ownAudioPublished: 0,
 		});
 	});
 
@@ -273,6 +277,8 @@ describe('audio-share arrival proof counters', () => {
 			audioPublished: 1,
 			subscribed: 0,
 			tileRendered: 0,
+			ownVideoPublished: 0,
+			ownAudioPublished: 0,
 		});
 	});
 
@@ -290,5 +296,10 @@ describe('audio-share arrival proof counters', () => {
 		noteAudioShareAudioPublished('user_1_conn1', 'a');
 		noteAudioShareAudioPublished('user_2_conn2', 'b');
 		expect(getAudioShareArrivalCounters().audioPublished).toBe(2);
+	});
+
+	it('own publications never inflate peer hops', () => {
+		noteAudioShareOwnVideoPublished('me_c1', 'v'); noteAudioShareOwnAudioPublished('me_c1', 'a');
+		expect(getAudioShareArrivalCounters()).toMatchObject({videoPublished:0,audioPublished:0,ownVideoPublished:1,ownAudioPublished:1});
 	});
 });
