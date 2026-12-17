@@ -44,7 +44,16 @@ interface StudioPcmFrame {
 
 interface StudioGlobals {
 	fluxerStudio?: {updateActivity(activity: unknown): Promise<unknown>};
-	fluxerStudioPcm?: {subscribe(callback: (frame: StudioPcmFrame) => void): () => void};
+	// Truthful PCM ack (H-2): true only when the frame was
+	// actually fed to the running mic-test player; false =
+	// wrong bus/format or stopped/not rendering. Never void
+	// (legacy unproven cannot expire a dead monitor).
+	fluxerStudioPcm?: {
+		subscribe(
+			callback: (frame: StudioPcmFrame) => boolean,
+			identity?: {readonly role: 'voice-bridge' | 'mic-test' | 'local-monitor'},
+		): () => void;
+	};
 }
 
 const WORKLET_SOURCE = studioRingWorkletSource({
@@ -191,6 +200,10 @@ export async function startFinalOutputMonitor(options: {
 	onPlaybackState?: (stalled: boolean, reason: string) => void;
 	/** Named start failure (bridge/context/route), never silent. */
 	onStartFailure?: (reason: MicTestUnavailableReason) => void;
+	/** C-2: true only for the user's mic-test start action.
+	 * Automatic restart (capture-signature change while
+	 * testing) must not carry the explicit binding. */
+	explicitStart?: boolean;
 }): Promise<FinalOutputMonitor | null> {
 	const globals = window as unknown as StudioGlobals;
 	finalOutputDiagnostics.starts += 1;
@@ -292,11 +305,17 @@ export async function startFinalOutputMonitor(options: {
 		let framesReceived = 0;
 		let framesRejectedWrongBusOrFormat = 0;
 		let playbackStalled = false;
+		// Declared before subscribing: frames can arrive
+		// during the updateActivity await below, and the
+		// ack must read the real stopped state, not throw
+		// on a not-yet-initialized binding.
+		let stopped = false;
 		const unsubscribe = globals.fluxerStudioPcm.subscribe((frame) => {
+			if (stopped) return false;
 			if (frame.bus !== FINAL_OUTPUT_MONITOR_BUS || frame.channels !== 2 || frame.sampleRate !== 48000) {
 				framesRejectedWrongBusOrFormat += 1;
 				finalOutputDiagnostics.framesRejectedWrongBusOrFormat = framesRejectedWrongBusOrFormat;
-				return;
+				return false;
 			}
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs, Date.now(), 'mic-test');
 			lastFrameAtMs = Date.now();
@@ -312,7 +331,11 @@ export async function startFinalOutputMonitor(options: {
 			clearTimeout(timeout);
 			settleReady(true, 'mic-test-pcm-ready');
 			node.port.postMessage(frame.samples);
-		});
+			// Fed the mic-test ring; ack true only while
+			// the context actually renders (a suspended
+			// context holds it silently).
+			return context.state === 'running';
+		}, {role: 'mic-test'});
 		// Post-ready stall watchdog: ready once is not proof
 		// forever. Frame absence / context stop / render stop
 		// reports stalled; fresh frames report recovery.
@@ -340,9 +363,19 @@ export async function startFinalOutputMonitor(options: {
 			}
 		}, 250);
 		await globals.fluxerStudio
-			.updateActivity({source: 'mic-test', micTestMonitor: true})
+			// C-2 explicit binding: only the user's start
+			// operation (the subscriber above is already
+			// installed) may open a provisional recovery
+			// episode in main; an automatic restart reports
+			// activity without the explicit operation.
+			.updateActivity({
+				source: 'mic-test',
+				micTestMonitor: true,
+				...(options.explicitStart === true
+					? {explicitOperation: 'mic-test-start' as const}
+					: {}),
+			})
 			.catch(() => undefined);
-		let stopped = false;
 		finalOutputDiagnostics.active = true;
 		finalOutputDiagnostics.contextState = context.state;
 		finalOutputDiagnostics.contextSampleRate = context.sampleRate;
