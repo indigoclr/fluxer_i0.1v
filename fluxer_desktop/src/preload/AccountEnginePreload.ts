@@ -52,6 +52,8 @@ export function createAccountEnginePreloadAPI(renderer: AccountEnginePreloadRend
 	let port: MessagePort | null = null;
 	let portWaiters: Array<(port: MessagePort | null) => void> = [];
 	let connectRequested = false;
+	let connectDeadline: ReturnType<typeof setTimeout> | null = null;
+	let waitingRequests = 0;
 	let nextId = 1;
 
 	const emit = (event: AccountEngineEvent): void => {
@@ -112,11 +114,20 @@ export function createAccountEnginePreloadAPI(renderer: AccountEnginePreloadRend
 		}
 	};
 
+	const clearConnectDeadline = (): void => {
+		if (connectDeadline !== null) {
+			clearTimeout(connectDeadline);
+			connectDeadline = null;
+		}
+	};
+
 	renderer.on(ACCOUNT_ENGINE_CHANNELS.port, (event) => {
 		const next = event.ports?.[0];
 		if (next == null) {
 			return;
 		}
+		clearConnectDeadline();
+		connectRequested = false;
 		const replaced = port;
 		port = next;
 		next.onmessage = (messageEvent) => handlePortMessage(messageEvent.data);
@@ -137,16 +148,34 @@ export function createAccountEnginePreloadAPI(renderer: AccountEnginePreloadRend
 		const waiting = new Promise<MessagePort | null>((resolve) => portWaiters.push(resolve));
 		if (!connectRequested) {
 			connectRequested = true;
+			// Bound the wait: a connect that resolves true but never
+			// delivers a port (or never resolves at all) must not
+			// latch every later request onto a dead wait. On expiry
+			// the waiters settle as unavailable and the next request
+			// issues a fresh connect.
+			const deadline = setTimeout(() => {
+				if (connectDeadline !== deadline) return;
+				connectDeadline = null;
+				connectRequested = false;
+				settleWaiters(null);
+			}, ACCOUNT_ENGINE_LIMITS.requestTimeoutMs);
+			connectDeadline = deadline;
 			renderer.invoke(ACCOUNT_ENGINE_CHANNELS.connect).then(
 				(connected) => {
-					if (connected !== true) {
+					// Ignore a stale connect settling after its deadline
+					// expired and a fresh connect already started.
+					if (connected !== true && connectDeadline === deadline) {
+						clearConnectDeadline();
 						connectRequested = false;
 						settleWaiters(null);
 					}
 				},
 				() => {
-					connectRequested = false;
-					settleWaiters(null);
+					if (connectDeadline === deadline) {
+						clearConnectDeadline();
+						connectRequested = false;
+						settleWaiters(null);
+					}
 				},
 			);
 		}
@@ -160,10 +189,22 @@ export function createAccountEnginePreloadAPI(renderer: AccountEnginePreloadRend
 		if (!isAvailable) {
 			throw requestError(AccountEngineErrorCode.UNAVAILABLE, 'The account engine is not available');
 		}
+		// Count requests still waiting for a port against the cap:
+		// checking only `pending` lets an unbounded queue pile up
+		// behind a missing port and then all post at once.
+		if (pending.size + waitingRequests >= MAX_PENDING_REQUESTS) {
+			throw requestError(AccountEngineErrorCode.BUSY, 'Too many account engine requests are waiting');
+		}
+		waitingRequests += 1;
+		let target: MessagePort | null;
+		try {
+			target = await awaitPort();
+		} finally {
+			waitingRequests -= 1;
+		}
 		if (pending.size >= MAX_PENDING_REQUESTS) {
 			throw requestError(AccountEngineErrorCode.BUSY, 'Too many account engine requests are waiting');
 		}
-		const target = await awaitPort();
 		if (target === null) {
 			throw requestError(AccountEngineErrorCode.UNAVAILABLE, 'The account engine is not running');
 		}
