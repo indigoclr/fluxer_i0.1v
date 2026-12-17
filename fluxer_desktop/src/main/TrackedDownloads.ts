@@ -113,6 +113,24 @@ export async function downloadTrackedFile(
 	filePath: string,
 	sha256: string | null | undefined,
 ): Promise<'completed' | 'canceled'> {
+	// Two in-progress downloads to the same path unlink and write
+	// the same file concurrently, and the loser's failure cleanup
+	// deletes the winner's completed file. Reject the second one
+	// visibly instead of corrupting both. The in-progress count is
+	// likewise bounded: addDownload only evicts finished entries,
+	// so without this the map (and open connections) grow without
+	// limit.
+	let inProgress = 0;
+	for (const tracked of trackedDownloads.values()) {
+		if (!isInProgress(tracked)) continue;
+		inProgress += 1;
+		if (tracked.filePath === filePath) {
+			throw new Error('A download to this file is already in progress');
+		}
+	}
+	if (inProgress >= TRACKED_DOWNLOADS_LIMIT) {
+		throw new Error('Too many downloads are already in progress');
+	}
 	const download: TrackedDownload = {
 		id: randomUUID(),
 		fileName: path.basename(filePath),
