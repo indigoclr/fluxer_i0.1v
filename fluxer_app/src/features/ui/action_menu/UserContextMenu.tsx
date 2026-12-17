@@ -22,6 +22,7 @@ import {
 	TransferOwnershipIcon,
 } from '@app/features/ui/action_menu/ContextMenuIcons';
 import {OpenUserInAdminPanelMenuItem} from '@app/features/ui/action_menu/items/AdminPanelMenuItems';
+import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import {RingUserMenuItem, StartVoiceCallMenuItem} from '@app/features/ui/action_menu/items/CallMenuItems';
 import {
 	CopyChannelIdMenuItem,
@@ -331,6 +332,8 @@ export const UserContextMenu: React.FC<UserContextMenuProps> = observer(
 						data-flx="ui.action-menu.user-context-menu.render-advanced-menu-group.debug-user-menu-item"
 					/>
 				)}
+				{/* 音声デバッグ: developer mode不要（個人情報なし）。Debug userだけ開発者モード限定。 */}
+				<AudioDebugMenuSection onClose={onClose} data-flx="ui.action-menu.user-context-menu.render-advanced-menu-group.audio-debug" />
 				<CopyUserIdMenuItem
 					user={user}
 					onClose={onClose}
