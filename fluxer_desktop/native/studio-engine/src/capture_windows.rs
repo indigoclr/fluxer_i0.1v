@@ -9,6 +9,17 @@
 //!   AUDIOCLIENT_ACTIVATION_PARAMS, include-tree only: captures one
 //!   app incl. children. Fluxer's own tree is rejected as a target
 //!   before capture, so the other party's voice is never echoed.
+//!   Activation takes a bare pid, so the target's identity (pid +
+//!   process creation time + image name, via OpenProcess /
+//!   GetProcessTimes / QueryFullProcessImageNameW) is snapshotted
+//!   when the capture generation starts and revalidated before
+//!   every (re)open and once a second while running (mirrors the
+//!   Linux pid + start-time identity and target watch). A target
+//!   that exited, whose pid was reused by a different process, or
+//!   whose identity can no longer be verified stops the capture
+//!   with a named error: the retry loop never captures whatever
+//!   now owns the pid and never falls back to the default output;
+//!   reselecting the app creates a fresh, validated generation.
 //!
 //! Device invalidation / format change: the loop tears down and
 //! re-initializes with backoff, following the new device rate through
@@ -37,15 +48,18 @@ use crate::config::ProcessInfo;
 use crate::dsp::{DriftController, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{Interface, Result as WinResult, GUID, HRESULT, HSTRING, PROPVARIANT};
+use windows::core::{Interface, Result as WinResult, GUID, HRESULT, HSTRING, PROPVARIANT, PWSTR};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetProcessTimes,
+    OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 
@@ -266,6 +280,361 @@ fn classify_capture_error(error: &windows::core::Error) -> (&'static str, &'stat
     }
 }
 
+/// A target process identity: pid plus its creation time and
+/// image name. The creation time distinguishes the validated
+/// process from a later process that reused its pid after it
+/// exited (the Windows equivalent of the Linux pid + /proc
+/// start-time identity); the image name is the human-readable
+/// half of the same check and names the reuser in the error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessIdentity {
+    pid: u32,
+    /// FILETIME creation time as a single u64 (100 ns ticks).
+    creation_time: u64,
+    image_name: String,
+}
+
+/// A permanent refusal for this capture generation: retrying
+/// the same pid could only succeed by capturing the wrong app,
+/// so the capture stops with this named error instead (the
+/// user reselects the app, creating a fresh generation).
+struct TargetRefusal {
+    stage: &'static str,
+    message: String,
+}
+
+impl TargetRefusal {
+    fn new(stage: &'static str, message: String) -> Self {
+        Self { stage, message }
+    }
+}
+
+/// Capture failure split: a WASAPI error retries with backoff
+/// (device invalidation, exclusive-mode contention, ...); a
+/// target refusal is terminal for the generation.
+enum CaptureError {
+    Windows(windows::core::Error),
+    Terminal(TargetRefusal),
+}
+
+impl From<windows::core::Error> for CaptureError {
+    fn from(error: windows::core::Error) -> Self {
+        CaptureError::Windows(error)
+    }
+}
+
+type CaptureResult<T> = Result<T, CaptureError>;
+
+enum ProbeFailure {
+    /// No process owns this pid (OpenProcess invalid-parameter).
+    NotFound,
+    /// The process may exist but its identity cannot be proven
+    /// (access denied, query failure): never capture unverified.
+    Unverified(String),
+}
+
+struct ProcessProbe {
+    identity: ProcessIdentity,
+    /// The pid still resolves but the process has exited (its
+    /// object is kept alive by someone else's handle). Identity
+    /// fields still match the snapshot, so without this the
+    /// exit would read as a live target forever.
+    exited: bool,
+}
+
+fn image_basename(path: &str) -> String {
+    // The image name is process-controlled; keep control
+    // characters out of error events.
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
+    // QUERY_LIMITED_INFORMATION is enough for creation time +
+    // image name and is the least privilege that proves them;
+    // no handle is held past the probe, so nothing here keeps
+    // a dead target's pid (or object) alive.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|error| {
+            // ERROR_INVALID_PARAMETER (87): no such pid. Any
+            // other failure (notably access denied for a
+            // protected process) proves nothing either way and
+            // must not be reported as an exit.
+            let code = error.code().0 as u32;
+            if code == 0x8007_0057 || code == 87 {
+                ProbeFailure::NotFound
+            } else {
+                ProbeFailure::Unverified(format!("OpenProcess failed: {error}"))
+            }
+        })?;
+    let probe = (|| -> Result<ProcessProbe, ProbeFailure> {
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        if wait == WAIT_FAILED {
+            return Err(ProbeFailure::Unverified(
+                "process exit check failed".to_string(),
+            ));
+        }
+        let exited = wait == WAIT_OBJECT_0;
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        }
+        .map_err(|error| {
+            ProbeFailure::Unverified(format!("GetProcessTimes failed: {error}"))
+        })?;
+        let creation_time =
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        if creation_time == 0 {
+            return Err(ProbeFailure::Unverified(
+                "process creation time was not reported".to_string(),
+            ));
+        }
+        // Long paths can exceed MAX_PATH; one retry at the
+        // maximum Win32 path length before giving up.
+        let mut image_name = String::new();
+        for capacity in [1024usize, 32768] {
+            let mut buffer = vec![0u16; capacity];
+            let mut size = capacity as u32;
+            match unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buffer.as_mut_ptr()),
+                    &mut size,
+                )
+            } {
+                Ok(()) => {
+                    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+                    image_name = image_basename(&path);
+                    break;
+                }
+                Err(error) => {
+                    let code = error.code().0 as u32;
+                    // ERROR_INSUFFICIENT_BUFFER (122): retry larger.
+                    if code != 0x8007_007a && code != 122 {
+                        return Err(ProbeFailure::Unverified(format!(
+                            "QueryFullProcessImageNameW failed: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+        if image_name.is_empty() {
+            return Err(ProbeFailure::Unverified(
+                "process image name was not reported".to_string(),
+            ));
+        }
+        Ok(ProcessProbe {
+            identity: ProcessIdentity {
+                pid,
+                creation_time,
+                image_name,
+            },
+            exited,
+        })
+    })();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    probe
+}
+
+/// Pure identity comparison: a creation-time or image-name
+/// mismatch means the pid now belongs to a different process.
+fn identity_mismatch(
+    snapshot: &ProcessIdentity,
+    current: &ProcessIdentity,
+) -> Option<TargetRefusal> {
+    if current.creation_time != snapshot.creation_time
+        || !current.image_name.eq_ignore_ascii_case(&snapshot.image_name)
+    {
+        Some(TargetRefusal::new(
+            "target-pid-reused",
+            format!(
+                "app-output target pid {} was reused by a different process ('{}') \
+                 after '{}' exited; refusing to capture the wrong app — reselect \
+                 the app output",
+                snapshot.pid, current.image_name, snapshot.image_name
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Own-tree exclusion, re-checked on every (re)open and every
+/// watch tick, not only when the generation started. The full
+/// exclusion (incl. sibling helpers under the Electron main
+/// process) is validated upstream against the live process
+/// table with Electron's pid before this thread spawns
+/// (config::validate_process_loopback_target); that pid is not
+/// passed here, so this re-check covers the engine-relative
+/// relations that can change under a fixed identity — the
+/// target becoming an ancestor/descendant of the engine by
+/// reparenting. Switching to a sibling helper would require
+/// pid reuse, which the identity check already refuses.
+fn is_own_tree(target: u32) -> bool {
+    let self_pid = std::process::id();
+    target == self_pid || is_own_tree_with(target, self_pid, &list_processes())
+}
+
+fn is_own_tree_with(target: u32, self_pid: u32, processes: &[ProcessInfo]) -> bool {
+    // Walk up from a pid; true when `ancestor` is on that
+    // chain. Bounded + cycle-safe: parent links can be
+    // stale/reused too.
+    let has_ancestor = |start: u32, ancestor: u32| {
+        let mut current = start;
+        let mut visited: Vec<u32> = Vec::new();
+        for _ in 0..64 {
+            if current == ancestor {
+                return true;
+            }
+            if visited.contains(&current) {
+                return false;
+            }
+            visited.push(current);
+            match processes
+                .iter()
+                .find(|proc| proc.pid == current)
+                .map(|proc| proc.parent_pid)
+                .filter(|parent| *parent != 0 && *parent != current)
+            {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    has_ancestor(target, self_pid) || has_ancestor(self_pid, target)
+}
+
+fn check_not_own_tree(pid: u32) -> Result<(), TargetRefusal> {
+    if is_own_tree(pid) {
+        Err(TargetRefusal::new(
+            "target-own-tree",
+            format!(
+                "app-output target pid {pid} is now in Fluxer's own process tree; \
+                 refusing (echo prevention) — reselect the app output"
+            ),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Snapshot the target identity when the capture generation
+/// starts. Upstream validation (name + own-tree against the
+/// live process table) ran just before this thread spawned,
+/// so the process seen here is the validated one; every later
+/// (re)open must still see this exact process.
+fn snapshot_process_identity(pid: u32) -> Result<ProcessIdentity, TargetRefusal> {
+    if pid == 0 {
+        return Err(TargetRefusal::new(
+            "target-not-selected",
+            "app-output capture has no target process selected".to_string(),
+        ));
+    }
+    let probe = probe_process(pid).map_err(|failure| match failure {
+        ProbeFailure::NotFound => TargetRefusal::new(
+            "target-exited",
+            format!(
+                "app-output target pid {pid} was not found when capture started \
+                 (the app exited); refusing to capture whatever later reuses \
+                 that pid — reselect the app output"
+            ),
+        ),
+        ProbeFailure::Unverified(detail) => TargetRefusal::new(
+            "target-identity-unverified",
+            format!(
+                "app-output target pid {pid} identity could not be verified \
+                 ({detail}); refusing to capture unverified — reselect the \
+                 app output"
+            ),
+        ),
+    })?;
+    check_not_own_tree(pid)?;
+    if probe.exited {
+        return Err(TargetRefusal::new(
+            "target-exited",
+            format!(
+                "app-output target pid {pid} ('{}') has already exited; no audio \
+                 is captured. If the app restarted it has a new pid and is not \
+                 captured automatically — reselect the app output",
+                probe.identity.image_name
+            ),
+        ));
+    }
+    Ok(probe.identity)
+}
+
+/// The snapshotted target must still be the same live process.
+/// Exited, pid-reused, unverifiable and now-own-tree are
+/// distinct named refusals; none is ever captured, and a
+/// restarted app (new pid, same name) is not auto-captured —
+/// capture is pid-bound by design, because a same-name
+/// instance need not be the selected one.
+fn check_process_identity(snapshot: &ProcessIdentity) -> Result<(), TargetRefusal> {
+    let probe = probe_process(snapshot.pid).map_err(|failure| match failure {
+        ProbeFailure::NotFound => TargetRefusal::new(
+            "target-exited",
+            format!(
+                "app-output target pid {} ('{}') has exited; no audio is captured. \
+                 If the app restarted it has a new pid and is not captured \
+                 automatically — reselect the app output",
+                snapshot.pid, snapshot.image_name
+            ),
+        ),
+        ProbeFailure::Unverified(detail) => TargetRefusal::new(
+            "target-identity-unverified",
+            format!(
+                "app-output target pid {} ('{}') identity could no longer be \
+                 verified ({detail}); stopping rather than risk capturing the \
+                 wrong app — reselect the app output",
+                snapshot.pid, snapshot.image_name
+            ),
+        ),
+    })?;
+    if probe.exited {
+        return Err(TargetRefusal::new(
+            "target-exited",
+            format!(
+                "app-output target pid {} ('{}') has exited; no audio is captured. \
+                 If the app restarted it has a new pid and is not captured \
+                 automatically — reselect the app output",
+                snapshot.pid, snapshot.image_name
+            ),
+        ));
+    }
+    if let Some(refusal) = identity_mismatch(snapshot, &probe.identity) {
+        return Err(refusal);
+    }
+    check_not_own_tree(snapshot.pid)
+}
+
+fn emit_target_refusal(events: &EventSink, source_name: &str, refusal: &TargetRefusal) {
+    events(serde_json::json!({
+        "type": "error",
+        "source": source_name,
+        "stage": refusal.stage,
+        "message": format!("capture '{source_name}': {}", refusal.message),
+    }));
+}
+
+fn wait_for_stop(stop: &Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// One activated (not yet initialized) WASAPI client plus everything
 /// initialization needs. `free_ptr` is the CoTaskMem mix format to
 /// release after Initialize; `_owned_format` keeps the stack format
@@ -341,14 +710,37 @@ fn try_low_latency_stream(activated: &ActivatedClient) -> bool {
     }
 }
 
-fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioClient, Format, usize)> {
+fn open_client(
+    kind: &CaptureKind,
+    identity: Option<&ProcessIdentity>,
+    event_callback: bool,
+) -> CaptureResult<(IAudioClient, Format, usize)> {
     let event_flag = if event_callback { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
     // Activation is repeatable: a failed low-latency attempt leaves
     // the client unusable, so the classic path activates afresh.
-    let activate = || -> WinResult<ActivatedClient> {
+    let activate = || -> CaptureResult<ActivatedClient> {
         unsafe {
             match kind {
                 CaptureKind::ProcessLoopback { target_process_id } => {
+                    // Revalidate the snapshotted identity before
+                    // every activation (first open, low-latency
+                    // fallback, retry): activation takes a bare
+                    // pid, so this is the last point where a
+                    // reused pid can be refused instead of
+                    // capturing the wrong app. No snapshot = no
+                    // capture; never fall back to a default.
+                    let Some(identity) = identity.filter(|id| id.pid == *target_process_id)
+                    else {
+                        return Err(CaptureError::Terminal(TargetRefusal::new(
+                            "target-identity-unverified",
+                            format!(
+                                "app-output target pid {target_process_id} identity was \
+                                 not verified; refusing to capture unverified — \
+                                 reselect the app output"
+                            ),
+                        )));
+                    };
+                    check_process_identity(identity).map_err(CaptureError::Terminal)?;
                     let client = activate_process_loopback(*target_process_id)?;
                     // Process loopback has no mix format; request 48 kHz float stereo.
                     let format = Box::new(WAVEFORMATEX {
@@ -385,7 +777,7 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
                     let mix = client.GetMixFormat()?;
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
-                        return Err(windows::core::Error::from_win32());
+                        return Err(windows::core::Error::from_win32().into());
                     };
                     Ok(ActivatedClient {
                         client,
@@ -408,7 +800,7 @@ fn open_client(kind: &CaptureKind, event_callback: bool) -> WinResult<(IAudioCli
                     let mix = client.GetMixFormat()?;
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
-                        return Err(windows::core::Error::from_win32());
+                        return Err(windows::core::Error::from_win32().into());
                     };
                     Ok(ActivatedClient {
                         client,
@@ -466,6 +858,30 @@ pub fn run_capture(
     let mmcss = unsafe {
         AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut mmcss_index).ok()
     };
+    // ProcessLoopback only: snapshot the target identity for
+    // this generation. A refusal here is permanent (report
+    // once, capture nothing, wait for stop): retrying could
+    // only succeed by capturing whatever later reuses the pid.
+    let mut process_identity = None;
+    if let CaptureKind::ProcessLoopback { target_process_id } = kind {
+        match snapshot_process_identity(target_process_id) {
+            Ok(identity) => process_identity = Some(identity),
+            Err(refusal) => {
+                ring.set_activity(CaptureActivity::Retrying);
+                emit_target_refusal(&events, source_name, &refusal);
+                wait_for_stop(&stop);
+                if let Some(handle) = mmcss {
+                    unsafe {
+                        let _ = AvRevertMmThreadCharacteristics(handle);
+                    }
+                }
+                unsafe {
+                    CoUninitialize();
+                }
+                return;
+            }
+        }
+    }
     let mut backoff_ms = 250u64;
     let mut last_error_message = String::new();
     // Announce recovery on the first healthy packet of this
@@ -483,9 +899,25 @@ pub fn run_capture(
         // legitimate device-invalidation / exclusive-mode
         // re-open never faults as a generic stall.
         ring.set_activity(CaptureActivity::Opening);
-        match capture_once(&kind, &ring, &stop, &events, source_name, &mut last_error_message, &mut health) {
+        match capture_once(&kind, process_identity.as_ref(), &ring, &stop, &events, source_name, &mut last_error_message, &mut health) {
             Ok(()) => break, // stopped cleanly
-            Err(error) => {
+            Err(CaptureError::Terminal(refusal)) => {
+                // Target exited / pid reused / identity lost /
+                // own tree: stop with the named error instead
+                // of retrying the bare pid (which could only
+                // capture the wrong app) or falling back to
+                // the default output. Reselecting creates a
+                // fresh generation; this one waits for stop so
+                // the named error stays the current state.
+                ring.set_activity(CaptureActivity::Retrying);
+                health.on_error();
+                if !stop.load(Ordering::SeqCst) {
+                    emit_target_refusal(&events, source_name, &refusal);
+                }
+                wait_for_stop(&stop);
+                break;
+            }
+            Err(CaptureError::Windows(error)) => {
                 ring.set_activity(CaptureActivity::Retrying);
                 health.on_error();
                 if stop.load(Ordering::SeqCst) {
@@ -532,20 +964,21 @@ pub fn run_capture(
 
 fn capture_once(
     kind: &CaptureKind,
+    identity: Option<&ProcessIdentity>,
     ring: &Arc<Ring>,
     stop: &Arc<AtomicBool>,
     events: &EventSink,
     source_name: &str,
     last_error_message: &mut String,
     health: &mut CaptureHealthAnnouncer,
-) -> WinResult<()> {
+) -> CaptureResult<()> {
     // Event-driven capture leaves CPU to a running DAW; if the event
     // handle cannot be wired, fall back to polling on a fresh client
     // rather than failing the path.
     let event_handle = unsafe { CreateEventW(None, false, false, None) }.ok();
     let (client, format, pair_start, event_handle) = match event_handle {
         Some(handle) => {
-            let (client, format, pair_start) = open_client(kind, true)?;
+            let (client, format, pair_start) = open_client(kind, identity, true)?;
             match unsafe { client.SetEventHandle(handle) } {
                 Ok(()) => (client, format, pair_start, Some(handle)),
                 Err(_) => {
@@ -553,13 +986,16 @@ fn capture_once(
                         let _ = windows::Win32::Foundation::CloseHandle(handle);
                     }
                     drop(client);
-                    let (client, format, pair_start) = open_client(kind, false)?;
+                    // Fresh client for polling: open_client
+                    // revalidates the target identity again
+                    // before this second activation.
+                    let (client, format, pair_start) = open_client(kind, identity, false)?;
                     (client, format, pair_start, None)
                 }
             }
         }
         None => {
-            let (client, format, pair_start) = open_client(kind, false)?;
+            let (client, format, pair_start) = open_client(kind, identity, false)?;
             (client, format, pair_start, None)
         }
     };
@@ -575,8 +1011,25 @@ fn capture_once(
         let mut drift = DriftController::new(CAPTURE_RING_TARGET_FRAMES);
         let mut raw: Vec<f32> = Vec::with_capacity(8192);
         let mut resampled: Vec<f32> = Vec::with_capacity(8192);
-        let result = (|| -> WinResult<()> {
+        let result = (|| -> CaptureResult<()> {
+            // Target watch (ProcessLoopback only, mirrors the
+            // Linux 1 s validator): a target that exits may
+            // leave this stream delivering silence instead of
+            // erroring, so the retry loop alone would never
+            // revalidate and the exit would never be named.
+            // The open above already validated; first tick is
+            // 1 s in. A refusal ends the session terminally.
+            // Unlike Linux (pw-dump subprocess, own thread) the
+            // check is a few syscalls plus a process-table
+            // snapshot once a second, so it runs in-loop.
+            let mut last_identity_check = std::time::Instant::now();
             while !stop.load(Ordering::SeqCst) {
+                if let Some(identity) = identity {
+                    if last_identity_check.elapsed() >= std::time::Duration::from_secs(1) {
+                        check_process_identity(identity).map_err(CaptureError::Terminal)?;
+                        last_identity_check = std::time::Instant::now();
+                    }
+                }
                 let mut packet_frames = capture.GetNextPacketSize()?;
                 if packet_frames == 0 {
                     match event_handle {
@@ -790,4 +1243,86 @@ pub fn list_processes() -> Vec<ProcessInfo> {
         let _ = windows::Win32::Foundation::CloseHandle(snapshot);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(pid: u32, creation_time: u64, image_name: &str) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            creation_time,
+            image_name: image_name.to_string(),
+        }
+    }
+
+    #[test]
+    fn identity_mismatch_distinguishes_same_process_from_pid_reuse() {
+        let snapshot = identity(4242, 133_000_000_000_000_000, "DAW.exe");
+        // Same process: creation time equal, image name equal
+        // up to case (Win32 image names are case-insensitive).
+        assert!(identity_mismatch(
+            &snapshot,
+            &identity(4242, 133_000_000_000_000_000, "daw.EXE")
+        )
+        .is_none());
+        // Pid reused by a different app: named refusal naming
+        // both the reuser and the selected app.
+        let refusal = identity_mismatch(
+            &snapshot,
+            &identity(4242, 133_000_000_100_000_000, "browser.exe"),
+        )
+        .expect("creation-time mismatch must refuse");
+        assert_eq!(refusal.stage, "target-pid-reused");
+        assert!(refusal.message.contains("browser.exe"), "{}", refusal.message);
+        assert!(refusal.message.contains("DAW.exe"), "{}", refusal.message);
+        assert!(refusal.message.contains("reselect"), "{}", refusal.message);
+        // Same creation time but a different image name is
+        // still a mismatch, never captured on one field alone.
+        let refusal = identity_mismatch(
+            &snapshot,
+            &identity(4242, 133_000_000_000_000_000, "other.exe"),
+        )
+        .expect("image-name mismatch must refuse");
+        assert_eq!(refusal.stage, "target-pid-reused");
+    }
+
+    #[test]
+    fn image_basename_strips_path_and_control_characters() {
+        assert_eq!(
+            image_basename(r"C:\Program Files\DAW\DAW.exe"),
+            "DAW.exe"
+        );
+        assert_eq!(image_basename("C:/Apps/player.exe"), "player.exe");
+        assert_eq!(image_basename("player.exe"), "player.exe");
+        assert_eq!(image_basename(r"C:\Apps\evil\u{7}.exe"), "evil.exe");
+        assert_eq!(image_basename(""), "");
+    }
+
+    #[test]
+    fn own_tree_covers_self_ancestors_and_descendants_only() {
+        let proc = |pid: u32, parent_pid: u32| ProcessInfo {
+            pid,
+            parent_pid,
+            name: format!("p{pid}.exe"),
+            aliases: Vec::new(),
+        };
+        // Engine 100 under Electron 50; helper 101 under the
+        // engine; unrelated app 200 under explorer 10.
+        let processes = vec![
+            proc(50, 10),
+            proc(100, 50),
+            proc(101, 100),
+            proc(200, 10),
+            proc(10, 0),
+        ];
+        assert!(is_own_tree_with(100, 100, &processes));
+        assert!(is_own_tree_with(50, 100, &processes));
+        assert!(is_own_tree_with(101, 100, &processes));
+        assert!(!is_own_tree_with(200, 100, &processes));
+        // Parent-link cycles terminate instead of looping.
+        let cyclic = vec![proc(300, 301), proc(301, 300), proc(100, 50)];
+        assert!(!is_own_tree_with(300, 100, &cyclic));
+    }
 }
