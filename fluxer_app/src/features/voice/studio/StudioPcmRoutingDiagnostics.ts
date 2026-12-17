@@ -30,7 +30,7 @@ export function readStudioPcmRouting(raw: unknown): StudioPcmRoutingRead {
 	return snapshot == null ? {kind: 'malformed'} : {kind: 'ok', snapshot};
 }
 
-const KIND_LABELS = {voice: '通話', discord: 'Discord', 'mic-test': 'マイクテスト'} as const;
+const KIND_LABELS = {voice: '通話', discord: 'Discord', 'mic-test': 'マイクテスト', monitor: 'Monitor'} as const;
 
 function destinationText(destination: StudioPcmHubDestination): string {
 	return destination.webContentsId == null || destination.kind == null
@@ -66,7 +66,7 @@ export function formatStudioPcmRoutingDiagnostics(
 			whenMoved('横取り防止', s.counters.targetStealsPrevented) +
 			whenMoved('同種競合拒否', s.counters.sameKindClaimsDenied) +
 			whenMoved('所有競合', conflicts),
-		`Master 転送${s.bus1ForwardedFrames}（通話${s.bus1ForwardedVoiceTargetFrames}・マイクテスト${s.bus1ForwardedMicTestTargetFrames}）・宛先なし${s.bus1DroppedNoTargetFrames}・活動gate${s.bus1DroppedActivityGateFrames}・engine破棄${s.engineMasterDroppedFrames}` +
+		`Master 転送${s.bus1ForwardedFrames}（通話${s.bus1ForwardedVoiceTargetFrames}・マイクテスト${s.bus1ForwardedMicTestTargetFrames}・Monitor${s.bus1ForwardedMonitorTargetFrames}）・宛先なし${s.bus1DroppedNoTargetFrames}・活動gate${s.bus1DroppedActivityGateFrames}・engine破棄${s.engineMasterDroppedFrames}` +
 			whenMoved('テスト中宛先なし', s.bus1DroppedNoTargetWhileMicTestFrames) +
 			whenMoved('Discord宛先（異常）', s.bus1ForwardedDiscordTargetFrames),
 		`共有 転送${s.bus2ForwardedFrames}・宛先なし${s.bus2DroppedNoTargetFrames}・gate${s.bus2DroppedGateFrames}／Discord受信 転送${s.bus252ForwardedFrames}（Discord${s.bus252ForwardedDiscordTargetFrames}・通話${s.bus252ForwardedVoiceTargetFrames}）・宛先なし${s.bus252DroppedNoTargetFrames}` +
