@@ -392,7 +392,12 @@ describe('StudioEngine stamp across a real engine respawn', () => {
 		delete process.env.FLUXER_STUDIO_ENGINE;
 	});
 
-	it('new process stamps a higher generation, restarted seq is accepted, stale child drops counted', async () => {
+	// Cumulative inner arithmetic: waitFor 8 s x3 sequential
+	// plus the Windows taskkill cap 10 s = 34 s worst named
+	// total, above the default 5 s test timeout and above a
+	// 30 s outer, so the explicit outer is 45 s and an inner
+	// wait still fails by its own name first.
+	it('new process stamps a higher generation, restarted seq is accepted, stale child drops counted', {timeout: 45_000}, async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stamp-fake-engine-'));
 		dirs.push(dir);
 		let binary: string;
@@ -451,10 +456,19 @@ describe('StudioEngine stamp across a real engine respawn', () => {
 			expect(isAlive(oldEnginePid)).toBe(true);
 			if (process.platform === 'win32') {
 				expect(oldChild!.pid).toBeDefined();
+				// Bounded child (10 s; cumulative 34 s < 45 s outer): a hung
+				// taskkill fails here by name, never waits forever.
 				const killed = spawnSync('taskkill.exe', ['/PID', String(oldChild!.pid), '/T', '/F'], {
 					encoding: 'utf8',
+					timeout: 10_000,
+					killSignal: 'SIGTERM',
 				});
-				expect(killed.status, killed.stderr || killed.stdout).toBe(0);
+				expect(
+					killed.status,
+					(killed.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT'
+						? 'taskkill timed out after 10000ms (child killed)'
+						: killed.stderr || killed.stdout,
+				).toBe(0);
 			} else {
 				oldChild!.kill('SIGKILL');
 			}
