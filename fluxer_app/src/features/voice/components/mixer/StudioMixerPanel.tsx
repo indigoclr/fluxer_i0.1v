@@ -626,8 +626,21 @@ const notifyMixerStatusPollOwner = (): void => {
 export function VoiceInputLevelReasonSlot() {
 	const {reason} = useVoiceInputLevel({trackLevel: false, sampleIntervalMs: 250});
 	const [visible, setVisible] = useState(false);
-	const [suppressed, setSuppressed] = useState(() => getStudioVoiceSendState().mode === 'unavailable');
-	useEffect(() => onStudioVoiceSendChange((state) => setSuppressed(state.mode === 'unavailable')), []);
+	// Footer shows the input-level reason unless it merely
+	// duplicates the call-bar ！＋短い理由 chip (same cause):
+	// blanket unavailable suppression hid distinct input
+	// evidence; no suppression double-displayed one cause.
+	const [sendState, setSendState] = useState(() => getStudioVoiceSendState());
+	useEffect(() => onStudioVoiceSendChange((state) => setSendState(state)), []);
+	const sendReason = sendState.reason;
+	const suppressed =
+		sendState.mode === 'unavailable' &&
+		((sendReason === 'fixed-input-capture-failed' && reason !== 'audible') ||
+			((sendReason === 'master-content-silent' ||
+				sendReason === 'master-content-residue-silent') &&
+				reason === 'silent') ||
+			(sendReason === 'gate-ack-failed' && reason === 'gate-ack-failed') ||
+			(sendReason === 'master-context-not-running' && reason === 'context-not-running'));
 	useEffect(() => {
 		setVisible(false);
 		if (reason === 'audible') return undefined;
