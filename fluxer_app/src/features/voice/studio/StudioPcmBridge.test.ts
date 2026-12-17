@@ -6,6 +6,7 @@ import {
 	findStudioPublicationByTrack,
 	evaluateStudioSenderProof,
 	masterSenderProofAdvanced,
+	computeMeasuredBitrateBps,
 	parseMasterSenderStats,
 	parseStudioWorkletProofStats,
 	planStudioTrackPublish,
@@ -216,6 +217,27 @@ describe('applyStudioMasterSendActive (publication mute/unmute failure)', () => 
 	});
 });
 
+describe('applyStudioMasterSendActive ordering (A-1 unmuted window)', () => {
+	it('activation never enables the track before the unmute lands', async () => {
+		const track = {enabled: false};
+		let enabledDuringUnmute: boolean | null = null;
+		await applyStudioMasterSendActive(
+			{
+				track,
+				publication: {
+					mute: async () => undefined,
+					unmute: async () => {
+						enabledDuringUnmute = track.enabled;
+					},
+				},
+			},
+			true,
+		);
+		expect(enabledDuringUnmute).toBe(false);
+		expect(track.enabled).toBe(true);
+	});
+});
+
 describe('LiveKit Master sender proof', () => {
 	const content = (seq: number) => ({
 		frames: seq,
@@ -306,6 +328,9 @@ describe('LiveKit Master sender proof', () => {
 			localEgressStatsTimestampMs: 1234,
 			audioEnergy: 0.25,
 			samplesDurationSec: 12.5,
+			channelCount: null,
+			negotiatedMimeType: null,
+			redNegotiated: null,
 		});
 		expect(parseMasterSenderStats({forEach: () => undefined})).toEqual({
 			localEgressBytesSent: null,
@@ -313,6 +338,9 @@ describe('LiveKit Master sender proof', () => {
 			localEgressStatsTimestampMs: null,
 			audioEnergy: null,
 			samplesDurationSec: null,
+			channelCount: null,
+			negotiatedMimeType: null,
+			redNegotiated: null,
 		});
 		expect(parseMasterSenderStats(null)).toEqual({
 			localEgressBytesSent: null,
@@ -320,6 +348,9 @@ describe('LiveKit Master sender proof', () => {
 			localEgressStatsTimestampMs: null,
 			audioEnergy: null,
 			samplesDurationSec: null,
+			channelCount: null,
+			negotiatedMimeType: null,
+			redNegotiated: null,
 		});
 	});
 
@@ -553,6 +584,7 @@ describe('LiveKit Master sender proof', () => {
 			renderedPeakSinceReport: 0.25,
 			underrunFrames: 100,
 			lastReportAtMs: 1234,
+			gateEpoch: null,
 		});
 		// Missing rendered counters = unknown, never zero proof.
 		expect(
@@ -569,6 +601,62 @@ describe('LiveKit Master sender proof', () => {
 		).toBeNull();
 		expect(parseStudioWorkletProofStats({type: 'studio-latency-stats'})).toBeNull();
 		expect(parseStudioWorkletProofStats(null)).toBeNull();
+	});
+
+	it('stats energy/duration/channelCount: absent proves nothing, conclusive negatives fail by name', () => {
+		// Channel count parsed from audio stats when reported;
+		// the minimum wins (a mono hop anywhere is mono).
+		const entries = [
+			{type: 'outbound-rtp', kind: 'audio', bytesSent: 1, packetsSent: 1, timestamp: 1, channelCount: 2},
+			{type: 'media-source', kind: 'audio', totalAudioEnergy: 1, totalSamplesDuration: 2, channelCount: 1},
+			{type: 'media-source', kind: 'video', channelCount: 8},
+		];
+		expect(parseMasterSenderStats({forEach: (cb) => entries.forEach(cb)}).channelCount).toBe(1);
+		// Reported mono fails even with every counter advancing.
+		expect(evaluateStudioSenderProof(proof(), advanced({channelCount: 1}))).toEqual({
+			advanced: false,
+			reason: 'sender-channel-count-invalid',
+		});
+		expect(evaluateStudioSenderProof(proof(), advanced({channelCount: 2})).advanced).toBe(true);
+		const later = (over: Partial<StudioMasterSenderProof>) =>
+			advanced({atMs: 2000, worklet: {...worklet(2), lastReportAtMs: 2000}, ...over});
+		// Duration frozen across a full second of claimed sending.
+		expect(
+			evaluateStudioSenderProof(
+				proof({samplesDurationSec: 10, audioEnergy: 1}),
+				later({samplesDurationSec: 10, audioEnergy: 2}),
+			),
+		).toEqual({advanced: false, reason: 'sender-duration-stalled'});
+		// Zero energy advance across a second of required-audible.
+		expect(
+			evaluateStudioSenderProof(
+				proof({samplesDurationSec: 10, audioEnergy: 1}),
+				later({samplesDurationSec: 11, audioEnergy: 1}),
+				{requireAudible: true},
+			),
+		).toEqual({advanced: false, reason: 'sender-energy-silent'});
+		// Same frozen energy without audible requirement is a
+		// quiet-but-live path, and short windows are granularity.
+		expect(
+			evaluateStudioSenderProof(
+				proof({samplesDurationSec: 10, audioEnergy: 1}),
+				later({samplesDurationSec: 11, audioEnergy: 1}),
+			).advanced,
+		).toBe(true);
+		expect(
+			evaluateStudioSenderProof(
+				proof({samplesDurationSec: 10, audioEnergy: 1}),
+				advanced({samplesDurationSec: 10, audioEnergy: 1}),
+				{requireAudible: true},
+			).advanced,
+		).toBe(true);
+		// Decreases are a stats epoch reset: re-baseline, not stall.
+		expect(
+			evaluateStudioSenderProof(
+				proof({samplesDurationSec: 10, audioEnergy: 5}),
+				later({samplesDurationSec: 1, audioEnergy: 0.1}),
+			),
+		).toEqual({advanced: false, reason: 'sender-energy-reset', rebaseline: true});
 	});
 });
 
@@ -813,5 +901,32 @@ describe('studioActiveDesiredRecheck (desired-vs-actual drift)', () => {
 		expect(studioActiveDesiredRecheck({...live, activeDesired: false})).toBe('deactivate');
 		expect(studioActiveDesiredRecheck({...live, suppressed: true})).toBe('deactivate');
 		expect(studioActiveDesiredRecheck({...live, desired: false, publicationMuted: true})).toBe('deactivate');
+	});
+});
+
+
+describe('A-7 sender diagnostics: measured bitrate + negotiated RED', () => {
+	it('measured bitrate is bytes delta over time delta; resets are null', () => {
+		expect(computeMeasuredBitrateBps({bytesSent: 1000, atMs: 0}, {bytesSent: 13000, atMs: 1000})).toBe(96000);
+		expect(computeMeasuredBitrateBps(null, {bytesSent: 13000, atMs: 1000})).toBeNull();
+		expect(computeMeasuredBitrateBps({bytesSent: 13000, atMs: 1000}, {bytesSent: 100, atMs: 2000})).toBeNull();
+		expect(computeMeasuredBitrateBps({bytesSent: 1000, atMs: 1000}, {bytesSent: 2000, atMs: 1000})).toBeNull();
+	});
+
+	it('mimeType audio/red is RED really negotiated; audio/opus is not', () => {
+		const red = parseMasterSenderStats({
+			forEach: (cb) =>
+				[
+					{type: 'outbound-rtp', kind: 'audio', mimeType: 'audio/opus', bytesSent: 10, packetsSent: 1},
+					{type: 'outbound-rtp', kind: 'audio', mimeType: 'audio/red', bytesSent: 10, packetsSent: 1},
+				].forEach(cb),
+		});
+		expect(red.negotiatedMimeType).toBe('audio/red');
+		expect(red.redNegotiated).toBe(true);
+		const opus = parseMasterSenderStats({
+			forEach: (cb) =>
+				[{type: 'outbound-rtp', kind: 'audio', mimeType: 'audio/opus', bytesSent: 10, packetsSent: 1}].forEach(cb),
+		});
+		expect(opus.redNegotiated).toBe(false);
 	});
 });
