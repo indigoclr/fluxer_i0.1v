@@ -620,7 +620,14 @@ export function setStudioMonitorWanted(wanted: boolean): void {
 	if (wanted === monitorWanted) return;
 	monitorWanted = wanted;
 	resetMonitorEpisode(Date.now());
-	if (wanted) ensureMonitorWatchdog();
+	if (wanted) {
+		ensureMonitorWatchdog();
+	} else if (monitorWatchdog != null) {
+		// Off means no 250 ms timer for the rest of the session;
+		// a flagged frame / re-enable re-arms it.
+		clearInterval(monitorWatchdog);
+		monitorWatchdog = null;
+	}
 	publishStudioMonitorProof(Date.now());
 }
 
