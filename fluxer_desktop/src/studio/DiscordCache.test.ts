@@ -232,19 +232,25 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   let calls=0;
   const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
   expect((await g.run('c1',true,failLoader)).ok).toBe(false);
-  const started=performance.now();
   const second=g.run('c1',true,failLoader);
-  await sleep(10);
+  // Timer-ordering proof, not wall-clock elapsed: the 30 ms
+  // backoff timer was armed before this 20 ms sleep, so the
+  // sleep callback runs first even under load (timers fire
+  // in expiry order; a sleep cannot return early) and the
+  // load must still be unissued then. It issues after.
+  await sleep(20);
   expect(calls).toBe(1); // still backing off, no REST issued
   expect((await second).ok).toBe(false);
-  expect(performance.now()-started).toBeGreaterThanOrEqual(25);
   expect(calls).toBe(2);
   // Deterministic local failure: next start is not delayed.
-  const local=async():Promise<R>=>({ok:false,error:'permission'});
+  // Synchronous-issue proof: the loader runs before run()
+  // returns, so no backoff timer was armed at all.
+  let localCalls=0;
+  const local=async():Promise<R>=>{localCalls++;return{ok:false,error:'permission'};};
   expect((await g.run('c2',true,local)).ok).toBe(false);
-  const localStart=performance.now();
-  expect((await g.run('c2',true,local)).ok).toBe(false);
-  expect(performance.now()-localStart).toBeLessThan(25);
+  const localSecond=g.run('c2',true,local);
+  expect(localCalls).toBe(2);
+  expect((await localSecond).ok).toBe(false);
  });
  it('total deadline answers a waiter queued behind a hung load and drops its unissued trailing load',async()=>{
   // Individual bounds are generous (waiter 1000, abandon 5000):
@@ -309,12 +315,13 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   // ...but the explicit click coalesces into that trailing load,
   // wakes it at once instead of waiting out the backoff, and the
   // load actually issues and answers both waiters.
-  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  // Synchronous-issue proof (not elapsed <150 ms): the woken
+  // trailing load issued before run() returned, so it did
+  // not wait out the 300 ms backoff timer.
+  expect(calls).toBe(2);
   expect((await explicit).ok).toBe(true);
   expect((await quiet).ok).toBe(true);
-  expect(performance.now()-started).toBeLessThan(150);
-  expect(calls).toBe(2);
   expect(g.isPending('c1')).toBe(false);
  });
  it('explicit fetch queued behind a hung load survives the total deadline and issues after abandonment',async()=>{
@@ -341,10 +348,11 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   let calls=0;
   const failLoader=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true};};
   expect((await g.run('c1',true,failLoader)).ok).toBe(false);
-  const started=performance.now();
-  expect((await g.run('c1',true,async()=>{calls++;return{ok:true};},true)).ok).toBe(true);
-  expect(performance.now()-started).toBeLessThan(150);
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  // Synchronous-issue proof: issued before run() returned,
+  // so the 300 ms backoff was bypassed, not waited out.
   expect(calls).toBe(2);
+  expect((await explicit).ok).toBe(true);
  });
 });
 describe('SwrCache freshness proof (stale is never a new fetch)',()=>{
@@ -427,12 +435,13 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   let calls=0;
   const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:120};};
   expect((await g.run('c1',true,limited)).error).toBe('429');
-  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
-  await sleep(30);
+  // Timer-ordering proof: retry_after is 120 ms; this 90 ms
+  // sleep expires first even under load, and the load must
+  // still be unissued then. It issues after the wait.
+  await sleep(90);
   expect(calls).toBe(1); // not issued inside retry_after
   expect((await explicit).ok).toBe(true);
-  expect(performance.now()-started).toBeGreaterThanOrEqual(100);
   expect(calls).toBe(2);
  });
  it('retry_after beyond the bounded wait answers explicit rate-limit at once, never early or silent',async()=>{
@@ -440,12 +449,19 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   let calls=0;
   const limited=async():Promise<R>=>{calls++;return{ok:false,error:'429',transientFailure:true,retryAfterMs:60000};};
   expect((await g.run('c1',true,limited)).error).toBe('429');
-  const started=performance.now();
-  const explicit=await g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  const explicitPromise=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  // Microtask-settle proof (not elapsed <500 ms): the named
+  // rate-limit answer is already settled after one microtask
+  // turn, so it was answered at once, not queued through
+  // the 60 s retry_after.
+  let explicitSettled=false;
+  void explicitPromise.then(()=>{explicitSettled=true;});
+  await Promise.resolve();
+  expect(explicitSettled).toBe(true);
+  const explicit=await explicitPromise;
   expect(explicit.ok).toBe(false);
   expect(explicit.error).toMatch(/^rate-limited:/);
   expect(explicit.retryAfterMs).toBeGreaterThan(59000);
-  expect(performance.now()-started).toBeLessThan(500); // answered, not loading
   expect(calls).toBe(1); // never issued inside retry_after
   expect(g.isPending('c1')).toBe(false); // no zombie/queued residue
   // Quiet poll is bounded by its total deadline the same way.
@@ -465,12 +481,13 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   await sleep(0);
   expect(g.zombieCount).toBe(0);
   let calls=0;
-  const started=performance.now();
   const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
-  await sleep(30);
+  // Timer-ordering proof: zombie retry_after is 120 ms; this
+  // 90 ms sleep expires first even under load, unissued then.
+  await sleep(90);
   expect(calls).toBe(0); // zombie's retry_after honoured
   expect((await explicit).ok).toBe(true);
-  expect(performance.now()-started).toBeGreaterThanOrEqual(100);
+  expect(calls).toBe(1);
  });
  it('abandonAll clears the 429 wait and a late zombie cannot re-record it in the new session',async()=>{
   const g=gate({waiterTimeoutMs:20,abandonMs:40});
@@ -481,9 +498,12 @@ describe('SerializedLoadGate 429 retry_after (explicit guarantee)',()=>{
   g.abandonAll();
   resolveHung({ok:false,error:'429',transientFailure:true,retryAfterMs:60000});
   await sleep(0);
-  const started=performance.now();
-  expect((await g.run('c1',true,async()=>({ok:true}),true)).ok).toBe(true);
-  expect(performance.now()-started).toBeLessThan(200);
+  let calls=0;
+  const explicit=g.run('c1',true,async()=>{calls++;return{ok:true};},true);
+  // Synchronous-issue proof: issued before run() returned,
+  // so no 429 wait survived abandonAll.
+  expect(calls).toBe(1);
+  expect((await explicit).ok).toBe(true);
  });
 });
 
@@ -540,13 +560,25 @@ describe('SerializedLoadGate explicit deadline wall-clock + combined 429 queue',
   // by its deadline naming the remaining wait, not issue inside
   // retry_after and not hang in loading.
   resolveFirst({ok:false,error:'429',transientFailure:true,retryAfterMs:250});
-  const started=performance.now();
+  // Poll-count proof (not elapsed <600 ms): the explicit
+  // deadline ends the wait within a few 20 ms polls; load
+  // stretches sleeps and deadline timers together, so it
+  // can only lower the poll count at settle, never raise
+  // it past the bound (a sleep cannot return early).
+  let explicitSettled=false;
+  void explicit.then(()=>{explicitSettled=true;});
+  let settledAtPoll:number|null=null;
+  for(let i=0;i<60;i++){
+   if(explicitSettled){settledAtPoll=i;break;}
+   await sleep(20);
+  }
+  expect(settledAtPoll).not.toBeNull();
+  expect(settledAtPoll).toBeLessThanOrEqual(12);
   const answer=await explicit;
   expect(answer.ok).toBe(false);
   expect(answer.error).toMatch(/^rate-limited:/);
   expect(answer.retryAfterMs).toBeGreaterThan(0);
   expect(explicitCalls).toBe(0);
-  expect(performance.now()-started).toBeLessThan(600);
   expect((await second).error).toBe('timeout');
   resolveSecond({ok:true});
   await sleep(0);
@@ -585,12 +617,12 @@ describe('global 429 (wait + global flag on different nodes, gate-wide not-befor
   expect((await g.run('c1',true,limited)).error).toBe('429');
   expect(g.globalRateLimitCount).toBe(1);
   expect(g.globalRateLimitRemainingMs()).toBeGreaterThan(0);
-  const started=performance.now();
   const other=g.run('c2',true,async()=>{calls++;return{ok:true};},true);
-  await sleep(40);
+  // Timer-ordering proof: global wait is 150 ms; this 110 ms
+  // sleep expires first even under load, unissued then.
+  await sleep(110);
   expect(calls).toBe(1); // other channel not issued inside the global wait
   expect((await other).ok).toBe(true);
-  expect(performance.now()-started).toBeGreaterThanOrEqual(120);
   expect(calls).toBe(2);
  });
  it('a non-global 429 does not hold other keys',async()=>{
@@ -598,9 +630,12 @@ describe('global 429 (wait + global flag on different nodes, gate-wide not-befor
   const limited=async():Promise<R>=>({ok:false,error:'429',transientFailure:true,retryAfterMs:5000});
   expect((await g.run('c1',true,limited)).error).toBe('429');
   expect(g.globalRateLimitCount).toBe(0);
-  const started=performance.now();
-  expect((await g.run('c2',true,async()=>({ok:true}),true)).ok).toBe(true);
-  expect(performance.now()-started).toBeLessThan(200);
+  let calls=0;
+  const other=g.run('c2',true,async()=>{calls++;return{ok:true};},true);
+  // Synchronous-issue proof: the other key issued before
+  // run() returned, so the non-global wait did not hold it.
+  expect(calls).toBe(1);
+  expect((await other).ok).toBe(true);
  });
  it('global wait beyond the bounded queue answers named rate-limit on other keys; abandonAll clears it',async()=>{
   const g=gate({maxRateLimitWaitMs:100});
