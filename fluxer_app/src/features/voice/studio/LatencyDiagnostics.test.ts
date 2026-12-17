@@ -96,13 +96,13 @@ describe('latency diagnostics recording', () => {
 			{
 				type: 'studio-latency-stats', standingMs: 120, maxStandingMs: 140,
 				underrunFrames: 10, reprimes: 2, overflowFrames: 30,
-				trimmedFrames: 45, nonFiniteSamples: 3,
+				trimmedFrames: 45, nonFiniteSamples: 3, partialFrameSamples: 4,
 			},
 			6000,
 		);
 		const entry = getStudioLatencySnapshot().find((e) => e.path === 'discord-receive');
 		expect(entry).toMatchObject({
-			reprimes: 2, overflowFrames: 30, trimmedFrames: 45, nonFiniteSamples: 3,
+			reprimes: 2, overflowFrames: 30, trimmedFrames: 45, nonFiniteSamples: 3, partialFrameSamples: 4,
 		});
 		const lines = formatStudioLatencyDiagnostics({
 			latency, measured: null, snapshot: getStudioLatencySnapshot(), nowMs: 6000,
@@ -110,6 +110,7 @@ describe('latency diagnostics recording', () => {
 		expect(lines.join('\n')).toContain('破棄累計 overflow 30 / trim 45フレーム');
 		expect(lines.join('\n')).toContain('非有限サンプル 3');
 		expect(lines.join('\n')).toContain('再プライム 2回');
+		expect(lines.join('\n')).toContain('部分フレーム破棄 4サンプル');
 	});
 
 	it('logs at most once per 10 s per path', () => {
@@ -213,6 +214,36 @@ describe('formatStudioLatencyDiagnostics', () => {
 		const text = lines.join('\n');
 		expect(text).toContain('PCM転送実測(main→renderer) 4.0ms');
 		expect(text).toContain('ワークレット滞留 未計測');
+	});
+});
+
+describe('cumulative engine counters line', () => {
+	it('labels loss as since-engine-start cumulative, once, and stays silent when healthy or absent', () => {
+		const lost = formatStudioLatencyDiagnostics({
+			latency,
+			measured: {
+				tickLateMs: 4.7,
+				tickLateCount: 7,
+				tickLateTotalMs: 15.25,
+				tickLateLostTicks: 3,
+				editorLoadAttempts: 256,
+				editorLoadAttemptEvictions: 2,
+			},
+			snapshot: [],
+			nowMs: 1000,
+		});
+		const cumulative = lost.filter((line) => line.startsWith('エンジン起動後累計'));
+		expect(cumulative).toHaveLength(1);
+		expect(cumulative[0]).toContain('遅れティック 7回・喪失 15.3ms（約3ティック）');
+		expect(cumulative[0]).toContain('エディタ試行ラッチ追い出し 2件（現在 256件）');
+		for (const measured of [
+			{tickLateMs: 0, tickLateCount: 0, tickLateTotalMs: 0, tickLateLostTicks: 0, editorLoadAttempts: 3, editorLoadAttemptEvictions: 0},
+			{tickLateMs: 1.5},
+			null,
+		]) {
+			const lines = formatStudioLatencyDiagnostics({latency, measured, snapshot: [], nowMs: 1000});
+			expect(lines.join('\n')).not.toContain('エンジン起動後累計');
+		}
 	});
 });
 
