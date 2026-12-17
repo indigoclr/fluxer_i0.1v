@@ -93,6 +93,7 @@ interface VoiceEngineV2AppParticipantProjection {
 export interface VoiceEngineV2AppParticipantSpeakingSnapshot {
 	isSpeaking?: boolean | null;
 	isAudioLevelSpeaking?: boolean | null;
+	isLocal?: boolean | null;
 }
 
 export type VoiceEngineV2AppVoiceMuteReason = 'guild' | 'permission' | 'voice_push_to_talk' | 'self' | null;
@@ -292,6 +293,12 @@ export function isVoiceEngineV2AppParticipantSpeaking(
 	participant: VoiceEngineV2AppParticipantSpeakingSnapshot | null | undefined,
 ): boolean {
 	if (!participant) return false;
+	// Local green is post-send evidence only (04 ruling
+	// 2026-12-18): a stale SFU isSpeaking must not keep it
+	// lit through mixer mute / volume 0 / a frozen send.
+	// Remote participants keep the SFU-or-level union —
+	// there is no local post-send hop to count for them.
+	if (participant.isLocal) return Boolean(participant.isAudioLevelSpeaking);
 	if (participant.isSpeaking) return true;
 	return Boolean(participant.isAudioLevelSpeaking);
 }
