@@ -242,7 +242,7 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			let samples = event.data;
 			if (samples && typeof samples === 'object' && !ArrayBuffer.isView(samples) && typeof samples.type === 'string') {
 				if (samples.type === 'studio-flush') {
-					this.flushRing(samples.gateEpoch);
+					this.flushRing(samples.gateEpoch, samples.force === true);
 					return;
 				}
 				if (samples.type !== 'studio-pcm-frame') return;
@@ -301,9 +301,13 @@ class StudioRingProcessor extends AudioWorkletProcessor {
 			if (standingFrames > this.maxStandingFrames) this.maxStandingFrames = standingFrames;
 		};
 	}
-	flushRing(epoch) {
+	flushRing(epoch, force) {
 		if (typeof epoch === 'number') {
-			if (this.gateEpoch !== null && epoch < this.gateEpoch) return;
+			// A forced flush is the feed gate's finite stamp
+			// resolution (new engine / re-baselined epoch):
+			// adopt even a lower epoch, ring emptied below, or
+			// every envelope of the new regime drops as stale.
+			if (!force && this.gateEpoch !== null && epoch < this.gateEpoch) return;
 			this.gateEpoch = epoch;
 		}
 		this.flushesTotal++;
