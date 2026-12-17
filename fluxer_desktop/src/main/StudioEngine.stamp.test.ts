@@ -13,6 +13,7 @@
  * assert the exact stamp tuple per frame.
  */
 
+import {spawnSync} from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -35,7 +36,7 @@ interface EnginePriv {
 	fixedInputError: string | null;
 	gateAckFailed: boolean;
 	gateAckProvisionalLift: boolean;
-	child: {kill: (signal: string) => void} | null;
+	child: {kill: (signal: string) => void; pid?: number; exitCode: number | null; signalCode: string | null} | null;
 }
 
 interface FrameOptions {
@@ -347,6 +348,10 @@ describe('StudioEngine PCM parse-layer stamp (bus 1)', () => {
 // A private-field poke would prove none of that wiring.
 const STAMP_FAKE_ENGINE = `#!/usr/bin/env node
 const emit = (obj) => process.stderr.write(JSON.stringify(obj) + '\\n');
+// Record the actual engine pid (the node grandchild behind the
+// Windows .cmd wrapper) so the test can prove the tree is gone,
+// not merely that the wrapper exited.
+require('node:fs').appendFileSync(require('node:path').join(__dirname, 'engine-pids.txt'), String(process.pid) + '\\n');
 let seq = 0;
 emit({type: 'ready', version: 'test', platform: 'test'});
 setInterval(() => {
@@ -360,6 +365,9 @@ setInterval(() => {
 	process.stdout.write(buf);
 }, 5);
 let buffer = '';
+// Windows .cmd wrapper kill leaves this node grandchild orphaned;
+// EOF on the inherited stdin must end it, not emit stale PCM forever.
+process.stdin.on('end', () => process.exit(0));
 process.stdin.on('data', (chunk) => {
 	buffer += chunk.toString('utf8');
 	let at;
@@ -419,7 +427,43 @@ describe('StudioEngine stamp across a real engine respawn', () => {
 			expect(oldChild).not.toBeNull();
 			const lastOldSeq = stamps[stamps.length - 1]!.seq;
 			expect(lastOldSeq).toBeGreaterThanOrEqual(11);
-			oldChild!.kill('SIGKILL');
+			// Kill the whole tree and prove termination. On Windows
+			// the spawned child is only the .cmd wrapper: killing it
+			// alone orphaned the node engine, which kept emitting
+			// stale PCM (.83 CI counted 46/43 such chunks). taskkill
+			// /T /F takes wrapper + grandchild; POSIX execs the
+			// script directly, so SIGKILL is the whole tree.
+			const enginePids = fs
+				.readFileSync(path.join(dir, 'engine-pids.txt'), 'utf8')
+				.trim()
+				.split(/\s+/)
+				.map(Number);
+			const oldEnginePid = enginePids[enginePids.length - 1]!;
+			const isAlive = (pid: number): boolean => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch (error) {
+					return (error as NodeJS.ErrnoException).code === 'EPERM';
+				}
+			};
+			expect(Number.isSafeInteger(oldEnginePid)).toBe(true);
+			expect(isAlive(oldEnginePid)).toBe(true);
+			if (process.platform === 'win32') {
+				expect(oldChild!.pid).toBeDefined();
+				const killed = spawnSync('taskkill.exe', ['/PID', String(oldChild!.pid), '/T', '/F'], {
+					encoding: 'utf8',
+				});
+				expect(killed.status, killed.stderr || killed.stdout).toBe(0);
+			} else {
+				oldChild!.kill('SIGKILL');
+			}
+			// Termination proof: wrapper exited AND the recorded
+			// engine pid no longer exists. No orphan may emit PCM
+			// into the respawned generation.
+			await waitFor(
+				() => (oldChild!.exitCode !== null || oldChild!.signalCode !== null) && !isAlive(oldEnginePid),
+			);
 			// Respawn (backoff) with seq restarting at 0: accepted
 			// only because spawn cleared the tracker — against the
 			// dead process's seq every frame would read reverse.
@@ -430,9 +474,18 @@ describe('StudioEngine stamp across a real engine respawn', () => {
 			// Buffered PCM from the dead process drops whole+counted,
 			// even with a seq that would otherwise be accepted.
 			const before = stamps.length;
+			// Absolute count is platform-dependent (.83 CI: x64 46,
+			// arm64 43): killing the Windows .cmd wrapper leaves the
+			// node grandchild emitting stale chunks until stdin EOF
+			// (now tree-killed and proved gone above), and buffered
+			// pipe data may also arrive after respawn.
+			// Those drops are the product behaviour working. Measure
+			// this injection exactly instead: baseline and assertion
+			// are synchronous, so no pipe chunk can interleave.
+			const staleBefore = engine.getSuppressionState()?.staleEnginePcmChunksDropped ?? 0;
 			priv.handlePcmChunk(wire(999999), oldChild);
 			expect(stamps.slice(before).some((s) => s.seq === 999999)).toBe(false);
-			expect(engine.getSuppressionState()).toMatchObject({staleEnginePcmChunksDropped: 1});
+			expect(engine.getSuppressionState()?.staleEnginePcmChunksDropped).toBe(staleBefore + 1);
 		} finally {
 			engine.shutdownNow();
 		}
