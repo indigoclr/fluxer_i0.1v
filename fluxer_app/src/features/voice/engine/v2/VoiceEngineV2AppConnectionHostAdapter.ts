@@ -53,6 +53,8 @@ import {VoiceEngineV2AppReconnectPolicy} from '@app/features/voice/engine/v2/Voi
 import VoiceRegionTeleport from '@app/features/voice/state/VoiceRegionTeleport';
 import {resolveVoiceChannelBitrate} from '@fluxer/constants/src/GuildConstants';
 import {
+	armStudioExplicitJoinOrigin,
+	ensureStudioRoomConnected,
 	notifyStudioRoomConnected,
 	notifyStudioRoomDisconnected,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
@@ -318,6 +320,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		const {connecting, connected, reconnecting} = this.connectionState;
 		if (connected || (!connecting && !reconnecting && !this.connectFailed)) return false;
 		this.clearConnectedProofDeadline();
+		armStudioExplicitJoinOrigin(false);
 		this.update(() => {
 			this.transitionConnection({type: 'connection.failed', reason});
 		});
@@ -476,6 +479,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	}
 
 	private notifyStudioDisconnectedSafely(): void {
+		armStudioExplicitJoinOrigin(false);
 		this.runConnectionCleanupStep('notify-studio-disconnected', () => notifyStudioRoomDisconnected());
 	}
 
@@ -487,10 +491,34 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		return resolveVoiceChannelBitrate(channel?.bitrate, guild?.features);
 	}
 
-	private notifyStudioConnectedSafely(room: Room): void {
+	private notifyStudioConnectedSafely(room: Room, explicitJoin = false): void {
 		this.runConnectionCleanupStep('notify-studio-connected', () =>
-			notifyStudioRoomConnected(room.localParticipant, this.studioChannelBitrateCapBps()),
+			notifyStudioRoomConnected(room.localParticipant, this.studioChannelBitrateCapBps(), {
+				explicitJoin,
+			}),
 		);
+	}
+
+	/**
+	 * Idempotent studio join from a room this adapter holds.
+	 * LiveKit emits RoomEvent.Connected synchronously inside
+	 * room.connect(), BEFORE the connect promise resolves and
+	 * `connection.roomReady` puts the room into connection
+	 * state, so markConnected normally sees room == null and
+	 * cannot start the bridge (see ensureStudioRoomConnected).
+	 * Every point that learns "connected + this room" calls
+	 * this; the first one starts activity/claim/bridge, the
+	 * rest are no-ops. Reconnect deliberately keeps the full
+	 * notify above so Master re-proves on the new transport.
+	 */
+	private ensureStudioConnectedSafely(room: Room): void {
+		this.runConnectionCleanupStep('ensure-studio-connected', () => {
+			// No explicitJoin option: notify consumes the
+			// one-shot origin armed at startConnection.
+			if (ensureStudioRoomConnected(room.localParticipant, this.studioChannelBitrateCapBps())) {
+				logger.debug('Studio bridge lifecycle started from connected room');
+			}
+		});
 	}
 
 	private disconnectRoomSafely(room: Room | null, label: string, stopTracks?: boolean): void {
@@ -500,7 +528,11 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.runConnectionCleanupStep(`${label}-release-e2ee`, () => releaseE2EEWorker(room));
 	}
 
-	startConnection(guildId: string | null, channelId: string): boolean {
+	startConnection(
+		guildId: string | null,
+		channelId: string,
+		options?: {readonly explicitJoin?: boolean},
+	): boolean {
 		this.clearConnectedProofDeadline();
 		assertOptionalNonEmptyString(guildId, 'startConnection.guildId');
 		assertNonEmptyString(channelId, 'startConnection.channelId');
@@ -509,6 +541,7 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 			return false;
 		}
 		this.throttle.recordConnectRequest();
+		armStudioExplicitJoinOrigin(options?.explicitJoin === true);
 		this.update(() => {
 			this.transitionConnection({type: 'connection.start', guildId, channelId});
 		});
@@ -522,6 +555,9 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	recoverConnectionExpectation(guildId: string | null, channelId: string): void {
 		assertOptionalNonEmptyString(guildId, 'recoverConnectionExpectation.guildId');
 		assertNonEmptyString(channelId, 'recoverConnectionExpectation.channelId');
+		// Server move / recovered expectation: automatic, never
+		// the user's explicit join operation.
+		armStudioExplicitJoinOrigin(false);
 		this.throttle.recordConnectRequest();
 		this.update(() => {
 			this.transitionConnection({type: 'connection.recoverExpectation', guildId, channelId});
@@ -778,6 +814,20 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 					this.update(() => {
 						this.transitionConnection({type: 'connection.roomReady', room, attemptId});
 					});
+					// The Connected event already fired inside
+					// room.connect(), when connection state had no
+					// room yet, so markConnected could not start
+					// the studio bridge. This is the first point
+					// that holds both proofs on a normal join
+					// (guild VC, DM, group DM, channel move and
+					// mesh all connect through here): start
+					// activity/PCM claim/bridge from the room
+					// itself. If Connected has not applied yet,
+					// markConnected starts it instead; the ensure
+					// is idempotent per participant either way.
+					if (this.connectionState.connected && this.connectionState.room === room) {
+						this.ensureStudioConnectedSafely(room);
+					}
 					this.scheduleConnectedProofDeadline(room, guildId, resolvedChannelId, connectionId, attemptId, onConnectFailed);
 				})
 				.catch((error) => {
@@ -995,7 +1045,11 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 				// Studio PCM bridge moves to the new room's participant
 				// (restart with fresh tracks; old bridge unpublishes from
 				// the previous participant before it disconnects below).
-				notifyStudioRoomConnected(newRoom.localParticipant, this.studioChannelBitrateCapBps(channelId));
+				notifyStudioRoomConnected(newRoom.localParticipant, this.studioChannelBitrateCapBps(channelId), {
+					// Region hot-swap is automatic transport
+					// migration, not an explicit join.
+					explicitJoin: false,
+				});
 				onHotSwapComplete?.(newRoom, attemptId, guildId, channelId);
 				await this.drainHotSwapQueue();
 				try {
@@ -1154,8 +1208,13 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 		this.reconnect.setLastConnectedChannel(guildId, channelId);
 		this.throttle.setInFlightConnect(false);
 		this.reconnect.resetOnConnection();
+		// Normally room is still null here: Connected fires
+		// inside room.connect(), roomReady lands from its
+		// promise afterwards and starts the studio bridge
+		// from the room it holds. This branch covers the
+		// reverse order only, idempotently.
 		if (this.connectionState.room != null) {
-			this.notifyStudioConnectedSafely(this.connectionState.room);
+			this.ensureStudioConnectedSafely(this.connectionState.room);
 		}
 		if (!this.connectionState.connected) {
 			logger.warn('Connected proof did not apply to the current state', {channelId});
@@ -1187,7 +1246,13 @@ class VoiceEngineV2AppConnectionHostAdapter extends Store {
 	markReconnected(): void {
 		assert.ok(this.connectionSnapshot !== null, 'markReconnected pre-condition: connection snapshot present');
 		try {
-			if (this.connectionState.room != null) this.notifyStudioConnectedSafely(this.connectionState.room);
+			// LiveKit automatic reconnect: re-prove Master on
+			// the new transport WITHOUT the explicit voice-join
+			// binding (C-2); it must not undo disqualification.
+			armStudioExplicitJoinOrigin(false);
+			if (this.connectionState.room != null) {
+				this.notifyStudioConnectedSafely(this.connectionState.room, false);
+			}
 		} finally {
 			this.update(() => { this.transitionConnection({type: 'connection.reconnected'}); });
 			this.runConnectionCleanupStep('reconnect-reset', () => this.reconnect.resetOnConnection());
