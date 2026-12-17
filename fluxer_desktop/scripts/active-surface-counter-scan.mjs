@@ -131,7 +131,36 @@ const DIRS = [
 	'fluxer_app/src/features/user/components/modals/tabs/',
 	'fluxer_app/src/features/ui/action_menu/',
 ];
-const files = execFileSync('git', ['ls-files', ...DIRS], {encoding: 'utf8'})
+/**
+ * Bounded child process: no scan step may wait forever on a
+ * hung git (or any child). On expiry execFileSync kills the
+ * child (SIGTERM) and throws with code ETIMEDOUT; that is
+ * rethrown as a named timeout so the failure shape is
+ * "label timed out after Nms", never an unbounded hang or a
+ * bare spawnSync error. Other child failures are likewise
+ * named with their cause preserved.
+ */
+export function runBoundedSync(file, args, {timeoutMs, label}) {
+	try {
+		return execFileSync(file, args, {encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGTERM'});
+	} catch (error) {
+		if (error?.code === 'ETIMEDOUT') {
+			throw new Error(`${label} timed out after ${timeoutMs}ms (child killed)`, {cause: error});
+		}
+		throw new Error(`${label} failed: ${error instanceof Error ? error.message : String(error)}`, {
+			cause: error,
+		});
+	}
+}
+
+// git ls-files over three directories is milliseconds idle;
+// 30 s is load headroom, still finite, and inside the gate
+// test's 50 s child budget / 60 s test budget.
+export const GIT_LS_FILES_TIMEOUT_MS = 30_000;
+const files = runBoundedSync('git', ['ls-files', ...DIRS], {
+	timeoutMs: GIT_LS_FILES_TIMEOUT_MS,
+	label: 'active-surface scan git ls-files',
+})
 	.split('\n')
 	.filter((f) => f.endsWith('.tsx'))
 	// A tracked file deleted in the working tree (uncommitted
