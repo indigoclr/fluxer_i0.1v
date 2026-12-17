@@ -63,7 +63,7 @@ describe('mic-test unavailable reasons', () => {
 	});
 
 	it('ready deadline exceeds the engine cold-start timeout', () => {
-		const monitor = readFileSync(join(here, 'StudioFinalOutputMonitor.ts'), 'utf8');
+		const monitor = readFileSync(join(here, 'StudioFinalOutputMonitor.ts'), 'utf8').replace(/\r\n/g, '\n');
 		const match = monitor.match(/FINAL_OUTPUT_READY_DEADLINE_MS = ([\d_]+)/);
 		expect(match).not.toBeNull();
 		const deadlineMs = Number(match?.[1].replaceAll('_', ''));
@@ -76,7 +76,7 @@ describe('mic-test unavailable reasons', () => {
 	});
 
 	it('useMicTest names unresolved separately from deadline expiry', () => {
-		const hook = readFileSync(join(here, 'useMicTest.tsx'), 'utf8');
+		const hook = readFileSync(join(here, 'useMicTest.tsx'), 'utf8').replace(/\r\n/g, '\n');
 		expect(hook).toContain("'mic-test-standard-input-unresolved'");
 		expect(hook).toContain('readyReason');
 		expect(hook).toContain('hopCounters');
