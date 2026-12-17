@@ -111,7 +111,12 @@ export function engineMaterialKey(status: EngineStatusMaterialLike | null | unde
 		status.activity?.liveSharing,
 		status.activity?.discordSending,
 		(status.levels?.sources ?? []).map((s) => [s.sourceId, s.state]),
-		(status.levels?.builtinGr ?? []).map((g) => [g.slotId, g.clip ? 1 : 0, g.gateOpen ?? ""]),
+		// Slot identity only: clip is a per-block snapshot and
+		// gateOpen follows speech pauses, so either in the key
+		// made the 1 Hz poll material on essentially every poll
+		// while talking. The live strip draws both from the push
+		// feed; this snapshot refreshes on the volatile cadence.
+		(status.levels?.builtinGr ?? []).map((g) => g.slotId),
 		(status.levels?.chainSlots ?? []).map((s) => [s.slotId, s.loaded ? 1 : 0, s.bypassed ? 1 : 0, s.failed ? 1 : 0, s.processed ? 1 : 0]),
 		status.latency == null ? "" : Math.round(status.latency.totalMs),
 		(status.latency?.slots ?? []).map((s) => [s.slotId, s.latencySamples ?? "", s.failed ? 1 : 0, s.bypassed ? 1 : 0, s.loading ? 1 : 0]),
@@ -187,7 +192,8 @@ const dbBucket = (value: number | null | undefined): string =>
  * The bank's `levels` prop is only the slow-poll fallback/aria
  * snapshot — live bars draw from the push feed by transform —
  * so a sub-0.5 dB snapshot wobble must not re-render every
- * strip. State/clip/gate booleans stay exact.
+ * strip. State/clip stay exact; gateOpen is speech-rate
+ * volatile and push-fed, so it stays out.
  */
 export function mixerLevelsMaterialKey(levels: MixerLevelsMaterialLike | null | undefined): string {
 	if (levels == null) return "null";
@@ -199,7 +205,124 @@ export function mixerLevelsMaterialKey(levels: MixerLevelsMaterialLike | null | 
 		dbBucket(levels.masterRightDb),
 		(levels.sources ?? []).map((s) => [s.sourceId, s.state, dbBucket(s.leftDb), dbBucket(s.rightDb)]),
 		(levels.buses ?? []).map((b) => [b.busId, dbBucket(b.leftDb), dbBucket(b.rightDb)]),
-		(levels.builtinGr ?? []).map((g) => [g.slotId, dbBucket(g.grDb), g.clip ? 1 : 0, g.gateOpen ?? "", dbBucket(g.inDb), dbBucket(g.outDb)]),
+		// gateOpen excluded (speech-rate volatile, push-fed);
+		// clip stays: it is the latch the aria snapshot reports.
+		(levels.builtinGr ?? []).map((g) => [g.slotId, dbBucket(g.grDb), g.clip ? 1 : 0, dbBucket(g.inDb), dbBucket(g.outDb)]),
+	]);
+}
+
+
+export interface MixerPanelStatusMaterialLike {
+	running?: boolean;
+	ready?: boolean;
+	version?: string | null;
+	restartCount?: number;
+	desiredRunning?: boolean;
+	stopReason?: string | null;
+	monitorMode?: boolean;
+	lastError?: string | null;
+	fixedInputError?: string | null;
+	silenceWarning?: {source?: string; silent?: boolean; message?: string; kind?: string} | null;
+	silenceWarnings?: ReadonlyArray<{source: string; silent?: boolean; message?: string; kind?: string}>;
+	slotFaults?: ReadonlyArray<{slotId: string; reason: string}>;
+	loadingSlotIds?: ReadonlyArray<string>;
+	activeSources?: ReadonlyArray<string>;
+	latency?: {
+		totalMs: number;
+		path?: {compensationMs?: number} | null;
+	} | null;
+	suppression?: {
+		screenShareDirect?: boolean;
+		audioShareWantedState?: string;
+		audioShareWanted?: boolean;
+		audioShareSuppressed?: boolean;
+		audioShareDirectLive?: boolean;
+		suppressedSourceIds?: ReadonlyArray<string>;
+		audioShareProofShareable?: boolean;
+		audioShareProofCode?: string;
+		audioShareProofReason?: string;
+		suppressionVerdict?: string;
+		suppressionReason?: string;
+		suppressedRoutes?: number;
+		overlapExcluded?: boolean;
+		retiringCaptureCount?: number;
+		retiringCaptureSource?: string | null;
+		retiringNoSendSources?: ReadonlyArray<string>;
+		suppressionStale?: boolean;
+		audioShareCaptureLive?: boolean;
+		audioShareCaptureStopping?: boolean;
+	} | null;
+}
+
+/**
+ * Material identity of the mixer panel's 250 ms engine-status
+ * poll. The panel's old inline key was delimiter-joined text
+ * (free-text ids/reasons could collide across boundaries,
+ * suppressing a material change) and included volatile
+ * counters and ages — proof/report/not-evaluated age in ms,
+ * evaluation/event/report-seq counters, suppressed peaks,
+ * capture-ring and tick-late measurements at 0.1 ms — which
+ * move on essentially every poll, so setStatus re-rendered
+ * the whole panel at 4 Hz (the settings-tab がたつき class,
+ * one surface over). Only material state is keyed here:
+ * running/faults/silence, declared latency (total and
+ * compensation, whole ms), and the suppression/proof verdict
+ * tuple the chips render. Volatile counters still refresh on
+ * the panel's 1 s fallback apply, which also keeps the
+ * snapshot receipt inside the report-freshness window.
+ * `reportExpired` is computed by the caller (deadline math
+ * lives with the diagnostics formatter) and stays material:
+ * expiry must flip the chip at once, not at the fallback.
+ */
+export function mixerPanelStatusMaterialKey(
+	status: MixerPanelStatusMaterialLike | null | undefined,
+	reportExpired: boolean,
+): string {
+	if (status == null) return "null";
+	const suppression = status.suppression;
+	return JSON.stringify([
+		status.running,
+		status.ready,
+		status.version,
+		status.restartCount,
+		status.desiredRunning,
+		status.stopReason,
+		status.monitorMode,
+		status.lastError,
+		status.fixedInputError,
+		status.silenceWarning?.source,
+		status.silenceWarning?.silent,
+		status.silenceWarning?.kind,
+		status.silenceWarning?.message,
+		(status.silenceWarnings ?? []).map((w) => [w.source, w.silent ? 1 : 0, w.kind ?? "", w.message ?? ""]),
+		(status.slotFaults ?? []).map((f) => [f.slotId, f.reason]),
+		status.loadingSlotIds ?? [],
+		status.activeSources ?? [],
+		status.latency == null ? "" : Math.round(status.latency.totalMs),
+		status.latency?.path?.compensationMs == null ? "" : Math.round(status.latency.path.compensationMs),
+		suppression == null
+			? null
+			: [
+					suppression.screenShareDirect,
+					suppression.audioShareWantedState ?? suppression.audioShareWanted,
+					suppression.audioShareSuppressed,
+					suppression.audioShareDirectLive,
+					suppression.suppressedSourceIds ?? [],
+					suppression.audioShareProofShareable,
+					suppression.audioShareProofCode,
+					suppression.audioShareProofReason,
+					suppression.suppressionVerdict,
+					suppression.suppressionReason,
+					suppression.suppressedRoutes,
+					suppression.overlapExcluded,
+					suppression.retiringCaptureCount,
+					suppression.retiringCaptureSource,
+					suppression.retiringNoSendSources ?? [],
+					suppression.suppressionStale,
+					suppression.audioShareCaptureLive,
+					suppression.audioShareCaptureStopping,
+				],
+		reportExpired ? 1 : 0,
 	]);
 }
 
