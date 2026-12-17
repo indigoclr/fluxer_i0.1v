@@ -17,6 +17,21 @@ import {
 	type StudioBridgeDiagnosticsReadState,
 } from '@app/features/voice/studio/StudioBridgeDiagnosticsFormat';
 import {getStudioVoiceGateAckState} from '@app/features/voice/engine/StudioVoiceGate';
+import {
+	formatStudioPcmRoutingDiagnostics,
+	readStudioPcmRouting,
+	type StudioPcmRoutingRead,
+} from '@app/features/voice/studio/StudioPcmRoutingDiagnostics';
+import {
+	formatStudioEngineStdinDiagnostics,
+	readStudioEngineStdin,
+	type StudioEngineStdinRead,
+} from '@app/features/voice/studio/StudioEngineStdinDiagnostics';
+import {formatStudioUiStateDiagnostics} from '@app/features/voice/studio/StudioUiState';
+import {
+	formatRegionCropDiagnostics,
+	getRegionCropDiagnostics,
+} from '@app/features/voice/engine/voice_screen_share_manager/RegionCrop';
 import {useEffect, useState} from 'react';
 
 /**
@@ -42,6 +57,12 @@ interface DiagnosticsView {
 	/** Monotonic receipt time of proof (tracker ordering /
 	 * deadline clock; wall lastReadAtMs is display/freshness). */
 	readonly proofReceivedMonoMs?: number | null;
+	/** Main PCM routing hop evidence from the same engine-status
+	 * read; undefined = not read yet. */
+	readonly pcmRouting?: StudioPcmRoutingRead;
+	/** Engine-stdin backpressure evidence from the same
+	 * engine-status read; undefined = not read yet. */
+	readonly engineStdin?: StudioEngineStdinRead;
 	readonly read: StudioBridgeDiagnosticsReadState;
 }
 
@@ -315,6 +336,18 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 						persistedReadState.staleCountedForReadAtMs = null;
 					}
 					const proof = (suppression ?? null) as StudioAudioShareProofState | null;
+					// Typed hop evidence on the same read: absent on an
+					// old main and malformed stay named unknowns in the
+					// formatter, and neither fails the proof read.
+					const pcmRouting = readStudioPcmRouting(
+						(status as {pcmRouting?: unknown}).pcmRouting,
+					);
+					// Same read, same rule: stdin counters already ride
+					// engine status (getStatus), so no second poll and
+					// no bridge-state window-registration side effect.
+					const engineStdin = readStudioEngineStdin(
+						(status as {stdinBackpressure?: unknown}).stdinBackpressure,
+					);
 					// Receipt time is when the reply landed, not
 					// whenever React runs the updater: a delayed
 					// updater would mint freshness the snapshot
@@ -322,7 +355,10 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 					const receivedAtMs = Date.now();
 					const receivedMonoMs = performance.now();
 					settle((prev) => ({
+						...prev,
 						proof,
+						pcmRouting,
+						engineStdin,
 						proofReceivedMonoMs: receivedMonoMs,
 						read: {
 							...prev.read,
@@ -388,6 +424,11 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 			proofAtMs: null,
 			pcmFrames: 0,
 		} as const);
+	// Held counters from a read that is no longer the fresh ok
+	// one are old evidence, said so on every line that shows them.
+	const diagnosticsStale =
+		view.read.status !== 'ok' ||
+		studioBridgeDiagnosticsReadExpired(view.read, Date.now(), performance.now());
 	return (
 		<p
 			data-flx="voice.studio-bridge-diagnostics"
@@ -417,6 +458,24 @@ export function StudioBridgeDiagnostics(): React.ReactElement {
 				nowMs: Date.now(),
 				nowMonoMs: performance.now(),
 			})}
+			{'\n'}
+			{formatStudioPcmRoutingDiagnostics(view.pcmRouting, diagnosticsStale)}
+			{'\n'}
+			{formatStudioEngineStdinDiagnostics(view.engineStdin, diagnosticsStale)}
+			{'\n'}
+			{/* Layout persistence on the same tick: an unconfirmed
+			    or exhausted UI-state save is visible here with its
+			    reason, instead of a toggle that silently reverts
+			    on the next start. */}
+			{safeRead(() => formatStudioUiStateDiagnostics()) ?? 'UI状態保存: 取得失敗'}
+			{'\n'}
+			{/* Region-share black-frame state on the same tick:
+			    one fixed row in every state (未実施 included),
+			    volatile counters refreshed by the tick and kept
+			    out of any material key, so a black share is
+			    named here even with the mixer closed. */}
+			{safeRead(() => formatRegionCropDiagnostics(getRegionCropDiagnostics())) ??
+				'範囲共有: 取得失敗'}
 		</p>
 	);
 }
