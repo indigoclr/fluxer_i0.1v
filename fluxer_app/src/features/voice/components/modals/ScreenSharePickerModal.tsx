@@ -27,11 +27,17 @@ import {
 import {
 	audioShareIsActive,
 	audioShareOutputShareability,
+	audioShareStatusLabel,
 	isAudioShareOutputShareable,
 	parseAudioShareOutput,
 	planRegionShareAudio,
 	type AudioShareOutputSelection,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
+import {
+	getStudioShareDirectState,
+	onStudioShareDirectChange,
+	type StudioShareDirectState,
+} from '@app/features/voice/studio/StudioBridgeLifecycle';
 import styles from '@app/features/voice/components/modals/ScreenSharePickerModal.module.css';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
 import {
@@ -1471,6 +1477,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 		const audioShareOutputs = useAudioShareOutputCandidates(activeTab === 'studio');
 		const audioShareContext = useAudioShareShareabilityContext(audioShareOutputs);
 		const [audioShareError, setAudioShareError] = useState<string | null>(null);
+	// Sender proof mode: enabled intent alone never displays
+	// 共有中 (display must match the actual send reality).
+	const [shareDirectState, setShareDirectState] =
+		useState<StudioShareDirectState>(getStudioShareDirectState);
+	useEffect(() => onStudioShareDirectChange((state) => setShareDirectState(state)), []);
 		const [regionError, setRegionError] = useState<string | null>(null);
 	// Region-share audio toggle (null = follow the running direct
 	// share). The source itself is the shared designated output;
@@ -1969,9 +1980,11 @@ const ScreenSharePickerModalLoadedContent = observer(
 				</div>
 				<div className={styles.stateTitle} data-flx="voice.screen-share-picker-modal.studio.audio-share-note">
 					上で選んだ音声を、黒画面の画面共有として直接共有します。
-					{audioShareActive && audioShareDesignated != null
-						? `共有中: ${audioShareDesignated.name}`
-						: ''}
+					{audioShareStatusLabel({
+						active: audioShareActive && audioShareDesignated != null,
+						mode: shareDirectState.mode,
+						outputName: audioShareDesignated?.name ?? null,
+					})}
 				</div>
 				<div className={styles.stateActions} data-flx="voice.screen-share-picker-modal.studio.audio-share-actions">
 					<Button
