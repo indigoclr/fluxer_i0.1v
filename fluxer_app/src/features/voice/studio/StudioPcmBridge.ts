@@ -497,6 +497,14 @@ export interface StudioBridgePublishCounters {
 	readonly shareActiveDesired?: boolean;
 	readonly masterActivationFailuresConsecutive?: number;
 	readonly shareActivationFailuresConsecutive?: number;
+	/** PCM frames dropped at the bridge door (wrong rate /
+	 * channels / bus / empty): bus1Frames=0 with this >0
+	 * names the IPC frame shape, not the engine. */
+	readonly malformedPcmFrames?: number;
+	/** AudioContext resume attempts from a user gesture
+	 * (autoplay policy: timer resume() alone may stay
+	 * pending forever without one). */
+	readonly contextGestureResumes?: number;
 }
 
 /**
@@ -868,7 +876,11 @@ export const STUDIO_WORKLET_MIN_DRAWN_ADVANCE_FRAMES = 480;
 export function evaluateStudioSenderProof(
 	baseline: StudioMasterSenderProof | null,
 	current: StudioMasterSenderProof,
-	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+	options?: {
+		readonly allowSilence?: boolean;
+		readonly requireAudible?: boolean;
+		readonly allowJitterInvalid?: boolean;
+	},
 ): {advanced: boolean; reason: StudioSenderProofReason} {
 	const fail = (reason: StudioSenderProofReason) => ({advanced: false, reason});
 	// Any proof error (stats unreadable, sender track mismatch,
@@ -888,6 +900,7 @@ export function evaluateStudioSenderProof(
 	if (baseline == null) return fail('sender-baseline-missing');
 	const contentReason = studioPcmContentAdvanceReason(baseline.content, current.content, {
 		requireAudible: options?.requireAudible,
+		allowJitterInvalid: options?.allowJitterInvalid,
 	});
 	if (contentReason != null) return fail(contentReason);
 	if (
@@ -943,7 +956,11 @@ export function studioSenderProofAudible(
 export function masterSenderProofAdvanced(
 	baseline: StudioMasterSenderProof | null,
 	current: StudioMasterSenderProof,
-	options?: {readonly allowSilence?: boolean; readonly requireAudible?: boolean},
+	options?: {
+		readonly allowSilence?: boolean;
+		readonly requireAudible?: boolean;
+		readonly allowJitterInvalid?: boolean;
+	},
 ): boolean {
 	return evaluateStudioSenderProof(baseline, current, options).advanced;
 }
@@ -1182,6 +1199,23 @@ export async function startStudioPcmBridge(
 	let stopped = false;
 	let stopPromise: Promise<void> | null = null;
 	let unsubscribe: (() => void) | null = null;
+	// Autoplay policy: a context created after the join
+	// click's async connect may start suspended, and
+	// timer-driven resume() without a gesture can stay
+	// pending forever (the shared voice context already
+	// resumes on gesture; this bridge context did not).
+	// Any later gesture re-drives resume until running.
+	const resumeContextOnGesture = (): void => {
+		if (stopped || context.state === 'running' || context.state === 'closed') return;
+		publishCounters.contextGestureResumes += 1;
+		void context.resume().catch(() => undefined);
+	};
+	try {
+		window.addEventListener('pointerdown', resumeContextOnGesture, {capture: true});
+		window.addEventListener('keydown', resumeContextOnGesture, {capture: true});
+	} catch {
+		// Non-DOM test host: timer resume still applies.
+	}
 	let publishRetryTimer: ReturnType<typeof setInterval> | null = null;
 	const publications: Array<LocalTrackPublication> = [];
 	const publishCounters = {
@@ -1219,6 +1253,8 @@ export async function startStudioPcmBridge(
 		lastActivationFailureReason: null as string | null,
 		activeDesiredRechecks: 0,
 		activeDesiredDriftCorrections: 0,
+		malformedPcmFrames: 0,
+		contextGestureResumes: 0,
 	};
 
 	/**
@@ -2281,6 +2317,12 @@ export async function startStudioPcmBridge(
 	);
 
 	const cleanup = async (): Promise<void> => {
+		try {
+			window.removeEventListener('pointerdown', resumeContextOnGesture, {capture: true});
+			window.removeEventListener('keydown', resumeContextOnGesture, {capture: true});
+		} catch {
+			// Non-DOM test host.
+		}
 		if (publishRetryTimer != null) clearInterval(publishRetryTimer);
 		publishRetryTimer = null;
 		unsubscribe?.();
@@ -2364,8 +2406,19 @@ export async function startStudioPcmBridge(
 		unsubscribe = globalPcm.subscribe((frame) => {
 			// Wrong-rate or malformed frames are not content:
 			// they must not refresh freshness or reach a ring.
-			if (frame.sampleRate !== STUDIO_PCM_SAMPLE_RATE || frame.samples.length === 0) return;
-			if (frame.channels !== 2 || (frame.bus !== 1 && frame.bus !== 2)) return;
+			// Bus 252 is Discord receive playback (another
+			// consumer on this subscription), never malformed.
+			if (frame.bus === 252) return;
+			if (
+				frame.sampleRate !== STUDIO_PCM_SAMPLE_RATE ||
+				frame.samples == null ||
+				frame.samples.length === 0 ||
+				frame.channels !== 2 ||
+				(frame.bus !== 1 && frame.bus !== 2)
+			) {
+				publishCounters.malformedPcmFrames += 1;
+				return;
+			}
 			recordStudioPcmReceipt(frame.bus, frame.sentAtMs);
 			const state = frame.bus === 1 ? masterState : shareState;
 			const nowMs = Date.now();
