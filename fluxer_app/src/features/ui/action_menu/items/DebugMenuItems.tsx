@@ -16,7 +16,6 @@ import {
 } from '@app/features/i18n/utils/CommonMessageDescriptors';
 import type {GuildMember} from '@app/features/member/models/GuildMember';
 import {DebugIcon} from '@app/features/ui/action_menu/ContextMenuIcons';
-import {AudioDebugMenuSection} from '@app/features/ui/action_menu/items/AudioDebugMenuSection';
 import {MenuItem} from '@app/features/ui/action_menu/MenuItem';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
@@ -59,21 +58,19 @@ export const DebugUserMenuItem: React.FC<DebugUserMenuItemProps> = observer(({us
 		);
 		onClose();
 	}, [user, onClose]);
+	// Record debug only: the 音声デバッグ popup entry is NOT
+	// bundled here, because this item is developer-gated and
+	// the audio popup must open without developer mode.
+	// Callers render AudioDebugMenuSection unconditionally
+	// beside this item.
 	return (
-		<>
-			<MenuItem
-				icon={<DebugIcon data-flx="ui.action-menu.items.debug-menu-items.debug-user-menu-item.debug-icon" />}
-				onClick={handleDebug}
-				data-flx="ui.action-menu.items.debug-menu-items.debug-user-menu-item.menu-item.debug"
-			>
-				{i18n._(DEBUG_USER_DESCRIPTOR)}
-			</MenuItem>
-			{/* Audio-path debug directly under "Debug user"
-			    (developer mode only, like the entry above):
-			    send track / Master OUT arrival / publication /
-			    engine state readable in place, no personal data. */}
-			<AudioDebugMenuSection data-flx="ui.action-menu.items.debug-menu-items.debug-user-menu-item.audio-debug" />
-		</>
+		<MenuItem
+			icon={<DebugIcon data-flx="ui.action-menu.items.debug-menu-items.debug-user-menu-item.debug-icon" />}
+			onClick={handleDebug}
+			data-flx="ui.action-menu.items.debug-menu-items.debug-user-menu-item.menu-item.debug"
+		>
+			{i18n._(DEBUG_USER_DESCRIPTOR)}
+		</MenuItem>
 	);
 });
 
