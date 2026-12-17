@@ -11,7 +11,7 @@ vi.mock('@electron/common/Logger', () => ({
 	createChildLogger: () => ({info: () => undefined, warn: () => undefined, debug: () => undefined}),
 }));
 
-import {audioShareProofBlockedState, audioShareProofProvenState, createShareProofNotEvaluatedTracker, identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, reconcileSuppressionVerdict, retiringDiagnosticsConsistent, runtimeIsolationBlacklist, StudioEngine, suppressionMaterialKeyOf, suppressionSnapshotComplete, withSuppressionFreshness} from '@electron/main/StudioEngine';
+import {audioShareEffectiveEnabled, audioShareProofBlockedState, audioShareProofProvenState, createShareProofNotEvaluatedTracker, identifyCrashCulprit, mergeLevelsDiagnostics, mergePluginStateIntoProfile, parseEngineEvent, reconcileSuppressionVerdict, retiringDiagnosticsConsistent, runtimeIsolationBlacklist, StudioEngine, suppressionMaterialKeyOf, suppressionSnapshotComplete, withSuppressionFreshness} from '@electron/main/StudioEngine';
 import {IDLE_ACTIVITY} from '@electron/studio/Activity';
 import {defaultStudioProfile, type StudioProfile} from '@electron/studio/Types';
 
@@ -545,7 +545,8 @@ describe('parseEngineEvent editor diagnostics', () => {
 			expect(audioShareProofBlockedState(expired)).toBe(true);
 		}
 		// Tuple mismatch blocks in either direction; not-evaluated
-		// and absent verdicts keep intent.
+		// and absent verdicts are not block verdicts (but they are
+		// not proof: effective enable stays false, tested below).
 		expect(audioShareProofBlockedState({...proven, audioShareProofCode: 'playback-explicit'})).toBe(true);
 		expect(audioShareProofBlockedState({...proven, audioShareProofShareable: false})).toBe(true);
 		expect(audioShareProofBlockedState({...proven, audioShareProofShareable: false, audioShareProofCode: 'not-evaluated', audioShareProofAgeMs: null})).toBe(false);
@@ -4151,5 +4152,62 @@ describe('audit residual 5: wanted single-owner transport', () => {
 			receivedMonoMs: 11_000,
 		});
 		expect(tracker.snapshot(11_000).wantedState).toBe('idle');
+	});
+});
+
+describe('audioShareEffectiveEnabled = intent && proven (Med-high1)', () => {
+	const proven = {
+		screenShareDirect: false,
+		audioShareWanted: true,
+		audioShareDirectLive: true,
+		audioShareCaptureLive: true,
+		audioShareCaptureStopping: false,
+		audioShareSuppressed: false,
+		suppressedSourceIds: [] as string[],
+		suppressedPeakDb: -120,
+		suppressedRoutes: 0,
+		audioShareProofShareable: true,
+		audioShareProofCode: 'proven',
+		audioShareProofAgeMs: 80,
+		atMs: 10_000,
+	};
+
+	it('unevaluated intent never reads enabled=true', () => {
+		expect(audioShareEffectiveEnabled(true, null)).toBe(false);
+		expect(audioShareEffectiveEnabled(true, undefined)).toBe(false);
+		expect(
+			audioShareEffectiveEnabled(true, {
+				...proven,
+				audioShareProofShareable: false,
+				audioShareProofCode: 'not-evaluated',
+				audioShareProofAgeMs: null,
+			}),
+		).toBe(false);
+		// Proven word beside a not-yet-live capture is still
+		// unevaluated as a tuple: disabled until capture live.
+		expect(
+			audioShareEffectiveEnabled(true, {...proven, audioShareCaptureLive: false}),
+		).toBe(false);
+	});
+
+	it('proven tuple with intent enables; intent off never enables', () => {
+		expect(audioShareEffectiveEnabled(true, proven)).toBe(true);
+		expect(audioShareEffectiveEnabled(false, proven)).toBe(false);
+	});
+
+	it('blocked or stale proof disables despite intent', () => {
+		expect(
+			audioShareEffectiveEnabled(true, {
+				...proven,
+				audioShareProofShareable: false,
+				audioShareProofCode: 'designated-is-default',
+			}),
+		).toBe(false);
+		expect(
+			audioShareEffectiveEnabled(true, {...proven, audioShareProofAgeMs: 5_000}),
+		).toBe(false);
+		expect(
+			audioShareEffectiveEnabled(true, {...proven, audioShareProofShareable: false}),
+		).toBe(false);
 	});
 });
