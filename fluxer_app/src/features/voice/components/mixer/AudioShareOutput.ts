@@ -43,11 +43,25 @@ export function audioShareTrackName(outputName: string | null | undefined): stri
 	return name === '' ? AUDIO_SHARE_TRACK_FALLBACK_NAME : `${AUDIO_SHARE_TRACK_NAME_PREFIX}${name}`;
 }
 
+/**
+ * Black placeholder picture size. Deliberately NOT a standard
+ * capture size (320x180): the dimensions are the structural
+ * peer-side signal that separates the placeholder from a real
+ * share when the marker track name does not survive the
+ * publish path verbatim. Peer judgment must never hinge on
+ * the marker name alone.
+ */
+export const AUDIO_SHARE_PLACEHOLDER_WIDTH = 320;
+export const AUDIO_SHARE_PLACEHOLDER_HEIGHT = 182;
+
 export interface AudioSharePublicationLike {
 	readonly source?: unknown;
 	readonly trackName?: string | null;
 	readonly trackSid?: string | null;
 	readonly isMuted?: boolean;
+	/** Published video dimensions (LiveKit TrackInfo), when
+	 * the peer's publication carries them. */
+	readonly dimensions?: {readonly width?: number; readonly height?: number} | null;
 }
 
 /** Source spellings peers may observe for the same LiveKit
@@ -77,13 +91,27 @@ export function isAudioShareTrackName(trackName: string | null | undefined): boo
 	);
 }
 
+/** Placeholder dimensions exactly as published (structural
+ * signal, independent of the marker name). */
+export function hasAudioSharePlaceholderDimensions(
+	publication: AudioSharePublicationLike | null | undefined,
+): boolean {
+	return (
+		publication?.dimensions?.width === AUDIO_SHARE_PLACEHOLDER_WIDTH &&
+		publication.dimensions.height === AUDIO_SHARE_PLACEHOLDER_HEIGHT
+	);
+}
+
 /**
  * The black placeholder video publication of an audio share:
- * ScreenShare source carrying the audio-share track-name
- * marker. It exists only so peers present/watch the share as
- * a stream; it is never a real screen share, so real-share
- * controls, cleanup, restore and priority decisions must
- * exclude it (a real share withdraws it before publishing).
+ * ScreenShare source identified by the marker name OR by its
+ * distinctive published dimensions, so a name that did not
+ * survive publishing cannot turn the placeholder into a
+ * "real" share (or hide the card). It exists only so peers
+ * present/watch the share as a stream; it is never a real
+ * screen share, so real-share controls, cleanup, restore and
+ * priority decisions must exclude it (a real share withdraws
+ * it before publishing).
  */
 export function isAudioSharePlaceholderVideoPublication(
 	publication: AudioSharePublicationLike | null | undefined,
@@ -91,7 +119,7 @@ export function isAudioSharePlaceholderVideoPublication(
 	return (
 		publication != null &&
 		isScreenShareVideoSource(publication.source) &&
-		isAudioShareTrackName(publication.trackName)
+		(isAudioShareTrackName(publication.trackName) || hasAudioSharePlaceholderDimensions(publication))
 	);
 }
 
@@ -113,46 +141,75 @@ export function hasRealScreenShareVideoPublication(
 }
 
 export interface AudioSharePresentation {
-	/** Live ScreenShareAudio publication of the share. */
-	readonly audio: AudioSharePublicationLike;
+	/** ScreenShareAudio publication of the share, or null
+	 * while only the placeholder video has published (audio
+	 * still PCM-gated on the sender: the card/black picture
+	 * must already show, the sound follows). */
+	readonly audio: AudioSharePublicationLike | null;
+	/** True only while the share audio itself is live
+	 * (unmuted). Presentation (card) and audible send are
+	 * separate states; never claim one from the other. */
+	readonly audioLive: boolean;
 	/** Live black placeholder ScreenShare video, or null for
 	 * a legacy audio-only publisher (card synthesized). */
 	readonly video: AudioSharePublicationLike | null;
 }
 
 /**
- * Audio-share presentation: a live ScreenShareAudio
- * publication with no live REAL screen-share video. The
- * black placeholder video (marker name) is part of the
- * presentation, not a competing real share; a real video
- * share wins (no duplicate card, placeholder withdrawn).
+ * Audio-share presentation (peer judgment). The placeholder
+ * video publishes BEFORE the share audio unmutes (sender
+ * side), so the card/black picture shows even while PCM is
+ * absent and the audio is still muted or unpublished:
+ * a live placeholder video alone IS the presentation, and
+ * a muted ScreenShareAudio beside it does not cancel it.
+ * Without a placeholder, only live (unmuted) share audio
+ * presents (legacy audio-only publisher; a muted audio
+ * publication alone is muted existence, not a share).
+ * A live REAL screen-share video wins over both (no
+ * duplicate card, placeholder withdrawn sender-side).
  *
- * The audio track-name marker is a label, not the audio
- * presentation signal: gating the card on the exact
- * published audio name made the share invisible whenever
- * the name did not survive the publish path verbatim, while
- * source + liveness already say everything the card needs.
- * Every ScreenShareAudio publisher in the app is either a
- * real share's audio (real video present, wins above) or
- * the direct audio share. The placeholder VIDEO is told
- * apart from real video by its marker name, the one signal
- * that separates two ScreenShare-source publications.
+ * No part of this judgment hinges on the marker name alone:
+ * audio presents from source + liveness, and the
+ * placeholder video is told apart from real video by the
+ * marker name OR its distinctive dimensions OR pairing with
+ * a marker-named share audio at placeholder size (legacy
+ * 320x180 publishers whose video name was rewritten).
  */
 export function selectAudioSharePresentation(
 	publications: Iterable<AudioSharePublicationLike>,
 ): AudioSharePresentation | null {
-	let audio: AudioSharePublicationLike | null = null;
+	const list = [...publications];
+	let liveAudio: AudioSharePublicationLike | null = null;
+	let mutedAudio: AudioSharePublicationLike | null = null;
+	for (const publication of list) {
+		if (!isScreenShareAudioSource(publication.source)) continue;
+		if (publication.isMuted === true) mutedAudio ??= publication;
+		else liveAudio ??= publication;
+	}
+	const audioMarkerPaired =
+		(liveAudio != null && isAudioShareTrackName(liveAudio.trackName)) ||
+		(mutedAudio != null && isAudioShareTrackName(mutedAudio.trackName));
 	let video: AudioSharePublicationLike | null = null;
-	for (const publication of publications) {
+	for (const publication of list) {
 		if (publication.isMuted === true) continue;
-		if (isScreenShareVideoSource(publication.source)) {
-			if (!isAudioSharePlaceholderVideoPublication(publication)) return null;
+		if (!isScreenShareVideoSource(publication.source)) continue;
+		const placeholderSized =
+			(publication.dimensions?.width ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_WIDTH &&
+			(publication.dimensions?.height ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_HEIGHT;
+		if (
+			isAudioSharePlaceholderVideoPublication(publication) ||
+			(audioMarkerPaired && placeholderSized)
+		) {
 			video ??= publication;
-		} else if (audio === null && isScreenShareAudioSource(publication.source)) {
-			audio = publication;
+		} else {
+			// Live real video wins: not an audio-share card.
+			return null;
 		}
 	}
-	return audio === null ? null : {audio, video};
+	if (video != null) {
+		return {audio: liveAudio ?? mutedAudio, audioLive: liveAudio != null, video};
+	}
+	return liveAudio === null ? null : {audio: liveAudio, audioLive: true, video: null};
 }
 
 export function isAudioShareOnlyPublications(
@@ -512,6 +569,36 @@ export function audioShareIsActive(
 		settings?.audioShareEnabled === true &&
 		isAudioShareOutputShareable(parseAudioShareOutput(settings.audioShareOutput), context)
 	);
+}
+
+/**
+ * Display label for the audio-share state. Enabled intent is
+ * NOT sharing: only the sender proof mode 'proven' may read
+ * 共有中. Enabled-but-unproven (PCM absent, placeholder/card
+ * already presenting, audio not yet sending) reads as
+ * waiting, failed/suppressed read as their reality, so the
+ * display never claims a send that is not happening.
+ */
+export function audioShareStatusLabel(input: {
+	readonly active: boolean;
+	readonly mode?: string | null;
+	readonly outputName?: string | null;
+}): string {
+	if (!input.active) return '';
+	const name = input.outputName?.trim() ?? '';
+	const suffix = name === '' ? '' : `: ${name}`;
+	switch (input.mode) {
+		case 'proven':
+			return `共有中${suffix}`;
+		case 'failed':
+			return `共有できていません（再試行中）${suffix}`;
+		case 'suppressed':
+			return `画面共有の音声を優先中${suffix}`;
+		default:
+			// proving / inactive / unknown: card may already
+			// present, audio send is not proven yet.
+			return `共有開始待ち（音声確認中）${suffix}`;
+	}
 }
 
 export const AUDIO_SHARE_OUTPUT_GROUPS: ReadonlyArray<readonly [AudioShareOutputGroup, string]> = [
