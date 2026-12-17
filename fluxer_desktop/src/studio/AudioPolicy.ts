@@ -32,6 +32,23 @@
 
 /** Portable-relative path handling for settings/plugin paths. */
 export function toPortableRelative(absolutePath: string, portableRoot: string): string {
+	// Case-insensitive matching and backslash separators are
+	// Windows rules. Applying them on Linux relativized a plug-in
+	// in a sibling directory differing only by case (a different
+	// directory there) into the portable folder, so it reloaded
+	// from a wrong/missing path, and turned a backslash inside a
+	// Linux file name into a directory separator. Windows-like
+	// shapes (drive / UNC) keep the old rules on any host, so a
+	// profile moved between machines still keys the same.
+	const windowsLike =
+		/^[a-zA-Z]:[\\/]/.test(portableRoot) || portableRoot.startsWith('\\\\');
+	if (!windowsLike) {
+		const root = portableRoot.replace(/\/+$/, '');
+		if (root !== '' && absolutePath.startsWith(`${root}/`)) {
+			return absolutePath.slice(root.length + 1);
+		}
+		return absolutePath;
+	}
 	const normalizedRoot = portableRoot.replace(/\\/g, '/').replace(/\/$/, '');
 	const normalized = absolutePath.replace(/\\/g, '/');
 	if (normalized.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)) {
