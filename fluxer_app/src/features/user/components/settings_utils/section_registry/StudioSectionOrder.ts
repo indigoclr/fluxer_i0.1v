@@ -17,8 +17,6 @@ export const STUDIO_SECTION_ORDER = [
 	'video',
 	'studio-screen-share',
 	'studio-low-spec',
-	// Diagnostics after the surfaces they measure.
-	'studio-bridge-diagnostics',
 	// Call behavior last.
 	'in-call-behavior',
 ] as const;
