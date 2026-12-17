@@ -62,6 +62,14 @@ export class ApiAttachmentAuthorization {
 	}
 
 	revoke(webContentsId: number): void {
+		// Drop child-window links to this parent too: the parent
+		// document that created those children is gone (navigation,
+		// render-process-gone, explicit revoke), so a later grant
+		// for the same webContents id must not resurrect attachment
+		// authorization for stale child windows it did not create.
+		for (const [childId, parentId] of this.childWindows) {
+			if (parentId === webContentsId) this.childWindows.delete(childId);
+		}
 		if (this.grants.delete(webContentsId)) this.notify();
 	}
 
