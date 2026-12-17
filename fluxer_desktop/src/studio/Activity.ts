@@ -255,6 +255,13 @@ export interface ActivityReport extends Partial<ActivityState> {
 	readonly pushToTalkGateKnown?: boolean;
 	/** Encoder overload reported by the share surface (low-spec). */
 	readonly encodeOverload?: boolean;
+	/** Self-recovery re-drive (source 'voice', inCall true):
+	 * main/engine must re-apply activity even when their
+	 * dedupe says unchanged — dedupe assumes the earlier
+	 * report landed in the engine, which is exactly what
+	 * PCM-absent self-recovery cannot assume. Aggregator
+	 * ignores it; it is not activity state. */
+	readonly forceActivityRedrive?: boolean;
 	/** Renderer screen-report sequence (single owner in the
 	 * renderer; diagnostic ordering only -- main assigns its
 	 * own seq for the engine ack echo and lease). */
