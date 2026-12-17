@@ -75,7 +75,6 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: 0.5rem;
-	margin-bottom: 0.5rem;
 }
 
 .connectionStatusInfo {
@@ -98,61 +97,4 @@
 	border-radius: 624.9375rem;
 	background-color: var(--status-online);
 	flex-shrink: 0;
-}
-
-.statsGrid {
-	display: grid;
-	grid-template-columns: 1fr;
-	gap: 0.5rem;
-	margin-top: 0.5rem;
-	color: var(--text-primary-muted);
-}
-
-.statRow {
-	display: grid;
-	grid-template-columns: auto 1fr;
-	align-items: center;
-	gap: 0.75rem;
-}
-
-.statLabel {
-	white-space: nowrap;
-	font-size: 0.75rem;
-	color: var(--text-secondary);
-}
-
-.statValue {
-	min-width: 0;
-	text-align: end;
-	font-size: 0.75rem;
-}
-
-.statValuePrimary {
-	font-weight: 500;
-	color: var(--text-primary);
-}
-
-.endpointValue {
-	display: block;
-	font-family: ui-monospace, SFMono-Regular, 'SF Mono', Consolas, 'Liberation Mono', Menlo, monospace;
-	font-size: 0.75rem;
-	font-weight: 600;
-	color: #22c55e;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.connectionIdValue {
-	display: block;
-	font-family: ui-monospace, SFMono-Regular, 'SF Mono', Consolas, 'Liberation Mono', Menlo, monospace;
-	font-size: 0.75rem;
-	color: var(--text-primary);
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.maxWidth {
-	max-width: 100%;
 }
