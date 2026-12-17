@@ -31,6 +31,23 @@ import {
 	STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
 } from './StudioMasterSendIntegrity';
 
+/** waitFor whose timeout failure names the internal publish
+ * state (06 condition): a bare assertion timeout cannot tell
+ * rate-invalid refusal from a dead bridge, so the failure
+ * message carries the full publishCounters snapshot. */
+async function waitForPublish(
+	handle: {publishCounters(): unknown},
+	assertion: () => void,
+	options?: Parameters<typeof vi.waitFor>[1],
+): Promise<void> {
+	try {
+		await vi.waitFor(assertion, options);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
+	}
+}
+
 describe('planStudioTrackPublish', () => {
 	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
 		const plan = planStudioTrackPublish({}, 0);
@@ -1406,8 +1423,20 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 			},
 		});
 		const loud = new Float32Array(480).fill(0.5);
+		// Catch-up feeder (Windows ~15.6 ms timer resolution
+		// would otherwise deliver ~1/3 rate and the publish
+		// gate rightly refuses rate-invalid): send every
+		// frame due by wall clock.
+		let feedStartMs = 0;
+		let fedFrames = 0;
 		const feedFrame = (): void => {
-			pcmCallback?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+			if (feedStartMs === 0) feedStartMs = Date.now();
+			// At least one per call; extras self-correct via due.
+		const due = Math.max(Math.floor((Date.now() - feedStartMs) / 5) + 1, fedFrames + 1);
+			while (fedFrames < due) {
+				fedFrames += 1;
+				pcmCallback?.({bus: 2, channels: 2, sampleRate: 48000, samples: loud});
+			}
 		};
 		const loudPosts = (): number =>
 			posts.filter((post) => post instanceof Float32Array && post.some((value) => value !== 0)).length;
@@ -1415,12 +1444,12 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 		try {
 			const handle = await startStudioPcmBridge(participant as never, shareSettings(true, true));
 			try {
-				await vi.waitFor(() => expect(handle.shareDirectVideoPublished()).toBe(true));
+				await waitForPublish(handle, () => expect(handle.shareDirectVideoPublished()).toBe(true));
 				expect(selfStreamCalls).toEqual([true]);
 				// Feed bus-2 PCM at realtime until the publish
 				// gate proves the window and publish starts.
 				feedTimer = setInterval(feedFrame, 5);
-				await vi.waitFor(() => expect(audioCapture).not.toBeNull(), {timeout: 4_000, interval: 20});
+				await waitForPublish(handle, () => expect(audioCapture).not.toBeNull(), {timeout: 4_000, interval: 20});
 				// Publish window: pre-muted LocalAudioTrack,
 				// MST disabled, and window PCM not injected.
 				expect(audioCapture?.isMutedAtPublish).toBe(true);
@@ -1429,7 +1458,7 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 				expect(loudPosts()).toBe(0);
 				expect(handle.publishCounters().shareFeed?.droppedClosedFrames ?? 0).toBeGreaterThan(0);
 				releaseAudioPublish();
-				await vi.waitFor(() => expect(handle.shareDirectPublished()).toBe(true));
+				await waitForPublish(handle, () => expect(handle.shareDirectPublished()).toBe(true));
 				if (feedTimer != null) clearInterval(feedTimer);
 				feedTimer = null;
 				expect(handle.publishCounters().sharePreMutedPublishes).toBe(1);
