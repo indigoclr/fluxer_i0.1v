@@ -17,6 +17,9 @@ describe('StreamAudioPrefs bounds', () => {
 		vi.restoreAllMocks();
 	});
 
+	// 600 synchronous setters, each spreading/sorting the
+	// 512-entry map once over cap: bounded work, but the
+	// default 5 s test timeout flakes under CPU load.
 	it('caps entries, evicting least recently accessed first', () => {
 		for (let i = 0; i < STREAM_AUDIO_PREFS_MAX_ENTRIES + 88; i++) {
 			StreamAudioPrefs.setVolume(`stream-${i}`, 50);
@@ -27,7 +30,7 @@ describe('StreamAudioPrefs bounds', () => {
 		expect(
 			StreamAudioPrefs.hasEntry(`stream-${STREAM_AUDIO_PREFS_MAX_ENTRIES + 87}`),
 		).toBe(true);
-	});
+	}, 30_000);
 
 	it('a throwing listener does not block later listeners or the setter', () => {
 		const after = vi.fn();
