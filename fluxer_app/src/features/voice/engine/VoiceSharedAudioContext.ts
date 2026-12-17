@@ -224,3 +224,26 @@ export function getSharedVoiceAudioContext(): AudioContext | null {
 	}
 	return sharedAudioContext;
 }
+
+/** The shared context ONLY if one already exists, plus the
+ * hardware destination behind the soft-clip routing (the
+ * context's own `destination` getter is the routed clip
+ * input once installed). Diagnostics use this so reading a
+ * debug popup never constructs or resumes an AudioContext
+ * and never wakes the default output device: no creation,
+ * no resume, no close, no routing change. A closed context
+ * is returned as-is; its state is itself the evidence. */
+export function peekSharedVoiceAudioContext(): {
+	context: AudioContext;
+	hardwareDestination: AudioDestinationNode | null;
+} | null {
+	if (sharedAudioContext == null) return null;
+	const route = voiceOutputRoutes.get(sharedAudioContext);
+	return {
+		context: sharedAudioContext,
+		hardwareDestination:
+			(route?.hardwareDestination as AudioDestinationNode | undefined) ??
+			sharedAudioContext.destination ??
+			null,
+	};
+}
