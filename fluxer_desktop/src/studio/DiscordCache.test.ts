@@ -310,7 +310,7 @@ describe('SerializedLoadGate (history zombie / poll-storm guard)',()=>{
   // Quiet force queues in the 300 ms backoff (its 50 ms total
   // deadline would drop it unissued, as before)...
   const quiet=g.run('c1',true,async()=>{calls++;return{ok:true};});
-  await sleep(10);
+  await new Promise((r)=>setTimeout(r,10));
   expect(calls).toBe(1);
   // ...but the explicit click coalesces into that trailing load,
   // wakes it at once instead of waiting out the backoff, and the
@@ -725,5 +725,20 @@ describe('retained-row caps (concurrent SWR overflow + gate 429 rows)',()=>{
   g.abandonAll();
   expect(g.globalRateLimitRemainingMs()).toBe(0);
   expect(g.failureRowCount).toBe(0);
+ });
+ it('reject after waiter timeout records the failure once, not twice',async()=>{
+  const g=new SerializedLoadGate<R>({waiterTimeoutMs:20,totalDeadlineMs:5000,abandonMs:5000,maxZombies:2,backoffBaseMs:100,backoffMaxMs:400,isTransientFailure:(d)=>d.transientFailure===true,onTimeout:()=>({ok:false,error:'timeout',transientFailure:true}),onBusy:()=>({ok:false,error:'busy',transientFailure:true}),onAbandoned:()=>({ok:false,error:'abandoned'})});
+  let reject:(e:Error)=>void=()=>undefined;
+  const hung=new Promise<R>((_r,j)=>{reject=j;});
+  const first=await g.run('c1',true,()=>hung);
+  expect(first.error).toBe('timeout');
+  reject(new Error('late reject'));
+  await new Promise((r)=>setTimeout(r,10));
+  // One recorded failure => 100ms backoff from the timeout;
+  // a double count would make it 200ms.
+  const t0=Date.now();let startedAt=0;
+  const second=g.run('c1',true,async()=>{startedAt=Date.now()-t0;return{ok:true};});
+  expect((await second).ok).toBe(true);
+  expect(startedAt).toBeLessThan(120);
  });
 });
