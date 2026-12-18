@@ -90,6 +90,11 @@ function showMaxBookmarksModal(): boolean {
 	return true;
 }
 
+// The latest page fetch still in flight, whoever issued it,
+// so ensureAllLoaded can wait for it instead of superseding
+// it or mistaking its load-more guard for the end of the list.
+let inFlightFetch: Promise<Array<SavedMessageEntry>> | null = null;
+
 async function runSavedMessagesFetch(
 	label: string,
 	append: boolean,
@@ -115,8 +120,18 @@ async function runSavedMessagesFetch(
 	}
 }
 
+function trackFetch(promise: Promise<Array<SavedMessageEntry>>): Promise<Array<SavedMessageEntry>> {
+	inFlightFetch = promise;
+	void promise
+		.catch(() => {})
+		.finally(() => {
+			if (inFlightFetch === promise) inFlightFetch = null;
+		});
+	return promise;
+}
+
 export async function fetch(): Promise<Array<SavedMessageEntry>> {
-	return runSavedMessagesFetch('Fetching saved messages', false);
+	return trackFetch(runSavedMessagesFetch('Fetching saved messages', false));
 }
 
 export async function loadMore(): Promise<Array<SavedMessageEntry>> {
@@ -124,7 +139,7 @@ export async function loadMore(): Promise<Array<SavedMessageEntry>> {
 	if (!before || !SavedMessages.getHasMore() || SavedMessages.getIsLoadingMore()) {
 		return [];
 	}
-	return runSavedMessagesFetch(`Loading more saved messages before ${before}`, true, {before});
+	return trackFetch(runSavedMessagesFetch(`Loading more saved messages before ${before}`, true, {before}));
 }
 
 let loadingAll: Promise<void> | null = null;
@@ -134,6 +149,17 @@ export function ensureAllLoaded(): Promise<void> {
 	loadingAll ??= (async () => {
 		try {
 			while (!SavedMessages.fetched || SavedMessages.getHasMore()) {
+				// A page issued elsewhere (the bookmarks popout)
+				// is still in flight: wait for it rather than
+				// superseding it, and never read loadMore's
+				// in-flight guard returning [] as the end of
+				// the list. Its failure is not this loop's: the
+				// next iteration retries the page itself, and
+				// that failure ends the loop via the catch.
+				if (SavedMessages.getIsLoadingMore() && inFlightFetch) {
+					await inFlightFetch.catch(() => {});
+					continue;
+				}
 				const entries = SavedMessages.fetched ? await loadMore() : await fetch();
 				if (entries.length === 0) break;
 			}
