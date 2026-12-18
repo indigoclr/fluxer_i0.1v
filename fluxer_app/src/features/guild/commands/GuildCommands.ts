@@ -387,15 +387,15 @@ export async function bulkDeleteMyMessages(guildId: string): Promise<void> {
 }
 
 export async function fetchGuildInvites(guildId: string): Promise<Array<Invite>> {
+	const requestId = Invites.handleGuildInvitesFetchPending(guildId);
 	try {
-		Invites.handleGuildInvitesFetchPending(guildId);
 		const response = await http.get<Array<Invite>>(Endpoints.GUILD_INVITES(guildId));
 		const invites = response.body;
-		Invites.handleGuildInvitesFetchSuccess(guildId, invites, currentInstanceTarget());
+		Invites.handleGuildInvitesFetchSuccess(guildId, requestId, invites, currentInstanceTarget());
 		return invites;
 	} catch (error) {
 		logger.error(`Failed to fetch invites for guild ${guildId}:`, error);
-		Invites.handleGuildInvitesFetchError(guildId);
+		Invites.handleGuildInvitesFetchError(guildId, requestId);
 		throw error;
 	}
 }
