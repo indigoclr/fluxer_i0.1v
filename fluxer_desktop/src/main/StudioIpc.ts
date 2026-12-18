@@ -1537,8 +1537,8 @@ function pcmConsumerDebugSnapshot(
 	// them). Cumulative hops live in firstZeroByScope and can
 	// no longer mask this episode's zero.
 	const receiveEpisode = receive.episode as Record<string, number>;
-	const receiveHops: Array<readonly [string, number | null, string]> = [
-		['udpPackets', discord.receiveUdpPackets, 'episode'],
+	const receiveHops: Array<readonly [string, number | null, string, boolean?]> = [
+		['udpPackets', discord.receiveUdpPackets, 'episode', (discord.receiveSpeakingUsers ?? 0) > 0],
 		['reorderReleasedPackets', discord.receiveUdpReleasedPackets, 'episode'],
 		['decodedPackets', discord.decodedPackets, 'episode'],
 		['mainSinkFrames', discord.receiveSinkFrames, 'episode'],
@@ -1547,16 +1547,16 @@ function pcmConsumerDebugSnapshot(
 		['bus252PreloadAcked', receiveEpisode.preloadAckedFrames ?? null, 'episode'],
 		['bus252ConsumerAccepted', receiveEpisode.consumerAcceptedFrames ?? null, 'episode'],
 		['rendererWorkletSinkFrames', discord.receiveRendererSinkFrames, 'episode'],
-		['bus252RoutingOfferedCumulative', receive.routingOfferedFrames as number, 'cumulative-main'],
+		['bus252RoutingOfferedCumulative', receive.routingOfferedFrames as number, 'cumulative-main', discord.decodedPackets >= 5],
 		['bus252ConsumerAcceptedCumulative', receive.consumerAcceptedFrames as number, 'cumulative-main'],
 	];
-	const sendHops: Array<readonly [string, number | null, string]> = [
-		['engineTapGenerated', tap.episode.generatedFrames, 'episode'],
+	const sendHops: Array<readonly [string, number | null, string, boolean?]> = [
+		['engineTapGenerated', tap.episode.generatedFrames, 'episode', lastActivity.discordSending === true],
 		['adapterPushAttempted', tap.episode.adapterPushAttemptedFrames, 'episode'],
 		['adapterAccepted', tap.episode.adapterAcceptedFrames, 'episode'],
 		['adapterSentFrames', discord.sentFrames, 'episode'],
-		['opusPacketsSent', discord.opusPacketsSent, 'connection-cumulative'],
-		['engineTapGeneratedCumulative', tap.generatedFrames, 'cumulative-main'],
+		['opusPacketsSent', discord.opusPacketsSent, 'connection-cumulative', tap.episode.adapterAcceptedFrames >= 5],
+		['engineTapGeneratedCumulative', tap.generatedFrames, 'cumulative-main', lastActivity.discordSending === true],
 		['adapterAcceptedCumulative', tap.adapterAcceptedFrames, 'cumulative-main'],
 	];
 	return {
@@ -1634,6 +1634,17 @@ function pcmConsumerDebugSnapshot(
 				mainSinkDroppedFrames: discord.receiveSinkDroppedFrames,
 				sinkFailures: discord.receiveSinkFailures,
 				rendererWorkletSinkFrames: discord.receiveRendererSinkFrames,
+				speakingUsers: discord.receiveSpeakingUsers ?? null,
+				subscriptionsActive: discord.receiveSubscriptionsActive ?? null,
+				speakersActive: discord.receiveSpeakersActive ?? null,
+				stallClassification: discord.receiveStallClassification ?? null,
+				tickSilenceFadeFrames: discord.receiveTickSilenceFadeFrames ?? null,
+				lastRtpAgeMs:
+					discord.lastReceiveRtpAtMs == null ? null : Math.max(0, nowMs - discord.lastReceiveRtpAtMs),
+				lastTickAgeMs:
+					discord.lastReceiveTickAtMs == null ? null : Math.max(0, nowMs - discord.lastReceiveTickAtMs),
+				lastSinkAgeMs:
+					discord.lastReceiveSinkAtMs == null ? null : Math.max(0, nowMs - discord.lastReceiveSinkAtMs),
 				rendererContextState: discord.receiveRendererContextState,
 				playbackProof: discord.receivePlaybackProof,
 				arrivalStage: discord.receiveArrivalStage,
@@ -1641,7 +1652,7 @@ function pcmConsumerDebugSnapshot(
 				firstZeroHop: scopedFirstZeroHops(receiveHops).episode ?? null,
 				firstZeroByScope: scopedFirstZeroHops(receiveHops),
 				firstZeroNote:
-					'episode scope (join/receiving enable); udpPackets=0 also means nobody spoke yet; cumulative hops are in firstZeroByScope only',
+					'episode scope; strict first-zero: first hop needs expected evidence (speaking/discordSending), downstream needs sustained upstream>=5; cumulative in firstZeroByScope only',
 			},
 			sendBus253: {
 				...tap,
