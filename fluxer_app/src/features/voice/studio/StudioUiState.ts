@@ -661,16 +661,23 @@ function startWriteRun(): Promise<void> {
 /** Attempt any unconfirmed change now (pagehide, explicit
  * commit): skips debounce/backoff, and an exhausted episode gets
  * one fresh episode. A run already in flight is joined. */
-export function flushStudioUiState(): Promise<void> {
+export async function flushStudioUiState(): Promise<void> {
 	ensureSeeded();
-	if (writeRunPromise != null) return writeRunPromise;
-	if (isEmptyUiState(pendingPatch)) return Promise.resolve();
-	if (writeExhausted) {
+	if (writeExhausted && !isEmptyUiState(pendingPatch)) {
 		writeExhausted = false;
 		consecutiveWriteFailures = 0;
 	}
-	clearWriteTimer();
-	return startWriteRun();
+	// Join an in-flight run, then keep flushing while a
+	// change that arrived in flight is still pending: flush
+	// resolving must mean everything pending at the join was
+	// attempted, not left to the debounce timer (pagehide).
+	// A failed attempt keeps its backoff/exhaustion
+	// discipline and stops the loop.
+	while (writeRunPromise != null || !isEmptyUiState(pendingPatch)) {
+		if (writeRunPromise == null) clearWriteTimer();
+		await startWriteRun();
+		if (bridgeAbsent || writeExhausted || consecutiveWriteFailures > 0) return;
+	}
 }
 
 /** Merge a UI-state change into cache + profile (debounced,
