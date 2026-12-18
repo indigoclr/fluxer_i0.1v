@@ -895,3 +895,37 @@ describe('displayed ages on the monotonic clock (wall-step injection)', () => {
 		expect(text).not.toContain('123456');
 	});
 });
+
+describe('change-point stamps (.95 long run)', () => {
+	it('keeps gap/jitter positions and main loop evidence, strips durations, fabricates no mono age', () => {
+		const now = 1_800_000_000_000;
+		const text = formatAudioDebugValue({
+			pcmContent: {
+				gapsOver250Ms: 2, gapsOver750Ms: 1,
+				firstGapOver50MonoMs: 1120, lastGapOver50MonoMs: 7_000_000,
+				firstJitterInvalidMonoMs: 500, lastJitterInvalidMonoMs: 600,
+				jitterInvalidWindows: 3, maxConsecutiveJitterInvalidWindows: 2,
+				invalidRateWindowsLow: 4, invalidRateWindowsHigh: 0, lastSeqGapMonoMs: 700,
+				lastFrameAtMs: 7_000_000, maxGapMs: 800, lastGapMs: 800,
+			},
+			pcmFedContent: {frames: 10},
+			mainProcess: {
+				mainStartedAtMs: now - 7_200_000,
+				eventLoop: {over50: 5, maxDelayMs: 320, lastOver50AtMs: now - 60_000},
+				machineLoad: {mainCpuPercent: 12.5, rssMB: 400},
+				machineLoadAgeMs: 800, suspends: 0,
+			},
+		}, now);
+		for (const kept of ['gapsOver250Ms=2', 'firstGapOver50MonoMs=1120', 'lastJitterInvalidMonoMs=600',
+			'jitterInvalidWindows=3', 'invalidRateWindowsLow=4', 'lastSeqGapMonoMs=700',
+			'pcmFedContent=', 'maxDelayMs=320', 'mainCpuPercent=12.5', 'machineLoadAgeMs=800']) {
+			expect(text, kept).toContain(kept);
+		}
+		expect(text).not.toContain('maxGapMs');
+		expect(text).not.toContain('lastGapMs');
+		// Monotonic lastFrameAtMs carries no wall age; the epoch
+		// main stamps still do.
+		expect(text).toContain('lastFrameAtMs=7000000 ');
+		expect(text).toContain('秒前');
+	});
+});
