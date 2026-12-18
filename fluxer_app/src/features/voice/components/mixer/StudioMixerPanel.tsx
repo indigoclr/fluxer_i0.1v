@@ -68,6 +68,7 @@ import {
 	type StudioShareDirectState,
 } from '@app/features/voice/studio/StudioBridgeLifecycle';
 import {
+	isVoiceInputLevelReasonSlotSuppressed,
 	shouldShowVoiceInputLevelReason,
 	VOICE_INPUT_LEVEL_REASON_LABELS,
 	VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS,
@@ -626,21 +627,17 @@ const notifyMixerStatusPollOwner = (): void => {
 export function VoiceInputLevelReasonSlot() {
 	const {reason} = useVoiceInputLevel({trackLevel: false, sampleIntervalMs: 250});
 	const [visible, setVisible] = useState(false);
-	// Footer shows the input-level reason unless it merely
-	// duplicates the call-bar ！＋短い理由 chip (same cause):
-	// blanket unavailable suppression hid distinct input
-	// evidence; no suppression double-displayed one cause.
+	// Suppressed while the explicit no-send chip is up,
+	// whatever the reason pair (confirmed design,
+	// 2026-12-18 01:12; see isVoiceInputLevelReasonSlotSuppressed
+	// for the 45f25654 narrowing regression reported on .95).
 	const [sendState, setSendState] = useState(() => getStudioVoiceSendState());
 	useEffect(() => onStudioVoiceSendChange((state) => setSendState(state)), []);
-	const sendReason = sendState.reason;
-	const suppressed =
-		sendState.mode === 'unavailable' &&
-		((sendReason === 'fixed-input-capture-failed' && reason !== 'audible') ||
-			((sendReason === 'master-content-silent' ||
-				sendReason === 'master-content-residue-silent') &&
-				reason === 'silent') ||
-			(sendReason === 'gate-ack-failed' && reason === 'gate-ack-failed') ||
-			(sendReason === 'master-context-not-running' && reason === 'context-not-running'));
+	const suppressed = isVoiceInputLevelReasonSlotSuppressed({
+		sendMode: sendState.mode,
+		sendReason: sendState.reason,
+		reason,
+	});
 	useEffect(() => {
 		setVisible(false);
 		if (reason === 'audible') return undefined;
