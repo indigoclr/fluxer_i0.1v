@@ -20,9 +20,9 @@ async function requestAuthSessions(target: InstanceHTTPTarget): Promise<Array<Au
 	return response.body ?? [];
 }
 
-function recordFetchFailure(error: unknown): never {
+function recordFetchFailure(requestId: number, error: unknown): never {
 	logger.error('Failed to fetch authentication sessions:', error);
-	AuthSession.fetchError();
+	AuthSession.fetchError(requestId);
 	throw error;
 }
 
@@ -49,13 +49,13 @@ function recordLogoutFailure(error: unknown): never {
 
 export async function fetch(target: InstanceHTTPTarget): Promise<void> {
 	logger.debug('Fetching authentication sessions');
-	AuthSession.fetchPending();
+	const requestId = AuthSession.fetchPending();
 	try {
 		const sessions = await requestAuthSessions(target);
 		logger.debug(`Fetched ${sessions.length} authentication sessions`);
-		AuthSession.fetchSuccess(sessions);
+		AuthSession.fetchSuccess(requestId, sessions);
 	} catch (error) {
-		recordFetchFailure(error);
+		recordFetchFailure(requestId, error);
 	}
 }
 
