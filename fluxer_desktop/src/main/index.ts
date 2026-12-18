@@ -8,6 +8,7 @@ import {configureUserDataPath} from '@electron/common/UserDataPath';
 import {isAccountEngineAvailable} from '@electron/main/AccountEngineHost';
 import {startAccountEngine, stopAccountEngine} from '@electron/main/AccountEngineIpc';
 import {registerApiAttachmentAuthorizationIpc} from '@electron/main/ApiAttachmentAuthorizationIpc';
+import {registerLongTermDebugLogIpc} from '@electron/main/LongTermDebugLogIpc';
 import {
 	APP_STORE_ADDON_PACKAGE,
 	createAppStoreBoundary,
@@ -724,6 +725,7 @@ export async function startMainApp(
 		}
 		try {
 			runStartupPhase('api-attachment-authorization', registerApiAttachmentAuthorizationIpc);
+			runStartupPhase('debug-log-ipc', registerLongTermDebugLogIpc);
 		} catch (error) {
 			log.error('[Init] Failed to register the attachment authorization handler:', error);
 		}
