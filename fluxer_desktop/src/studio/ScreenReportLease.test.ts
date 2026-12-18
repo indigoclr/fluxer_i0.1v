@@ -31,6 +31,33 @@ describe('ScreenReportLease (main single owner)', () => {
 		expect(lease.accept(2, true, true, ScreenReportLease.LEASE_MS + 2)).not.toBeNull();
 	});
 
+	it('a takeover after expiry counts the expiry once, before the watchdog ticks', () => {
+		const lease = new ScreenReportLease();
+		expect(lease.accept(1, true, true, 0)).toBe(1);
+		// Lease expired at LEASE_MS; no expireIfStale ran yet.
+		// The takeover is the first observer of the expiry:
+		// counted once, and seq stays accepted + expiries +
+		// destroyed clears (1 + 1 accepted, 1 expiry).
+		expect(lease.accept(2, true, false, ScreenReportLease.LEASE_MS + 1)).toBe(3);
+		const snapshot = lease.snapshot(ScreenReportLease.LEASE_MS + 1);
+		expect(snapshot.counters.leaseExpiries).toBe(1);
+		expect(snapshot.counters.accepted).toBe(2);
+		expect(snapshot.ownerWindowId).toBe(2);
+		// The watchdog must not count the same expiry again.
+		expect(lease.expireIfStale(ScreenReportLease.LEASE_MS + 2)).toBe(false);
+		expect(lease.snapshot(ScreenReportLease.LEASE_MS + 2).counters.leaseExpiries).toBe(1);
+	});
+
+	it("the owner's late renewal after expiry counts the expiry once", () => {
+		const lease = new ScreenReportLease();
+		lease.accept(1, true, true, 0);
+		expect(lease.accept(1, true, true, ScreenReportLease.LEASE_MS + 500)).toBe(3);
+		expect(lease.snapshot(ScreenReportLease.LEASE_MS + 500).counters.leaseExpiries).toBe(1);
+		// Renewal inside the new lease counts nothing more.
+		expect(lease.accept(1, true, true, ScreenReportLease.LEASE_MS + 1_500)).toBe(4);
+		expect(lease.snapshot(ScreenReportLease.LEASE_MS + 1_500).counters.leaseExpiries).toBe(1);
+	});
+
 	it('window destruction clears only its own lease', () => {
 		const lease = new ScreenReportLease();
 		lease.accept(7, true, true, 0);
