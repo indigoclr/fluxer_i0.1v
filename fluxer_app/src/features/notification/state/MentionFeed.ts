@@ -34,6 +34,12 @@ class MentionFeed {
 	isLoadingMore = false;
 	filters: MentionFilters = {...DEFAULT_FILTERS};
 	private fetchGeneration = 0;
+	// Mentions created or removed while a page is in flight:
+	// the page snapshot may predate them, so settling it must
+	// neither lose a fresh mention nor resurrect a removed
+	// one (the Bookmarks store's rule).
+	private addedWhileLoading: Array<Message> = [];
+	private removedWhileLoading = new Set<string>();
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -119,32 +125,62 @@ class MentionFeed {
 		this.fetched = false;
 		this.hasMore = true;
 		this.isLoadingMore = false;
+		this.clearWhileLoading();
 		this.fetchGeneration++;
 	}
 
 	handleFetchPending(): number {
 		this.isLoadingMore = true;
+		this.clearWhileLoading();
 		this.fetchGeneration++;
 		return this.fetchGeneration;
 	}
 
+	private clearWhileLoading(): void {
+		this.addedWhileLoading = [];
+		this.removedWhileLoading.clear();
+	}
+
+	private noteRemovedWhileLoading(messageIds: ReadonlyArray<string>): void {
+		if (!this.isLoadingMore) return;
+		for (const id of messageIds) this.removedWhileLoading.add(id);
+		this.addedWhileLoading = this.addedWhileLoading.filter((message) => !this.removedWhileLoading.has(message.id));
+	}
+
 	handleRecentMentionsFetchSuccess(requestId: number, messages: ReadonlyArray<WireMessage>): void {
 		if (requestId !== this.fetchGeneration) return;
-		const filteredMessages = this.filterFetchedMessages(messages);
+		const filteredMessages = this.filterFetchedMessages(messages).filter(
+			(message) => !this.removedWhileLoading.has(message.id),
+		);
 		const isLoadMore = this.isLoadingMore && this.fetched;
 		if (isLoadMore) {
-			this.recentMentions.push(...filteredMessages.map((m) => new Message(m, {missingReactions: 'preserve'})));
+			const knownIds = new Set(this.recentMentions.map((message) => message.id));
+			this.recentMentions.push(
+				...filteredMessages
+					.filter((message) => !knownIds.has(message.id))
+					.map((m) => new Message(m, {missingReactions: 'preserve'})),
+			);
 		} else {
-			this.recentMentions = filteredMessages.map((message) => new Message(message, {missingReactions: 'preserve'}));
+			const addedIds = new Set(this.addedWhileLoading.map((message) => message.id));
+			this.recentMentions = [
+				...this.addedWhileLoading,
+				...filteredMessages
+					.filter((message) => !addedIds.has(message.id))
+					.map((message) => new Message(message, {missingReactions: 'preserve'})),
+			];
 		}
 		this.fetched = true;
+		// Pagination follows the page as served, not the live
+		// remainder, or a removal mid-flight would end the list.
 		this.hasMore = messages.length === MAX_MESSAGES_PER_CHANNEL;
 		this.isLoadingMore = false;
+		this.clearWhileLoading();
 	}
 
 	handleRecentMentionsFetchError(requestId: number): void {
 		if (requestId !== this.fetchGeneration) return;
 		this.isLoadingMore = false;
+		this.clearWhileLoading();
 	}
 
 	updateFilters(filters: Partial<MentionFilters>): void {
@@ -187,10 +223,12 @@ class MentionFeed {
 	}
 
 	handleMessageDelete(messageId: string): void {
+		this.noteRemovedWhileLoading([messageId]);
 		this.recentMentions = this.recentMentions.filter((message) => message.id !== messageId);
 	}
 
 	handleMessagesDelete(messageIds: ReadonlyArray<string>): void {
+		this.noteRemovedWhileLoading(messageIds);
 		const deletedIds = new Set(messageIds);
 		this.recentMentions = this.recentMentions.filter((message) => !deletedIds.has(message.id));
 	}
@@ -217,6 +255,13 @@ class MentionFeed {
 			return;
 		}
 		const messageRecord = new Message(message, {missingReactions: 'preserve'});
+		if (this.isLoadingMore) {
+			this.removedWhileLoading.delete(messageRecord.id);
+			this.addedWhileLoading = [
+				messageRecord,
+				...this.addedWhileLoading.filter((added) => added.id !== messageRecord.id),
+			];
+		}
 		this.recentMentions = this.recentMentions.filter((recentMention) => recentMention.id !== messageRecord.id);
 		this.recentMentions.unshift(messageRecord);
 	}
