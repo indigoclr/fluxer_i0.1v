@@ -41,24 +41,29 @@ function updateWebhookRequest({name, avatar}: UpdateWebhookParams): WebhookPatch
 	return {name, avatar: avatar ?? null};
 }
 
-function applyWebhookFetchSuccess(guildId: string, data: Array<Webhook>, channelId?: string): void {
+function applyWebhookFetchSuccess(
+	guildId: string,
+	requestId: number,
+	data: Array<Webhook>,
+	channelId?: string,
+): void {
 	if (channelId) {
-		Webhooks.handleChannelWebhooksFetchSuccess(channelId, guildId, data);
+		Webhooks.handleChannelWebhooksFetchSuccess(channelId, guildId, requestId, data);
 		return;
 	}
-	Webhooks.handleGuildWebhooksFetchSuccess(guildId, data);
+	Webhooks.handleGuildWebhooksFetchSuccess(guildId, requestId, data);
 }
 
 export async function fetchGuildWebhooks(guildId: string): Promise<Array<Webhook>> {
-	Webhooks.handleGuildWebhooksFetchPending(guildId);
+	const requestId = Webhooks.handleGuildWebhooksFetchPending(guildId);
 	try {
 		const response = await http.get<Array<Webhook>>(Endpoints.GUILD_WEBHOOKS(guildId));
 		const data = response.body;
-		applyWebhookFetchSuccess(guildId, data);
+		applyWebhookFetchSuccess(guildId, requestId, data);
 		return data;
 	} catch (error) {
 		logger.error(`Failed to fetch webhooks for guild ${guildId}:`, error);
-		Webhooks.handleGuildWebhooksFetchError(guildId);
+		Webhooks.handleGuildWebhooksFetchError(guildId, requestId);
 		throw error;
 	}
 }
@@ -70,15 +75,15 @@ export async function fetchChannelWebhooks({
 	guildId: string;
 	channelId: string;
 }): Promise<Array<Webhook>> {
-	Webhooks.handleChannelWebhooksFetchPending(channelId);
+	const requestId = Webhooks.handleChannelWebhooksFetchPending(channelId, guildId);
 	try {
 		const response = await http.get<Array<Webhook>>(Endpoints.CHANNEL_WEBHOOKS(channelId));
 		const data = response.body;
-		applyWebhookFetchSuccess(guildId, data, channelId);
+		applyWebhookFetchSuccess(guildId, requestId, data, channelId);
 		return data;
 	} catch (error) {
 		logger.error(`Failed to fetch webhooks for channel ${channelId}:`, error);
-		Webhooks.handleChannelWebhooksFetchError(channelId);
+		Webhooks.handleChannelWebhooksFetchError(channelId, requestId);
 		throw error;
 	}
 }
