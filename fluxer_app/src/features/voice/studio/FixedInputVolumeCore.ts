@@ -276,3 +276,183 @@ export function withFixedTrackMigration(
 		},
 	};
 }
+
+/**
+ * Pending-save owner for the fixed-track preamp slider.
+ *
+ * The hook used to keep the pending value and its debounce
+ * timer in refs: unmount cleared the timer and only asked
+ * main to flush what it had already received, so a slider
+ * change still inside the 80 ms debounce was dropped
+ * silently — the slider showed the new value, the profile
+ * kept the old one, and the next mount reverted it. A
+ * failed save likewise cleared the pending value before
+ * the IPC and retained nothing to retry.
+ *
+ * Terminal discipline here: every scheduled value is
+ * coalesced to the latest, saves are serialized (a newer
+ * value arriving in flight is saved after, never racing
+ * the older save's base), a failure requeues the value
+ * under any newer change and retries with backoff for a
+ * finite number of attempts (newer changes coalesce into
+ * the armed retry, never shorten it), and dispose makes
+ * exactly one terminal attempt for the retained value.
+ * Counters keep the equation attempts = successes +
+ * failures + inFlight(0/1) auditable.
+ */
+export interface FixedPreampSaveOwnerDeps {
+	/** Persist one value; terminal = unmount flush (no defer).
+	 * False (or a throw) = not confirmed, value retained. */
+	readonly save: (preampPercent: number, terminal: boolean) => Promise<boolean>;
+	readonly delayMs?: number;
+	readonly maxAttempts?: number;
+	readonly retryDelayMs?: (attempt: number) => number;
+	readonly setTimer?: (run: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+	readonly clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface FixedPreampSaveCounters {
+	readonly scheduled: number;
+	readonly attempts: number;
+	readonly successes: number;
+	readonly failures: number;
+	readonly pending: boolean;
+	readonly inFlight: boolean;
+	readonly exhausted: boolean;
+}
+
+export class FixedPreampSaveOwner {
+	private readonly deps: FixedPreampSaveOwnerDeps;
+	private pending: number | null = null;
+	private timer: ReturnType<typeof setTimeout> | null = null;
+	private timerKind: 'debounce' | 'retry' | null = null;
+	private inFlight: Promise<void> | null = null;
+	private consecutiveFailures = 0;
+	private disposed = false;
+	private scheduledCount = 0;
+	private attemptCount = 0;
+	private successCount = 0;
+	private failureCount = 0;
+
+	constructor(deps: FixedPreampSaveOwnerDeps) {
+		this.deps = deps;
+	}
+
+	get isDisposed(): boolean {
+		return this.disposed;
+	}
+
+	counters(): FixedPreampSaveCounters {
+		return {
+			scheduled: this.scheduledCount,
+			attempts: this.attemptCount,
+			successes: this.successCount,
+			failures: this.failureCount,
+			pending: this.pending != null,
+			inFlight: this.inFlight != null,
+			exhausted: this.consecutiveFailures >= (this.deps.maxAttempts ?? 5),
+		};
+	}
+
+	schedule(preampPercent: number): void {
+		this.scheduledCount += 1;
+		this.pending = preampPercent;
+		if (this.disposed) {
+			void this.flush(true);
+			return;
+		}
+		// An armed retry carries the coalesced latest value;
+		// a newer change never shortens the backoff into a
+		// tight loop against a failing save.
+		if (this.timerKind === 'retry') return;
+		this.consecutiveFailures = 0;
+		this.arm('debounce', this.deps.delayMs ?? 80);
+	}
+
+	/** Save the retained value now (serialized behind any
+	 * in-flight save). Resolves after the attempt; a failed
+	 * value stays pending under the retry discipline. */
+	flush(terminal = false): Promise<void> {
+		if (this.inFlight != null) {
+			return this.inFlight.then(() =>
+				this.pending != null ? this.flush(terminal || this.disposed) : undefined,
+			);
+		}
+		if (this.pending == null) return Promise.resolve();
+		this.clearTimer();
+		const value = this.pending;
+		this.pending = null;
+		this.attemptCount += 1;
+		const run = (async (): Promise<void> => {
+			let ok = false;
+			try {
+				ok = await this.deps.save(value, terminal);
+			} catch {
+				ok = false;
+			}
+			if (ok) {
+				this.successCount += 1;
+				this.consecutiveFailures = 0;
+				return;
+			}
+			this.failureCount += 1;
+			this.consecutiveFailures += 1;
+			// Requeue under any newer change that arrived in
+			// flight; the newer value already supersedes it.
+			if (this.pending == null) this.pending = value;
+		})();
+		this.inFlight = run;
+		return run.then(() => {
+			if (this.inFlight === run) this.inFlight = null;
+			if (this.pending == null) return undefined;
+			if (this.disposed) {
+				// Dispose already made its one terminal attempt
+				// for this value (or a newer one queued behind
+				// the flight): only a value that never got a
+				// terminal attempt is flushed here.
+				return terminal ? undefined : this.flush(true);
+			}
+			if (this.consecutiveFailures > 0) {
+				if (this.consecutiveFailures >= (this.deps.maxAttempts ?? 5)) return undefined;
+				// A newer value scheduled during the flight
+				// already armed its debounce; do not replace
+				// it with the retry timer.
+				if (this.timerKind !== 'debounce') {
+					this.arm('retry', this.deps.retryDelayMs?.(this.consecutiveFailures) ?? 1_000);
+				}
+				return undefined;
+			}
+			// Newer value arrived in flight and its debounce
+			// already fired into the chained flush, or is
+			// still armed: flush now only when no timer owns
+			// the wakeup.
+			return this.timer == null ? this.flush(false) : undefined;
+		});
+	}
+
+	/** Unmount: one terminal attempt for the retained value,
+	 * serialized behind any in-flight save. Idempotent. */
+	dispose(): Promise<void> {
+		if (this.disposed) return this.inFlight ?? Promise.resolve();
+		this.disposed = true;
+		this.clearTimer();
+		return this.flush(true);
+	}
+
+	private arm(kind: 'debounce' | 'retry', delayMs: number): void {
+		this.clearTimer();
+		this.timerKind = kind;
+		const setTimer = this.deps.setTimer ?? ((run, delay) => setTimeout(run, delay));
+		this.timer = setTimer(() => {
+			this.timer = null;
+			this.timerKind = null;
+			void this.flush(false);
+		}, delayMs);
+	}
+
+	private clearTimer(): void {
+		if (this.timer != null) (this.deps.clearTimer ?? clearTimeout)(this.timer);
+		this.timer = null;
+		this.timerKind = null;
+	}
+}
