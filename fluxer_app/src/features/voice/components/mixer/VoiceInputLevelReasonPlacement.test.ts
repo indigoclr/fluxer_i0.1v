@@ -9,6 +9,19 @@ describe('input-level reason placement (2026-12-18)', () => {
 		const bar = read('../VoiceControlBar.tsx');
 		expect(bar).not.toContain('VoiceInputLevelReasonChip');
 		expect(bar).not.toContain('input-level-reason-chip');
+		// .95 regression (45f25654): silence-named faces on
+		// the bar. Silence reasons face as ！無送信 only;
+		// the silence display is the mixer slot below.
+		expect(bar).not.toContain("'！Master無音'");
+		expect(bar).not.toContain("'！出力段無音'");
+		expect(bar).toContain('isSilenceSendReason(studioSendState.reason)');
+		expect(bar).toContain("'！無送信'");
+	});
+	it('mixer slot suppression is blanket under no-send, not same-cause only', () => {
+		const panel = read('./StudioMixerPanel.tsx');
+		expect(panel).toContain('isVoiceInputLevelReasonSlotSuppressed({');
+		// The narrowed same-cause pair logic must not return.
+		expect(panel).not.toContain("sendReason === 'master-content-silent'");
 	});
 	it('lives in a fixed in-flow footer slot on the mixer right side, never over strips', () => {
 		const panel = read('./StudioMixerPanel.tsx');
