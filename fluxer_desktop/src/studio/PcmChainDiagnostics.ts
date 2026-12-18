@@ -198,10 +198,18 @@ export class DiscordSendTapCounters {
  * hop carried frames.
  */
 export function firstZeroHop(
-	hops: ReadonlyArray<readonly [string, number | null]>,
+	hops: ReadonlyArray<readonly [string, number | null, boolean?]>,
 ): string | null {
-	for (const [name, value] of hops) {
-		if (value === 0) return name;
+	// Strict (.94): first-hop zero needs expected evidence,
+	// downstream zero needs sustained upstream (>=5).
+	let upstream: number | null = null;
+	for (const [name, value, expected] of hops) {
+		if (value == null) continue;
+		if (value === 0) {
+			if (upstream == null) return expected === true ? name : null;
+			return upstream >= 5 ? name : null;
+		}
+		upstream = value;
 	}
 	return null;
 }
@@ -216,12 +224,31 @@ export function firstZeroHop(
  * hop's scope and read the verdict for the scope they mean.
  */
 export function scopedFirstZeroHops(
-	hops: ReadonlyArray<readonly [string, number | null, string]>,
+	hops: ReadonlyArray<readonly [string, number | null, string, boolean?]>,
 ): Record<string, string | null> {
 	const byScope: Record<string, string | null> = {};
-	for (const [name, value, scope] of hops) {
-		if (!(scope in byScope)) byScope[scope] = null;
-		if (byScope[scope] == null && value === 0) byScope[scope] = name;
+	const upstreamByScope: Record<string, number | null> = {};
+	const decided = new Set<string>();
+	for (const [name, value, scope, expected] of hops) {
+		if (!(scope in byScope)) {
+			byScope[scope] = null;
+			upstreamByScope[scope] = null;
+		}
+		if (decided.has(scope) || value == null) continue;
+		if (value === 0) {
+			const upstream = upstreamByScope[scope] ?? null;
+			byScope[scope] =
+				upstream == null
+					? expected === true
+						? name
+						: null
+					: upstream >= 5
+						? name
+						: null;
+			decided.add(scope);
+		} else {
+			upstreamByScope[scope] = value;
+		}
 	}
 	return byScope;
 }
