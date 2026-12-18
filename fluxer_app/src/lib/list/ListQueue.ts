@@ -51,7 +51,12 @@ export abstract class Queue<TMessage, TResult = void> {
 			this.retryTimerId = null;
 		}
 		this.queue.length = 0;
-		this.isDraining = false;
+		// isDraining is owned by the in-flight drain, not by
+		// clear(): resetting it here let the next enqueue
+		// start a second drain beside the first, breaking
+		// the serial invariant the queue exists to keep.
+		// The in-flight completion clears it and pumps
+		// whatever was enqueued after the clear.
 	}
 
 	peek(): TMessage | undefined {
