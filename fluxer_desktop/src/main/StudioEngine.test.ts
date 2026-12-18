@@ -606,6 +606,14 @@ describe('parseEngineEvent editor diagnostics', () => {
 				identityRefusalPidReused: -1,
 				identityRefusalLastKind: 'exited',
 				identityRefusalLastErrorCode: '0x80070005',
+				identityProbeOk: 5,
+				identityProbeWait: 2,
+				identityProbeLastStage: 'wait',
+				fixedFaderGainDb: -12,
+				fixedSendGainDb: 0,
+				fixedSendRecentPeakDb: -24.5,
+				fixedStripMuted: false,
+				additionalToBus: true,
 			}),
 		);
 		expect(event).toMatchObject({
@@ -618,6 +626,14 @@ describe('parseEngineEvent editor diagnostics', () => {
 			identityRefusalOwnTree: 1,
 			identityRefusalLastKind: 'exited',
 			identityRefusalLastErrorCode: '0x80070005',
+			identityProbeOk: 5,
+			identityProbeWait: 2,
+			identityProbeLastStage: 'wait',
+			fixedFaderGainDb: -12,
+			fixedSendGainDb: 0,
+			fixedSendRecentPeakDb: -24.5,
+			fixedStripMuted: false,
+			additionalToBus: true,
 		});
 		if (event?.type === 'suppression-state') {
 			expect(event.identityRefusalPidReused).toBeUndefined();
