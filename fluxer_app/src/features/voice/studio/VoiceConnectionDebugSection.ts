@@ -63,6 +63,37 @@ export interface VoiceConnectionDebugInput {
 		| undefined;
 	readonly publisherTransport: VoiceConnectionDebugTransportInput | null | undefined;
 	readonly subscriberTransport: VoiceConnectionDebugTransportInput | null | undefined;
+	/** Per-track RTC counters (.94 send crackle: the aggregate
+	 * bitrate/loss%/jitter above cannot separate worklet
+	 * underrun from RTP loss/retransmission or receiver PLC).
+	 * Aggregated by direction+kind below; ssrc/mid/rid/track
+	 * identity never enters. */
+	readonly perTrackStats?: ReadonlyArray<VoiceConnectionDebugTrackInput> | null | undefined;
+}
+
+export interface VoiceConnectionDebugTrackInput {
+	readonly direction?: string | null;
+	readonly kind?: string | null;
+	readonly active?: boolean | null;
+	readonly packetsSent?: number | null;
+	readonly packetsReceived?: number | null;
+	readonly packetsLost?: number | null;
+	readonly packetsDiscarded?: number | null;
+	readonly retransmittedPacketsSent?: number | null;
+	readonly retransmittedBytesSent?: number | null;
+	readonly nackCount?: number | null;
+	readonly pliCount?: number | null;
+	readonly firCount?: number | null;
+	readonly jitterMs?: number | null;
+	readonly packetsLossPercent?: number | null;
+	readonly concealedSamples?: number | null;
+	readonly silentConcealedSamples?: number | null;
+	readonly insertedSamplesForDeceleration?: number | null;
+	readonly removedSamplesForAcceleration?: number | null;
+	readonly jitterBufferEmittedCount?: number | null;
+	readonly totalSamplesReceived?: number | null;
+	readonly framesDropped?: number | null;
+	readonly freezeCount?: number | null;
 }
 
 function finiteOrNull(value: number | null | undefined): number | null {
@@ -94,6 +125,54 @@ function transportSection(
 		peerConnectionMode: transport.peerConnectionMode ?? null,
 		selectedCandidatePairChanges: finiteOrNull(transport.selectedCandidatePairChanges),
 	};
+}
+
+const TRACK_SUM_FIELDS = [
+	'packetsSent', 'packetsReceived', 'packetsLost', 'packetsDiscarded',
+	'retransmittedPacketsSent', 'retransmittedBytesSent', 'nackCount',
+	'pliCount', 'firCount', 'concealedSamples', 'silentConcealedSamples',
+	'insertedSamplesForDeceleration', 'removedSamplesForAcceleration',
+	'jitterBufferEmittedCount', 'totalSamplesReceived', 'framesDropped',
+	'freezeCount',
+] as const;
+
+/** Direction+kind sums of the per-track RTC counters: send
+ * crackle separates into packetsSent vs retransmitted/nack
+ * (network loss), receiver concealed/inserted/removed samples
+ * (PLC/time-stretch at the far end is inbound-only evidence),
+ * and jitter max. A field no track measured stays null. */
+function perTrackSection(
+	tracks: ReadonlyArray<VoiceConnectionDebugTrackInput> | null | undefined,
+): Record<string, unknown> | null {
+	if (tracks == null) return null;
+	const groups = new Map<string, Array<VoiceConnectionDebugTrackInput>>();
+	for (const track of tracks) {
+		const key = `${track.direction ?? 'unknown'}-${track.kind ?? 'unknown'}`;
+		groups.set(key, [...(groups.get(key) ?? []), track]);
+	}
+	const out: Record<string, unknown> = {trackCount: tracks.length};
+	for (const [key, group] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		const sums: Record<string, unknown> = {
+			tracks: group.length,
+			activeTracks: group.filter((track) => track.active === true).length,
+		};
+		for (const field of TRACK_SUM_FIELDS) {
+			const values = group
+				.map((track) => finiteOrNull(track[field]))
+				.filter((value): value is number => value != null);
+			sums[field] = values.length > 0 ? values.reduce((a, b) => a + b, 0) : null;
+		}
+		const jitters = group
+			.map((track) => finiteOrNull(track.jitterMs))
+			.filter((value): value is number => value != null);
+		sums.jitterMs = jitters.length > 0 ? Math.max(...jitters) : null;
+		const losses = group
+			.map((track) => finiteOrNull(track.packetsLossPercent))
+			.filter((value): value is number => value != null);
+		sums.packetsLossPercentMax = losses.length > 0 ? Math.max(...losses) : null;
+		out[key] = sums;
+	}
+	return out;
 }
 
 export function voiceConnectionDebugSection(
@@ -133,5 +212,6 @@ export function voiceConnectionDebugSection(
 		participantCount: finiteOrNull(stats?.participantCount),
 		publisherTransport: transportSection(input.publisherTransport),
 		subscriberTransport: transportSection(input.subscriberTransport),
+		perTrackRtc: perTrackSection(input.perTrackStats),
 	};
 }
