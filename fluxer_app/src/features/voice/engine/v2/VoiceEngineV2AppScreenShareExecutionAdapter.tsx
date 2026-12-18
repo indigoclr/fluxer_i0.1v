@@ -31,6 +31,8 @@ import {
 	getLocalScreenSharePublications,
 	getPrimaryLocalScreenShareAudioPublication,
 	getLocalScreenShareVideoPublications,
+	getPrimaryLocalScreenShareVideoPublication,
+	hasRealScreenShareVideo as hasRealLocalScreenShareVideo,
 	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {
@@ -107,7 +109,6 @@ import {
 	type LocalVideoTrack,
 	type Room,
 	type ScreenShareCaptureOptions,
-	Track,
 	type TrackPublishOptions,
 	type VideoCodec,
 } from 'livekit-client';
@@ -282,7 +283,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	/** Real screen-share video present; the audio share's
 	 * black placeholder alone never counts. */
 	private hasRealScreenShareVideo(participant: LocalParticipant): boolean {
-		return getLocalScreenShareVideoPublications(participant).length > 0;
+		return hasRealLocalScreenShareVideo(participant);
 	}
 
 	async applyPendingScreenShareRequestsInternal(room: Room | null, participant: LocalParticipant): Promise<void> {
@@ -490,7 +491,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		const participant = room?.localParticipant;
 		if (!room || !participant) return;
 		if (this.isScreenSharePending || this.isScreenSharePublicationReplaceInFlight()) return;
-		const publication = participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = getPrimaryLocalScreenShareVideoPublication(participant);
 		const track = publication?.videoTrack as LocalVideoTrack | undefined;
 		if (!track || !this.isScreenShareTrackPublishedInternal(participant, track)) return;
 		const published = (publication as {options?: TrackPublishOptions} | undefined)?.options?.videoCodec;
@@ -511,7 +512,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	async republishActiveScreenShareForNegotiatedCodecInternal(room: Room | null, codec: VideoCodec): Promise<void> {
 		const participant = room?.localParticipant;
 		if (!room || !participant) return;
-		const publication = participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = getPrimaryLocalScreenShareVideoPublication(participant);
 		const track = publication?.videoTrack as LocalVideoTrack | undefined;
 		if (!track || !this.isScreenShareTrackPublishedInternal(participant, track)) return;
 		const publishedOptions = ((publication as {options?: TrackPublishOptions}).options ?? {}) as TrackPublishOptions;
@@ -590,7 +591,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		this.cancelEncoderVerificationInternal();
 		if (!codec) return;
 		recordScreenShareRequestedCodec(codec);
-		const publication = preferredTrack ? undefined : participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = preferredTrack ? undefined : getPrimaryLocalScreenShareVideoPublication(participant);
 		const track = preferredTrack ?? (publication?.videoTrack as LocalVideoTrack | undefined);
 		if (!track?.sender) {
 			logger.warn('No sender found for screen share encoder monitoring');
@@ -667,7 +668,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		preferredTrack?: LocalVideoTrack,
 	): void {
 		this.cleanupActiveScreenShareEndListenerInternal();
-		const publication = preferredTrack ? undefined : participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = preferredTrack ? undefined : getPrimaryLocalScreenShareVideoPublication(participant);
 		const videoTrack = preferredTrack ?? publication?.videoTrack;
 		const mediaStreamTrack = videoTrack?.mediaStreamTrack;
 		if (!mediaStreamTrack) {
@@ -783,7 +784,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		// real share ending: no stop sound, no capture
 		// cleanup, no stream-state teardown here (the binder
 		// still syncs self_stream from the publication event).
-		if (isAudioSharePlaceholderVideoPublication(publication)) return;
+		if (isAudioSharePlaceholderVideoPublication(publication, {locality: 'local'})) return;
 		recordScreenShareStopped(this.isScreenSharePending ? 'user' : 'server-unpublish');
 		this.clearScreenShareKeepAliveSinkInternal();
 		this.cleanupActiveScreenShareEndListenerInternal();
@@ -932,7 +933,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	}
 
 	getActiveScreenShareVideoDeviceId(room: Room | null): string {
-		const publication = room?.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
+		const publication = (room?.localParticipant ? getPrimaryLocalScreenShareVideoPublication(room.localParticipant) : undefined);
 		return publication?.videoTrack?.mediaStreamTrack.getSettings().deviceId ?? '';
 	}
 
