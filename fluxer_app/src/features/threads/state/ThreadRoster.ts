@@ -39,7 +39,8 @@ export interface ThreadRosterMember {
 
 class ThreadRoster {
 	private readonly rosters = observable.map<string, ReadonlyArray<ThreadRosterMember>>();
-	private readonly subscriptionCounts = observable.map<string, {guildId: string; count: number}>();
+	private readonly subscriptionCounts = observable.map<string, {guildId: string; count: number; epoch: number}>();
+	private subscriptionEpoch = 0;
 
 	constructor() {
 		makeAutoObservable<this, 'rosters' | 'subscriptionCounts'>(
@@ -63,14 +64,24 @@ class ThreadRoster {
 	}
 
 	subscribe(guildId: string, threadId: string): () => void {
+		const epoch = this.subscriptionEpoch;
 		const entry = this.subscriptionCounts.get(threadId);
-		this.subscriptionCounts.set(threadId, {guildId, count: (entry?.count ?? 0) + 1});
-		return () => this.release(threadId);
+		this.subscriptionCounts.set(threadId, {guildId, count: (entry?.count ?? 0) + 1, epoch});
+		let released = false;
+		return () => {
+			// Exactly-once: a second dispose must not steal
+			// another subscriber's count.
+			if (released) return;
+			released = true;
+			this.release(threadId, epoch);
+		};
 	}
 
-	private release(threadId: string): void {
+	private release(threadId: string, epoch: number): void {
 		const entry = this.subscriptionCounts.get(threadId);
-		if (!entry) return;
+		// A dispose from before a reset must not steal a
+		// post-reset subscriber's count for the same thread.
+		if (!entry || entry.epoch !== epoch) return;
 		if (entry.count <= 1) {
 			this.subscriptionCounts.delete(threadId);
 			queueMicrotask(() => this.dropUnsubscribedRoster(threadId));
@@ -104,6 +115,11 @@ class ThreadRoster {
 
 	reset(): void {
 		this.rosters.clear();
+		// Subscriptions are account-scoped ownership: leaving
+		// them behind would keep requesting member lists for
+		// the previous account's threads after logout/switch.
+		this.subscriptionCounts.clear();
+		this.subscriptionEpoch += 1;
 	}
 }
 
