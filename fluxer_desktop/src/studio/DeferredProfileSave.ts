@@ -159,10 +159,21 @@ export class DeferredProfileSave<P> {
 		if (pending == null) return null;
 		try {
 			const persisted = this.options.persist(pending);
-			this.pendingProfile = null;
-			this.firstPendingAtMs = null;
 			this.lastErrorValue = null;
 			this.retryAttempt = 0;
+			if (this.pendingProfile === pending) {
+				this.pendingProfile = null;
+				this.firstPendingAtMs = null;
+			} else if (this.pendingProfile != null && this.timer == null && this.retryTimer == null) {
+				// persist() reentrantly scheduled a newer edit:
+				// it is not on disk yet, so the outer success
+				// must not wipe it. Its own schedule normally
+				// armed a timer; re-arm only if none survived
+				// (a schedule during a retry flush arms the
+				// retry timer, which now flushes it as a
+				// normal pending profile).
+				this.schedule(this.pendingProfile);
+			}
 			this.options.onPersisted?.(persisted);
 			return persisted;
 		} catch (error) {
