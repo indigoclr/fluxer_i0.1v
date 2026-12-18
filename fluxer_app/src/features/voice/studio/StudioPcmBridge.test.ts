@@ -34,6 +34,7 @@ import {
 	StudioCoalescedTransitionQueue,
 	type StudioMasterSenderProof,
 } from './StudioPcmBridge';
+import {emptyStudioPcmContentCounters} from './StudioPcmContent';
 import {
 	STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY,
 	STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
@@ -303,6 +304,7 @@ describe('applyStudioMasterSendActive ordering (A-1 unmuted window)', () => {
 
 describe('LiveKit Master sender proof', () => {
 	const content = (seq: number) => ({
+		...emptyStudioPcmContentCounters(),
 		frames: seq,
 		samplesPerChannel: seq * 960,
 		silentFrames: 0,
