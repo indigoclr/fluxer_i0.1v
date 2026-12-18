@@ -143,6 +143,10 @@ interface EntryAggregate {
 	count: number;
 	totalMs: number;
 	maxMs: number;
+	/** Monotonic positions: durations alone cannot say whether
+	 * the worst long task was at startup or at copy time. */
+	lastStartMonoMs: number | null;
+	maxStartMonoMs: number | null;
 	over50: number;
 	over100: number;
 	over250: number;
@@ -184,6 +188,8 @@ interface DistributionState {
 	over250: number;
 	evictedCount: number;
 	retainedMs: Array<number>;
+	maxAtMonoMs: number | null;
+	lastOver50AtMonoMs: number | null;
 }
 
 interface TypeAggregate {
@@ -318,6 +324,8 @@ function emptyDistribution(): DistributionState {
 		over250: 0,
 		evictedCount: 0,
 		retainedMs: [],
+		maxAtMonoMs: null,
+		lastOver50AtMonoMs: null,
 	};
 }
 
@@ -330,6 +338,8 @@ function emptyAggregate(): EntryAggregate {
 		count: 0,
 		totalMs: 0,
 		maxMs: 0,
+		lastStartMonoMs: null,
+		maxStartMonoMs: null,
 		over50: 0,
 		over100: 0,
 		over250: 0,
@@ -474,10 +484,14 @@ function pushCapped(values: Array<number>, value: number, cap: number): number {
 /** Lifetime totals first, capped window second: max and the
  * threshold counts keep updating (and never shrink) after
  * the retained window fills. */
-function recordDistribution(distribution: DistributionState, value: number): void {
+function recordDistribution(distribution: DistributionState, value: number, atMonoMs: number = performance.now()): void {
 	distribution.totalCount += 1;
 	distribution.totalMs += value;
-	distribution.maxMs = distribution.maxMs == null ? value : Math.max(distribution.maxMs, value);
+	if (distribution.maxMs == null || value > distribution.maxMs) {
+		distribution.maxMs = value;
+		distribution.maxAtMonoMs = atMonoMs;
+	}
+	if (value > 50) distribution.lastOver50AtMonoMs = atMonoMs;
 	if (value > 16) distribution.over16 += 1;
 	if (value > 33) distribution.over33 += 1;
 	if (value > 50) distribution.over50 += 1;
@@ -605,7 +619,7 @@ function sample(): void {
 	expectedAtMs = now + SAMPLE_MS;
 	state.samples += 1;
 	state.lastSampleAtMonoMs = now;
-	recordDistribution(state.eventLoopDelays, delay);
+	recordDistribution(state.eventLoopDelays, delay, now);
 	// A voice context a call creates after the popup opened
 	// is the one worth measuring; peeking creates nothing.
 	if (observedContext == null || observedContext.state === 'closed') probeExistingContext();
@@ -626,7 +640,7 @@ function frame(atMs: number): void {
 	state.frames += 1;
 	state.lastFrameAtMonoMs = performance.now();
 	if (lastFrameAtMs != null) {
-		recordDistribution(state.frameIntervals, Math.max(0, atMs - lastFrameAtMs));
+		recordDistribution(state.frameIntervals, Math.max(0, atMs - lastFrameAtMs), atMs);
 	}
 	lastFrameAtMs = atMs;
 	rafId = globalThis.requestAnimationFrame?.(frame) ?? null;
@@ -683,7 +697,11 @@ function entryIsNew(type: string, entry: PerformanceEntry): boolean {
 function addEntry(aggregate: EntryAggregate, entry: PerformanceEntry): void {
 	aggregate.count += 1;
 	aggregate.totalMs += entry.duration;
-	aggregate.maxMs = Math.max(aggregate.maxMs, entry.duration);
+	if (entry.duration > aggregate.maxMs) {
+		aggregate.maxMs = entry.duration;
+		aggregate.maxStartMonoMs = entry.startTime;
+	}
+	aggregate.lastStartMonoMs = entry.startTime;
 	if (entry.duration > 50) aggregate.over50 += 1;
 	if (entry.duration > 100) aggregate.over100 += 1;
 	if (entry.duration > 250) aggregate.over250 += 1;
@@ -1204,6 +1222,9 @@ function distributionText(distribution: DistributionState): Record<string, unkno
 		retainedMaxMs: sorted.length === 0 ? null : round1(sorted[sorted.length - 1] ?? 0),
 		recentCap: RECENT_ENTRY_CAP,
 		recentMs: retained.slice(-RECENT_ENTRY_CAP).map(round1),
+		maxAtMonoMs: distribution.maxAtMonoMs == null ? null : Math.round(distribution.maxAtMonoMs),
+		lastOver50AtMonoMs:
+			distribution.lastOver50AtMonoMs == null ? null : Math.round(distribution.lastOver50AtMonoMs),
 	};
 }
 
@@ -1221,6 +1242,8 @@ function aggregateText(aggregate: EntryAggregate): Record<string, unknown> {
 		recentCap: RECENT_ENTRY_CAP,
 		recentEvictedCount: Math.max(0, aggregate.count - aggregate.recentDurationsMs.length),
 		recentDurationsMs: aggregate.recentDurationsMs.map(round1),
+		lastStartMonoMs: aggregate.lastStartMonoMs == null ? null : Math.round(aggregate.lastStartMonoMs),
+		maxStartMonoMs: aggregate.maxStartMonoMs == null ? null : Math.round(aggregate.maxStartMonoMs),
 	};
 }
 
@@ -1529,6 +1552,18 @@ export function getAudioDebugSessionDiagnostics(nowMonoMs: number = performance.
 	const currentOpenMs =
 		state.openedAtMonoMs == null ? 0 : Math.max(0, nowMonoMs - state.openedAtMonoMs);
 	return {
+		// Session identity without an id: the page-load epoch
+		// (performance.timeOrigin) differs on every renderer
+		// restart/reload, so long-term log entries from two
+		// sessions can never be read as one run, and uptime
+		// dates every cumulative counter in the copy.
+		// wallClockStepMs = wall now minus (origin + monotonic
+		// now): an NTP/manual step (or sleep on a clock that
+		// pauses monotonic) shows here instead of silently
+		// shifting every wall stamp against the mono ones.
+		rendererStartedAtMs: Math.round(performance.timeOrigin),
+		rendererUptimeMs: Math.round(nowMonoMs),
+		wallClockStepMs: Math.round(Date.now() - (performance.timeOrigin + nowMonoMs)),
 		measuring: state.active > 0,
 		activeSessions: state.active,
 		opens: state.opens,
