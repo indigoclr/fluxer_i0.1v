@@ -218,6 +218,13 @@ function trackMembersInMap<K>(
 	if (userIds.length === 0 || !existing) return map;
 	let members: Set<string> | null = null;
 	for (const userId of userIds) {
+		// A fetched user list can predate a removal the gateway
+		// already delivered. removedMembers is the pending-
+		// removal ledger (hydrate filters it out of the member
+		// set); tracking such a user here would resurrect them
+		// in knownMembers and raise count for a member who is
+		// gone, breaking knownMembers ∩ removedMembers = ∅.
+		if (existing.removedMembers.has(userId)) continue;
 		if (existing.knownMembers.has(userId) || members?.has(userId)) continue;
 		members ??= new Set(existing.knownMembers);
 		members.add(userId);
