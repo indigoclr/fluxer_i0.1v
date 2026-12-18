@@ -48,6 +48,7 @@ import {
 } from '@app/features/voice/components/VoiceControlBarStateMachine';
 import {useMaybeVoiceRoom} from '@app/features/voice/components/VoiceRoomContext';
 import {PcmClaimRecoveryChip} from '@app/features/voice/components/PcmClaimRecoveryChip';
+import {isSilenceSendReason} from '@app/features/voice/components/VoiceInputLevelReason';
 import {
 	getStudioShareDirectState,
 	getStudioVoiceSendState,
@@ -683,14 +684,19 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 	// 04 ruling form: ！＋短い理由 (full reason in tooltip/
 	// aria, no counters/proof notation) and one-click
 	// recovery only. Counters live in 音声デバッグ.
+	// Silence reasons face as ！無送信 only: the silence
+	// display itself lives in the mixer's fixed-occupancy
+	// right-side slot (2026-12-18 01:12 design); naming it
+	// here (！Master無音/！出力段無音, added 45f25654) put
+	// a variable-width silence display back on the call
+	// screen (.95 report, 2026-12-18 19:26).
 	const unavailableShort =
 		studioSendState.reason === 'fixed-input-capture-failed'
 			? '！入力取得不可'
 			: studioSendState.reason === 'standard-mic-unresolved'
 				? '！入力未特定'
-				: studioSendState.reason === 'master-content-silent' ||
-					  studioSendState.reason === 'master-content-residue-silent'
-					? '！Master無音'
+				: isSilenceSendReason(studioSendState.reason)
+					? '！無送信'
 					: studioSendState.reason === 'studio-pcm-rate-invalid' ||
 						  studioSendState.reason === 'master-context-sample-rate-mismatch'
 						? '！レート不正'
@@ -699,10 +705,7 @@ const VoiceControlBarInner = observer(function VoiceControlBarInner() {
 							: studioSendState.reason === 'studio-pcm-stopped' ||
 								  studioSendState.reason === 'studio-pcm-timeout'
 								? '！PCM未着'
-								: studioSendState.reason.startsWith('master-worklet-') ||
-									  studioSendState.reason === 'master-destination-track-muted'
-									? '！出力段無音'
-									: studioSendState.reason.startsWith('master-sender-')
+								: studioSendState.reason.startsWith('master-sender-')
 										? '！送出未確認'
 										: studioSendState.reason.startsWith('master-context-')
 											? '！音声停止'
