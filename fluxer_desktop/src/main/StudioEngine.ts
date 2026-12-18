@@ -314,6 +314,28 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly identityProbeLastStage?: string;
 	readonly fixedStripMuted?: boolean;
 	readonly additionalToBus?: boolean;
+	readonly busMuted?: boolean;
+	readonly additionalSendGainDb?: number;
+	readonly additionalSendPeakDb?: number;
+	readonly additionalSendRecentPeakDb?: number;
+	readonly additionalSendRecentWindowMs?: number;
+	readonly discordMasterOnlyFallbackFrames?: number;
+	readonly fixedSendRecentWindowMs?: number;
+	/** Send-diag freshness (06 re-audit Bus recent / fallback
+	 * window): wall stamp of the last diagFresh fold that
+	 * actually brought send-diag values, its read-time age and
+	 * stale flag. Carryover never re-stamps; the windowed
+	 * recent peak drops when stale, cumulative fallback/gain
+	 * state stays readable beside the explicit age. */
+	readonly sendDiagAtMs?: number;
+	readonly sendDiagAgeMs?: number | null;
+	readonly sendDiagStale?: boolean;
+	readonly suppressionDiscardReasonCounts?: Readonly<Record<string, number>>;
+	readonly suppressionDiscardLastReason?: string | null;
+	readonly suppressionDiscardLastAtMs?: number | null;
+	readonly suppressionConsecutiveDiscards?: number;
+	readonly suppressionAnchorResyncEvents?: number;
+	readonly suppressionAnchorResyncLastAtMs?: number | null;
 	readonly hopPeaks?: unknown;
 	readonly pcmWriterDroppedBlocks?: number;
 	readonly pcmWriterDroppedBytes?: number;
@@ -557,6 +579,22 @@ export interface StudioSuppressionState {
 	 * (main-owned): a partial report must not fabricate an
 	 * idle/proven state or refresh freshness. */
 	readonly suppressionIncompleteReportsDiscarded?: number;
+	/** Named discard reason counts (main-owned, .94: a single
+	 * incomplete counter hid which clause locked acceptance
+	 * out for 1600+ reports). Sum = stale + incomplete. */
+	readonly suppressionDiscardReasonCounts?: Readonly<Record<string, number>>;
+	readonly suppressionDiscardLastReason?: string | null;
+	readonly suppressionDiscardLastAtMs?: number | null;
+	readonly suppressionConsecutiveDiscards?: number;
+	readonly suppressionAnchorResyncEvents?: number;
+	readonly suppressionAnchorResyncLastAtMs?: number | null;
+	readonly busMuted?: boolean;
+	readonly additionalSendGainDb?: number;
+	readonly additionalSendPeakDb?: number;
+	readonly additionalSendRecentPeakDb?: number;
+	readonly additionalSendRecentWindowMs?: number;
+	readonly discordMasterOnlyFallbackFrames?: number;
+	readonly fixedSendRecentWindowMs?: number;
 	/** Bus-2 frames dropped in main because separation proof
 	 * was blocked/expired when the frame arrived (in-flight
 	 * frames generated before the flip). */
@@ -1623,6 +1661,12 @@ export function withSuppressionFreshness(
 		readonly staleEnginePcmChunksDropped?: number;
 		readonly sendGateRejectedEvents?: number;
 		readonly sendGateLastRejection?: string | null;
+		readonly discardReasonCounts?: Readonly<Record<string, number>>;
+		readonly discardLastReason?: string | null;
+		readonly discardLastAtMs?: number | null;
+		readonly consecutiveDiscards?: number;
+		readonly anchorResyncEvents?: number;
+		readonly anchorResyncLastAtMs?: number | null;
 		readonly notEvaluated?: ShareProofNotEvaluatedSnapshot;
 	},
 ): StudioSuppressionState | null {
@@ -1651,6 +1695,12 @@ export function withSuppressionFreshness(
 			suppressionReason: 'suppression-report-missing',
 			suppressionStaleReportsDiscarded: staleReportsDiscarded,
 			suppressionIncompleteReportsDiscarded: overlays.incompleteReportsDiscarded,
+			suppressionDiscardReasonCounts: overlays.discardReasonCounts,
+			suppressionDiscardLastReason: overlays.discardLastReason ?? null,
+			suppressionDiscardLastAtMs: overlays.discardLastAtMs ?? null,
+			suppressionConsecutiveDiscards: overlays.consecutiveDiscards,
+			suppressionAnchorResyncEvents: overlays.anchorResyncEvents,
+			suppressionAnchorResyncLastAtMs: overlays.anchorResyncLastAtMs ?? null,
 			shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents,
 			audioShareLastError: overlays.audioShareLastError,
 			audioShareLastErrorStage: overlays.audioShareLastErrorStage ?? null,
@@ -1741,6 +1791,16 @@ export function withSuppressionFreshness(
 			: {}),
 		...(overlays?.incompleteReportsDiscarded != null
 			? {suppressionIncompleteReportsDiscarded: overlays.incompleteReportsDiscarded}
+			: {}),
+		...(overlays?.discardReasonCounts != null
+			? {
+					suppressionDiscardReasonCounts: overlays.discardReasonCounts,
+					suppressionDiscardLastReason: overlays.discardLastReason ?? null,
+					suppressionDiscardLastAtMs: overlays.discardLastAtMs ?? null,
+					suppressionConsecutiveDiscards: overlays.consecutiveDiscards,
+					suppressionAnchorResyncEvents: overlays.anchorResyncEvents,
+					suppressionAnchorResyncLastAtMs: overlays.anchorResyncLastAtMs ?? null,
+				}
 			: {}),
 		...(overlays?.shareDirectPcmDroppedEvents != null
 			? {shareDirectPcmDroppedEvents: overlays.shareDirectPcmDroppedEvents}
@@ -2909,6 +2969,7 @@ function parseSeparationFields(raw: Record<string, unknown>): Record<string, unk
 		'identityProbeImageMissing',
 		'identityProbeOwnPidMissing',
 		'identityProbeNoSnapshot',
+		'discordMasterOnlyFallbackFrames',
 	] as const) {
 		const value = parseSuppressionCount(raw[field]);
 		if (value != null) out[field] = value;
@@ -2925,10 +2986,15 @@ function parseSeparationFields(raw: Record<string, unknown>): Record<string, unk
 		'busFaderGainDb',
 		'fixedSendRecentPeakDb',
 		'fixedSendPeakDb',
+		'additionalSendGainDb',
+		'additionalSendPeakDb',
+		'additionalSendRecentPeakDb',
+		'additionalSendRecentWindowMs',
+		'fixedSendRecentWindowMs',
 	] as const) {
 		if (typeof raw[field] === 'number' && Number.isFinite(raw[field])) out[field] = raw[field];
 	}
-	for (const field of ['fixedStripMuted', 'additionalToBus'] as const) {
+	for (const field of ['fixedStripMuted', 'additionalToBus', 'busMuted'] as const) {
 		if (typeof raw[field] === 'boolean') out[field] = raw[field];
 	}
 	return out;
@@ -3972,6 +4038,40 @@ export class StudioEngine {
 	private lastShareProofEvalAnchorMs: number | null = null;
 	private suppressionStaleReportsDiscarded = 0;
 	private suppressionIncompleteReportsDiscarded = 0;
+	/** .94 lockout: every discard names its clause here.
+	 * Consecutive discards of complete, seq-advancing reports
+	 * re-baseline the continuity anchors (never the proof:
+	 * the resync report itself stays discarded and share
+	 * stays fail-closed until a later report passes every
+	 * clause against the new anchor). Without this, one
+	 * unfunded transition (generation advance with verdict
+	 * already None in the engine, so discarded never moved)
+	 * discarded every later report forever: hopPeaks, send
+	 * diagnostics and proof evaluations froze in main while
+	 * the engine ran, and bus-252 Master audio was dropped
+	 * whole as unproven. */
+	private suppressionDiscardReasonCounts: Record<string, number> = {};
+	private suppressionDiscardLastReason: string | null = null;
+	private suppressionDiscardLastAtMs: number | null = null;
+	private suppressionConsecutiveDiscards = 0;
+	private suppressionAnchorResyncEvents = 0;
+	private suppressionAnchorResyncLastAtMs: number | null = null;
+	/** Last diagFresh send-diag fold (wall display + mono age). */
+	private sendDiagFoldAtMs: number | null = null;
+	private sendDiagFoldMonoMs: number | null = null;
+	/** Last latency-diagnostics seq whose DIAGNOSTIC fields
+	 * (hopPeaks / capture frames / send diag) were folded.
+	 * Diagnostics fold on seq advance alone, independent of
+	 * suppression acceptance, so a proof lockout can never
+	 * freeze capture/send evidence again. */
+	private lastDiagFoldSeq: number | null = null;
+	/** Proof episode main has ACCEPTED as Proven (null =
+	 * none). Reported to the engine on the activity wire:
+	 * while it does not match the engine's current episode,
+	 * Discord PCM is Master-only bus 253, so a share-proof
+	 * lockout stops only the share component, never Master
+	 * (.94: bus-252 mix dropped whole, Master with it). */
+	private mainProofEpisode: number | null = null;
 	/** Contradictory send-gate reports discarded whole
 	 * (main-owned, cumulative across engine generations) +
 	 * last named rejection. A gate contradiction is counted
@@ -4113,6 +4213,12 @@ export class StudioEngine {
 			this.suppressionStaleReportsDiscarded,
 			{
 				incompleteReportsDiscarded: this.suppressionIncompleteReportsDiscarded,
+				discardReasonCounts: {...this.suppressionDiscardReasonCounts},
+				discardLastReason: this.suppressionDiscardLastReason,
+				discardLastAtMs: this.suppressionDiscardLastAtMs,
+				consecutiveDiscards: this.suppressionConsecutiveDiscards,
+				anchorResyncEvents: this.suppressionAnchorResyncEvents,
+				anchorResyncLastAtMs: this.suppressionAnchorResyncLastAtMs,
 				sendGateRejectedEvents: this.audioShareSendGateRejectedEvents,
 				sendGateLastRejection: this.audioShareSendGateLastRejection,
 				shareDirectPcmDroppedEvents: this.shareDirectPcmDroppedEvents,
@@ -4134,7 +4240,27 @@ export class StudioEngine {
 
 	/** Latest 1 Hz latency/retiring diagnostics snapshot. */
 	public getLatencyDiagnostics(): StudioEngineLatencyDiagnostics | null {
-		return this.latencyDiagnostics;
+		const diag = this.latencyDiagnostics;
+		if (diag == null) return null;
+		// Read-time freshness window (06 re-audit): the
+		// windowed Bus recent peak (and its window length)
+		// expire past SUPPRESSION_FRESH_MS without a fresh
+		// fold instead of reading as current forever;
+		// cumulative fallback frames / gains stay as evidence
+		// beside the explicit age + stale flag.
+		const ageMs =
+			this.sendDiagFoldMonoMs == null
+				? null
+				: Math.max(0, performance.now() - this.sendDiagFoldMonoMs);
+		const stale = ageMs == null || ageMs > SUPPRESSION_FRESH_MS;
+		return {
+			...diag,
+			sendDiagAgeMs: ageMs == null ? null : Math.round(ageMs),
+			sendDiagStale: stale,
+			...(stale
+				? {fixedSendRecentPeakDb: undefined, fixedSendRecentWindowMs: undefined, additionalSendRecentPeakDb: undefined, additionalSendRecentWindowMs: undefined}
+				: {}),
+		};
 	}
 
 	/** Cheap liveness for activity re-drive decisions (no
@@ -4197,7 +4323,7 @@ export class StudioEngine {
 			],
 			loadingSlotIds: [...this.loadingSlotIds],
 			latency: this.latency,
-			latencyDiagnostics: this.latencyDiagnostics,
+			latencyDiagnostics: this.getLatencyDiagnostics(),
 			suppression: this.getSuppressionState(),
 			lastError: binaryPath == null ? (this.lastError ?? ENGINE_NOT_FOUND_ERROR) : this.lastError,
 			fixedInputError: this.fixedInputError,
@@ -4709,6 +4835,7 @@ export class StudioEngine {
 			type: 'activity',
 			screenSeq: this.screenReportSeq,
 			...effective,
+			mainShareProofEpisode: this.mainProofEpisode,
 		});
 		if (baseJson === this.lastActivityJson) return;
 		this.gateSeqCounter += 1;
@@ -4718,6 +4845,7 @@ export class StudioEngine {
 			gateSeq,
 			screenSeq: this.screenReportSeq,
 			...effective,
+			mainShareProofEpisode: this.mainProofEpisode,
 		});
 		if (this.sendRaw(json, 'activity')) {
 			this.lastActivityJson = baseJson;
@@ -5511,6 +5639,8 @@ export class StudioEngine {
 		/** Named send-gate rejection for this report (parse
 		 * time, raw tuple); non-null discards whole + counts. */
 		readonly sendGateRejection?: string | null;
+		/** Named parse-time incompleteness (retiring tuple etc). */
+		readonly incompleteReason?: string | null;
 		readonly seq?: number;
 		readonly generation?: number;
 		readonly proofGeneration?: number;
@@ -5581,7 +5711,22 @@ export class StudioEngine {
 				this.audioShareSendGateRejectedEvents += 1;
 				this.audioShareSendGateLastRejection = report.sendGateRejection;
 			}
-			this.noteIncompleteSuppressionReport();
+			this.noteSuppressionDiscard(
+				report.sendGateRejection != null
+					? 'send-gate-rejection'
+					: (report.incompleteReason ??
+						(!report.complete
+							? 'report-incomplete'
+							: report.seq == null ||
+								  report.generation == null ||
+								  report.proofGeneration == null ||
+								  report.proofEpisode == null ||
+								  report.emittedAtMs == null
+								? 'report-missing-fields'
+								: 'future-emission-stamp')),
+				report,
+				false,
+			);
 			return false;
 		}
 		// Forward seq gap: reports between the last seen seq
@@ -5599,7 +5744,7 @@ export class StudioEngine {
 		) {
 			this.lastSuppressionSeenSeq = report.seq;
 			this.suppressionStaleReportsDiscarded += 1;
-			this.noteIncompleteSuppressionReport();
+			this.noteSuppressionDiscard('seq-gap', report, false);
 			return false;
 		}
 		// A report from a process already asked to stop is
@@ -5609,7 +5754,7 @@ export class StudioEngine {
 		// process while its PCM is already being dropped.
 		if (this.stoppingChild != null && this.stoppingChild === this.child) {
 			this.suppressionIncompleteReportsDiscarded += 1;
-			this.noteIncompleteSuppressionReport();
+			this.noteSuppressionDiscard('stopping-engine', report, false);
 			return false;
 		}
 		// Duplicate seq, different material content: not a
@@ -5626,7 +5771,7 @@ export class StudioEngine {
 			report.fingerprint !== this.lastSuppressionReportFingerprint
 		) {
 			this.suppressionStaleReportsDiscarded += 1;
-			this.noteIncompleteSuppressionReport();
+			this.noteSuppressionDiscard('duplicate-seq-contradiction', report, false);
 			return false;
 		}
 		const regresses =
@@ -5641,6 +5786,18 @@ export class StudioEngine {
 			report.counters.some(([value, raw]) => value != null && value < raw);
 		if (regresses) {
 			this.suppressionStaleReportsDiscarded += 1;
+			const regressReason =
+				this.lastSuppressionReportSeq != null && report.seq <= this.lastSuppressionReportSeq
+					? 'seq-regression'
+					: this.lastSuppressionGeneration != null &&
+						  report.generation < this.lastSuppressionGeneration
+						? 'suppression-generation-regression'
+						: this.lastShareProofGeneration != null &&
+							  report.proofGeneration < this.lastShareProofGeneration
+							? 'proof-generation-regression'
+							: report.counters.some(([value, raw]) => value != null && value < raw)
+								? 'counter-regression'
+								: 'emission-stamp-regression';
 			// A regressing report whose seq still ADVANCES is
 			// newer contradictory evidence (generation, episode,
 			// a cumulative counter or the emission stamp moved
@@ -5653,12 +5810,13 @@ export class StudioEngine {
 			// changes nothing (the stored tuple already
 			// supersedes it; a duplicate seq with different
 			// content is handled above).
-			if (
+			this.noteSuppressionDiscard(
+				regressReason,
+				report,
+				false,
 				this.lastSuppressionReportSeq == null ||
-				report.seq > this.lastSuppressionReportSeq
-			) {
-				this.noteIncompleteSuppressionReport();
-			}
+					report.seq > this.lastSuppressionReportSeq,
+			);
 			if (
 				this.lastSuppressionSeenSeq == null ||
 				report.seq > this.lastSuppressionSeenSeq
@@ -5697,7 +5855,14 @@ export class StudioEngine {
 				this.lastSuppressionSeenSeq = report.seq;
 			}
 			this.suppressionIncompleteReportsDiscarded += 1;
-			this.noteIncompleteSuppressionReport();
+			this.noteSuppressionDiscard(
+				this.lastShareProofGeneration != null &&
+					report.proofGeneration > this.lastShareProofGeneration
+					? 'proof-generation-without-episode-advance'
+					: 'proof-code-without-episode-advance',
+				report,
+				true,
+			);
 			return false;
 		}
 		// Transition counter relations: within-tuple checks
@@ -5746,181 +5911,35 @@ export class StudioEngine {
 				report.proofGeneration > this.lastShareProofGeneration;
 			const prevVerdict = this.lastSuppressionVerdict;
 			const verdict = report.verdict ?? null;
-			const transitionBroken =
-				// An evaluated verdict landing is an evaluation
-				// (proof-stale expiry and clearing to
-				// not-evaluated are the two non-evaluation
-				// transitions); blocked/resumed transitions
-				// are evaluations too, counted in aggregate
-				// for interim flips between accepted reports.
-				(codeChanged &&
-					codeEvaluated &&
-					code !== 'proof-stale' &&
-					evaluationsDelta < 1) ||
-				blockedDelta + resumedDelta > evaluationsDelta ||
-				// Each stale expiry after the first needs a
-				// re-proving evaluation between expiries.
-				staleDelta > evaluationsDelta + 1 ||
-				(codeChanged &&
-					codeEvaluated &&
-					code !== 'proven' &&
-					code !== 'proof-stale' &&
-					blockedDelta < 1) ||
-				(codeChanged && code === 'proof-stale' && staleDelta < 1) ||
-				(prevCode != null &&
-					prevCode !== 'proven' &&
-					prevCode !== 'not-evaluated' &&
-					prevCode !== 'proof-stale' &&
-					code === 'proven' &&
-					resumedDelta < 1) ||
-				// Clearing an evaluated verdict, or advancing
-				// the proof generation past one, discards it
-				// in the same lock acquisition; re-proving
-				// under the new generation is an evaluation.
-				(((codeChanged && code === 'not-evaluated') || generationAdvanced) &&
-					prevEvaluated &&
-					discardedDelta < 1) ||
-				(generationAdvanced && codeEvaluated && evaluationsDelta < 1) ||
-				(prevVerdict === 'none' &&
-					verdict != null &&
-					verdict !== 'none' &&
-					delta(values.started, this.suppressionCounterRaw.started) < 1) ||
-				(prevVerdict != null &&
-					prevVerdict !== 'none' &&
-					verdict === 'none' &&
-					delta(values.released, this.suppressionCounterRaw.released) < 1) ||
-				(prevVerdict != null &&
-					prevVerdict !== 'unproven' &&
-					verdict === 'unproven' &&
-					delta(values.unproven, this.suppressionCounterRaw.unproven) < 1) ||
-				// Overlap exclusion start/release moves its
-				// named counter in the same tick.
-				(this.lastOverlapExcluded === false &&
-					report.overlapExcluded === true &&
-					delta(values.overlapStarted, this.suppressionCounterRaw.overlapStarted) < 1) ||
-				(this.lastOverlapExcluded === true &&
-					report.overlapExcluded === false &&
-					delta(values.overlapReleased, this.suppressionCounterRaw.overlapReleased) < 1) ||
-				// A suppression episode starting or releasing
-				// flips the identity/route base key (direct
-				// track in force, excluded ids, suppressed
-				// flag), so the suppression generation moves
-				// with it. Started/released churn with the
-				// generation standing still is counter motion
-				// no transition produced.
-				((delta(values.started, this.suppressionCounterRaw.started) > 0 ||
-					delta(values.released, this.suppressionCounterRaw.released) > 0) &&
-					this.lastSuppressionGeneration != null &&
-					report.generation <= this.lastSuppressionGeneration) ||
-				(this.lastShareCaptureLive === false &&
-					report.captureLive === true &&
-					attemptsDelta < 1) ||
-				// A stopping capture is retiring: it can never
-				// become the direct capture again, and no
-				// replacement spawns beside an unproven stop.
-				// Direct-live after stopping therefore needs a
-				// new spawn attempt since the stopping report;
-				// without one the live claim has no capture
-				// behind it.
-				(this.lastShareCaptureStopping === true &&
-					report.directLive === true &&
-					attemptsDelta < 1) ||
-				// The episode advances only on an effective
-				// verdict transition or a proof-generation
-				// change. Same code, same generation and every
-				// transition counter (blocked/resumed/stale/
-				// discarded) unmoved means no transition was
-				// observed, however many same-verdict
-				// re-evaluations landed: an episode jump there
-				// re-stamps PCM with an episode no verdict
-				// produced (the aggregate bound below let
-				// 250 ms re-evaluations fund the jump).
-				(report.proofEpisode >
-					(this.lastShareProofEpisodeRaw ?? report.proofEpisode) &&
-					!codeChanged &&
-					!generationAdvanced &&
-					blockedDelta <= 0 &&
-					resumedDelta <= 0 &&
-					staleDelta <= 0 &&
-					discardedDelta <= 0) ||
-				// Proof-stop delta between diagnostics cannot
-				// exceed the reaped-join delta (same reap
-				// increments both); see lastDiagProofStops.
-				(report.retiringReaped != null &&
-					this.lastDiagRetiringReaped != null &&
-					this.lastDiagProofStops != null &&
-					values.proofStops != null &&
-					values.proofStops - this.lastDiagProofStops >
-						report.retiringReaped - this.lastDiagRetiringReaped) ||
-				// Every spawn failure is a spawn attempt.
-				failuresDelta > attemptsDelta ||
-				// A retiring stop pending age only grows while
-				// no join is reaped: the oldest unfinished
-				// thread either stays oldest (age grows with
-				// the monotonic clock) or finishes and is
-				// reaped (reaped counter moves, next-oldest
-				// may surface younger). A younger pending age
-				// against the fixed anchor with reaped unmoved
-				// resets the unproven-stop deadline evidence.
-				(report.retiringReaped != null &&
-					this.lastDiagRetiringReaped != null &&
-					report.retiringReaped <= this.lastDiagRetiringReaped &&
-					((report.retiringPendingMs != null &&
-						this.lastDiagRetiringPendingAnchorMs != null &&
-						report.retiringPendingMs - performance.now() <
-							this.lastDiagRetiringPendingAnchorMs - 500) ||
-						(report.sharePendingMs != null &&
-							this.lastDiagSharePendingAnchorMs != null &&
-							report.sharePendingMs - performance.now() <
-								this.lastDiagSharePendingAnchorMs - 500))) ||
-				// Proof age without a new evaluation is measured
-				// from the same instant, so emission-minus-age
-				// (the evaluation anchor) must not drift
-				// forward while the evaluations counter is
-				// unmoved. The anchor is fixed, not per-report,
-				// so small rejuvenations cannot accumulate;
-				// 10 ms covers tick-processing skew between the
-				// age sample and the emission stamp. An age
-				// that rejuvenates, or grows slower than the
-				// emission clock, extends the Proven deadline
-				// on fabricated freshness and forwarded
-				// bus-2/252 PCM past it.
-				(evaluationsDelta <= 0 &&
-					report.proofAgeMs != null &&
-					(emittedMonoMs != null
-						? this.lastShareProofEvalAnchorMonoMs != null &&
-							emittedMonoMs - report.proofAgeMs >
-								this.lastShareProofEvalAnchorMonoMs + 10
-						: this.lastShareProofEvalAnchorMs != null &&
-							report.emittedAtMs - report.proofAgeMs >
-								this.lastShareProofEvalAnchorMs + 10)) ||
-				// The episode advances only on an effective
-				// verdict transition or a proof-generation
-				// change, and each such advance is funded by
-				// a named transition counter, never by
-				// same-verdict re-evaluations (250 ms cadence)
-				// or discarded watcher verdicts: proven ->
-				// blocked and blocked -> blocked move blocked,
-				// blocked -> proven moves resumed, entering
-				// and leaving proof-stale are funded by the
-				// stale entry (two advances per expiry),
-				// clearing to not-evaluated and re-proving
-				// under a new identity are funded by the
-				// generation advance (two per identity), and
-				// a first entry to proven from the previous
-				// not-evaluated / proof-stale state is the
-				// one unfunded advance. An episode jump
-				// beyond that sum stamps PCM with an episode
-				// no transition produced.
-				report.proofEpisode -
-					(this.lastShareProofEpisodeRaw ?? report.proofEpisode) >
-					blockedDelta +
-						resumedDelta +
-						2 * staleDelta +
-						2 *
-							(report.proofGeneration -
-								(this.lastShareProofGeneration ?? report.proofGeneration)) +
-						(prevCode === 'not-evaluated' || prevCode === 'proof-stale' ? 1 : 0);
+			// Named clauses (.94): the first broken clause is
+			// the discard reason code, counted and displayed;
+			// a bare boolean hid which invariant locked out.
+			const transitionClauses: ReadonlyArray<readonly [string, boolean]> = [
+				['transition-evaluated-without-evaluation', (codeChanged && codeEvaluated && code !== 'proof-stale' && evaluationsDelta < 1)],
+				['transition-blocked-resumed-exceed-evaluations', blockedDelta + resumedDelta > evaluationsDelta],
+				['transition-stale-exceeds-evaluations', staleDelta > evaluationsDelta + 1],
+				['transition-blocked-without-blocked-counter', (codeChanged && codeEvaluated && code !== 'proven' && code !== 'proof-stale' && blockedDelta < 1)],
+				['transition-proof-stale-without-stale-counter', (codeChanged && code === 'proof-stale' && staleDelta < 1)],
+				['transition-resumed-without-resumed-counter', (prevCode != null && prevCode !== 'proven' && prevCode !== 'not-evaluated' && prevCode !== 'proof-stale' && code === 'proven' && resumedDelta < 1)],
+				['transition-generation-advance-unfunded-discarded', (((codeChanged && code === 'not-evaluated') || generationAdvanced) && prevEvaluated && discardedDelta < 1)],
+				['transition-generation-advance-without-evaluation', (generationAdvanced && codeEvaluated && evaluationsDelta < 1)],
+				['transition-started-without-started-counter', (prevVerdict === 'none' && verdict != null && verdict !== 'none' && delta(values.started, this.suppressionCounterRaw.started) < 1)],
+				['transition-released-without-released-counter', (prevVerdict != null && prevVerdict !== 'none' && verdict === 'none' && delta(values.released, this.suppressionCounterRaw.released) < 1)],
+				['transition-unproven-without-unproven-counter', (prevVerdict != null && prevVerdict !== 'unproven' && verdict === 'unproven' && delta(values.unproven, this.suppressionCounterRaw.unproven) < 1)],
+				['transition-overlap-started-without-counter', (this.lastOverlapExcluded === false && report.overlapExcluded === true && delta(values.overlapStarted, this.suppressionCounterRaw.overlapStarted) < 1)],
+				['transition-overlap-released-without-counter', (this.lastOverlapExcluded === true && report.overlapExcluded === false && delta(values.overlapReleased, this.suppressionCounterRaw.overlapReleased) < 1)],
+				['transition-suppression-churn-without-generation', ((delta(values.started, this.suppressionCounterRaw.started) > 0 || delta(values.released, this.suppressionCounterRaw.released) > 0) && this.lastSuppressionGeneration != null && report.generation <= this.lastSuppressionGeneration)],
+				['transition-capture-live-without-spawn-attempt', (this.lastShareCaptureLive === false && report.captureLive === true && attemptsDelta < 1)],
+				['transition-direct-live-after-stopping-without-spawn', (this.lastShareCaptureStopping === true && report.directLive === true && attemptsDelta < 1)],
+				['transition-episode-advance-unfunded', (report.proofEpisode > (this.lastShareProofEpisodeRaw ?? report.proofEpisode) && !codeChanged && !generationAdvanced && blockedDelta <= 0 && resumedDelta <= 0 && staleDelta <= 0 && discardedDelta <= 0)],
+				['transition-proof-stops-exceed-reaped', (report.retiringReaped != null && this.lastDiagRetiringReaped != null && this.lastDiagProofStops != null && values.proofStops != null && values.proofStops - this.lastDiagProofStops > report.retiringReaped - this.lastDiagRetiringReaped)],
+				['transition-spawn-failures-exceed-attempts', failuresDelta > attemptsDelta],
+				['transition-retiring-pending-rejuvenated', (report.retiringReaped != null && this.lastDiagRetiringReaped != null && report.retiringReaped <= this.lastDiagRetiringReaped && ((report.retiringPendingMs != null && this.lastDiagRetiringPendingAnchorMs != null && report.retiringPendingMs - performance.now() < this.lastDiagRetiringPendingAnchorMs - 500) || (report.sharePendingMs != null && this.lastDiagSharePendingAnchorMs != null && report.sharePendingMs - performance.now() < this.lastDiagSharePendingAnchorMs - 500)))],
+				['transition-proof-age-rejuvenated', (evaluationsDelta <= 0 && report.proofAgeMs != null && (emittedMonoMs != null ? this.lastShareProofEvalAnchorMonoMs != null && emittedMonoMs - report.proofAgeMs > this.lastShareProofEvalAnchorMonoMs + 10 : this.lastShareProofEvalAnchorMs != null && report.emittedAtMs - report.proofAgeMs > this.lastShareProofEvalAnchorMs + 10))],
+				['transition-episode-jump-exceeds-funding', report.proofEpisode - (this.lastShareProofEpisodeRaw ?? report.proofEpisode) > blockedDelta + resumedDelta + 2 * staleDelta + 2 * (report.proofGeneration - (this.lastShareProofGeneration ?? report.proofGeneration)) + (prevCode === 'not-evaluated' || prevCode === 'proof-stale' ? 1 : 0)],
+			];
+			const transitionBrokenClause = transitionClauses.find(([, broken]) => broken)?.[0] ?? null;
+			const transitionBroken = transitionBrokenClause != null;
 			if (transitionBroken) {
 				if (
 					this.lastSuppressionSeenSeq == null ||
@@ -5929,10 +5948,11 @@ export class StudioEngine {
 					this.lastSuppressionSeenSeq = report.seq;
 				}
 				this.suppressionIncompleteReportsDiscarded += 1;
-				this.noteIncompleteSuppressionReport();
+				this.noteSuppressionDiscard(transitionBrokenClause ?? 'transition-broken', report, true);
 				return false;
 			}
 		}
+		this.suppressionConsecutiveDiscards = 0;
 		this.lastSuppressionReportSeq = report.seq;
 		this.lastSuppressionSeenSeq = report.seq;
 		this.lastSuppressionGeneration = report.generation;
@@ -6009,7 +6029,120 @@ export class StudioEngine {
 				this.lastShareProofEvalAnchorMs = report.emittedAtMs - report.proofAgeMs;
 			}
 		}
+		// Discord fallback contract: only an ACCEPTED Proven
+		// episode authorizes the engine's bus-252 share mix;
+		// anything else keeps Discord on Master-only 253.
+		const nextMainProofEpisode = report.proofCode === 'proven' ? report.proofEpisode : null;
+		if (nextMainProofEpisode !== this.mainProofEpisode) {
+			this.mainProofEpisode = nextMainProofEpisode;
+			this.sendActivity();
+		}
 		return true;
+	}
+
+	/** Count one named discard, downgrade stored proof
+	 * (fail-closed), and after 3 consecutive discards of
+	 * complete seq-advancing reports re-baseline ONLY the
+	 * continuity anchors. The resync report itself is not
+	 * accepted and proves nothing; the next report must
+	 * pass every clause against the new anchor. */
+	private noteSuppressionDiscard(
+		reason: string,
+		report: {
+			readonly complete: boolean;
+			readonly seq?: number;
+			readonly generation?: number;
+			readonly proofGeneration?: number;
+			readonly proofEpisode?: number;
+			readonly proofCode?: string;
+			readonly verdict?: string;
+			readonly captureLive?: boolean;
+			readonly captureStopping?: boolean;
+			readonly overlapExcluded?: boolean;
+			readonly retiringReaped?: number;
+			readonly fingerprint?: string;
+			readonly emittedAtMs?: number;
+			readonly emittedMonoMs?: number;
+			readonly counterValues: {
+				readonly started?: number; readonly released?: number; readonly unproven?: number;
+				readonly overlapStarted?: number; readonly overlapReleased?: number;
+				readonly evaluations?: number; readonly blocked?: number; readonly resumed?: number;
+				readonly stale?: number; readonly discarded?: number;
+				readonly spawnAttempts?: number; readonly spawnFailures?: number; readonly proofStops?: number;
+			};
+		},
+		resyncEligible: boolean,
+		downgrade = true,
+	): void {
+		this.suppressionDiscardReasonCounts[reason] =
+			(this.suppressionDiscardReasonCounts[reason] ?? 0) + 1;
+		this.suppressionDiscardLastReason = reason;
+		this.suppressionDiscardLastAtMs = Date.now();
+		this.suppressionConsecutiveDiscards += 1;
+		if (downgrade) this.noteIncompleteSuppressionReport();
+		if (
+			!resyncEligible ||
+			this.suppressionConsecutiveDiscards < 3 ||
+			!report.complete ||
+			report.seq == null ||
+			report.generation == null ||
+			report.proofGeneration == null ||
+			report.proofEpisode == null ||
+			report.emittedAtMs == null ||
+			(this.lastSuppressionSeenSeq != null && report.seq !== this.lastSuppressionSeenSeq)
+		) {
+			return;
+		}
+		this.suppressionAnchorResyncEvents += 1;
+		this.suppressionAnchorResyncLastAtMs = Date.now();
+		this.suppressionConsecutiveDiscards = 0;
+		this.lastSuppressionReportSeq = report.seq;
+		this.lastSuppressionGeneration = report.generation;
+		this.lastShareProofGeneration = report.proofGeneration;
+		this.lastShareProofEpisodeRaw = report.proofEpisode;
+		this.lastSuppressionEmittedAtMs = report.emittedAtMs;
+		if (report.emittedMonoMs != null) this.lastSuppressionEmittedMonoMs = report.emittedMonoMs;
+		this.lastSuppressionReportFingerprint = report.fingerprint ?? null;
+		this.lastShareProofCode = report.proofCode ?? null;
+		this.lastSuppressionVerdict = report.verdict ?? null;
+		this.lastOverlapExcluded = report.overlapExcluded ?? null;
+		this.lastShareCaptureLive = report.captureLive ?? null;
+		this.lastShareCaptureStopping = report.captureStopping ?? null;
+		this.lastDiagProofStops = report.counterValues.proofStops ?? null;
+		this.lastDiagRetiringReaped = report.retiringReaped ?? null;
+		this.lastDiagRetiringPendingAnchorMs = null;
+		this.lastDiagSharePendingAnchorMs = null;
+		this.lastShareProofEvalAnchorMs = null;
+		this.lastShareProofEvalAnchorMonoMs = null;
+		const v = report.counterValues;
+		const setRaw = <T extends Record<string, number>>(
+			raw: T, seen: Record<string, boolean>, key: string, value: number | undefined,
+		): void => {
+			if (value != null) { (raw as Record<string, number>)[key] = value; seen[key] = true; }
+		};
+		setRaw(this.suppressionCounterRaw, this.suppressionCounterSeen, 'started', v.started);
+		setRaw(this.suppressionCounterRaw, this.suppressionCounterSeen, 'released', v.released);
+		setRaw(this.suppressionCounterRaw, this.suppressionCounterSeen, 'unproven', v.unproven);
+		setRaw(this.suppressionCounterRaw, this.suppressionCounterSeen, 'overlapStarted', v.overlapStarted);
+		setRaw(this.suppressionCounterRaw, this.suppressionCounterSeen, 'overlapReleased', v.overlapReleased);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'evaluations', v.evaluations);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'blocked', v.blocked);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'resumed', v.resumed);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'stale', v.stale);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'discarded', v.discarded);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'spawnAttempts', v.spawnAttempts);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'spawnFailures', v.spawnFailures);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'proofStops', v.proofStops);
+		setRaw(this.shareProofCounterRaw, this.shareProofCounterSeen, 'episode', report.proofEpisode);
+		if (report.retiringReaped != null) {
+			this.retiringReapedRaw = report.retiringReaped;
+			this.retiringReapedSeen = true;
+		}
+		// Proof stays fail-closed: no accepted episode.
+		if (this.mainProofEpisode != null) {
+			this.mainProofEpisode = null;
+			this.sendActivity();
+		}
 	}
 
 	/** Counter pairs (reported, last raw) for regression checks. */
@@ -6147,6 +6280,10 @@ export class StudioEngine {
 	 * unknown (absent), never a fabricated stop proof.
 	 */
 	private noteIncompleteSuppressionReport(): void {
+		if (this.mainProofEpisode != null) {
+			this.mainProofEpisode = null;
+			this.sendActivity();
+		}
 		const previous = this.suppression;
 		if (
 			previous != null &&
@@ -6264,6 +6401,9 @@ export class StudioEngine {
 		this.lastDiagRetiringPendingAnchorMs = null;
 		this.lastDiagSharePendingAnchorMs = null;
 		this.lastShareProofEvalAnchorMs = null;
+		this.suppressionConsecutiveDiscards = 0;
+		this.lastDiagFoldSeq = null;
+		this.mainProofEpisode = null;
 		// Fold the dead generation's raw counters into the
 		// cumulative base NOW. Regression detection alone
 		// undercounts when the new process's first accepted
@@ -7019,6 +7159,13 @@ export class StudioEngine {
 					fixedSendPeakDb: event.fixedSendPeakDb,
 					fixedStripMuted: event.fixedStripMuted,
 					additionalToBus: event.additionalToBus,
+					busMuted: event.busMuted,
+					additionalSendGainDb: event.additionalSendGainDb,
+					additionalSendPeakDb: event.additionalSendPeakDb,
+					additionalSendRecentPeakDb: event.additionalSendRecentPeakDb,
+					additionalSendRecentWindowMs: event.additionalSendRecentWindowMs,
+					discordMasterOnlyFallbackFrames: event.discordMasterOnlyFallbackFrames,
+					fixedSendRecentWindowMs: event.fixedSendRecentWindowMs,
 					audioShareProofStopEvents: proofCounters.proofStops,
 					audioShareProofEpisode: proofCounters.episode,
 					suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
@@ -7076,6 +7223,34 @@ export class StudioEngine {
 				// (old engine) is latency-only and always accepted
 				// as such; it never touches suppression state.
 				const suppressionReportPresent = event.suppressionReportPresent === true;
+				// Diagnostic fold is independent of suppression
+				// acceptance (.94): hopPeaks / capture frames /
+				// send diagnostics / counter displays fold on
+				// seq advance alone, so a proof lockout cannot
+				// freeze them. Proof/suppression fields below
+				// still require reportAccepted, and anchor
+				// counter raws never move here (transition
+				// funding deltas stay against accepted raws).
+				const diagSeq = event.suppressionReportSeq;
+				const diagFresh =
+					!suppressionReportPresent ||
+					(diagSeq != null &&
+						(this.lastDiagFoldSeq == null || diagSeq > this.lastDiagFoldSeq));
+				if (diagFresh && diagSeq != null) this.lastDiagFoldSeq = diagSeq;
+				// Freshness stamp moves only on a diagFresh fold
+				// that actually carries send-diag values; a
+				// discarded/carryover report never re-stamps the
+				// retained Bus recent / fallback values as fresh.
+				if (
+					diagFresh &&
+					(event.fixedSendRecentPeakDb != null ||
+						event.additionalSendRecentPeakDb != null ||
+						event.discordMasterOnlyFallbackFrames != null ||
+						event.busFaderGainDb != null)
+				) {
+					this.sendDiagFoldAtMs = Date.now();
+					this.sendDiagFoldMonoMs = performance.now();
+				}
 				const reportAccepted =
 					!suppressionReportPresent ||
 					this.acceptSuppressionReport({
@@ -7087,6 +7262,11 @@ export class StudioEngine {
 						complete:
 							event.suppressionReportComplete === true &&
 							retiringDiagnosticsConsistent(event),
+						incompleteReason:
+							event.suppressionReportComplete === true &&
+							!retiringDiagnosticsConsistent(event)
+								? 'retiring-diagnostics-inconsistent'
+								: null,
 						sendGateRejection: event.audioShareSendGateRejection ?? null,
 						seq: event.suppressionReportSeq,
 						generation: event.suppressionGeneration,
@@ -7147,94 +7327,98 @@ export class StudioEngine {
 				// count is cumulative across engine processes
 				// (base folded on discard, raw never regresses).
 				const prevDiag = this.latencyDiagnostics;
-				if (reportAccepted && event.retiringCaptureReapedEvents != null) {
+				if (diagFresh && event.retiringCaptureReapedEvents != null && reportAccepted) {
 					this.retiringReapedSeen = true;
 					this.retiringReapedRaw = Math.max(
 						this.retiringReapedRaw,
 						event.retiringCaptureReapedEvents,
 					);
 				}
-				const retiringReapedEvents = this.retiringReapedSeen
-					? this.retiringReapedBase + this.retiringReapedRaw
-					: undefined;
+				const retiringReapedEvents = Math.max(
+					prevDiag?.retiringCaptureReapedEvents ?? 0,
+					this.retiringReapedSeen ? this.retiringReapedBase + this.retiringReapedRaw : 0,
+					diagFresh && event.retiringCaptureReapedEvents != null
+						? this.retiringReapedBase + event.retiringCaptureReapedEvents
+						: 0,
+				) || undefined;
 				this.latencyDiagnostics = {
 					tickLateMs: event.tickLateMs,
 					captureRingMs: event.captureRingMs,
 					captureRingMicMs: event.captureRingMicMs,
 					captureRingInputMs: event.captureRingInputMs,
 					engineProcessMsMax: event.engineProcessMsMax,
-					...(reportAccepted && event.hopPeaks != null ? {hopPeaks: event.hopPeaks} : prevDiag?.hopPeaks != null ? {hopPeaks: prevDiag.hopPeaks} : {}),
-					...(reportAccepted && event.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: event.pcmWriterDroppedBlocks} : prevDiag?.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: prevDiag.pcmWriterDroppedBlocks} : {}),
-					...(reportAccepted && event.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: event.pcmWriterDroppedBytes} : prevDiag?.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: prevDiag.pcmWriterDroppedBytes} : {}),
+					...(diagFresh && event.hopPeaks != null ? {hopPeaks: event.hopPeaks} : prevDiag?.hopPeaks != null ? {hopPeaks: prevDiag.hopPeaks} : {}),
+					...(diagFresh && event.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: event.pcmWriterDroppedBlocks} : prevDiag?.pcmWriterDroppedBlocks != null ? {pcmWriterDroppedBlocks: prevDiag.pcmWriterDroppedBlocks} : {}),
+					...(diagFresh && event.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: event.pcmWriterDroppedBytes} : prevDiag?.pcmWriterDroppedBytes != null ? {pcmWriterDroppedBytes: prevDiag.pcmWriterDroppedBytes} : {}),
 					// Cumulative counters obey the same acceptance as
 					// capture counters: a discarded report must not
 					// move them backwards or make them vanish.
-					...(reportAccepted && event.tickLateCount != null
+					...(diagFresh && event.tickLateCount != null
 						? {tickLateCount: event.tickLateCount}
 						: prevDiag?.tickLateCount != null
 							? {tickLateCount: prevDiag.tickLateCount}
 							: {}),
-					...(reportAccepted && event.tickLateTotalMs != null
+					...(diagFresh && event.tickLateTotalMs != null
 						? {tickLateTotalMs: event.tickLateTotalMs}
 						: prevDiag?.tickLateTotalMs != null
 							? {tickLateTotalMs: prevDiag.tickLateTotalMs}
 							: {}),
-					...(reportAccepted && event.tickLateLostTicks != null
+					...(diagFresh && event.tickLateLostTicks != null
 						? {tickLateLostTicks: event.tickLateLostTicks}
 						: prevDiag?.tickLateLostTicks != null
 							? {tickLateLostTicks: prevDiag.tickLateLostTicks}
 							: {}),
-					...(reportAccepted && event.editorLoadAttempts != null
+					...(diagFresh && event.editorLoadAttempts != null
 						? {editorLoadAttempts: event.editorLoadAttempts}
 						: prevDiag?.editorLoadAttempts != null
 							? {editorLoadAttempts: prevDiag.editorLoadAttempts}
 							: {}),
-					...(reportAccepted && event.editorLoadAttemptEvictions != null
+					...(diagFresh && event.editorLoadAttemptEvictions != null
 						? {editorLoadAttemptEvictions: event.editorLoadAttemptEvictions}
 						: prevDiag?.editorLoadAttemptEvictions != null
 							? {editorLoadAttemptEvictions: prevDiag.editorLoadAttemptEvictions}
 							: {}),
-					...(reportAccepted && event.fixedCaptureFrames != null
-						? {fixedCaptureFrames: event.fixedCaptureFrames}
+					...(diagFresh && event.fixedCaptureFrames != null
+						? {fixedCaptureFrames: Math.max(prevDiag?.fixedCaptureFrames ?? 0, event.fixedCaptureFrames)}
 						: prevDiag?.fixedCaptureFrames != null
 							? {fixedCaptureFrames: prevDiag.fixedCaptureFrames}
 							: {}),
-					...(reportAccepted && event.fixedCaptureAgeMs !== undefined
+					...(diagFresh && event.fixedCaptureAgeMs !== undefined
 						? {fixedCaptureAgeMs: event.fixedCaptureAgeMs}
 						: prevDiag?.fixedCaptureAgeMs !== undefined
 							? {fixedCaptureAgeMs: prevDiag.fixedCaptureAgeMs}
 							: {}),
-					...(reportAccepted && event.fixedCaptureStalled != null
+					...(diagFresh && event.fixedCaptureStalled != null
 						? {fixedCaptureStalled: event.fixedCaptureStalled}
 						: prevDiag?.fixedCaptureStalled != null
 							? {fixedCaptureStalled: prevDiag.fixedCaptureStalled}
 							: {}),
-					...(reportAccepted && event.additionalCaptureFrames != null
-						? {additionalCaptureFrames: event.additionalCaptureFrames}
+					...(diagFresh && event.additionalCaptureFrames != null
+						? {additionalCaptureFrames: Math.max(prevDiag?.additionalCaptureFrames ?? 0, event.additionalCaptureFrames)}
 						: prevDiag?.additionalCaptureFrames != null
 							? {additionalCaptureFrames: prevDiag.additionalCaptureFrames}
 							: {}),
-					...(reportAccepted && event.additionalCaptureAgeMs !== undefined
+					...(diagFresh && event.additionalCaptureAgeMs !== undefined
 						? {additionalCaptureAgeMs: event.additionalCaptureAgeMs}
 						: prevDiag?.additionalCaptureAgeMs !== undefined
 							? {additionalCaptureAgeMs: prevDiag.additionalCaptureAgeMs}
 							: {}),
-					...(reportAccepted && event.additionalCaptureStalled != null
+					...(diagFresh && event.additionalCaptureStalled != null
 						? {additionalCaptureStalled: event.additionalCaptureStalled}
 						: prevDiag?.additionalCaptureStalled != null
 							? {additionalCaptureStalled: prevDiag.additionalCaptureStalled}
 							: {}),
-					...(reportAccepted && event.shareCaptureFrames != null
-						? {shareCaptureFrames: event.shareCaptureFrames}
+					...(diagFresh && event.shareCaptureFrames != null
+						? {shareCaptureFrames: Math.max(prevDiag?.shareCaptureFrames ?? 0, event.shareCaptureFrames)}
 						: prevDiag?.shareCaptureFrames != null
 							? {shareCaptureFrames: prevDiag.shareCaptureFrames}
 							: {}),
-					...(reportAccepted && event.shareCaptureAgeMs !== undefined
+					...(diagFresh && event.shareCaptureAgeMs !== undefined
 						? {shareCaptureAgeMs: event.shareCaptureAgeMs}
 						: prevDiag?.shareCaptureAgeMs !== undefined
 							? {shareCaptureAgeMs: prevDiag.shareCaptureAgeMs}
 							: {}),
-					...(reportAccepted && event.retiringCaptureCount != null
+					...(diagFresh && event.retiringCaptureCount != null
 						? {retiringCaptureCount: event.retiringCaptureCount}
 						: prevDiag?.retiringCaptureCount != null
 							? {retiringCaptureCount: prevDiag.retiringCaptureCount}
@@ -7252,32 +7436,32 @@ export class StudioEngine {
 						: prevDiag?.retiringCapturePendingMs !== undefined
 							? {retiringCapturePendingMs: prevDiag.retiringCapturePendingMs}
 							: {}),
-					...(reportAccepted && event.retiringCaptureSource !== undefined
+					...(diagFresh && event.retiringCaptureSource !== undefined
 						? {retiringCaptureSource: event.retiringCaptureSource}
 						: prevDiag?.retiringCaptureSource !== undefined
 							? {retiringCaptureSource: prevDiag.retiringCaptureSource}
 							: {}),
-					...(reportAccepted && event.retiringNoSendSources != null
+					...(diagFresh && event.retiringNoSendSources != null
 						? {retiringNoSendSources: event.retiringNoSendSources}
 						: prevDiag?.retiringNoSendSources != null
 							? {retiringNoSendSources: prevDiag.retiringNoSendSources}
 							: {}),
-					...(reportAccepted && event.retiringEpisodeEvents != null
+					...(diagFresh && event.retiringEpisodeEvents != null
 						? {retiringEpisodeEvents: event.retiringEpisodeEvents}
 						: prevDiag?.retiringEpisodeEvents != null
 							? {retiringEpisodeEvents: prevDiag.retiringEpisodeEvents}
 							: {}),
-					...(reportAccepted && event.retiringExpiryEvents != null
+					...(diagFresh && event.retiringExpiryEvents != null
 						? {retiringExpiryEvents: event.retiringExpiryEvents}
 						: prevDiag?.retiringExpiryEvents != null
 							? {retiringExpiryEvents: prevDiag.retiringExpiryEvents}
 							: {}),
-					...(reportAccepted && event.retiringRecoveryEvents != null
+					...(diagFresh && event.retiringRecoveryEvents != null
 						? {retiringRecoveryEvents: event.retiringRecoveryEvents}
 						: prevDiag?.retiringRecoveryEvents != null
 							? {retiringRecoveryEvents: prevDiag.retiringRecoveryEvents}
 							: {}),
-					...(reportAccepted && event.retiringDiscardedEvents != null
+					...(diagFresh && event.retiringDiscardedEvents != null
 						? {retiringDiscardedEvents: event.retiringDiscardedEvents}
 						: prevDiag?.retiringDiscardedEvents != null
 							? {retiringDiscardedEvents: prevDiag.retiringDiscardedEvents}
@@ -7328,9 +7512,9 @@ export class StudioEngine {
 					...(reportAccepted && event.suppressionReportSeq != null
 						? {suppressionReportSeq: event.suppressionReportSeq}
 						: {}),
-					suppressionStartedEvents: suppressionDiagCounters.started,
-					suppressionReleasedEvents: suppressionDiagCounters.released,
-					suppressionUnprovenEvents: suppressionDiagCounters.unproven,
+					suppressionStartedEvents: diagFresh && event.suppressionStartedEvents != null ? Math.max(prevDiag?.suppressionStartedEvents ?? 0, suppressionDiagCounters.started ?? 0, event.suppressionStartedEvents) : suppressionDiagCounters.started,
+					suppressionReleasedEvents: diagFresh && event.suppressionReleasedEvents != null ? Math.max(prevDiag?.suppressionReleasedEvents ?? 0, suppressionDiagCounters.released ?? 0, event.suppressionReleasedEvents) : suppressionDiagCounters.released,
+					suppressionUnprovenEvents: diagFresh && event.suppressionUnprovenEvents != null ? Math.max(prevDiag?.suppressionUnprovenEvents ?? 0, suppressionDiagCounters.unproven ?? 0, event.suppressionUnprovenEvents) : suppressionDiagCounters.unproven,
 					...(reportAccepted && event.overlapExcluded != null
 						? {overlapExcluded: event.overlapExcluded}
 						: {}),
@@ -7345,19 +7529,19 @@ export class StudioEngine {
 					...(reportAccepted && event.audioShareProofCode != null
 						? {audioShareProofCode: event.audioShareProofCode}
 						: {}),
-					audioShareProofEvaluations: proofCounters.evaluations,
-					audioShareProofBlockedEvents: proofCounters.blocked,
-					audioShareProofResumedEvents: proofCounters.resumed,
+					audioShareProofEvaluations: diagFresh && event.audioShareProofEvaluations != null ? Math.max(prevDiag?.audioShareProofEvaluations ?? 0, proofCounters.evaluations ?? 0, event.audioShareProofEvaluations) : proofCounters.evaluations,
+					audioShareProofBlockedEvents: diagFresh && event.audioShareProofBlockedEvents != null ? Math.max(prevDiag?.audioShareProofBlockedEvents ?? 0, proofCounters.blocked ?? 0, event.audioShareProofBlockedEvents) : proofCounters.blocked,
+					audioShareProofResumedEvents: diagFresh && event.audioShareProofResumedEvents != null ? Math.max(prevDiag?.audioShareProofResumedEvents ?? 0, proofCounters.resumed ?? 0, event.audioShareProofResumedEvents) : proofCounters.resumed,
 					audioShareProofAgeMs: reportAccepted
 						? event.audioShareProofAgeMs
 						: this.latencyDiagnostics?.audioShareProofAgeMs,
-					audioShareProofStaleEvents: proofCounters.stale,
+					audioShareProofStaleEvents: diagFresh && event.audioShareProofStaleEvents != null ? Math.max(prevDiag?.audioShareProofStaleEvents ?? 0, proofCounters.stale ?? 0, event.audioShareProofStaleEvents) : proofCounters.stale,
 					audioShareProofGeneration: reportAccepted
 						? event.audioShareProofGeneration
 						: this.latencyDiagnostics?.audioShareProofGeneration,
-					audioShareProofDiscardedEvents: proofCounters.discarded,
-					audioShareSpawnAttempts: proofCounters.spawnAttempts,
-					audioShareSpawnFailures: proofCounters.spawnFailures,
+					audioShareProofDiscardedEvents: diagFresh && event.audioShareProofDiscardedEvents != null ? Math.max(prevDiag?.audioShareProofDiscardedEvents ?? 0, proofCounters.discarded ?? 0, event.audioShareProofDiscardedEvents) : proofCounters.discarded,
+					audioShareSpawnAttempts: diagFresh && event.audioShareSpawnAttempts != null ? Math.max(prevDiag?.audioShareSpawnAttempts ?? 0, proofCounters.spawnAttempts ?? 0, event.audioShareSpawnAttempts) : proofCounters.spawnAttempts,
+					audioShareSpawnFailures: diagFresh && event.audioShareSpawnFailures != null ? Math.max(prevDiag?.audioShareSpawnFailures ?? 0, proofCounters.spawnFailures ?? 0, event.audioShareSpawnFailures) : proofCounters.spawnFailures,
 					...this.shareSpawnOpenCounterFields(
 						proofCounters,
 						this.shareSpawnOpenLast(reportAccepted ? event : {}, prevDiag),
@@ -7387,11 +7571,36 @@ export class StudioEngine {
 					...(reportAccepted && event.audioShareCaptureStopping != null
 						? {audioShareCaptureStopping: event.audioShareCaptureStopping}
 						: {}),
-					audioShareProofStopEvents: proofCounters.proofStops,
-					audioShareProofEpisode: proofCounters.episode,
+					audioShareProofStopEvents: diagFresh && event.audioShareProofStopEvents != null ? Math.max(prevDiag?.audioShareProofStopEvents ?? 0, proofCounters.proofStops ?? 0, event.audioShareProofStopEvents) : proofCounters.proofStops,
+					audioShareProofEpisode: diagFresh && event.audioShareProofEpisode != null ? Math.max(prevDiag?.audioShareProofEpisode ?? 0, proofCounters.episode ?? 0, event.audioShareProofEpisode) : proofCounters.episode,
 					...(reportAccepted && event.suppressionReportEmittedAtMs != null
 						? {suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs}
 						: {}),
+					// Send diagnostics separated from suppression
+					// acceptance (.94 send tap was hostage to the
+					// proof lockout): fold on diagFresh alone.
+					...(diagFresh && event.fixedFaderGainDb != null ? {fixedFaderGainDb: event.fixedFaderGainDb} : prevDiag?.fixedFaderGainDb != null ? {fixedFaderGainDb: prevDiag.fixedFaderGainDb} : {}),
+					...(diagFresh && event.fixedSendGainDb != null ? {fixedSendGainDb: event.fixedSendGainDb} : prevDiag?.fixedSendGainDb != null ? {fixedSendGainDb: prevDiag.fixedSendGainDb} : {}),
+					...(diagFresh && event.fixedSendEffectiveGainDb != null ? {fixedSendEffectiveGainDb: event.fixedSendEffectiveGainDb} : prevDiag?.fixedSendEffectiveGainDb != null ? {fixedSendEffectiveGainDb: prevDiag.fixedSendEffectiveGainDb} : {}),
+					...(diagFresh && event.busFaderGainDb != null ? {busFaderGainDb: event.busFaderGainDb} : prevDiag?.busFaderGainDb != null ? {busFaderGainDb: prevDiag.busFaderGainDb} : {}),
+					...(diagFresh && event.fixedSendRecentPeakDb != null ? {fixedSendRecentPeakDb: event.fixedSendRecentPeakDb} : prevDiag?.fixedSendRecentPeakDb != null ? {fixedSendRecentPeakDb: prevDiag.fixedSendRecentPeakDb} : {}),
+					...(diagFresh && event.fixedSendPeakDb != null ? {fixedSendPeakDb: event.fixedSendPeakDb} : prevDiag?.fixedSendPeakDb != null ? {fixedSendPeakDb: prevDiag.fixedSendPeakDb} : {}),
+					...(diagFresh && event.fixedStripMuted != null ? {fixedStripMuted: event.fixedStripMuted} : prevDiag?.fixedStripMuted != null ? {fixedStripMuted: prevDiag.fixedStripMuted} : {}),
+					...(diagFresh && event.busMuted != null ? {busMuted: event.busMuted} : prevDiag?.busMuted != null ? {busMuted: prevDiag.busMuted} : {}),
+					...(diagFresh && event.additionalToBus != null ? {additionalToBus: event.additionalToBus} : prevDiag?.additionalToBus != null ? {additionalToBus: prevDiag.additionalToBus} : {}),
+					...(diagFresh && event.additionalSendGainDb != null ? {additionalSendGainDb: event.additionalSendGainDb} : prevDiag?.additionalSendGainDb != null ? {additionalSendGainDb: prevDiag.additionalSendGainDb} : {}),
+					...(diagFresh && event.additionalSendPeakDb != null ? {additionalSendPeakDb: event.additionalSendPeakDb} : prevDiag?.additionalSendPeakDb != null ? {additionalSendPeakDb: prevDiag.additionalSendPeakDb} : {}),
+					...(diagFresh && event.additionalSendRecentPeakDb != null ? {additionalSendRecentPeakDb: event.additionalSendRecentPeakDb} : prevDiag?.additionalSendRecentPeakDb != null ? {additionalSendRecentPeakDb: prevDiag.additionalSendRecentPeakDb} : {}),
+					...(diagFresh && event.additionalSendRecentWindowMs != null ? {additionalSendRecentWindowMs: event.additionalSendRecentWindowMs} : prevDiag?.additionalSendRecentWindowMs != null ? {additionalSendRecentWindowMs: prevDiag.additionalSendRecentWindowMs} : {}),
+					...(diagFresh && event.discordMasterOnlyFallbackFrames != null ? {discordMasterOnlyFallbackFrames: event.discordMasterOnlyFallbackFrames} : prevDiag?.discordMasterOnlyFallbackFrames != null ? {discordMasterOnlyFallbackFrames: prevDiag.discordMasterOnlyFallbackFrames} : {}),
+					...(diagFresh && event.fixedSendRecentWindowMs != null ? {fixedSendRecentWindowMs: event.fixedSendRecentWindowMs} : prevDiag?.fixedSendRecentWindowMs != null ? {fixedSendRecentWindowMs: prevDiag.fixedSendRecentWindowMs} : {}),
+					...(this.sendDiagFoldAtMs != null ? {sendDiagAtMs: this.sendDiagFoldAtMs} : {}),
+					suppressionDiscardReasonCounts: {...this.suppressionDiscardReasonCounts},
+					suppressionDiscardLastReason: this.suppressionDiscardLastReason,
+					suppressionDiscardLastAtMs: this.suppressionDiscardLastAtMs,
+					suppressionConsecutiveDiscards: this.suppressionConsecutiveDiscards,
+					suppressionAnchorResyncEvents: this.suppressionAnchorResyncEvents,
+					suppressionAnchorResyncLastAtMs: this.suppressionAnchorResyncLastAtMs,
 					suppressionReportComplete: event.suppressionReportComplete,
 					suppressionReportPresent,
 				};
@@ -7524,6 +7733,13 @@ export class StudioEngine {
 						fixedSendPeakDb: event.fixedSendPeakDb,
 						fixedStripMuted: event.fixedStripMuted,
 						additionalToBus: event.additionalToBus,
+						busMuted: event.busMuted,
+						additionalSendGainDb: event.additionalSendGainDb,
+						additionalSendPeakDb: event.additionalSendPeakDb,
+						additionalSendRecentPeakDb: event.additionalSendRecentPeakDb,
+						additionalSendRecentWindowMs: event.additionalSendRecentWindowMs,
+						discordMasterOnlyFallbackFrames: event.discordMasterOnlyFallbackFrames,
+						fixedSendRecentWindowMs: event.fixedSendRecentWindowMs,
 						audioShareProofStopEvents: proofCounters.proofStops,
 						audioShareProofEpisode: proofCounters.episode,
 						suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
