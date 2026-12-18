@@ -81,3 +81,28 @@ describe('SessionScheduler origin stagger tracking', () => {
 		expect(granted).toHaveLength(2);
 	});
 });
+
+describe('SessionScheduler grant exception', () => {
+	it('a throwing grant callback does not leave grantable clients unpumped', () => {
+		const {clock} = fakeClock();
+		const scheduler = new SessionScheduler(clock);
+		scheduler.setOnline(false);
+		const granted: Array<string> = [];
+		scheduler.requestSlot({
+			accountKey: 'bad',
+			origin: 'https://bad.example',
+			priority: 2,
+			onSlotGranted: () => {
+				throw new Error('connect blew up');
+			},
+		});
+		scheduler.requestSlot({
+			accountKey: 'good',
+			origin: 'https://good.example',
+			priority: 1,
+			onSlotGranted: () => granted.push('good'),
+		});
+		expect(() => scheduler.setOnline(true)).toThrow('connect blew up');
+		expect(granted).toEqual(['good']);
+	});
+});
