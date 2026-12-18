@@ -419,6 +419,53 @@ describe('audio debug loss accounting (audit: gates, caps, probe, codecs)', () =
 		expect(Number(probe.existingContextMissingChecks)).toBeGreaterThan(0);
 	});
 
+	it('offline pending counts only in-flight renders: sync startRendering throw leaves no residue', async () => {
+		class FakeOffline {
+			destination = {};
+			createOscillator(): unknown {
+				return {connect: (next: unknown) => next, start: () => undefined};
+			}
+			createGain(): unknown {
+				return {gain: {value: 0}, connect: (next: unknown) => next};
+			}
+			startRendering(): Promise<unknown> {
+				throw new Error('render refused');
+			}
+		}
+		vi.stubGlobal('OfflineAudioContext', FakeOffline);
+		vi.useFakeTimers();
+		const session = await freshSession();
+		const stop = session.startAudioDebugSession();
+		stop();
+		const probe = session.getAudioDebugSessionDiagnostics().audioProbe as Record<string, unknown>;
+		expect(probe).toMatchObject({offlineAttempts: 1, offlineFailures: 1, offlinePending: 0});
+		// Normal render: pending rises while in flight and
+		// returns to zero on settle (both-sign delta).
+		let release: ((buffer: unknown) => void) | null = null;
+		class SlowOffline extends FakeOffline {
+			override startRendering(): Promise<unknown> {
+				return new Promise((resolve) => {
+					release = resolve;
+				});
+			}
+		}
+		vi.stubGlobal('OfflineAudioContext', SlowOffline);
+		const slow = await freshSession();
+		const stopSlow = slow.startAudioDebugSession();
+		const during = slow.getAudioDebugSessionDiagnostics().audioProbe as Record<string, unknown>;
+		expect(during).toMatchObject({offlineAttempts: 1, offlineFailures: 0, offlinePending: 1});
+		(release as ((buffer: unknown) => void) | null)?.({
+			length: 4800,
+			numberOfChannels: 1,
+			getChannelData: () => new Float32Array([0.5]),
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+		const after = slow.getAudioDebugSessionDiagnostics().audioProbe as Record<string, unknown>;
+		expect(after).toMatchObject({offlineAttempts: 1, offlineFailures: 0, offlinePending: 0, offlineRenderedFrames: 4800});
+		stopSlow();
+	});
+
 	it('observes an existing context without resuming/closing it, freezes at close, retries a failed detach', async () => {
 		let created = 0;
 		class CountingAudioContext {
@@ -588,5 +635,24 @@ describe('audio debug loss accounting (audit: gates, caps, probe, codecs)', () =
 		expect(rendered).not.toContain('other');
 		expect(rendered).not.toContain('secret');
 		expect(rendered).not.toContain('https');
+	});
+});
+
+describe('enumerate pending accounting', () => {
+	it('a non-promise enumerate result settles as a counted failure, not a pending leak', async () => {
+		const session = await freshSession();
+		vi.stubGlobal('navigator', {
+			mediaDevices: {
+				enumerateDevices: () => undefined,
+				addEventListener: () => undefined,
+				removeEventListener: () => undefined,
+			},
+		});
+		const stop = session.startAudioDebugSession();
+		const diagnostics = session.getAudioDebugSessionDiagnostics();
+		expect(diagnostics.enumerateAttempts).toBe(1);
+		expect(diagnostics.enumeratePending).toBe(0);
+		expect(diagnostics.enumerateFailures).toBe(1);
+		stop();
 	});
 });
