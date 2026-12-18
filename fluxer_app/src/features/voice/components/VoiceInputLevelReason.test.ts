@@ -4,6 +4,8 @@ import {
 	evaluateVoiceInputLevelReason,
 	formatVoiceInputLevelReasonCounters,
 	getVoiceInputLevelReasonCounters,
+	isSilenceSendReason,
+	isVoiceInputLevelReasonSlotSuppressed,
 	recordVoiceInputLevelReason,
 	resetVoiceInputLevelReasonCountersForTest,
 	shouldShowVoiceInputLevelReason,
@@ -105,5 +107,62 @@ describe('evaluateVoiceInputLevelReason (level 0 is never unexplained)', () => {
 		).toBe(true);
 		expect(shouldShowVoiceInputLevelReason({reason: 'audible', reasonSinceMs: 0, nowMs: 5000})).toBe(false);
 		expect(shouldShowVoiceInputLevelReason({reason: 'silent', reasonSinceMs: null, nowMs: 5000})).toBe(false);
+	});
+
+	it('silence send reasons are exactly the Master/output silence class', () => {
+		for (const sendReason of [
+			'master-content-silent',
+			'master-content-residue-silent',
+			'master-worklet-not-drawing',
+			'master-worklet-content-silent',
+			'master-worklet-not-rendering',
+			'master-worklet-rendered-silent',
+			'master-worklet-counters-reset',
+			'master-destination-track-muted',
+		]) {
+			expect(isSilenceSendReason(sendReason)).toBe(true);
+		}
+		for (const sendReason of [
+			'fixed-input-capture-failed',
+			'standard-mic-unresolved',
+			'master-content-unproven',
+			'master-not-routed',
+			'gate-ack-failed',
+			'studio-pcm-jitter-invalid',
+			'not-connected',
+		]) {
+			expect(isSilenceSendReason(sendReason)).toBe(false);
+		}
+	});
+
+	it('mixer slot stays suppressed under any no-send, never double-displays (.95 regression)', () => {
+		// Pairs the 45f25654 same-cause narrowing let through:
+		// input silence under a non-silence no-send, and a
+		// non-silent input reason under a Master-silence
+		// no-send, both showed the slot beside the chip.
+		const pairs = [
+			{sendReason: 'studio-pcm-jitter-invalid', reason: 'silent'},
+			{sendReason: 'master-content-silent', reason: 'level-unmeasured'},
+			{sendReason: 'master-worklet-not-drawing', reason: 'silent'},
+			{sendReason: 'fixed-input-capture-failed', reason: 'audible'},
+			{sendReason: 'gate-ack-failed', reason: 'silent'},
+			{sendReason: 'master-context-not-running', reason: 'silent'},
+		] as const;
+		for (const pair of pairs) {
+			expect(
+				isVoiceInputLevelReasonSlotSuppressed({sendMode: 'unavailable', ...pair}),
+			).toBe(true);
+		}
+		// Not suppressed once sending is not unavailable: the
+		// fixed mixer slot is then the silence display.
+		for (const sendMode of ['inactive', 'standard', 'master']) {
+			expect(
+				isVoiceInputLevelReasonSlotSuppressed({
+					sendMode,
+					sendReason: 'master-content-silent',
+					reason: 'silent',
+				}),
+			).toBe(false);
+		}
 	});
 });
