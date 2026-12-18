@@ -495,6 +495,12 @@ function isLatencyKey(key: string, value: unknown, inPrebufferContext: boolean):
 	// them still strip): the settings latency lines no longer
 	// carry cumulative counters, so this is their only home.
 	if (key === 'tickLateCount' || key === 'tickLateLostTicks') return false;
+	// Discord arrival-excess COUNTS (receiveArrivalGapExcessOver20Ms
+	// etc.): threshold counts, not durations, but the singular
+	// Gap...Ms shape below stripped them from every copy, so the
+	// .91 receive log carried raw gaps with no cadence-normalized
+	// distribution. The MaxMs duration beside them still strips.
+	if (/^receiveArrivalGapExcessOver\d+Ms$/.test(key)) return false;
 	return (
 		/latency/i.test(key) ||
 		key === 'captureMs' ||
@@ -545,6 +551,7 @@ const SENSITIVE_KEY_EXCEPTIONS: ReadonlySet<string> = new Set([
 	'receiveUnknownSsrcRecoveredPackets',
 	'receiveUnknownSsrcExpiredPackets',
 	'receiveUdpSsrcs',
+	'receiveReleasedUnknownSsrcPackets',
 	'namedDevices',
 	'firstContentfulPaintMs',
 	'domContentLoadedMs',
