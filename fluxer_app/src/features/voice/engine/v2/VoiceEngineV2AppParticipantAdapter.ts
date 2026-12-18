@@ -3,9 +3,8 @@
 import assert from 'node:assert/strict';
 import type {LivekitParticipantSnapshot} from '@app/features/voice/engine/VoiceParticipantStateMachine';
 import {
-	isAudioSharePlaceholderVideoPublication,
+	hasRealScreenShareVideoPublication,
 	isAudioShareOnlyPublications,
-	isScreenShareVideoSource,
 	type AudioSharePublicationLike,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {asVoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
@@ -62,19 +61,28 @@ function isScreenShareAudioEnabled(participant: Participant): boolean {
 function isAudioShareEnabled(participant: Participant): boolean {
 	return isAudioShareOnlyPublications(
 		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+		{locality: participant.isLocal ? 'local' : 'peer'},
 	);
 }
 
 function isRealScreenShareEnabled(participant: Participant): boolean {
-	// Any real ScreenShare publication, muted or not (raw
-	// LiveKit semantics), placeholder excluded.
-	for (const publication of participant.trackPublications.values()) {
-		const like = publication as AudioSharePublicationLike;
-		if (isScreenShareVideoSource(like.source) && !isAudioSharePlaceholderVideoPublication(like)) {
-			return true;
-		}
-	}
-	return false;
+	// The single real-share definition (AudioShareOutput):
+	// muted included (raw LiveKit semantics), placeholder
+	// excluded, local ownership or peer evidence by locality.
+	return hasRealScreenShareVideoPublication(
+		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+		{muted: 'any', locality: participant.isLocal ? 'local' : 'peer'},
+	);
+}
+
+function isRealScreenSharePresenting(participant: Participant): boolean {
+	// Same single definition, presenting variant: a muted real
+	// share (or the audio share's black placeholder) is not a
+	// picture, so PiP must not read the muted-'any' flag above.
+	return hasRealScreenShareVideoPublication(
+		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+		{muted: 'live-only', locality: participant.isLocal ? 'local' : 'peer'},
+	);
 }
 
 function v2TrackSource(source: unknown): string {
@@ -117,6 +125,7 @@ function snapshotFromParticipant(
 		isMicrophoneEnabled: participant.isMicrophoneEnabled,
 		isCameraEnabled: participant.isCameraEnabled,
 		isScreenShareEnabled: isRealScreenShareEnabled(participant),
+		isScreenSharePresenting: isRealScreenSharePresenting(participant),
 		isScreenShareAudioEnabled: isScreenShareAudioEnabled(participant),
 		isAudioShareEnabled: isAudioShareEnabled(participant),
 		joinedAt: participant.joinedAt ? participant.joinedAt.getTime() : null,
