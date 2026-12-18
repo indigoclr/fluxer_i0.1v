@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it} from 'vitest';
+import {
+	advanceStudioBridgeFakeTime,
+	installStudioBridgeFakeTime,
+	pumpStudioBridgePromise,
+	restoreStudioBridgeRealTime,
+	waitForPublish,
+} from '../../../../test/studio-bridge-fake-time';
 import {registerAudioShareSelfStreamSync} from './StudioBridgeTracks';
 import {
 	applyStudioMasterSendActive,
@@ -31,23 +38,6 @@ import {
 	STUDIO_MASTER_CONTEXT_MAX_REGENERATIONS_SINCE_HEALTHY,
 	STUDIO_MASTER_CONTEXT_REGEN_MIN_INTERVAL_MS,
 } from './StudioMasterSendIntegrity';
-
-/** waitFor whose timeout failure names the internal publish
- * state (06 condition): a bare assertion timeout cannot tell
- * rate-invalid refusal from a dead bridge, so the failure
- * message carries the full publishCounters snapshot. */
-async function waitForPublish(
-	handle: {publishCounters(): unknown},
-	assertion: () => void,
-	options?: Parameters<typeof vi.waitFor>[1],
-): Promise<void> {
-	try {
-		await vi.waitFor(assertion, options);
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
-	}
-}
 
 describe('planStudioTrackPublish', () => {
 	it('Gate 0 never publishes Master, so the standard mic cannot double-send', () => {
@@ -1280,7 +1270,17 @@ describe('truthful PCM ack (H-2 subscribe return)', () => {
 });
 
 describe('bus-2 muted publish + proof-blocked card (integration, fake participant)', () => {
+	// Fake decision clock must never leak into other tests,
+	// even when setup throws before the test's own finally.
+	afterEach(() => {
+		restoreStudioBridgeRealTime();
+	});
 	it('pre-muted publish, window PCM not injected, card/self_stream follow intent', async () => {
+		// Deterministic decision clock: the 5 ms feeder must
+		// not starve under host CPU load and trip the
+		// (correct) jitter gate. See
+		// test/studio-bridge-fake-time.ts.
+		installStudioBridgeFakeTime();
 		class FakeTrack extends EventTarget {
 			enabled = true;
 			muted = false;
@@ -1450,10 +1450,12 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 			},
 		});
 		const loud = new Float32Array(480).fill(0.5);
-		// Catch-up feeder (Windows ~15.6 ms timer resolution
-		// would otherwise deliver ~1/3 rate and the publish
-		// gate rightly refuses rate-invalid): send every
-		// frame due by wall clock.
+		// Catch-up feeder: send every frame due by the
+		// (fake) clock, so manual feedFrame() calls and
+		// interval firings together hold exact realtime
+		// rate. Under the fake decision clock the interval
+		// fires exactly every 5 ms; catch-up only absorbs
+		// manual calls.
 		let feedStartMs = 0;
 		let fedFrames = 0;
 		const feedFrame = (): void => {
@@ -1469,7 +1471,7 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 			posts.filter((post) => post instanceof Float32Array && post.some((value) => value !== 0)).length;
 		let feedTimer: ReturnType<typeof setInterval> | null = null;
 		try {
-			const handle = await startStudioPcmBridge(participant as never, shareSettings(true, true));
+			const handle = (await pumpStudioBridgePromise(startStudioPcmBridge(participant as never, shareSettings(true, true)))).value;
 			try {
 				await waitForPublish(handle, () => expect(handle.shareDirectVideoPublished()).toBe(true));
 				expect(selfStreamCalls).toEqual([true]);
@@ -1481,7 +1483,7 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 				// MST disabled, and window PCM not injected.
 				expect(audioCapture?.isMutedAtPublish).toBe(true);
 				expect(audioCapture?.mstEnabledAtPublish).toBe(false);
-				await new Promise((resolve) => setTimeout(resolve, 120));
+				await advanceStudioBridgeFakeTime(120);
 				expect(loudPosts()).toBe(0);
 				expect(handle.publishCounters().shareFeed?.droppedClosedFrames ?? 0).toBeGreaterThan(0);
 				releaseAudioPublish();
@@ -1499,15 +1501,26 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 				expect(loudPosts()).toBe(0);
 				// Activation: verified unmute opens the feed.
 				feedTimer = setInterval(feedFrame, 5);
-				await handle.setShareDirectActive(true);
+				await pumpStudioBridgePromise(handle.setShareDirectActive(true));
 				expect(handle.publishCounters().shareFeed?.phase).toBe('active');
+				// Settled success leaves attempts - failures
+				// positive by design: this pair claims no
+				// equation and success has no terminal counter
+				// here (the lifecycle activationCounters own
+				// attempts = proofs + failures + aborts +
+				// inProgress). It is not an inProgress residue.
+				expect(handle.publishCounters().activationFailures).toBe(0);
+				expect(
+					(handle.publishCounters().activationAttempts ?? 0) -
+						(handle.publishCounters().activationFailures ?? 0),
+				).toBeGreaterThan(0);
 				feedFrame();
 				expect(loudPosts()).toBeGreaterThan(0);
 				if (feedTimer != null) clearInterval(feedTimer);
 				feedTimer = null;
 				// Proof blocked: audio unpublishes fail-closed,
 				// card + self_stream stay (intent on).
-				await handle.updateSettings(shareSettings(false, true));
+				await pumpStudioBridgePromise(handle.updateSettings(shareSettings(false, true)));
 				expect(handle.publishShareDirect).toBe(false);
 				expect(handle.shareDirectPublished()).toBe(false);
 				expect(handle.shareDirectVideoPublished()).toBe(true);
@@ -1516,14 +1529,15 @@ describe('bus-2 muted publish + proof-blocked card (integration, fake participan
 				feedFrame();
 				expect(loudPosts()).toBe(loudBefore);
 				// Intent off: card withdraws, self_stream clears.
-				await handle.updateSettings(shareSettings(false, false));
+				await pumpStudioBridgePromise(handle.updateSettings(shareSettings(false, false)));
 				expect(handle.shareDirectVideoPublished()).toBe(false);
 				expect(selfStreamCalls.at(-1)).toBe(false);
 			} finally {
 				if (feedTimer != null) clearInterval(feedTimer);
-				await handle.stop().catch(() => undefined);
+				await pumpStudioBridgePromise(handle.stop()).catch(() => undefined);
 			}
 		} finally {
+			restoreStudioBridgeRealTime();
 			registerAudioShareSelfStreamSync(null);
 			for (const [key, value] of Object.entries(previous)) {
 				if (value === undefined) delete globals[key];
