@@ -7,9 +7,9 @@
  * (31 files: producer-home modules with a
  * debug-snapshot marker, AudioDebug home, voice
  * diagnostics).
- * Vocabulary: 2177 identifiers.
+ * Vocabulary: 2185 identifiers.
  */
-export const VOCABULARY_SOURCE_HASH = '76860bcc00d34201cfc26bed1f50aef72c377b27b16e7f882e7da3c1a9b4d8ee';
+export const VOCABULARY_SOURCE_HASH = '7d728937d8aa50fd1062eb56dd9cc52bfe98543042549a921a9a01d702568e2d';
 export const HARVESTED_VOCABULARY = [
 	'AUDIO_DEBUG_KNOWN_HOPS',
 	'AudioDebugHopColumn',
@@ -627,6 +627,7 @@ export const HARVESTED_VOCABULARY = [
 	'droppedBeforeHighWater',
 	'droppedByReason',
 	'droppedCapFrames',
+	'droppedChunks',
 	'droppedFrames',
 	'droppedGateClosedFrames',
 	'droppedInvalid',
@@ -663,6 +664,7 @@ export const HARVESTED_VOCABULARY = [
 	'emittedAtMs',
 	'emittedMonoMs',
 	'encodedBytes',
+	'endProvisional',
 	'engineAckCounters',
 	'engineBlockMs',
 	'engineDiscordMasterDroppedFrames',
@@ -849,6 +851,7 @@ export const HARVESTED_VOCABULARY = [
 	'gateSeqRegressions',
 	'gateTransitions',
 	'gateWaitCounter',
+	'gatewayHandlerFailures',
 	'generatedFrames',
 	'generatedMasterOnlyFrames',
 	'generatedWithShareFrames',
@@ -1444,6 +1447,7 @@ export const HARVESTED_VOCABULARY = [
 	'publish',
 	'publishBrowserOpeningStatsSnapshot',
 	'publishChannelCapBps',
+	'publishCounted',
 	'publishCounters',
 	'publishDegraded',
 	'publishFailure',
@@ -1501,6 +1505,7 @@ export const HARVESTED_VOCABULARY = [
 	'readOpusPacketsSent',
 	'readStudioPcmRouting',
 	'realFrames',
+	'rearmStudioBridgeImportTimersForTest',
 	'receiptMonoMs',
 	'receiveAdaptiveWindowMs',
 	'receiveArrivalExcessStreakMax',
@@ -1736,7 +1741,9 @@ export const HARVESTED_VOCABULARY = [
 	'residualBytes',
 	'resolveFecFrameToPlc',
 	'resolveFirstMasterPcm',
+	'resolveMasterActivationProof',
 	'resolveReceiveFecToken',
+	'resolveShareActivationProof',
 	'resolveStudioPublishPlan',
 	'resourceDecodedBytes',
 	'resourceEncodedBytes',
@@ -1790,6 +1797,7 @@ export const HARVESTED_VOCABULARY = [
 	'screenAckWaiters',
 	'screenClaim',
 	'screenCounters',
+	'screenPeriodicQueued',
 	'screenReportQueue',
 	'screenShareSubscriptionsWithFirstFrame',
 	'selfRecoveryRefetchInFlight',
