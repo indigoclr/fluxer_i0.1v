@@ -42,6 +42,30 @@ export interface MixerMeterProofCounters {
 	lastRenderedAtMs: number | null;
 	/** Highest bar value actually drawn (dB), null until drawn. */
 	maxRenderedPeakDb: number | null;
+	/** Visibility-gate positions (.95: a huge droppedInvisible
+	 * beside a render hours old could not be judged consistent
+	 * with simply being hidden). Current per-strip state is
+	 * registered by strip id and counted here, because summing
+	 * raw per-strip transitions per surface misread every mixed
+	 * state: one strip scrolling away stamped "hidden" while
+	 * the rest of the surface stayed visible, and a visible
+	 * strip unmounting stamped nothing, so a gone surface read
+	 * as stuck-visible. Transitions below are therefore
+	 * surface-level only: visibleTransitions counts
+	 * no-visible-strip -> some-visible-strip, hiddenTransitions
+	 * the reverse (including the last visible strip
+	 * unmounting). visibleStrips = 0 with mountedStrips > 0 is
+	 * the current hidden reading; visibleStrips > 0 beside a
+	 * render hours old is the stuck one. Stamps are wall
+	 * epoch, like the counters above. */
+	lastDroppedInvisibleAtMs: number | null;
+	mountedStrips: number;
+	visibleStrips: number;
+	hiddenStrips: number;
+	visibleTransitions: number;
+	hiddenTransitions: number;
+	lastVisibleAtMs: number | null;
+	lastHiddenAtMs: number | null;
 }
 
 function emptyCounters(): MixerMeterProofCounters {
@@ -56,6 +80,14 @@ function emptyCounters(): MixerMeterProofCounters {
 		lastPushAcceptedAtMs: null,
 		lastRenderedAtMs: null,
 		maxRenderedPeakDb: null,
+		lastDroppedInvisibleAtMs: null,
+		mountedStrips: 0,
+		visibleStrips: 0,
+		hiddenStrips: 0,
+		visibleTransitions: 0,
+		hiddenTransitions: 0,
+		lastVisibleAtMs: null,
+		lastHiddenAtMs: null,
 	};
 }
 
@@ -85,8 +117,81 @@ export function noteMixerMeterAccepted(
 	}
 }
 
-export function noteMixerMeterDroppedInvisible(surface: MixerMeterSurface): void {
-	countersBySurface[surface].droppedInvisible += 1;
+export function noteMixerMeterDroppedInvisible(surface: MixerMeterSurface, nowMs: number = Date.now()): void {
+	const counters = countersBySurface[surface];
+	counters.droppedInvisible += 1;
+	counters.lastDroppedInvisibleAtMs = nowMs;
+}
+
+/** Current gate state per mounted strip, keyed by the strip
+ * instance id. Registration is what makes the surface counts
+ * and transitions above exact: duplicate initial reports from
+ * a re-created observer (effect re-run on channel-count or
+ * surface change) are the same strip in the same state, not
+ * new transitions. */
+const stripVisibilityById = new Map<string, {surface: MixerMeterSurface; visible: boolean}>();
+
+function surfaceHasVisibleStrip(surface: MixerMeterSurface): boolean {
+	for (const strip of stripVisibilityById.values()) {
+		if (strip.surface === surface && strip.visible) return true;
+	}
+	return false;
+}
+
+/** Recount one surface from the registry and stamp a
+ * surface-level transition only when its any-visible state
+ * actually flipped. */
+function syncSurfaceVisibility(surface: MixerMeterSurface, wasAnyVisible: boolean, nowMs: number): void {
+	const counters = countersBySurface[surface];
+	let mounted = 0;
+	let visible = 0;
+	for (const strip of stripVisibilityById.values()) {
+		if (strip.surface !== surface) continue;
+		mounted += 1;
+		if (strip.visible) visible += 1;
+	}
+	counters.mountedStrips = mounted;
+	counters.visibleStrips = visible;
+	counters.hiddenStrips = mounted - visible;
+	if (!wasAnyVisible && visible > 0) {
+		counters.visibleTransitions += 1;
+		counters.lastVisibleAtMs = nowMs;
+	} else if (wasAnyVisible && visible === 0) {
+		counters.hiddenTransitions += 1;
+		counters.lastHiddenAtMs = nowMs;
+	}
+}
+
+/** One strip's dynamic-display gate state (the observer also
+ * reports the initial state, so a surface mounted hidden is
+ * counted hidden, not transitionless). A strip reporting on a
+ * different surface than before has moved: the old surface is
+ * re-synced too, so it cannot keep a phantom visible strip. */
+export function noteMixerMeterVisibility(
+	surface: MixerMeterSurface,
+	stripId: string,
+	visible: boolean,
+	nowMs: number = Date.now(),
+): void {
+	const existing = stripVisibilityById.get(stripId);
+	if (existing != null && existing.surface === surface && existing.visible === visible) return;
+	const affected: Array<MixerMeterSurface> =
+		existing != null && existing.surface !== surface ? [existing.surface, surface] : [surface];
+	const wasAnyVisible = new Map(affected.map((name) => [name, surfaceHasVisibleStrip(name)]));
+	stripVisibilityById.set(stripId, {surface, visible});
+	for (const name of affected) syncSurfaceVisibility(name, wasAnyVisible.get(name) ?? false, nowMs);
+}
+
+/** A strip left the tree. Without this a surface closed while
+ * visible kept its last visible stamp with no hidden stamp
+ * after it and read as stuck; unmounting the last visible
+ * strip is the surface going hidden. */
+export function noteMixerMeterUnmounted(stripId: string, nowMs: number = Date.now()): void {
+	const existing = stripVisibilityById.get(stripId);
+	if (existing == null) return;
+	const wasAnyVisible = surfaceHasVisibleStrip(existing.surface);
+	stripVisibilityById.delete(stripId);
+	syncSurfaceVisibility(existing.surface, wasAnyVisible, nowMs);
 }
 
 export function noteMixerMeterRendered(
@@ -114,6 +219,7 @@ export function getMixerMeterProofCounters(): Record<MixerMeterSurface, MixerMet
 export function resetMixerMeterProofCountersForTest(): void {
 	countersBySurface.settings = emptyCounters();
 	countersBySurface.call = emptyCounters();
+	stripVisibilityById.clear();
 }
 
 /**
