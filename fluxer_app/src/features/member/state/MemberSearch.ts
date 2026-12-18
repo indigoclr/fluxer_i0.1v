@@ -308,6 +308,22 @@ class MemberSearch {
 					type: 'module',
 				},
 			);
+			// A worker whose script fails to load or that dies
+			// later reports through 'error', not the constructor:
+			// without this, initialized stayed true forever, the
+			// in-flight query on every context awaited a reply
+			// that could never come, and member search wedged
+			// until logout. Tear the dead worker down (only if
+			// it is still the installed one) so the next
+			// initialize/getSearchContext rebuilds and replays
+			// the contexts' queued and in-flight queries.
+			const installed = worker;
+			const onWorkerError = (): void => {
+				if (worker !== installed) return;
+				this.terminate();
+			};
+			installed.addEventListener('error', onWorkerError);
+			installed.addEventListener('messageerror', onWorkerError);
 			this.sendInitialMembers();
 			for (const context of searchContexts) {
 				context.attachToWorker(worker);
