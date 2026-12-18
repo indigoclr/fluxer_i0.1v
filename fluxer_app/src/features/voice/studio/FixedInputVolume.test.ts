@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
 	fixedTrackPreampPercent,
+	FixedPreampSaveOwner,
 	inputVolumeSliderToPreampPercent,
 	parsePendingInputVolumeMigration,
 	planLegacyInputVolumeMigration,
@@ -217,5 +218,102 @@ describe('batch A: fixed strip materialization', () => {
 		);
 		expect(sourceOnly.sources).toHaveLength(1);
 		expect(sourceOnly.strips?.[0]).toMatchObject({sourceId: 'voice-mic', preampPercent: 75});
+	});
+});
+
+
+describe('FixedPreampSaveOwner (pending terminal exactly once)', () => {
+	it('dispose inside the debounce makes one terminal attempt with the latest value', async () => {
+		vi.useFakeTimers();
+		try {
+			const save = vi.fn(async () => true);
+			const owner = new FixedPreampSaveOwner({save, delayMs: 80});
+			owner.schedule(50);
+			owner.schedule(75);
+			await owner.dispose();
+			await owner.dispose();
+			expect(save).toHaveBeenCalledTimes(1);
+			expect(save).toHaveBeenCalledWith(75, true);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(save).toHaveBeenCalledTimes(1);
+			expect(owner.counters()).toMatchObject({
+				scheduled: 2,
+				attempts: 1,
+				successes: 1,
+				failures: 0,
+				pending: false,
+				inFlight: false,
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('a failed save retains the value, retries finite times, and dispose still tries once', async () => {
+		vi.useFakeTimers();
+		try {
+			const save = vi.fn(async () => false);
+			const owner = new FixedPreampSaveOwner({
+				save,
+				delayMs: 80,
+				maxAttempts: 2,
+				retryDelayMs: () => 1_000,
+			});
+			owner.schedule(50);
+			await vi.advanceTimersByTimeAsync(80);
+			expect(save).toHaveBeenCalledTimes(1);
+			expect(owner.counters().pending).toBe(true);
+			// A newer change coalesces into the armed retry and
+			// does not shorten the backoff.
+			owner.schedule(60);
+			await vi.advanceTimersByTimeAsync(80);
+			expect(save).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(920);
+			expect(save).toHaveBeenCalledTimes(2);
+			expect(save).toHaveBeenLastCalledWith(60, false);
+			expect(owner.counters()).toMatchObject({attempts: 2, successes: 0, failures: 2, exhausted: true});
+			// Exhausted: no further timer attempts, but the
+			// retained value still gets its terminal attempt.
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(save).toHaveBeenCalledTimes(2);
+			await owner.dispose();
+			expect(save).toHaveBeenCalledTimes(3);
+			expect(save).toHaveBeenLastCalledWith(60, true);
+			await owner.dispose();
+			expect(save).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('saves are serialized: a value arriving in flight is saved after, in order', async () => {
+		vi.useFakeTimers();
+		try {
+			const gates: Array<(ok: boolean) => void> = [];
+			const save = vi.fn(
+				() =>
+					new Promise<boolean>((resolve) => {
+						gates.push(resolve);
+					}),
+			);
+			const owner = new FixedPreampSaveOwner({save, delayMs: 80});
+			owner.schedule(50);
+			await vi.advanceTimersByTimeAsync(80);
+			expect(save).toHaveBeenCalledTimes(1);
+			owner.schedule(75);
+			await vi.advanceTimersByTimeAsync(80);
+			// Debounce fired into the chained flush; the second
+			// save must not start until the first settles.
+			expect(save).toHaveBeenCalledTimes(1);
+			gates[0](true);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(save).toHaveBeenCalledTimes(2);
+			expect(save).toHaveBeenLastCalledWith(75, false);
+			gates[1](true);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(owner.counters()).toMatchObject({attempts: 2, successes: 2, failures: 0, pending: false});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
