@@ -75,7 +75,7 @@ describe('FavoritesCopier reconfigure during an in-flight copy', () => {
 			expect(fetchCount).toBe(2);
 			expect(await fs.readFile(path.join(folder, 'files', 'pic.png'), 'utf8')).toBe('second');
 		} finally {
-			await fs.rm(folder, {recursive: true, force: true});
+			await fs.rm(folder, {recursive: true, force: true, maxRetries: 10, retryDelay: 100});
 		}
 	});
 
@@ -96,7 +96,7 @@ describe('FavoritesCopier reconfigure during an in-flight copy', () => {
 			expect(copier.status().done).toBe(1);
 			expect(copier.status().total).toBe(1);
 		} finally {
-			await fs.rm(folder, {recursive: true, force: true});
+			await fs.rm(folder, {recursive: true, force: true, maxRetries: 10, retryDelay: 100});
 		}
 	});
 });
