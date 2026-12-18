@@ -96,7 +96,11 @@ describe('long-term debug log records live counters', () => {
 	it('the 60 s append reads the live text, not the frozen display', () => {
 		const text = source('./AudioDebugMenuSection.tsx');
 		expect(text).toContain('liveTextRef.current = liveText;');
-		expect(text).toContain('debugLogAppend?.(liveTextRef.current)');
+		expect(text).toContain('debugLogAppend?.(liveTextRef.current, trigger)');
+		// Cadence vs open vs copy must be separable in the log header.
+		expect(text).toContain("append('open')");
+		expect(text).toContain("append('periodic')");
+		expect(text).toContain("debugLogAppend?.(shownText, 'copy')");
 		// Pausing the popup must not append the same frozen
 		// snapshot under fresh timestamps all night.
 		expect(text).not.toContain('shownTextRef');
