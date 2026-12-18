@@ -764,6 +764,7 @@ mod platform {
     };
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentProcessId, INFINITE, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject,
     };
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -1217,24 +1218,78 @@ mod platform {
             )
         }
         .map_err(|err| hresult_error("ActivateAudioInterfaceAsync", err.code().0))?;
-        let _operation_lifetime = operation;
-
         let handles = [done.raw(), stop_event];
         let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
-        if wait.0 == u32::MAX {
-            return Err(generic("WaitForMultipleObjects failed during activation"));
-        }
-        if wait == WAIT_TIMEOUT {
-            return Err(generic("ProcessLoopback activation probe timed out"));
-        }
-        if wait.0 == 1 {
-            return Err(generic("ProcessLoopback activation cancelled"));
-        }
         if wait.0 != 0 {
+            // Timeout / cancel / wait failure: the callback
+            // may still arrive, and the operation + handler
+            // must stay alive until it does. A reaper owns
+            // both (plus the shared state the callback
+            // signals) until completion, then drops them;
+            // if Windows never calls back the pair is
+            // forgotten -- a bounded leak on a wedged
+            // activation, never a drop before the callback.
+            // windows interfaces are not Send; ownership
+            // moves to the reaper as raw addresses.
+            struct ActivationPair {
+                handler: usize,
+                operation: usize,
+            }
+            unsafe impl Send for ActivationPair {}
+            impl Drop for ActivationPair {
+                fn drop(&mut self) {
+                    unsafe {
+                        drop(IActivateAudioInterfaceCompletionHandler::from_raw(
+                            self.handler as *mut std::ffi::c_void,
+                        ));
+                        drop(IActivateAudioInterfaceAsyncOperation::from_raw(
+                            self.operation as *mut std::ffi::c_void,
+                        ));
+                    }
+                }
+            }
+            let pair = ActivationPair {
+                handler: handler.into_raw() as usize,
+                operation: operation.into_raw() as usize,
+            };
+            let reaper_shared = shared.clone();
+            let spawned = thread::Builder::new()
+                .name("fluxer-loopback-activation-reaper".to_owned())
+                .spawn(move || {
+                    for _ in 0..600 {
+                        // The callback signals the event last,
+                        // after storing the result.
+                        let completed = unsafe {
+                            WaitForSingleObject(reaper_shared.done_event.raw(), 0).0 == 0
+                        };
+                        if completed {
+                            return; // pair drops here, post-callback
+                        }
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    std::mem::forget(pair);
+                });
+            if spawned.is_err() {
+                // The error owns the closure (and the pair);
+                // forgetting it keeps the pre-callback
+                // contract instead of dropping the pair.
+                std::mem::forget(spawned);
+            }
+            if wait.0 == u32::MAX {
+                return Err(generic("WaitForMultipleObjects failed during activation"));
+            }
+            if wait == WAIT_TIMEOUT {
+                return Err(generic("ProcessLoopback activation probe timed out"));
+            }
+            if wait.0 == 1 {
+                return Err(generic("ProcessLoopback activation cancelled"));
+            }
             return Err(generic(
                 "WaitForMultipleObjects returned an unexpected wait result",
             ));
         }
+        drop(operation);
+        drop(handler);
         let outcome = shared
             .result
             .lock()
@@ -2123,28 +2178,38 @@ mod platform {
         micros.min(i128::from(i64::MAX)) as i64
     }
 
-    struct ComApartment;
+    /// Paired COM apartment: S_OK/S_FALSE own one
+    /// CoUninitialize; RPC_E_CHANGED_MODE (0x80010106, the
+    /// thread already lives in an STA) did not increment
+    /// the count, so it neither fails nor uninitializes
+    /// the owner's apartment; other HRESULTs are hard
+    /// failures with no uninitialize.
+    struct ComApartment {
+        owns_uninitialize: bool,
+    }
 
     impl ComApartment {
         fn initialize() -> Result<Self> {
-            unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED)
-                    .ok()
-                    .map_err(|err| {
-                        Error::new(
-                            Status::GenericFailure,
-                            format!("CoInitializeEx failed: hr=0x{:08x}", err.code().0 as u32),
-                        )
-                    })?;
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            match hr.0 {
+                0 | 1 => Ok(Self { owns_uninitialize: true }),
+                hr if hr == 0x8001_0106_u32 as i32 => {
+                    Ok(Self { owns_uninitialize: false })
+                }
+                _ => Err(Error::new(
+                    Status::GenericFailure,
+                    format!("CoInitializeEx failed: hr=0x{:08x}", hr.0 as u32),
+                )),
             }
-            Ok(Self)
         }
     }
 
     impl Drop for ComApartment {
         fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
+            if self.owns_uninitialize {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
