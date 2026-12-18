@@ -5,6 +5,7 @@ import {
 	type VoiceTrackSource,
 	VoiceTrackSource as VoiceTrackSourceValue,
 } from '@app/features/voice/engine/VoiceTrackSource';
+import {realScreenShareVideoPublications} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
 import type {LocalParticipant, LocalTrack, LocalTrackPublication} from 'livekit-client';
 import {ParticipantEvent} from 'livekit-client';
@@ -91,9 +92,33 @@ export function getLocalScreenShareVideoPublications(
 	// stop/cap/cleanup/codec/restore handling must never
 	// touch it (the bridge owns its lifecycle and withdraws
 	// it before a real share publishes).
-	return getLocalTrackPublicationsBySource(participant, VoiceTrackSourceValue.ScreenShare).filter(
-		(publication) => !isStudioBridgeTrack(getLocalPublicationMediaStreamTrack(publication)),
-	);
+	// The single real-share definition (AudioShareOutput),
+	// local evidence, muted included: the share occupies the
+	// source either way.
+	return realScreenShareVideoPublications(Array.from(participant.trackPublications.values()), {
+		muted: 'any',
+		locality: 'local',
+	});
+}
+
+/** First real local screen-share video publication (never
+ * the audio share's black placeholder, which a raw
+ * getTrackPublication(ScreenShare) would return). */
+export function getPrimaryLocalScreenShareVideoPublication(
+	participant: LocalParticipantWithTrackPublications,
+): LocalTrackPublication | undefined {
+	return getLocalScreenShareVideoPublications(participant)[0];
+}
+
+/** Real screen-share video present (single definition in
+ * AudioShareOutput, local, muted included). The audio
+ * share's black placeholder also makes the raw LiveKit
+ * isScreenShareEnabled true, so every local real-share
+ * active/actual decision reads this. */
+export function hasRealScreenShareVideo(
+	participant: LocalParticipantWithTrackPublications,
+): boolean {
+	return getLocalScreenShareVideoPublications(participant).length > 0;
 }
 
 export function getLocalScreenShareAudioPublications(
