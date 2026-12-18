@@ -1016,7 +1016,9 @@ export class SerializedLoadGate<T> {
 		if (running.abandonTimer != null) clearTimeout(running.abandonTimer);
 		if (state.running === running) state.running = null;
 		if (error != null) {
-			this.recordFailure(key);
+			// Symmetric with the data path: a waiter/total
+			// timeout already recorded this failure once.
+			this.recordFailure(key, undefined, !running.timedOut);
 			if (!running.timedOut) {
 				this.answerWaiters(running.waiters, null, error);
 			}
