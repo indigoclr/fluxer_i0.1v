@@ -153,6 +153,8 @@ export interface StudioVoiceGateAckCounters {
 	readonly attempts: number;
 	readonly successes: number;
 	readonly failures: number;
+	/** Attempts resolved engine-stopped (not ack/timeout). */
+	readonly engineStopped?: number;
 	readonly recoveries: number;
 	readonly superseded: number;
 	readonly provisionalRollbacks: number;
@@ -196,11 +198,21 @@ export interface StudioVoiceGateAckState {
 	readonly ackedMonoMs: number | null;
 	readonly lastAckAtMs: number | null;
 	readonly lastError: string | null;
-	/** Renderer report counters for the IPC hop. */
+	/** Renderer report counters for the IPC hop. Episode
+	 * equation: reports = successes + failures +
+	 * supersededReports (+ in-flight). `attempts` is the
+	 * per-try IPC count inside those episodes (retries
+	 * included), never an episode terminal, so it does not
+	 * enter the equation — unlike the owner counters below,
+	 * whose attempts are per-wait. */
 	readonly counters: {
+		readonly reports: number;
 		readonly attempts: number;
 		readonly successes: number;
 		readonly failures: number;
+		/** Episodes abandoned because a newer report owns the
+		 * outcome; they neither prove nor latch the gate. */
+		readonly supersededReports: number;
 		readonly recoveries: number;
 		/** Reports omitting a not-yet-known gate field instead
 		 * of sending its reload initial value. */
@@ -309,9 +321,11 @@ let lastGateAckError: string | null = null;
 let ownerCounters: StudioVoiceGateAckCounters | null = null;
 let lastOwnerAttemptCount = -1;
 const reportCounters = {
+	reports: 0,
 	attempts: 0,
 	successes: 0,
 	failures: 0,
+	supersededReports: 0,
 	recoveries: 0,
 	partialReports: 0,
 	adoptedFields: 0,
@@ -517,6 +531,7 @@ export function applyStudioVoiceGateAckSnapshot(snapshot: unknown): boolean {
 			attempts: attemptCount,
 			successes: typeof counters.successes === 'number' ? counters.successes : 0,
 			failures: typeof counters.failures === 'number' ? counters.failures : 0,
+			engineStopped: typeof counters.engineStopped === 'number' ? counters.engineStopped : 0,
 			recoveries: typeof counters.recoveries === 'number' ? counters.recoveries : 0,
 			superseded: typeof counters.superseded === 'number' ? counters.superseded : 0,
 			provisionalRollbacks:
@@ -729,9 +744,22 @@ async function reportGateSnapshotOnce(options?: GateReportOptions): Promise<bool
 		for (let i = 0; i + 1 < maxAttempts; i++) budgetMs += retryDelayMs(i);
 		gateProofEpochDeadlineMs = Date.now() + budgetMs;
 	}
+	// One counted episode per bridge-present report; exactly
+	// one terminal (success / failure / superseded) resolves
+	// it, so reports never leaves an unexplained residue.
+	reportCounters.reports += 1;
+	let terminalCounted = false;
+	const countTerminal = (kind: 'successes' | 'failures' | 'supersededReports'): void => {
+		if (terminalCounted) return;
+		terminalCounted = true;
+		reportCounters[kind] += 1;
+	};
 	let lastError = 'gate ack missing';
 	for (let attempt = 0; attempt < maxAttempts; attempt++) {
-		if (seq !== gateSeq) return false; // superseded: newer report owns the outcome
+		if (seq !== gateSeq) {
+			countTerminal('supersededReports'); // newer report owns the outcome
+			return false;
+		}
 		const sent: Partial<StudioVoiceGateSnapshot> = {
 			...(voiceSendMutedKnown ? {voiceSendMuted: desiredGate.voiceSendMuted} : {}),
 			...(pushToTalkGatedKnown ? {pushToTalkGated: desiredGate.pushToTalkGated} : {}),
@@ -806,8 +834,13 @@ async function reportGateSnapshotOnce(options?: GateReportOptions): Promise<bool
 						ackedGateMonoMs = null;
 					}
 					lastGateAckError = null;
-					reportCounters.successes += 1;
+					countTerminal('successes');
 					gateProofEpochDeadlineMs = null;
+				} else {
+					// Ack proved a snapshot a newer report has
+					// already replaced: this episode is superseded,
+					// not a success of the current desired gate.
+					countTerminal('supersededReports');
 				}
 				return true;
 			}
@@ -829,11 +862,21 @@ async function reportGateSnapshotOnce(options?: GateReportOptions): Promise<bool
 			lastError = error instanceof Error ? error.message : String(error);
 		}
 		if (attempt + 1 < maxAttempts) {
-			await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)));
+			try {
+				await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)));
+			} catch (error) {
+				// A throwing retry-delay must still resolve the
+				// episode through the failure terminal below,
+				// never escape leaving reports unaccounted.
+				lastError = error instanceof Error ? error.message : String(error);
+				break;
+			}
 		}
 	}
-	if (seq === gateSeq) {
-		reportCounters.failures += 1;
+	if (seq !== gateSeq) {
+		countTerminal('supersededReports');
+	} else {
+		countTerminal('failures');
 		// The proof epoch ended unproven (attempts exhausted
 		// inside it or churn carried it past its deadline).
 		if (gateProofEpochDeadlineMs != null) {
