@@ -26,7 +26,9 @@
 import {
 	recordStudioContextLatency,
 	recordStudioPcmReceipt,
+	claimStudioWorkletPath,
 	recordStudioWorkletStats,
+	releaseStudioWorkletPath,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {
 	evaluateStudioAudioContextProof,
@@ -290,6 +292,7 @@ export function getStudioLocalPlayerDiagnostics(): {
 				drawnFrames: hops.workletReports > 0 ? drawn : null,
 				renderedNonSilentFrames: hops.workletReports > 0 ? renderedNonSilent : null,
 				nonSilentAccepted: state.meter.snapshot().nonSilentFrames > 0,
+				expected: state.player != null,
 			}),
 			playerPresent: state.player != null,
 			contextState: state.player?.context.state ?? null,
@@ -404,6 +407,8 @@ interface Player {
 	requestedSinkId: string;
 	context: AudioContext;
 	node: AudioWorkletNode;
+	workletPath: string;
+	workletToken: object;
 	/** Standard output volume + speaker-mute (deafen) gain: Discord
 	 * receive and Monitor follow the same controls as Fluxer
 	 * receive, so the displayed volume/deafen state is real. */
@@ -926,8 +931,9 @@ async function startPlayer(bus: number): Promise<void> {
 		outputGain.gain.value = await currentLocalPlaybackGain();
 		node.connect(outputGain);
 		const path = bus === DISCORD_RECEIVE_BUS ? 'discord-receive' : 'local-monitor';
+		const workletToken = claimStudioWorkletPath(path);
 		node.port.onmessage = (event) => {
-			recordStudioWorkletStats(path, event.data);
+			recordStudioWorkletStats(path, event.data, Date.now(), workletToken);
 			accumulateStudioPlayerWorkletStats(bus, event.data);
 			if (bus === MASTER_OUT_BUS) monitorLastRenderedAtMs = Date.now();
 			if (bus === DISCORD_RECEIVE_BUS) {
@@ -963,6 +969,8 @@ async function startPlayer(bus: number): Promise<void> {
 			requestedSinkId: sinkId,
 			context,
 			node,
+			workletPath: path,
+			workletToken,
 			outputGain,
 			element,
 			elementDestination,
@@ -1049,6 +1057,8 @@ async function startPlayer(bus: number): Promise<void> {
 			// or flush queued frames into a second playback.
 			clearInterval(current.stopTimer);
 			current.disarmGestureResume?.();
+			current.node.port.onmessage = null;
+			releaseStudioWorkletPath(current.workletPath, current.workletToken);
 			current.node.disconnect();
 			current.outputGain.disconnect();
 			element?.pause();
@@ -1135,6 +1145,8 @@ function stopPlayer(bus: number): void {
 	clearInterval(current.stopTimer);
 	current.disarmGestureResume?.();
 	current.disarmGestureResume = null;
+	current.node.port.onmessage = null;
+	releaseStudioWorkletPath(current.workletPath, current.workletToken);
 	current.node.disconnect();
 	current.outputGain.disconnect();
 	if (current.element != null) {
