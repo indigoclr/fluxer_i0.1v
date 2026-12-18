@@ -31,7 +31,7 @@ interface BackdropActivationWatcher {
 
 const backdropActivationWatchers = new WeakMap<Document, BackdropActivationWatcher>();
 
-function watchBackdropActivation(ownerDocument: Document): () => void {
+export function watchBackdropActivation(ownerDocument: Document): () => void {
 	let watcher = backdropActivationWatchers.get(ownerDocument);
 	if (!watcher) {
 		const created: BackdropActivationWatcher = {
@@ -60,7 +60,12 @@ function watchBackdropActivation(ownerDocument: Document): () => void {
 	}
 	const activeWatcher = watcher;
 	activeWatcher.watcherCount += 1;
+	let released = false;
 	return () => {
+		// Exactly-once: a second dispose must not detach
+		// the shared listeners under another watcher.
+		if (released) return;
+		released = true;
 		activeWatcher.watcherCount -= 1;
 		if (activeWatcher.watcherCount > 0) {
 			return;
