@@ -2288,6 +2288,20 @@ pub struct ProcessInfo {
     /// from every /proc name; matching any alias still proves
     /// the PID was not reused by an unrelated process.
     pub aliases: Vec<String>,
+    /// Creation/start time of this exact process in the
+    /// platform's opaque units (Windows FILETIME creation
+    /// time; Linux /proc starttime ticks), when the table
+    /// carries it. Linux reads it from the same /proc stat as
+    /// comm, so name + start time describe one process;
+    /// Windows Toolhelp carries no creation time, so the
+    /// target row is filled by a target-only probe when the
+    /// table is fetched for capture resolution (see
+    /// main::process_table_for). Propagated into
+    /// CaptureKind::ProcessLoopback so the capture thread's
+    /// identity snapshot can refuse even a same-named pid
+    /// reuser that appeared after validation. Never compared
+    /// across platforms.
+    pub creation_time: Option<u64>,
 }
 
 /// Validate a process-loopback target against the live process
@@ -3530,11 +3544,11 @@ mod tests {
         // Fluxer main 100 <- renderer 101; launcher 50 <- Fluxer;
         // DAW 200 <- plugin host 201.
         let processes = vec![
-            ProcessInfo { pid: 50, parent_pid: 4, name: "launcher.exe".into(), aliases: Vec::new() },
-            ProcessInfo { pid: 100, parent_pid: 50, name: "Fluxer.exe".into(), aliases: Vec::new() },
-            ProcessInfo { pid: 101, parent_pid: 100, name: "Fluxer.exe".into(), aliases: Vec::new() },
-            ProcessInfo { pid: 200, parent_pid: 4, name: "DAW.exe".into(), aliases: Vec::new() },
-            ProcessInfo { pid: 201, parent_pid: 200, name: "plugin-host.exe".into(), aliases: Vec::new() },
+            ProcessInfo { pid: 50, parent_pid: 4, name: "launcher.exe".into(), aliases: Vec::new(), creation_time: None },
+            ProcessInfo { pid: 100, parent_pid: 50, name: "Fluxer.exe".into(), aliases: Vec::new(), creation_time: None },
+            ProcessInfo { pid: 101, parent_pid: 100, name: "Fluxer.exe".into(), aliases: Vec::new(), creation_time: None },
+            ProcessInfo { pid: 200, parent_pid: 4, name: "DAW.exe".into(), aliases: Vec::new(), creation_time: None },
+            ProcessInfo { pid: 201, parent_pid: 200, name: "plugin-host.exe".into(), aliases: Vec::new(), creation_time: None },
         ];
         let own = Some(100);
         // Legit DAW (and its child) passes, name case-insensitive.
