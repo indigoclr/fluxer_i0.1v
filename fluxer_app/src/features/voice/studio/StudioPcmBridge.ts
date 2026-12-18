@@ -14,7 +14,9 @@ import {
 import {
 	recordStudioContextLatency,
 	recordStudioPcmReceipt,
+	claimStudioWorkletPath,
 	recordStudioWorkletStats,
+	releaseStudioWorkletPath,
 	studioLatencyPathForBus,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {
@@ -1883,7 +1885,17 @@ async function createBusTrack(
 	bus: number,
 	channels: number,
 	onWorkletStats: (stats: StudioWorkletProofCounters) => void,
-): Promise<{track: MediaStreamTrack; node: AudioWorkletNode; destination: MediaStreamAudioDestinationNode}> {
+): Promise<{
+	track: MediaStreamTrack;
+	node: AudioWorkletNode;
+	destination: MediaStreamAudioDestinationNode;
+	/** Node-identity token: stats/proof from this node are
+	 * honoured only while it is the state's current node. */
+	workletToken: object;
+	/** Disconnect + port release + path release (.94: a
+	 * replaced node kept rendering/writing stats). */
+	disposeWorklet: () => void;
+}> {
 	await ensureWorklet(context);
 	const node = new AudioWorkletNode(context, 'fluxer-studio-pcm', {
 		numberOfInputs: 0,
@@ -1904,8 +1916,9 @@ async function createBusTrack(
 			},
 	});
 	const path = studioLatencyPathForBus(bus);
+	const workletToken = claimStudioWorkletPath(path);
 	node.port.onmessage = (event) => {
-		recordStudioWorkletStats(path, event.data);
+		recordStudioWorkletStats(path, event.data, Date.now(), workletToken);
 		const proof = parseStudioWorkletProofStats(event.data);
 		if (proof != null) onWorkletStats(proof);
 	};
@@ -1917,7 +1930,16 @@ async function createBusTrack(
 	// Destination retained: sender proof reads its track
 	// state/muted flag (rendered frames reach the sender
 	// only while this hop is live and delivering).
-	return {track, node, destination};
+	let disposed = false;
+	const disposeWorklet = (): void => {
+		if (disposed) return;
+		disposed = true;
+		releaseStudioWorkletPath(path, workletToken);
+		try { node.port.onmessage = null; } catch { /* already closed */ }
+		try { node.disconnect(); } catch { /* already disconnected */ }
+		try { destination.disconnect(); } catch { /* already disconnected */ }
+	};
+	return {track, node, destination, workletToken, disposeWorklet};
 }
 
 /**
@@ -2133,6 +2155,8 @@ export async function startStudioPcmBridge(
 			track: MediaStreamTrack;
 			node: AudioWorkletNode;
 			destination: MediaStreamAudioDestinationNode;
+			workletToken: object;
+			disposeWorklet: () => void;
 		} | null;
 		publication: LocalTrackPublication | null;
 		/** Name/identity the live publication was published
@@ -2721,6 +2745,7 @@ export async function startStudioPcmBridge(
 			state.publishedName = null;
 			state.publishedIdentity = null;
 			state.created?.track.stop();
+			state.created?.disposeWorklet();
 			state.created = null;
 			state.worklet = null;
 		})();
@@ -2810,8 +2835,11 @@ export async function startStudioPcmBridge(
 			if (state.created != null) {
 				state.created.track.enabled = false;
 				state.created.track.stop();
+				state.created.disposeWorklet();
 				state.created = null;
 				state.worklet = null;
+				// Replacement node is a new proof episode.
+				state.generation += 1;
 			}
 		}
 		if (state.publishInFlight != null) return state.publishInFlight;
@@ -2851,6 +2879,7 @@ export async function startStudioPcmBridge(
 			state.gateRefusedSinceMonoMs = 0;
 		}
 		const generation = state.generation;
+		const pendingWorkletToken: {current: object | null} = {current: null};
 		const publishName = state.name;
 		const publishIdentity = state.identity;
 		const run = (async (): Promise<LocalTrackPublication | null> => {
@@ -2865,13 +2894,23 @@ export async function startStudioPcmBridge(
 					const created = await withStudioPublishTimeout(
 						createBusTrack(contextForBus(state.bus), state.bus, 2, (stats) => {
 							// Stats from a superseded track/ring
-							// never prove the current episode.
-							if (generation === state.generation) state.worklet = stats;
+							// never prove the current episode:
+							// generation AND node identity (a
+							// replacement within one generation
+							// previously overwrote proof).
+							if (
+								generation === state.generation &&
+								state.created != null &&
+								state.created.workletToken === pendingWorkletToken.current
+							) {
+								state.worklet = stats;
+							}
 						}),
 						STUDIO_WORKLET_READY_TIMEOUT_MS,
 						`${state.label} track-create`,
-						(late) => late.track.stop(),
+						(late) => { late.track.stop(); late.disposeWorklet(); },
 					);
+					pendingWorkletToken.current = created.workletToken;
 					registerStudioBridgeTrack(created.track);
 					if (state.bus === 1) {
 						try {
@@ -3061,8 +3100,10 @@ export async function startStudioPcmBridge(
 				state.publishedName = null;
 				state.publishedIdentity = null;
 				state.created?.track.stop();
+				state.created?.disposeWorklet();
 				state.created = null;
 				state.worklet = null;
+				state.generation += 1;
 				// Proof re-earns on fresh PCM, but the gate-
 				// refusal episode survives a publish failure:
 				// resetting it here made every bypass retry
@@ -3950,6 +3991,7 @@ export async function startStudioPcmBridge(
 			resetProofEpisode(state);
 		} else if (state.created != null) {
 			state.created.track.stop();
+			state.created.disposeWorklet();
 			state.created = null;
 			state.worklet = null;
 		}
@@ -4008,6 +4050,7 @@ export async function startStudioPcmBridge(
 				// rendered-non-silent a broken hop.
 				nonSilentAccepted:
 					bus === 1 ? masterFeed.counters().fedFrames > 0 : shareFeed.counters().fedFrames > 0,
+				expected: state.desired && !state.suppressed,
 			}),
 		};
 	}
@@ -4062,7 +4105,9 @@ export async function startStudioPcmBridge(
 				if (state.created != null) {
 					state.created.track.enabled = false;
 					state.created.track.stop();
+					state.created.disposeWorklet();
 					publishCounters.forcedStopTrackEnds += 1;
+					state.generation += 1;
 					state.created = null;
 					state.worklet = null;
 				}
