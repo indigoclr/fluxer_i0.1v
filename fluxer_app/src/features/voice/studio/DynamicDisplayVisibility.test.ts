@@ -48,7 +48,11 @@ describe('createDynamicDisplayRef (late-appearing root)', () => {
 			},
 			removeEventListener: (type: string, fn: () => void) => listeners.get(type)?.delete(fn),
 		});
-		vi.stubGlobal('window', {getComputedStyle: () => ({display: 'block', visibility: 'visible'})});
+		vi.stubGlobal('window', {
+			getComputedStyle: () => ({display: 'block', visibility: 'visible'}),
+			innerWidth: 1000,
+			innerHeight: 800,
+		});
 		const intersectionCallbacks: Array<(entries: Array<{isIntersecting: boolean}>) => void> = [];
 		vi.stubGlobal(
 			'IntersectionObserver',
@@ -70,10 +74,14 @@ describe('createDynamicDisplayRef (late-appearing root)', () => {
 		return {intersectionCallbacks};
 	}
 
-	const fakeElement = (cssVisible = true) =>
+	const fakeElement = (
+		cssVisible = true,
+		rect: {left: number; top: number; right: number; bottom: number; width: number; height: number} | null = null,
+	) =>
 		({
 			parentElement: null,
 			checkVisibility: () => cssVisible,
+			...(rect == null ? {} : {getBoundingClientRect: () => rect}),
 		}) as unknown as HTMLElement;
 
 	it('reports true when the root appears after an initial null', () => {
@@ -128,6 +136,27 @@ describe('createDynamicDisplayRef (late-appearing root)', () => {
 		expect(seen3).toEqual([true, false]);
 		intersectionCallbacks[intersectionCallbacks.length - 1]?.([{isIntersecting: true}]);
 		expect(seen3).toEqual([true, false, true]);
+	});
+
+	it('reports an off-screen mount hidden immediately, before the observer fires', () => {
+		// Regression: intersecting defaulted to true until the
+		// async IntersectionObserver callback, so every
+		// off-screen mount reported visible once — a spurious
+		// visible transition in the meter proof counters.
+		stubDom();
+		const seen: Array<boolean> = [];
+		const ref = createDynamicDisplayRef((visible) => seen.push(visible));
+		ref(fakeElement(true, {left: 0, top: 900, right: 100, bottom: 1000, width: 100, height: 100}));
+		expect(seen).toEqual([false]);
+		const seen2: Array<boolean> = [];
+		const ref2 = createDynamicDisplayRef((visible) => seen2.push(visible));
+		ref2(fakeElement(true, {left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100}));
+		expect(seen2).toEqual([true]);
+		// Zero-area (display:none-like) rect is hidden too.
+		const seen3: Array<boolean> = [];
+		const ref3 = createDynamicDisplayRef((visible) => seen3.push(visible));
+		ref3(fakeElement(true, {left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}));
+		expect(seen3).toEqual([false]);
 	});
 
 	it('uses the newest record when one callback queues several', () => {
