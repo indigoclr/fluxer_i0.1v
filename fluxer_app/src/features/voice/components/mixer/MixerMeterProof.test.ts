@@ -11,6 +11,8 @@ import {
 	noteMixerMeterAccepted,
 	noteMixerMeterDroppedInvisible,
 	noteMixerMeterRendered,
+	noteMixerMeterUnmounted,
+	noteMixerMeterVisibility,
 	resetMixerMeterProofCountersForTest,
 } from './MixerMeterProof';
 
@@ -22,7 +24,7 @@ describe('mixer meter proof counters (per surface)', () => {
 		noteMixerLevelsReceived('settings', false, 1001);
 		noteMixerMeterAccepted('settings', 'push', 1002);
 		noteMixerMeterAccepted('settings', 'poll', 1003);
-		noteMixerMeterDroppedInvisible('settings');
+		noteMixerMeterDroppedInvisible('settings', 1003);
 		noteMixerMeterRendered('settings', -12.5, 1004);
 		noteMixerMeterRendered('settings', -20, 1005);
 		noteMixerLevelsReceived('call', true, 1006);
@@ -39,6 +41,14 @@ describe('mixer meter proof counters (per surface)', () => {
 			lastPushAcceptedAtMs: 1002,
 			lastRenderedAtMs: 1005,
 			maxRenderedPeakDb: -12.5,
+			lastDroppedInvisibleAtMs: 1003,
+			mountedStrips: 0,
+			visibleStrips: 0,
+			hiddenStrips: 0,
+			visibleTransitions: 0,
+			hiddenTransitions: 0,
+			lastVisibleAtMs: null,
+			lastHiddenAtMs: null,
 		});
 		// Call surface untouched by settings activity.
 		expect(counters.call.levelsReceived).toBe(1);
@@ -141,5 +151,110 @@ describe('settings/call meter visibility wiring', () => {
 		expect(source).toContain('noteMixerMeterDroppedInvisible(surface)');
 		expect(source).toContain('noteMixerMeterRendered(');
 		expect(source).toContain("surface={props.popoverSurface ?? 'call'}");
+	});
+});
+
+describe('meter visibility positions (.95)', () => {
+	beforeEach(() => resetMixerMeterProofCountersForTest());
+	it('hidden after last render with no visible since reads as hidden, not stuck', () => {
+		noteMixerMeterVisibility('call', 'strip-a', true, 1000);
+		noteMixerMeterRendered('call', -12, 2000);
+		noteMixerMeterVisibility('call', 'strip-a', false, 3000);
+		noteMixerMeterDroppedInvisible('call', 9000);
+		const counters = getMixerMeterProofCounters().call;
+		expect(counters).toMatchObject({
+			mountedStrips: 1, visibleStrips: 0, hiddenStrips: 1,
+			visibleTransitions: 1, hiddenTransitions: 1,
+			lastVisibleAtMs: 1000, lastHiddenAtMs: 3000,
+			lastRenderedAtMs: 2000, lastDroppedInvisibleAtMs: 9000,
+		});
+		const strip = readFileSync(new URL('./ChannelStrip.tsx', import.meta.url), 'utf8');
+		expect(strip).toContain('noteMixerMeterVisibility(surface, stripId, visible)');
+		expect(strip).toContain('noteMixerMeterUnmounted(stripId)');
+		// The gate observer binds before the synchronous poll
+		// accept, so a strip mounted hidden cannot count a poll
+		// acceptance/render before its first visibility report.
+		expect(strip.indexOf('observeDynamicDisplay(rootRef.current')).toBeLessThan(
+			strip.indexOf("accept(levelsDb, 'poll')"),
+		);
+	});
+
+	it('one strip hiding does not stamp the surface hidden while others stay visible', () => {
+		// Regression: raw per-strip transitions summed per surface
+		// stamped lastHiddenAtMs after the last render here, so a
+		// surface with a visible strip read as simply hidden.
+		noteMixerMeterVisibility('call', 'strip-a', true, 1000);
+		noteMixerMeterVisibility('call', 'strip-b', true, 1000);
+		noteMixerMeterRendered('call', -12, 2000);
+		noteMixerMeterVisibility('call', 'strip-a', false, 3000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			mountedStrips: 2, visibleStrips: 1, hiddenStrips: 1,
+			visibleTransitions: 1, hiddenTransitions: 0,
+			lastVisibleAtMs: 1000, lastHiddenAtMs: null,
+		});
+		// Only the last visible strip hiding flips the surface.
+		noteMixerMeterVisibility('call', 'strip-b', false, 4000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			visibleStrips: 0, hiddenStrips: 2,
+			hiddenTransitions: 1, lastHiddenAtMs: 4000,
+		});
+	});
+
+	it('unmounting the last visible strip stamps hidden; hidden unmount does not', () => {
+		// Regression: unmount reported nothing, so closing a
+		// visible surface left lastVisibleAtMs after the last
+		// render with no hidden stamp — the stuck reading.
+		noteMixerMeterVisibility('settings', 'strip-a', true, 1000);
+		noteMixerMeterVisibility('settings', 'strip-b', false, 1000);
+		noteMixerMeterRendered('settings', -12, 2000);
+		noteMixerMeterUnmounted('strip-b', 3000);
+		expect(getMixerMeterProofCounters().settings).toMatchObject({
+			mountedStrips: 1, visibleStrips: 1, hiddenStrips: 0,
+			hiddenTransitions: 0, lastHiddenAtMs: null,
+		});
+		noteMixerMeterUnmounted('strip-a', 4000);
+		expect(getMixerMeterProofCounters().settings).toMatchObject({
+			mountedStrips: 0, visibleStrips: 0, hiddenStrips: 0,
+			hiddenTransitions: 1, lastHiddenAtMs: 4000,
+		});
+		// Unknown / double unmount is a no-op, not a transition.
+		noteMixerMeterUnmounted('strip-a', 5000);
+		expect(getMixerMeterProofCounters().settings.hiddenTransitions).toBe(1);
+	});
+
+	it('duplicate initial reports and surface moves do not invent transitions', () => {
+		// Effect re-runs (channel-count/surface change) create a
+		// fresh observer that re-reports the initial state.
+		noteMixerMeterVisibility('call', 'strip-a', true, 1000);
+		noteMixerMeterVisibility('call', 'strip-a', true, 2000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			mountedStrips: 1, visibleStrips: 1,
+			visibleTransitions: 1, lastVisibleAtMs: 1000,
+		});
+		// Moving surfaces deregisters from the old one.
+		noteMixerMeterVisibility('settings', 'strip-a', true, 3000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			mountedStrips: 0, visibleStrips: 0,
+			hiddenTransitions: 1, lastHiddenAtMs: 3000,
+		});
+		expect(getMixerMeterProofCounters().settings).toMatchObject({
+			mountedStrips: 1, visibleStrips: 1,
+			visibleTransitions: 1, lastVisibleAtMs: 3000,
+		});
+	});
+
+	it('a surface mounted fully hidden reads hidden from counts, without transitions', () => {
+		noteMixerMeterVisibility('call', 'strip-a', false, 1000);
+		noteMixerMeterVisibility('call', 'strip-b', false, 1000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			mountedStrips: 2, visibleStrips: 0, hiddenStrips: 2,
+			visibleTransitions: 0, hiddenTransitions: 0,
+			lastVisibleAtMs: null, lastHiddenAtMs: null,
+		});
+		noteMixerMeterVisibility('call', 'strip-b', true, 2000);
+		expect(getMixerMeterProofCounters().call).toMatchObject({
+			visibleStrips: 1, hiddenStrips: 1,
+			visibleTransitions: 1, lastVisibleAtMs: 2000,
+		});
 	});
 });
