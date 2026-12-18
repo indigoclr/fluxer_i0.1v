@@ -66,6 +66,8 @@ import {
 	listDiscordMessages,
 	normalizeDiscordMessageLimit,
 	plcFrame,
+	silenceFadeFrame,
+	classifyReceiveStall,
 	receiveCatchupFrames,
 	receiveConsumeFrames,
 	RECEIVE_MAX_CATCHUP_FRAMES,
@@ -3032,9 +3034,16 @@ describe('Discord receive B-5 NACK ceiling + B-6 per-speaker sanitize', () => {
 		opus[1] = 120;
 		expect(isRtcpShapedPacket(opus)).toBe(false);
 		const before = getDiscordBotState().receiveRtcpPackets;
+		const rtpBefore = getDiscordBotState().lastReceiveRtpAtMs;
 		receiver.onUdpMessage(rtcp);
 		expect(seen).toEqual([201]); // library still receives it (and drops it)
 		expect(getDiscordBotState().receiveRtcpPackets).toBe(before + 1);
+		// 06 re-audit update position: RTCP must not stamp RTP
+		// arrival (it masked upstream silence as flowing);
+		// classified Opus RTP does.
+		expect(getDiscordBotState().lastReceiveRtpAtMs).toBe(rtpBefore);
+		receiver.onUdpMessage(opus);
+		expect(getDiscordBotState().lastReceiveRtpAtMs).not.toBeNull();
 		expect(getDiscordBotState().receiveNackRequestsSent).toBe(0);
 	});
 
@@ -3793,5 +3802,58 @@ describe('production join receive wiring (audit: subscribe closure + decoder reb
 		expect(state.sending).toBe(false);
 		expect(state.sendRetryAttempts).toBe(retryAttempts);
 		expect(state.receiving).toBe(false);
+	});
+});
+
+describe('.94 receive DTX silence fade + stall classification', () => {
+	it('tick concealment fades to silence, never repeats waveform', () => {
+		const last = new Float32Array(960 * 2).fill(0.5);
+		const faded = silenceFadeFrame(last, 0);
+		expect(faded.length).toBe(960 * 2);
+		expect(Math.abs(faded[0] ?? 0)).toBeGreaterThan(0.4);
+		// After the 5 ms fade the frame is exact silence,
+		// unlike plcFrame which repeats the waveform.
+		expect(faded[480]).toBe(0);
+		expect(faded[1919]).toBe(0);
+		expect(silenceFadeFrame(last, 1).every((v) => v === 0)).toBe(true);
+		expect(silenceFadeFrame(null, 0).every((v) => v === 0)).toBe(true);
+		const plc = plcFrame(last, 0);
+		expect(plc[480]).not.toBe(0);
+	});
+	it('classifies upstream silence vs subscription death vs wedges', () => {
+		const base = {
+			receiving: true,
+			lastRtpAgeMs: 216_000,
+			lastTickAgeMs: 10,
+			lastSinkAgeMs: 216_000,
+			subscriptionsActive: 1,
+			speakingUsers: 0,
+		};
+		// .94d shape: tick alive (keepalive advanced), RTP/sink
+		// frozen, nobody speaking => upstream silence.
+		expect(classifyReceiveStall(base)).toBe('upstream-silence');
+		expect(classifyReceiveStall({...base, speakingUsers: 1})).toBe(
+			'subscription-or-udp-dead',
+		);
+		expect(classifyReceiveStall({...base, subscriptionsActive: 0})).toBe(
+			'no-subscription',
+		);
+		expect(classifyReceiveStall({...base, lastTickAgeMs: 60_000})).toBe('tick-wedge');
+		expect(
+			classifyReceiveStall({...base, lastRtpAgeMs: 10, lastSinkAgeMs: 60_000}),
+		).toBe('sink-wedge');
+		expect(
+			classifyReceiveStall({...base, lastRtpAgeMs: 10, lastSinkAgeMs: 10}),
+		).toBe('flowing');
+		expect(classifyReceiveStall({...base, receiving: false})).toBe('not-receiving');
+		// Null ages are not-yet, never proof of wedge/flowing/silence.
+		expect(classifyReceiveStall({...base, lastTickAgeMs: null})).toBe('tick-not-started');
+		expect(
+			classifyReceiveStall({...base, lastRtpAgeMs: 10, lastSinkAgeMs: null}),
+		).toBe('sink-not-started');
+		expect(classifyReceiveStall({...base, lastRtpAgeMs: null})).toBe('no-rtp-yet');
+		expect(
+			classifyReceiveStall({...base, lastRtpAgeMs: null, speakingUsers: 1}),
+		).toBe('subscription-or-udp-dead');
 	});
 });
