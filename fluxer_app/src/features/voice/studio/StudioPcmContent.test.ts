@@ -342,8 +342,11 @@ describe('studioPcmFirstZeroHop (copy names the first zero)', () => {
 		renderedNonSilentFrames: 10,
 		nonSilentAccepted: true,
 	};
-	it('names subscriber when nothing ever arrived (not null)', () => {
-		expect(studioPcmFirstZeroHop({...moved, subscriberFrames: 0, acceptedFrames: 0, consumedFrames: 0, drawnFrames: 0, renderedNonSilentFrames: 0})).toBe('subscriber');
+	it('names subscriber only with expected evidence (.94 strict)', () => {
+		expect(studioPcmFirstZeroHop({...moved, subscriberFrames: 0, acceptedFrames: 0, consumedFrames: 0, drawnFrames: 0, renderedNonSilentFrames: 0})).toBeNull();
+		expect(studioPcmFirstZeroHop({...moved, subscriberFrames: 0, acceptedFrames: 0, consumedFrames: 0, drawnFrames: 0, renderedNonSilentFrames: 0, expected: true})).toBe('subscriber');
+		// Transient upstream does not blame downstream.
+		expect(studioPcmFirstZeroHop({...moved, subscriberFrames: 2, acceptedFrames: 0})).toBeNull();
 	});
 	it('names each later hop in order, null only when all moved', () => {
 		expect(studioPcmFirstZeroHop({...moved, acceptedFrames: 0})).toBe('accepted');
