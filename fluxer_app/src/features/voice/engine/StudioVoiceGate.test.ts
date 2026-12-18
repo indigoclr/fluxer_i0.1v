@@ -499,6 +499,89 @@ describe('playback route report (audio-share separation proof input)', () => {
 	});
 });
 
+describe('renderer report counter equation', () => {
+	it('reports = successes + failures + supersededReports across success, retried failure and supersession', async () => {
+		const ackEcho = (activity: Record<string, unknown>) => ({
+			gateAck: {
+				ok: true,
+				engineAcked: true,
+				error: null,
+				voiceSendMuted: activity.voiceSendMuted,
+				pushToTalkGated: activity.pushToTalkGated,
+				masterSendBlocked: activity.masterSendBlocked,
+				playbackRoute: activity.playbackRoute,
+			},
+		});
+		const delta = (
+			before: ReturnType<typeof getStudioVoiceGateAckState>['counters'],
+			after: ReturnType<typeof getStudioVoiceGateAckState>['counters'],
+		) => ({
+			reports: after.reports - before.reports,
+			attempts: after.attempts - before.attempts,
+			successes: after.successes - before.successes,
+			failures: after.failures - before.failures,
+			supersededReports: after.supersededReports - before.supersededReports,
+		});
+		try {
+			// Success episode: one report, one IPC try.
+			(globalThis as Record<string, unknown>).window = {
+				fluxerStudio: {updateActivity: async (activity: Record<string, unknown>) => ackEcho(activity)},
+			};
+			let before = getStudioVoiceGateAckState().counters;
+			await expect(reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false})).resolves.toBe(true);
+			expect(delta(before, getStudioVoiceGateAckState().counters)).toEqual({
+				reports: 1, attempts: 1, successes: 1, failures: 0, supersededReports: 0,
+			});
+			// Retried failure episode: attempts counts both IPC
+			// tries, the episode terminal is a single failure.
+			(globalThis as Record<string, unknown>).window = {
+				fluxerStudio: {
+					updateActivity: async () => {
+						throw new Error('ipc down');
+					},
+				},
+			};
+			before = getStudioVoiceGateAckState().counters;
+			await expect(
+				reportStudioVoiceGate(
+					{voiceSendMuted: false, pushToTalkGated: false},
+					{timeoutMs: 50, maxAttempts: 2, retryDelayMs: () => 1},
+				),
+			).resolves.toBe(false);
+			expect(delta(before, getStudioVoiceGateAckState().counters)).toEqual({
+				reports: 1, attempts: 2, successes: 0, failures: 1, supersededReports: 0,
+			});
+			// Supersession: the older episode's late ack is a
+			// superseded terminal, never a second success.
+			let releaseFirst: ((value: unknown) => void) | null = null;
+			let firstActivity: Record<string, unknown> | null = null;
+			(globalThis as Record<string, unknown>).window = {
+				fluxerStudio: {
+					updateActivity: (activity: Record<string, unknown>) => {
+						if (firstActivity == null) {
+							firstActivity = activity;
+							return new Promise((resolve) => {
+								releaseFirst = resolve;
+							});
+						}
+						return Promise.resolve(ackEcho(activity));
+					},
+				},
+			};
+			before = getStudioVoiceGateAckState().counters;
+			const first = reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+			await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
+			(releaseFirst as ((value: unknown) => void) | null)?.(ackEcho(firstActivity ?? {}));
+			await expect(first).resolves.toBe(true);
+			expect(delta(before, getStudioVoiceGateAckState().counters)).toEqual({
+				reports: 2, attempts: 2, successes: 1, failures: 0, supersededReports: 1,
+			});
+		} finally {
+			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+});
+
 describe('desired-gate transitions (churn evidence)', () => {
 	it('notifies close/open synchronously and counts PTT taps', async () => {
 		await reportMasterSendBlocked(false);
