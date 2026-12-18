@@ -573,7 +573,17 @@ export class AccountEngine {
 				reject(new AccountEngineRequestError(AccountEngineErrorCode.TIMEOUT, 'The desktop host did not answer'));
 			}, HOST_REQUEST_TIMEOUT_MS);
 			this.pendingHost.set(requestId, {resolve, reject, timer});
-			this.deps.send({...message, requestId});
+			try {
+				this.deps.send({...message, requestId});
+			} catch (error) {
+				// Unsent is not pending: a reply cannot come
+				// for a request the host never received, so
+				// settle now instead of stranding the entry
+				// and its timer until the 30 s timeout.
+				this.pendingHost.delete(requestId);
+				this.clock.clearTimeout(timer);
+				reject(error instanceof Error ? error : new Error(String(error)));
+			}
 		});
 	}
 
@@ -729,7 +739,11 @@ export class AccountEngine {
 			session.stop(GatewayClose.NORMAL, 'shutdown', {dispose: false});
 		}
 		this.scheduler.dispose();
-		this.publisher.persistNow();
+		try {
+			this.publisher.persistNow();
+		} catch (error) {
+			this.log('warn', 'Account engine could not persist summaries on shutdown', String(error));
+		}
 		this.renderer?.close();
 		this.renderer = null;
 		try {
