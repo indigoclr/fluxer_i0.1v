@@ -195,6 +195,59 @@ jobs:
       # a red fluxer_app suite followed by a green fluxer_desktop
       # suite would report this gate green. Separate steps make
       # each suite's exit code the step's exit code.
+      # Real Windows API contracts the Linux suite cannot compile
+      # (cfg(windows)): process-identity probe against a live
+      # process (SYNCHRONIZE for WaitForSingleObject) and the
+      # agile activation handler. Both were principle-impossible
+      # on a real device (.91) while every pure test stayed green.
+      # The executed-test count is asserted mechanically: a
+      # renamed/removed test (filter matches 0) must fail
+      # this step, never report green with nothing proven.
+      # --exact pins each name so substring drift cannot
+      # silently widen or shrink the population, and every
+      # named test must print its own "... ok" line (an
+      # ignored or filtered-out test does not). --exact
+      # matches the full test path, so each entry must be
+      # fully qualified (capture_windows::tests::<name>);
+      # a bare fn name matches 0 tests and always fails
+      # the executed-count assertion below.
+      - name: Native Windows API contract tests (studio-engine)
+        shell: pwsh
+        run: |
+          $tests = @(
+            'capture_windows::tests::probe_process_proves_a_real_live_process',
+            'capture_windows::tests::activation_handler_is_agile_and_activation_is_not_rejected',
+            'capture_windows::tests::com_init_classification_pairs_uninitialize_only_when_owned',
+            'capture_windows::tests::open_process_error_classification_distinguishes_exited_from_denied',
+            'capture_windows::tests::activation_environment_allowlist_rejects_contract_errors'
+          )
+          # Capture raw lines, never Out-String: Out-String formats
+          # to the host width (80 by default in CI) and wraps or
+          # truncates longer lines, and four of the five ok lines
+          # are 92-102 chars, so a formatted capture can split
+          # "... ok" onto its own line and break the count below.
+          # Judging whole captured lines is width-independent.
+          # TrimEnd absorbs a
+          # trailing CR or spaces from the native output.
+          $lines = @(cargo test --manifest-path fluxer_desktop/native/studio-engine/Cargo.toml -- --exact @tests 2>&1 | ForEach-Object { "$_".TrimEnd() })
+          $code = $LASTEXITCODE
+          Write-Host ($lines -join [Environment]::NewLine)
+          if ($code -ne 0) {
+            Write-Host "::error::Native Windows API contract tests failed (exit $code)"
+            exit $code
+          }
+          $passed = @($lines | Where-Object { $_ -cmatch '^test \S+ \.\.\. ok$' }).Count
+          if ($passed -ne $tests.Count) {
+            Write-Host "::error::Expected $($tests.Count) executed contract tests, saw $passed ok lines; a filter matching 0 tests must not pass"
+            exit 1
+          }
+          foreach ($name in $tests) {
+            if ($lines -cnotcontains "test $name ... ok") {
+              Write-Host "::error::Contract test did not run and pass: $name"
+              exit 1
+            }
+          }
+          Write-Host "Native Windows API contract tests executed: $passed/$($tests.Count)"
       - name: JS unit tests (fluxer_app)
         run: pnpm --filter fluxer_app test
       - name: JS unit tests (fluxer_desktop)
