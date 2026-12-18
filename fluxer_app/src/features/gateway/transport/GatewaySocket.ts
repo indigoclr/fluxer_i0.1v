@@ -718,22 +718,22 @@ export class GatewaySocket extends EventEmitter<GatewaySocketEvents> {
 		return true;
 	}
 
-	requestGuildCounts(guildIds: Array<string>): void {
-		if (!this.isConnected()) return;
+	requestGuildCounts(guildIds: Array<string>): boolean {
+		if (!this.isConnected()) return false;
 		const uniqueGuildIds = [...new Set(guildIds.filter((id) => id.length > 0))];
-		if (uniqueGuildIds.length === 0) return;
-		this.sendPayload({
+		if (uniqueGuildIds.length === 0) return false;
+		return this.sendPayload({
 			op: GatewayOpcodes.REQUEST_GUILD_COUNTS,
 			d: {guild_ids: uniqueGuildIds},
 		});
 	}
 
-	requestChannelMemberCounts(params: {guildId: string; channelIds: Array<string>; nonce?: string}): void {
-		if (!this.isConnected()) return;
-		if (params.guildId.length === 0) return;
+	requestChannelMemberCounts(params: {guildId: string; channelIds: Array<string>; nonce?: string}): boolean {
+		if (!this.isConnected()) return false;
+		if (params.guildId.length === 0) return false;
 		const uniqueChannelIds = [...new Set(params.channelIds.filter((id) => id.length > 0))];
-		if (uniqueChannelIds.length === 0) return;
-		this.sendPayload({
+		if (uniqueChannelIds.length === 0) return false;
+		return this.sendPayload({
 			op: GatewayOpcodes.REQUEST_CHANNEL_MEMBER_COUNTS,
 			d: {
 				guild_id: params.guildId,
@@ -747,9 +747,9 @@ export class GatewaySocket extends EventEmitter<GatewaySocketEvents> {
 		guild_id: string;
 		channel_id: string;
 		threads: Array<{thread_id: string; ack_message_id: string}>;
-	}): void {
-		if (!this.isConnected()) return;
-		this.sendPayload({
+	}): boolean {
+		if (!this.isConnected()) return false;
+		return this.sendPayload({
 			op: GatewayOpcodes.REQUEST_FORUM_UNREADS,
 			d: params,
 		});
