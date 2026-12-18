@@ -1699,10 +1699,10 @@ function gateAckText(
 		(state.acked == null
 			? '・acked なし'
 			: `・acked mute${state.acked.voiceSendMuted ? '閉' : '開'}/PTT${state.acked.pushToTalkGated ? '閉' : '開'}/block${state.acked.masterSendBlocked ? '閉' : '開'}`) +
-		`・renderer 試行${counterText(c.attempts)}・成功${counterText(c.successes)}・失敗${counterText(c.failures)}・回復${counterText(c.recoveries)}・部分報告${counterText(c.partialReports)}・採用field${counterText(c.adoptedFields)}・explicit不明報告${counterText(c.unknownExplicitReports)}・PTT不明報告${counterText(c.unknownPushToTalkReports)}・採用開PTT期限満了${counterText(c.adoptedOpenPushToTalkExpirations)}・合流報告${counterText(c.coalescedReports)}・期限満了${counterText(c.deadlineExpirations)}・gate遷移${counterText(c.gateTransitions)}（閉${counterText(c.gateCloses)}/開${counterText(c.gateOpens)}）` +
+		`・renderer 報告${counterText(c.reports)}・IPC試行${counterText(c.attempts)}・成功${counterText(c.successes)}・失敗${counterText(c.failures)}・置換${counterText(c.supersededReports)}・回復${counterText(c.recoveries)}・部分報告${counterText(c.partialReports)}・採用field${counterText(c.adoptedFields)}・explicit不明報告${counterText(c.unknownExplicitReports)}・PTT不明報告${counterText(c.unknownPushToTalkReports)}・採用開PTT期限満了${counterText(c.adoptedOpenPushToTalkExpirations)}・合流報告${counterText(c.coalescedReports)}・期限満了${counterText(c.deadlineExpirations)}・gate遷移${counterText(c.gateTransitions)}（閉${counterText(c.gateCloses)}/開${counterText(c.gateOpens)}）` +
 		(o == null
 			? '・owner 不明'
-			: `・owner 試行${counterText(o.attempts)}・成功${counterText(o.successes)}・失敗${counterText(o.failures)}・回復${counterText(o.recoveries)}・置換${counterText(o.superseded)}・暫定巻戻し${counterText(o.provisionalRollbacks)}・古いengine ack${counterText(o.staleEngineAcks)}・gateSeq逆行${counterText(o.gateSeqRegressions)}・合流報告${counterText(o.coalescedReports)}・期限満了${counterText(o.deadlineExpirations)}・証明破棄${counterText(o.proofDiscards)}・spawn失敗${counterText(o.spawnFailures)}・spawn再試行${counterText(o.spawnRetries)}`)
+			: `・owner 試行${counterText(o.attempts)}・成功${counterText(o.successes)}・失敗${counterText(o.failures)}・engine停止${counterText(o.engineStopped)}・回復${counterText(o.recoveries)}・置換${counterText(o.superseded)}・暫定巻戻し${counterText(o.provisionalRollbacks)}・古いengine ack${counterText(o.staleEngineAcks)}・gateSeq逆行${counterText(o.gateSeqRegressions)}・合流報告${counterText(o.coalescedReports)}・期限満了${counterText(o.deadlineExpirations)}・証明破棄${counterText(o.proofDiscards)}・spawn失敗${counterText(o.spawnFailures)}・spawn再試行${counterText(o.spawnRetries)}`)
 	);
 }
 
