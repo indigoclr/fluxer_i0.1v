@@ -29,9 +29,8 @@ import {
 	preloadScreenSharePickerSources,
 } from '@app/features/voice/components/modals/ScreenSharePickerModal';
 import {
+	hasRealScreenShareVideoPublication,
 	isAudioShareOnlyPublications,
-	isAudioSharePlaceholderVideoPublication,
-	isScreenShareVideoSource,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {getStudioApi, StudioMixerButton} from '@app/features/voice/components/mixer/StudioMixerPanel';
 import {saveProfilePatch} from '@app/features/voice/studio/ProfilePatch';
@@ -168,11 +167,10 @@ const LOCAL_MEDIA_UPDATE_EVENTS: ReadonlyArray<RoomEvent> = [
 
 function getLiveKitLocalMediaState(room: Room): VoiceControlLocalMediaState {
 	const {localParticipant} = room;
-	const publications = [...localParticipant.trackPublications.values()].map((pub) => ({
-		source: pub.source,
-		trackName: pub.trackName,
-		isMuted: pub.isMuted,
-	}));
+	// Whole publications, never a stripped copy: stripping
+	// track/dimensions left the marker name as the only
+	// placeholder evidence here (06 audit definition split).
+	const publications = [...localParticipant.trackPublications.values()];
 	return {
 		localParticipant,
 		isCameraEnabled: localParticipant.isCameraEnabled,
@@ -180,10 +178,11 @@ function getLiveKitLocalMediaState(room: Room): VoiceControlLocalMediaState {
 		// placeholder makes LiveKit's raw flag true, but the
 		// share button must offer audio-share stop, not the
 		// real-share stop that would kill the audio share.
-		isScreenShareEnabled: publications.some(
-			(pub) => isScreenShareVideoSource(pub.source) && !isAudioSharePlaceholderVideoPublication(pub),
-		),
-		isAudioShareOnlyEnabled: isAudioShareOnlyPublications(publications),
+		isScreenShareEnabled: hasRealScreenShareVideoPublication(publications, {
+			muted: 'any',
+			locality: 'local',
+		}),
+		isAudioShareOnlyEnabled: isAudioShareOnlyPublications(publications, {locality: 'local'}),
 		isConnected: true,
 	};
 }
