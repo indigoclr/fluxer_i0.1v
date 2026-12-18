@@ -9,7 +9,7 @@
  * diagnostics).
  * Vocabulary: 2249 identifiers.
  */
-export const VOCABULARY_SOURCE_HASH = '4115c48367578e6b5fbe4446a4206308ab42aea848d1709e15ed270165dd049b';
+export const VOCABULARY_SOURCE_HASH = 'f5c1298767d7aafc8d12c57d562baea2086fcabfdb79010a2a23157448534b54';
 export const HARVESTED_VOCABULARY = [
 	'AUDIO_DEBUG_KNOWN_HOPS',
 	'AudioDebugHopColumn',
