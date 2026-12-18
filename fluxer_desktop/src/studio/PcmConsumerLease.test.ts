@@ -430,8 +430,13 @@ describe('H-6/H-7 chain diagnostics', () => {
 			adapterAcceptedFrames: 1,
 			adapterRejectedFrames: 1,
 		});
-		expect(firstZeroHop([['udp', 5], ['decode', 0], ['sink', 0]])).toBe('decode');
+	expect(firstZeroHop([['udp', 5], ['decode', 0], ['sink', 0]])).toBe('decode');
 		expect(firstZeroHop([['udp', 5], ['peer', null], ['sink', 2]])).toBeNull();
+		// .94 strict: first-hop zero needs expected evidence,
+	// downstream zero needs sustained upstream.
+		expect(firstZeroHop([['udp', 0], ['decode', 0]])).toBeNull();
+		expect(firstZeroHop([['udp', 0, true], ['decode', 0]])).toBe('udp');
+		expect(firstZeroHop([['udp', 2], ['decode', 0]])).toBeNull();
 	});
 
 	it('wiring: truthful preload ack, claim in replies, one debug body, forwarded after send', () => {
@@ -546,7 +551,7 @@ describe('audit mediums: other-kind proof / bus ack-stop / over-ack / disqualify
 		expect(bus.episode).toMatchObject({routingOfferedFrames: 1, ipcSentFrames: 0, consumerAcceptedFrames: 0});
 		expect(
 			scopedFirstZeroHops([
-				['udp', 3, 'episode'],
+				['udp', 30, 'episode'],
 				['bus252IpcSent', 0, 'episode'],
 				['bus252IpcSentCumulative', 500, 'cumulative-main'],
 			]),
