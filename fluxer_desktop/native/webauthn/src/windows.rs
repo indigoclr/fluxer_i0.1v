@@ -185,8 +185,12 @@ struct ComApartment {
 
 impl ComApartment {
     fn enter() -> Self {
-        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        Self { initialized }
+        // S_OK/S_FALSE own one CoUninitialize.
+        // RPC_E_CHANGED_MODE (0x80010106) and hard failures
+        // did not increment the count: never uninitialize
+        // an apartment this call did not open.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self { initialized: matches!(hr.0, 0 | 1) }
     }
 }
 
