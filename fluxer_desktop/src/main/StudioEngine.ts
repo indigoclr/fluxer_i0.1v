@@ -711,9 +711,17 @@ export interface StudioScreenValues {
 }
 
 export interface StudioScreenAckCounters {
+	/** attempts = successes + failures + engineStopped
+	 * (+ in-flight): every wait resolves exactly once. */
 	readonly attempts: number;
+	/** Attempts the engine acked applying the tuple. */
 	readonly successes: number;
+	/** Attempts that hit the ack deadline. */
 	readonly failures: number;
+	/** Attempts resolved because the engine was stopped
+	 * (no Master audio; tuple ships on spawn). Counted
+	 * apart from successes: ok:true here is not an ack. */
+	readonly engineStopped: number;
 	readonly staleEngineAcks: number;
 }
 
@@ -766,12 +774,19 @@ export interface StudioGateAckResult {
 
 /** Proof counters for the gate-ack hop (main -> engine). */
 export interface StudioGateAckCounters {
-	/** waitForGateAck calls, incl. owner self-recovery. */
+	/** waitForGateAck calls, incl. owner self-recovery.
+	 * attempts = successes + failures + superseded +
+	 * coalescedReports + engineStopped (+ in-flight). */
 	readonly attempts: number;
 	/** Attempts the engine acked applying the desired gate. */
 	readonly successes: number;
 	/** Attempts that timed out and (re-)latched fail-closed. */
 	readonly failures: number;
+	/** Attempts resolved because the engine was stopped
+	 * (accepted unlatched, or latch held failed): neither
+	 * an engine ack nor a timeout, never left as residue
+	 * indistinguishable from an in-flight wait. */
+	readonly engineStopped: number;
 	/** Latch true -> false transitions proven by an engine ack
 	 * of the unblocked desired gate (never by engine stop). */
 	readonly recoveries: number;
@@ -3808,7 +3823,7 @@ export class StudioEngine {
 		| (StudioScreenValues & {seq: number; atMs: number})
 		| null = null;
 	private screenAckWaiters = new Set<() => void>();
-	private screenAckCounters = {attempts: 0, successes: 0, failures: 0, staleEngineAcks: 0};
+	private screenAckCounters = {attempts: 0, successes: 0, failures: 0, engineStopped: 0, staleEngineAcks: 0};
 	/** Ack failure latch (sole owner): OR-ed into
 	 * masterSendBlocked so an unacknowledged gate change
 	 * fails closed in the engine until recovery is proven
@@ -3819,6 +3834,7 @@ export class StudioEngine {
 		attempts: 0,
 		successes: 0,
 		failures: 0,
+		engineStopped: 0,
 		recoveries: 0,
 		superseded: 0,
 		provisionalRollbacks: 0,
@@ -4805,6 +4821,7 @@ export class StudioEngine {
 		if (this.child == null || this.stoppingChild === this.child) {
 			// No engine, no Master audio: the stored tuple
 			// ships on spawn before any PCM.
+			this.screenAckCounters.engineStopped += 1;
 			return result(true, false, null, desired);
 		}
 		this.sendActivity();
@@ -4834,6 +4851,7 @@ export class StudioEngine {
 				return result(false, false, 'screen-suppression-ack-timeout', null);
 			}
 			if (this.child == null || this.stoppingChild === this.child) {
+				this.screenAckCounters.engineStopped += 1;
 				return result(true, false, null, desired);
 			}
 			await new Promise<void>((resolve) => {
@@ -5008,6 +5026,7 @@ export class StudioEngine {
 			if (!this.gateAckFailed && !this.gateAckProvisionalLift) {
 				this.gateProofEpochDeadlineMs = null;
 			}
+			this.gateAckCounters.engineStopped += 1;
 			return this.gateAckFailed || this.gateAckProvisionalLift
 				? this.gateAckResult(false, false, this.gateAckLastError)
 				: this.gateAckResult(true, false, null);
@@ -5072,6 +5091,7 @@ export class StudioEngine {
 						'音声エンジンがゲート回復確認中に停止しました。無送信にしています。';
 					this.rollbackProvisionalLift();
 				}
+				this.gateAckCounters.engineStopped += 1;
 				return this.gateAckFailed
 					? this.gateAckResult(false, false, this.gateAckLastError)
 					: this.gateAckResult(true, false, null);
