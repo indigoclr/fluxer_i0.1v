@@ -34,6 +34,7 @@ import {
 	isEditableElement,
 } from '@app/features/app/keybindings/utils/EditableElement';
 import {keyNameForGlobalHook, physicalKeyNameForGlobalHook} from '@app/features/app/keybindings/utils/GlobalHookKeys';
+import {GlobalKeyHookLease} from '@app/features/app/keybindings/utils/GlobalKeyHookLease';
 import {
 	shouldLeaveEscapeToOverlay,
 	shouldSuppressLocalShortcutForModalFocus,
@@ -221,7 +222,21 @@ class KeybindManager {
 	private syncedGlobalActions: Array<GlobalShortcutActionDefinition> = [];
 	private globalKeyHookUnsubscribes: Array<() => void> = [];
 	private globalKeybindTriggeredUnsubscribe: (() => void) | null = null;
-	private globalKeyHookStarted = false;
+	// Exactly-once lease over main's per-window hook refcount:
+	// concurrent starts join one flight and a stop landing
+	// mid-start (destroy) releases the acquired reference
+	// instead of resurrecting the hook behind the stop.
+	private readonly globalKeyHookLease = new GlobalKeyHookLease({
+		start: async () => (await getElectronAPI()?.globalKeyHookStart?.()) === true,
+		stop: async () => {
+			await getElectronAPI()?.globalKeyHookStop?.();
+		},
+		onStarted: () => this.subscribeGlobalKeyHookEvents(),
+		onStopped: () => {
+			this.globalKeyHookUnsubscribes.forEach((unsub) => unsub());
+			this.globalKeyHookUnsubscribes = [];
+		},
+	});
 	private activeGlobalShortcutPressIds = new Set<string>();
 	private activeLocalShortcutPressIds = new Set<string>();
 	private inputSyncQueue: Promise<void> = Promise.resolve();
@@ -1451,14 +1466,22 @@ class KeybindManager {
 	private async startGlobalKeyHook(): Promise<boolean> {
 		const electronApi = getElectronAPI();
 		if (!electronApi?.globalKeyHookStart) return false;
-		if (this.globalKeyHookStarted) return true;
+		if (this.globalKeyHookLease.isStarted) return true;
 		if (!(await this.checkInputMonitoringPermission())) {
 			return false;
 		}
-		const started = await electronApi.globalKeyHookStart();
-		if (!started) return false;
-		this.globalKeyHookStarted = true;
-		const keyEventUnsub = electronApi.onGlobalKeyEvent?.((event) => {
+		// Destroy during the permission check must not let the
+		// start land afterwards; the lease generation covers a
+		// stop landing during the start IPC itself. No await
+		// between this check and the lease start, so destroy
+		// cannot slip between them.
+		if (!this.initialized) return false;
+		return this.globalKeyHookLease.start();
+	}
+
+	private subscribeGlobalKeyHookEvents(): void {
+		const electronApi = getElectronAPI();
+		const keyEventUnsub = electronApi?.onGlobalKeyEvent?.((event) => {
 			this.handleGlobalKeyEvent(
 				event as {
 					type: 'keydown' | 'keyup';
@@ -1473,7 +1496,7 @@ class KeybindManager {
 			);
 		});
 		if (keyEventUnsub) this.globalKeyHookUnsubscribes.push(keyEventUnsub);
-		const mouseEventUnsub = electronApi.onGlobalMouseEvent?.((event) => {
+		const mouseEventUnsub = electronApi?.onGlobalMouseEvent?.((event) => {
 			this.handleGlobalMouseEvent(
 				event as {
 					type: 'mousedown' | 'mouseup';
@@ -1487,7 +1510,6 @@ class KeybindManager {
 		});
 		if (mouseEventUnsub) this.globalKeyHookUnsubscribes.push(mouseEventUnsub);
 		this.ensureGlobalKeybindTriggeredSubscription();
-		return true;
 	}
 
 	private ensureGlobalKeybindTriggeredSubscription(): void {
@@ -1523,16 +1545,10 @@ class KeybindManager {
 	}
 
 	private stopGlobalKeyHook(): void {
-		const electronApi = getElectronAPI();
-		this.globalKeyHookUnsubscribes.forEach((unsub) => unsub());
-		this.globalKeyHookUnsubscribes = [];
+		this.globalKeyHookLease.stop();
 		this.releaseGlobalHoldBindings();
 		this.releaseActiveGlobalTriggeredHolds();
 		this.activeGlobalShortcutPressIds.clear();
-		if (electronApi?.globalKeyHookStop && this.globalKeyHookStarted) {
-			void electronApi.globalKeyHookStop();
-		}
-		this.globalKeyHookStarted = false;
 	}
 
 	private maybeStopGlobalKeyHook(): void {
@@ -1908,7 +1924,7 @@ class KeybindManager {
 				this.registeredGlobalHookShortcutIds.add(shortcut);
 			}
 		}
-		if (this.registeredGlobalHookShortcutIds.size > 0 && !this.globalKeyHookStarted) {
+		if (this.registeredGlobalHookShortcutIds.size > 0 && !this.globalKeyHookLease.isStarted) {
 			const started = await this.startGlobalKeyHook();
 			if (!started) {
 				this.registeredGlobalHookShortcutIds.clear();
