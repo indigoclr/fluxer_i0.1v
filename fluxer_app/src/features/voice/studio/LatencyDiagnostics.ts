@@ -115,6 +115,21 @@ export interface StudioPathLatencySnapshot {
 	 * one path, last writer won, activation proof read a
 	 * dead node's counters). */
 	readonly staleWorkletStatsDropped: number;
+	/** Change points (.95: a cumulative underrun/trim total
+	 * cannot separate one startup outage from crackle still
+	 * running at copy time, and short send gaps do not move
+	 * RTP bytes enough to name them there). Wall stamps of
+	 * the first/last stats report in which each counter
+	 * INCREASED, report count, and counter resets (a total
+	 * going backwards = a replacement node, whose totals
+	 * restart under the same path). */
+	readonly workletStatsReports: number;
+	readonly workletCounterResets: number;
+	readonly firstUnderrunAtMs: number | null;
+	readonly lastUnderrunAtMs: number | null;
+	readonly firstRingDiscardAtMs: number | null;
+	readonly lastRingDiscardAtMs: number | null;
+	readonly lastReprimeAtMs: number | null;
 }
 
 interface MutablePathState {
@@ -142,6 +157,13 @@ interface MutablePathState {
 	workletUpdatedAtMs: number;
 	lastLogAtMs: number;
 	staleWorkletStatsDropped: number;
+	workletStatsReports: number;
+	workletCounterResets: number;
+	firstUnderrunAtMs: number | null;
+	lastUnderrunAtMs: number | null;
+	firstRingDiscardAtMs: number | null;
+	lastRingDiscardAtMs: number | null;
+	lastReprimeAtMs: number | null;
 }
 
 const pathStates = new Map<StudioLatencyPathId, MutablePathState>();
@@ -185,6 +207,13 @@ function stateFor(path: StudioLatencyPathId): MutablePathState {
 			workletUpdatedAtMs: 0,
 			lastLogAtMs: 0,
 			staleWorkletStatsDropped: 0,
+			workletStatsReports: 0,
+			workletCounterResets: 0,
+			firstUnderrunAtMs: null,
+			lastUnderrunAtMs: null,
+			firstRingDiscardAtMs: null,
+			lastRingDiscardAtMs: null,
+			lastReprimeAtMs: null,
 		};
 		pathStates.set(path, state);
 	}
@@ -250,6 +279,47 @@ export function recordStudioWorkletStats(
 	if (record.type !== 'studio-latency-stats') return;
 	if (!isUsableMs(record.standingMs) || !isUsableMs(record.maxStandingMs)) return;
 	const state = stateFor(path);
+	state.workletStatsReports += 1;
+	// Increase/reset detection against the previous report of
+	// THIS path, before the totals below overwrite it. A first
+	// report already carrying a total counts as an increase
+	// (the loss happened, this report is its first sighting);
+	// a backwards total is a replacement node, counted once
+	// per report however many counters restarted together.
+	{
+		const previous = {
+			underrun: state.underrunFrames,
+			discard:
+				state.overflowFrames == null && state.trimmedFrames == null
+					? null
+					: (state.overflowFrames ?? 0) + (state.trimmedFrames ?? 0),
+			reprimes: state.reprimes,
+		};
+		const discard =
+			isUsableMs(record.overflowFrames) || isUsableMs(record.trimmedFrames)
+				? (isUsableMs(record.overflowFrames) ? record.overflowFrames : (state.overflowFrames ?? 0)) +
+					(isUsableMs(record.trimmedFrames) ? record.trimmedFrames : (state.trimmedFrames ?? 0))
+				: null;
+		const pairs = [
+			[previous.underrun, isUsableMs(record.underrunFrames) ? record.underrunFrames : null],
+			[previous.discard, discard],
+			[previous.reprimes, isUsableMs(record.reprimes) ? record.reprimes : null],
+		] as const;
+		if (pairs.some(([before, after]) => before != null && after != null && after < before)) {
+			state.workletCounterResets += 1;
+		}
+		const increased = (before: number | null, after: number | null): boolean =>
+			after != null && after > (before ?? 0);
+		if (increased(pairs[0][0], pairs[0][1])) {
+			state.firstUnderrunAtMs ??= nowMs;
+			state.lastUnderrunAtMs = nowMs;
+		}
+		if (increased(pairs[1][0], pairs[1][1])) {
+			state.firstRingDiscardAtMs ??= nowMs;
+			state.lastRingDiscardAtMs = nowMs;
+		}
+		if (increased(pairs[2][0], pairs[2][1])) state.lastReprimeAtMs = nowMs;
+	}
 	state.workletStandingMs = record.standingMs;
 	state.workletMaxStandingMs = record.maxStandingMs;
 	if (isUsableMs(record.underrunFrames)) state.underrunFrames = record.underrunFrames;
@@ -336,6 +406,13 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			pcmUpdatedAtMs: state.pcmUpdatedAtMs,
 			workletUpdatedAtMs: state.workletUpdatedAtMs,
 			staleWorkletStatsDropped: state.staleWorkletStatsDropped,
+			workletStatsReports: state.workletStatsReports,
+			workletCounterResets: state.workletCounterResets,
+			firstUnderrunAtMs: state.firstUnderrunAtMs,
+			lastUnderrunAtMs: state.lastUnderrunAtMs,
+			firstRingDiscardAtMs: state.firstRingDiscardAtMs,
+			lastRingDiscardAtMs: state.lastRingDiscardAtMs,
+			lastReprimeAtMs: state.lastReprimeAtMs,
 		}));
 }
 
@@ -366,6 +443,27 @@ export function studioWorkletCounterDebugSection(): ReadonlyArray<Record<string,
 		partialFrameSamples: entry.partialFrameSamples,
 		workletUpdatedAtMs: entry.workletUpdatedAtMs,
 		staleWorkletStatsDropped: entry.staleWorkletStatsDropped,
+		// Freshness of the PCM fragment beside the worklet one
+		// (a live ring under a dead feed read current before),
+		// plus the increase change points and node resets.
+		pcmUpdatedAtMs: entry.pcmUpdatedAtMs,
+		workletStatsReports: entry.workletStatsReports,
+		workletCounterResets: entry.workletCounterResets,
+		firstUnderrunAtMs: entry.firstUnderrunAtMs,
+		lastUnderrunAtMs: entry.lastUnderrunAtMs,
+		firstRingDiscardAtMs: entry.firstRingDiscardAtMs,
+		lastRingDiscardAtMs: entry.lastRingDiscardAtMs,
+		lastReprimeAtMs: entry.lastReprimeAtMs,
+		// Signed ring balance: discards (overflow+trim, input
+		// fast) minus underrun silence (input slow/starved).
+		// Derivable from the totals above, stated because the
+		// SIGN is the drift verdict and a copy reader should
+		// not have to reconstruct which totals pair. Null
+		// until both sides were reported.
+		signedRingBalanceFrames:
+			entry.underrunFrames == null || (entry.overflowFrames == null && entry.trimmedFrames == null)
+				? null
+				: (entry.overflowFrames ?? 0) + (entry.trimmedFrames ?? 0) - entry.underrunFrames,
 	}));
 }
 
