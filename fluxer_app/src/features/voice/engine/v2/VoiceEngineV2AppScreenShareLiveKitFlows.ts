@@ -11,6 +11,8 @@ import {
 	getLocalScreenSharePublications,
 	getLocalScreenShareVideoPublications,
 	getPrimaryLocalScreenShareAudioPublication,
+	getPrimaryLocalScreenShareVideoPublication,
+	hasRealScreenShareVideo,
 	unpublishLocalMediaPublications,
 } from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {isStudioBridgeTrack, withdrawAudioSharePlaceholderVideo} from '@app/features/voice/studio/StudioBridgeTracks';
@@ -88,12 +90,6 @@ function isUserCancelledScreenShareError(error: unknown): boolean {
 
 const COMMITTED_PUBLICATION_INVARIANT_ATTEMPTS = 2;
 
-/** Real screen-share video present. The audio share's black
- * placeholder also makes isScreenShareEnabled true, so
- * every real-share active/actual decision reads this. */
-function hasRealScreenShareVideo(participant: LocalParticipant): boolean {
-	return hasRealScreenShareVideo(participant);
-}
 const SCREEN_SHARE_PUBLISH_CODEC_CORRECTION_MAX = 1;
 
 class ScreenSharePublishCodecPolicyError extends Error {
@@ -1369,7 +1365,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		publishOptions?: TrackPublishOptions,
 		contentSource?: ScreenShareContentSource,
 	): Promise<boolean> {
-		const screenSharePublication = participant.getTrackPublication(Track.Source.ScreenShare);
+		const screenSharePublication = getPrimaryLocalScreenShareVideoPublication(participant);
 		const screenShareTrack = screenSharePublication?.videoTrack;
 		if (!screenShareTrack) {
 			stopMediaTrack(tracks.videoTrack);
@@ -1582,7 +1578,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 
 	private finalizeReconnectAlreadyEnabled(room: Room | null, participant: LocalParticipant): boolean {
 		assert.ok(participant);
-		assert.equal(participant.isScreenShareEnabled, true);
+		assert.equal(hasRealScreenShareVideo(participant), true);
 		this.adapter.ensureScreenShareKeepAliveSinkInternal(participant);
 		applyScreenShareState(this.adapter, true, false);
 		updateLocalParticipantFromRoom(room);
