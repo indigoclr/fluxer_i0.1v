@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import ChannelPins from '@app/features/channel/state/ChannelPins';
 import Channels from '@app/features/channel/state/Channels';
 import * as BookmarkCommands from '@app/features/favorites/commands/BookmarkCommands';
 import ForumPosts from '@app/features/forum/state/ForumPosts';
@@ -10,6 +11,8 @@ import MessageReferences from '@app/features/messaging/state/MessageReferences';
 import MessageReply from '@app/features/messaging/state/MessageReply';
 import Messages from '@app/features/messaging/state/MessagingMessages';
 import SavedMessageState from '@app/features/messaging/state/SavedMessageState';
+import SavedMessages from '@app/features/messaging/state/SavedMessages';
+import MentionFeed from '@app/features/notification/state/MentionFeed';
 import ReadStates from '@app/features/read_state/state/ReadStates';
 import Notification from '@app/features/ui/state/Notification';
 
@@ -20,6 +23,13 @@ interface MessageDeleteBulkPayload {
 
 export function handleMessageDeleteBulk(data: MessageDeleteBulkPayload, _context: GatewayHandlerContext): void {
 	Messages.handleMessageDeleteBulk({channelId: data.channel_id, ids: data.ids});
+	// The single-delete handler routes to these three stores;
+	// bulk deletion must too, or deleted pins, saves and
+	// mentions stay listed (and a page in flight resurrects
+	// them, since the stores never learn of the removal).
+	ChannelPins.handleMessagesDelete(data.channel_id, data.ids);
+	SavedMessages.handleMessagesDelete(data.ids);
+	MentionFeed.handleMessagesDelete(data.ids);
 	SavedMessageState.handleMessagesDelete(data.ids);
 	BookmarkCommands.markMessagesGone(data.ids);
 	Channels.handleThreadMessageDeleteBulk(data.channel_id, data.ids);
