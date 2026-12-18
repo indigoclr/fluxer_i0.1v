@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+
 /**
  * Audio share designated output.
  *
@@ -62,6 +64,10 @@ export interface AudioSharePublicationLike {
 	/** Published video dimensions (LiveKit TrackInfo), when
 	 * the peer's publication carries them. */
 	readonly dimensions?: {readonly width?: number; readonly height?: number} | null;
+	/** Local track identity, when the publication carries one:
+	 * bridge ownership is the authoritative local evidence. */
+	readonly track?: {readonly mediaStreamTrack?: MediaStreamTrack | null} | null;
+	readonly videoTrack?: {readonly mediaStreamTrack?: MediaStreamTrack | null} | null;
 }
 
 /** Source spellings peers may observe for the same LiveKit
@@ -103,42 +109,128 @@ export function hasAudioSharePlaceholderDimensions(
 }
 
 /**
- * The black placeholder video publication of an audio share:
- * ScreenShare source identified by the marker name OR by its
- * distinctive published dimensions, so a name that did not
- * survive publishing cannot turn the placeholder into a
- * "real" share (or hide the card). It exists only so peers
- * present/watch the share as a stream; it is never a real
- * screen share, so real-share controls, cleanup, restore and
- * priority decisions must exclude it (a real share withdraws
- * it before publishing).
+ * THE single real-screen-share definition (06 audit,
+ * 2026-12-18: at least seven spellings had drifted apart —
+ * bridge-ownership only, marker name only because dimensions
+ * were stripped before judging, name-or-dimensions, name-or-
+ * dimensions-or-legacy-pairing, muted counted, muted not
+ * counted, raw LiveKit flag). Every real-share active /
+ * actual / enabled / presenting decision reads this
+ * classifier; no consumer re-derives it from source, track
+ * name, dimensions or bridge ownership on its own. Source
+ * spellings here ('screen_share' | 'screenshare') are exactly
+ * the set asVoiceTrackSource normalizes to ScreenShare.
+ *
+ * A ScreenShare video publication is the audio share's black
+ * placeholder — never a real share — when:
+ *  - its local track is studio-bridge owned (authoritative;
+ *    the bridge registers the placeholder before publishing), or
+ *  - peer evidence says so: the marker track name, OR the
+ *    distinctive 320x182 published dimensions, OR (legacy
+ *    320x180 publishers whose video name was rewritten)
+ *    placeholder size beside a marker-named share audio.
+ * Locality is evidence availability, not a second definition:
+ * for a LOCAL publication whose track is present and not
+ * bridge owned, ownership decides and name/dimensions must
+ * not veto it (a real 320x182 region share, or a window
+ * titled like the marker, stays real and stoppable); a local
+ * publication with no track left (unpublish event) falls back
+ * to the peer evidence. Peers have no ownership, so peer
+ * evidence is all there is.
+ *
+ * Muted is the one genuine use difference, named at every
+ * call site, never defaulted: 'any' = the share exists /
+ * occupies the source (enabled, active, controls, cleanup,
+ * suppression, restore — raw LiveKit semantics minus the
+ * placeholder); 'live-only' = presenting a picture now
+ * (audio-share card priority, PiP). Subscription, card and
+ * stats plumbing that deliberately carries the placeholder
+ * as a stream is not a real-share decision and does not
+ * read this.
  */
-export function isAudioSharePlaceholderVideoPublication(
-	publication: AudioSharePublicationLike | null | undefined,
-): boolean {
-	return (
-		publication != null &&
-		isScreenShareVideoSource(publication.source) &&
-		(isAudioShareTrackName(publication.trackName) || hasAudioSharePlaceholderDimensions(publication))
-	);
+export type ScreenShareLocality = 'local' | 'peer';
+
+export interface RealScreenShareVideoOptions {
+	readonly muted: 'any' | 'live-only';
+	readonly locality?: ScreenShareLocality;
 }
 
-/** A live real screen-share video publication (placeholder
- * black video excluded). Muted video is not presenting. */
-export function hasRealScreenShareVideoPublication(
-	publications: Iterable<AudioSharePublicationLike>,
+function publicationMediaStreamTrack(
+	publication: AudioSharePublicationLike,
+): MediaStreamTrack | null {
+	return publication.track?.mediaStreamTrack ?? publication.videoTrack?.mediaStreamTrack ?? null;
+}
+
+/** The black placeholder video publication of an audio share,
+ * judged alone (see the single definition above; the legacy
+ * marker-audio pairing needs the participant's publications,
+ * so it lives in classifyScreenShareVideoPublications). */
+export function isAudioSharePlaceholderVideoPublication(
+	publication: AudioSharePublicationLike | null | undefined,
+	options?: {readonly locality?: ScreenShareLocality},
 ): boolean {
-	for (const publication of publications) {
-		if (publication.isMuted === true) continue;
+	if (publication == null || !isScreenShareVideoSource(publication.source)) return false;
+	const mediaStreamTrack = publicationMediaStreamTrack(publication);
+	if (isStudioBridgeTrack(mediaStreamTrack)) return true;
+	if (options?.locality === 'local' && mediaStreamTrack != null) return false;
+	return isAudioShareTrackName(publication.trackName) || hasAudioSharePlaceholderDimensions(publication);
+}
+
+/** Split one participant's ScreenShare video publications
+ * into real and audio-share placeholder, with the legacy
+ * marker-audio pairing in scope. Muted publications are
+ * classified, not dropped; muted policy is the caller's
+ * named choice in realScreenShareVideoPublications. */
+export function classifyScreenShareVideoPublications<T extends AudioSharePublicationLike>(
+	publications: Iterable<T>,
+	options?: {readonly locality?: ScreenShareLocality},
+): {real: Array<T>; placeholder: Array<T>} {
+	const list = [...publications];
+	let liveAudio: T | null = null;
+	let mutedAudio: T | null = null;
+	for (const publication of list) {
+		if (!isScreenShareAudioSource(publication.source)) continue;
+		if (publication.isMuted === true) mutedAudio ??= publication;
+		else liveAudio ??= publication;
+	}
+	const audioMarkerPaired =
+		options?.locality !== 'local' &&
+		((liveAudio != null && isAudioShareTrackName(liveAudio.trackName)) ||
+			(mutedAudio != null && isAudioShareTrackName(mutedAudio.trackName)));
+	const real: Array<T> = [];
+	const placeholder: Array<T> = [];
+	for (const publication of list) {
+		if (!isScreenShareVideoSource(publication.source)) continue;
+		const placeholderSized =
+			(publication.dimensions?.width ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_WIDTH &&
+			(publication.dimensions?.height ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_HEIGHT;
 		if (
-			isScreenShareVideoSource(publication.source) &&
-			!isAudioSharePlaceholderVideoPublication(publication)
+			isAudioSharePlaceholderVideoPublication(publication, options) ||
+			(audioMarkerPaired && placeholderSized)
 		) {
-			return true;
+			placeholder.push(publication);
+		} else {
+			real.push(publication);
 		}
 	}
-	return false;
+	return {real, placeholder};
 }
+
+export function realScreenShareVideoPublications<T extends AudioSharePublicationLike>(
+	publications: Iterable<T>,
+	options: RealScreenShareVideoOptions,
+): Array<T> {
+	const {real} = classifyScreenShareVideoPublications(publications, options);
+	return options.muted === 'any' ? real : real.filter((publication) => publication.isMuted !== true);
+}
+
+export function hasRealScreenShareVideoPublication(
+	publications: Iterable<AudioSharePublicationLike>,
+	options: RealScreenShareVideoOptions,
+): boolean {
+	return realScreenShareVideoPublications(publications, options).length > 0;
+}
+
 
 export interface AudioSharePresentation {
 	/** ScreenShareAudio publication of the share, or null
@@ -177,6 +269,7 @@ export interface AudioSharePresentation {
  */
 export function selectAudioSharePresentation(
 	publications: Iterable<AudioSharePublicationLike>,
+	options?: {readonly locality?: ScreenShareLocality},
 ): AudioSharePresentation | null {
 	const list = [...publications];
 	let liveAudio: AudioSharePublicationLike | null = null;
@@ -186,26 +279,12 @@ export function selectAudioSharePresentation(
 		if (publication.isMuted === true) mutedAudio ??= publication;
 		else liveAudio ??= publication;
 	}
-	const audioMarkerPaired =
-		(liveAudio != null && isAudioShareTrackName(liveAudio.trackName)) ||
-		(mutedAudio != null && isAudioShareTrackName(mutedAudio.trackName));
-	let video: AudioSharePublicationLike | null = null;
-	for (const publication of list) {
-		if (publication.isMuted === true) continue;
-		if (!isScreenShareVideoSource(publication.source)) continue;
-		const placeholderSized =
-			(publication.dimensions?.width ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_WIDTH &&
-			(publication.dimensions?.height ?? Number.POSITIVE_INFINITY) <= AUDIO_SHARE_PLACEHOLDER_HEIGHT;
-		if (
-			isAudioSharePlaceholderVideoPublication(publication) ||
-			(audioMarkerPaired && placeholderSized)
-		) {
-			video ??= publication;
-		} else {
-			// Live real video wins: not an audio-share card.
-			return null;
-		}
-	}
+	// The single real-share definition, presenting variant:
+	// a live real video wins (no audio-share card); the card
+	// video is the first live placeholder.
+	const classified = classifyScreenShareVideoPublications(list, options);
+	if (classified.real.some((publication) => publication.isMuted !== true)) return null;
+	const video = classified.placeholder.find((publication) => publication.isMuted !== true) ?? null;
 	if (video != null) {
 		return {audio: liveAudio ?? mutedAudio, audioLive: liveAudio != null, video};
 	}
@@ -214,8 +293,9 @@ export function selectAudioSharePresentation(
 
 export function isAudioShareOnlyPublications(
 	publications: Iterable<AudioSharePublicationLike>,
+	options?: {readonly locality?: ScreenShareLocality},
 ): boolean {
-	return selectAudioSharePresentation(publications) !== null;
+	return selectAudioSharePresentation(publications, options) !== null;
 }
 
 /** The live audio-share publication driving the card, or
