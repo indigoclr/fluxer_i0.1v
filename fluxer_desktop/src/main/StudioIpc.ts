@@ -2063,7 +2063,7 @@ let bridgeStateVolatileBroadcastsSuppressed = 0;
  * broadcast: they drove renderer reconcile into the
  * thousands and main load amplified itself. */
 const BRIDGE_VOLATILE_KEY =
-	/(?:Counters|counters|AgeMs|AtMs|Events|Evaluations|Episodes|Expiries|PeakDb|Seq)$|^(?:pcmRouting|sessionInit|proofCounters|hopPeaks|pendingMs|audioShareWantedGeneration|identityRefusals|bridgeStateVolatileBroadcastsSuppressed)$|^identityRefusal(?!Last)|^pcmWriterDropped|^audioShareWasapiOpen(?:Failures|TargetIdentity|DeviceResolve|ClientActivate|MixFormat|StreamInitialize|CaptureService|StreamStart)$/;
+	/(?:Counters|counters|AgeMs|AtMs|Events|Evaluations|Episodes|Expiries|PeakDb|Seq)$|^(?:pcmRouting|sessionInit|proofCounters|hopPeaks|pendingMs|audioShareWantedGeneration|identityRefusals|bridgeStateVolatileBroadcastsSuppressed)$|^identityRefusal(?!Last)|^identityProbe(?!Last)|^(?:fixedFaderGainDb|fixedSendGainDb|fixedSendEffectiveGainDb|busFaderGainDb)$|^pcmWriterDropped|^audioShareWasapiOpen(?:Failures|TargetIdentity|DeviceResolve|ClientActivate|MixFormat|StreamInitialize|CaptureService|StreamStart)$/;
 export function bridgeStateMaterialKey(state: unknown): string {
 	return JSON.stringify(state, (key, value) =>
 		BRIDGE_VOLATILE_KEY.test(key) ? undefined : value,
