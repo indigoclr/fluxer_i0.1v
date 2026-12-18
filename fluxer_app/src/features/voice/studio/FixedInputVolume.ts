@@ -6,10 +6,12 @@ import {
 	flushDeferredProfileSave,
 	PROFILE_SAVED_EVENT,
 	saveProfilePatch,
+	saveRetryDelayMs,
 } from '@app/features/voice/studio/ProfilePatch';
 import {useEffect, useRef, useState} from 'react';
 import {
 	fixedTrackPreampPercent,
+	FixedPreampSaveOwner,
 	inputVolumeSliderToPreampPercent,
 	parsePendingInputVolumeMigration,
 	preampPercentToInputVolumeSlider,
@@ -23,6 +25,7 @@ import {
 
 export {
 	clampFixedPreampPercent,
+	FixedPreampSaveOwner,
 	FIXED_PREAMP_MAX_PERCENT,
 	FIXED_PREAMP_MIN_PERCENT,
 	fixedTrackPreampPercent,
@@ -250,8 +253,44 @@ export function useFixedTrackInputVolume(): FixedTrackInputVolume {
 	const [preampPercent, setPreampPercent] = useState<number | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const baseProfileRef = useRef<FixedTrackProfile | null>(null);
-	const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const pendingPreampRef = useRef<number | null>(null);
+	// Pending-save owner: a change still inside the debounce
+	// at unmount, or retained after a failed save, gets its
+	// terminal attempt instead of being dropped with the
+	// cleared timer (the slider reverted on the next mount).
+	const saveOwnerRef = useRef<FixedPreampSaveOwner | null>(null);
+	if (saveOwnerRef.current == null || saveOwnerRef.current.isDisposed) {
+		saveOwnerRef.current = new FixedPreampSaveOwner({
+			delayMs: 80,
+			retryDelayMs: saveRetryDelayMs,
+			save: async (pending, terminal) => {
+				const api = studioProfileApi();
+				const base = baseProfileRef.current;
+				if (api == null || base == null) return false;
+				try {
+					const result = await saveProfilePatch(
+						api,
+						base,
+						withFixedTrackPreampPercent(base, pending),
+						{deferPersist: !terminal, source: 'fixed-input-volume'},
+					);
+					if (result == null || result.ok) {
+						if (result != null) {
+							baseProfileRef.current = result.profile as FixedTrackProfile;
+						}
+						setError(null);
+						return true;
+					}
+					setError(`入力音量の保存に失敗しました: ${result.error ?? '不明なエラー'}`);
+					return false;
+				} catch (saveError) {
+					setError(
+						`入力音量の保存に失敗しました: ${saveError instanceof Error ? saveError.message : String(saveError)}`,
+					);
+					return false;
+				}
+			},
+		});
+	}
 
 	useEffect(() => {
 		let cancelled = false;
@@ -291,45 +330,27 @@ export function useFixedTrackInputVolume(): FixedTrackInputVolume {
 		return () => {
 			cancelled = true;
 			window.removeEventListener(PROFILE_SAVED_EVENT, onProfileSaved);
-			if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
-			const api = studioProfileApi();
-			const base = baseProfileRef.current;
-			if (api != null && base != null) {
-				void flushDeferredProfileSave(api, base, 'fixed-input-volume').catch(() => undefined);
-			}
+			// Terminal attempt for a change main never received
+			// yet, then flush whatever main deferred from an
+			// earlier save. Chained so the deferred flush cannot
+			// bump the revision under the terminal patch.
+			void saveOwnerRef.current?.dispose().then(() => {
+				const api = studioProfileApi();
+				const base = baseProfileRef.current;
+				if (api != null && base != null) {
+					return flushDeferredProfileSave(api, base, 'fixed-input-volume').catch(
+						() => undefined,
+					);
+				}
+				return undefined;
+			});
 		};
 	}, []);
 
 	const setSliderPercent = (sliderPercent: number): void => {
 		const nextPreamp = inputVolumeSliderToPreampPercent(sliderPercent);
 		setPreampPercent(nextPreamp);
-		pendingPreampRef.current = nextPreamp;
-		if (saveTimerRef.current != null) clearTimeout(saveTimerRef.current);
-		saveTimerRef.current = setTimeout(() => {
-			saveTimerRef.current = null;
-			const api = studioProfileApi();
-			const base = baseProfileRef.current;
-			const pending = pendingPreampRef.current;
-			if (api == null || base == null || pending == null) return;
-			pendingPreampRef.current = null;
-			void saveProfilePatch(api, base, withFixedTrackPreampPercent(base, pending), {
-				deferPersist: true,
-				source: 'fixed-input-volume',
-			})
-				.then((result) => {
-					if (result?.ok) {
-						baseProfileRef.current = result.profile as FixedTrackProfile;
-						setError(null);
-					} else if (result != null) {
-						setError(`入力音量の保存に失敗しました: ${result.error ?? '不明なエラー'}`);
-					}
-				})
-				.catch((saveError: unknown) => {
-					setError(
-						`入力音量の保存に失敗しました: ${saveError instanceof Error ? saveError.message : String(saveError)}`,
-					);
-				});
-		}, 80);
+		saveOwnerRef.current?.schedule(nextPreamp);
 	};
 
 	return {
