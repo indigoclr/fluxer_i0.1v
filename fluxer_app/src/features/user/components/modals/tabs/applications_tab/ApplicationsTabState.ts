@@ -73,7 +73,8 @@ class ApplicationsTabState {
 		if (this.listAbortController) {
 			this.listAbortController.abort();
 		}
-		this.listAbortController = new AbortController();
+		const controller = new AbortController();
+		this.listAbortController = controller;
 		const shouldShowLoading = options?.showLoading ?? (!this.hasApplications && !this.isDetailView);
 		runInAction(() => {
 			if (shouldShowLoading) {
@@ -84,9 +85,12 @@ class ApplicationsTabState {
 		});
 		try {
 			const response = await http.get<Array<DeveloperApplicationWire>>(Endpoints.OAUTH_APPLICATIONS_LIST, {
-				signal: this.listAbortController.signal,
+				signal: controller.signal,
 			});
 			runInAction(() => {
+				// A superseded/reset fetch that raced its abort
+				// must not settle over the newer owner.
+				if (this.listAbortController !== controller) return;
 				this.mergeApplications(response.body);
 				if (!this.isDetailView) {
 					this.navigationState = NavigationState.LIST;
@@ -98,6 +102,7 @@ class ApplicationsTabState {
 			}
 			logger.error('Failed to fetch applications', err);
 			runInAction(() => {
+				if (this.listAbortController !== controller) return;
 				this.error = 'Failed to load applications';
 				if (!this.isDetailView) {
 					this.navigationState = NavigationState.ERROR;
@@ -105,8 +110,14 @@ class ApplicationsTabState {
 			});
 		} finally {
 			runInAction(() => {
-				this.isLoading = false;
-				this.listAbortController = null;
+				// Only the owning fetch clears its controller:
+				// an aborted fetch's finally must not null the
+				// newer controller (making it unabortable) or
+				// clear loading while it is still in flight.
+				if (this.listAbortController === controller) {
+					this.listAbortController = null;
+				}
+				this.isLoading = this.listAbortController !== null || this.detailAbortController !== null;
 			});
 		}
 	}
@@ -120,7 +131,8 @@ class ApplicationsTabState {
 		if (this.detailAbortController) {
 			this.detailAbortController.abort();
 		}
-		this.detailAbortController = new AbortController();
+		const controller = new AbortController();
+		this.detailAbortController = controller;
 		const shouldShowLoading = Boolean(options?.showLoading);
 		runInAction(() => {
 			this.isLoading = shouldShowLoading;
@@ -131,10 +143,11 @@ class ApplicationsTabState {
 		});
 		try {
 			const response = await http.get<DeveloperApplicationWire>(Endpoints.OAUTH_APPLICATION(appId), {
-				signal: this.detailAbortController.signal,
+				signal: controller.signal,
 			});
 			let application: DeveloperApplication | null = null;
 			runInAction(() => {
+				if (this.detailAbortController !== controller) return;
 				application = this.cacheApplication(response.body);
 				this.navigationState = NavigationState.DETAIL;
 			});
@@ -145,14 +158,17 @@ class ApplicationsTabState {
 			}
 			logger.error('Failed to fetch application', err);
 			runInAction(() => {
+				if (this.detailAbortController !== controller) return;
 				this.error = 'Failed to load application details';
 				this.navigationState = NavigationState.ERROR;
 			});
 			return null;
 		} finally {
 			runInAction(() => {
-				this.isLoading = false;
-				this.detailAbortController = null;
+				if (this.detailAbortController === controller) {
+					this.detailAbortController = null;
+				}
+				this.isLoading = this.listAbortController !== null || this.detailAbortController !== null;
 			});
 		}
 	}
