@@ -235,15 +235,15 @@ export async function updatePermissionOverwrites(
 }
 
 export async function fetchChannelInvites(channelId: string): Promise<Array<Invite>> {
+	const requestId = Invites.handleChannelInvitesFetchPending(channelId);
 	try {
-		Invites.handleChannelInvitesFetchPending(channelId);
 		const response = await http.get<Array<Invite>>(Endpoints.CHANNEL_INVITES(channelId));
 		const data = response.body ?? [];
-		Invites.handleChannelInvitesFetchSuccess(channelId, data, currentInstanceTarget());
+		Invites.handleChannelInvitesFetchSuccess(channelId, requestId, data, currentInstanceTarget());
 		return data;
 	} catch (error) {
 		logger.error(`Failed to fetch invites for channel ${channelId}:`, error);
-		Invites.handleChannelInvitesFetchError(channelId);
+		Invites.handleChannelInvitesFetchError(channelId, requestId);
 		throw error;
 	}
 }
