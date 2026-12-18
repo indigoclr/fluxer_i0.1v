@@ -257,6 +257,21 @@ export class PcmCreditGate<T> {
 		return this.flush(lane, totals, nowMs);
 	}
 
+	/** Drop one lane, resolving every frame exactly once:
+	 * queued frames drop counted, in-flight frames expire
+	 * counted (sent = acked + expired + inFlightNow; a
+	 * forgotten lane's unacked frames must not stay as
+	 * residue indistinguishable from still in flight). */
+	private dropLane(key: string, lane: GateLane<T>): void {
+		const totals = this.totals.get(key);
+		if (totals != null) {
+			totals.droppedOldestFrames += lane.queue.length;
+			totals.droppedWindowGoneFrames += lane.queue.length;
+			totals.expiredInFlightFrames += lane.inFlight;
+		}
+		this.lanes.delete(key);
+	}
+
 	/** C-4: one lane dead (kind-scope lease expiry): drop only
 	 * that (window, bus) lane. Leaving it kept stale queued
 	 * frames + exhausted credit that flushed as old audio /
@@ -266,25 +281,13 @@ export class PcmCreditGate<T> {
 		const key = `${targetId}:${bus}`;
 		const lane = this.lanes.get(key);
 		if (lane == null) return;
-		const totals = this.totals.get(key);
-		if (totals != null) {
-			totals.droppedOldestFrames += lane.queue.length;
-			totals.droppedWindowGoneFrames += lane.queue.length;
-		}
-		this.lanes.delete(key);
+		this.dropLane(key, lane);
 	}
 
 	/** Window gone: drop its lanes (queued frames counted dropped). */
 	forget(targetId: number): void {
 		for (const [key, lane] of [...this.lanes]) {
-			if (key.startsWith(`${targetId}:`)) {
-				const totals = this.totals.get(key);
-				if (totals != null) {
-					totals.droppedOldestFrames += lane.queue.length;
-					totals.droppedWindowGoneFrames += lane.queue.length;
-				}
-				this.lanes.delete(key);
-			}
+			if (key.startsWith(`${targetId}:`)) this.dropLane(key, lane);
 		}
 	}
 
