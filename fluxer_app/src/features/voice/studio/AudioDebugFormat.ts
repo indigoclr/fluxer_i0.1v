@@ -549,6 +549,22 @@ function isLatencyKey(key: string, value: unknown, inPrebufferContext: boolean):
 	// crackle), not a delay value; jitterBufferDelayMs beside
 	// it still strips via the jitterBuffer shape below.
 	if (key === 'jitterBufferEmittedCount') return false;
+	// Change-point STAMPS (.95 long run), not durations: the
+	// gap/jitter shapes below would strip first/last positions
+	// whose whole purpose is separating a startup transient
+	// from an unrecovered tail. Exact keys only; every gap
+	// duration and jitter value beside them still strips.
+	if (
+		key === 'firstGapOver50MonoMs' ||
+		key === 'lastGapOver50MonoMs' ||
+		key === 'lastSeqGapMonoMs' ||
+		key === 'firstJitterInvalidMonoMs' ||
+		key === 'lastJitterInvalidMonoMs' ||
+		key === 'jitterInvalidWindows' ||
+		key === 'maxConsecutiveJitterInvalidWindows'
+	) {
+		return false;
+	}
 	return (
 		/latency/i.test(key) ||
 		key === 'captureMs' ||
@@ -581,6 +597,7 @@ const SENSITIVE_KEY_EXCEPTIONS: ReadonlySet<string> = new Set([
 	'messageContent',
 	'contentProofReason',
 	'pcmContent',
+	'pcmFedContent',
 	'masterContentCounters',
 	'shareDirectContentCounters',
 	// AudioDebugSession counts/timings whose names merely
@@ -716,7 +733,14 @@ function formatAudioDebugValueInner(
 			if (
 				typeof entry === 'number' &&
 				/(AtMs|atMs)$/.test(key) &&
+				// Same-clock stamps only: monotonic *AtMs fields
+				// (PCM content lastFrameAtMs / windowCompletedAtMs
+				// are performance.now) annotated against wall now
+				// read as decades old, a fabricated age. A stamp
+				// more than ~10 years behind now is another clock,
+				// not an old event in this session.
 				entry > 0 &&
+				nowMs - entry < 315_576_000_000 &&
 				Number.isFinite(entry)
 			) {
 				rendered += `（${ageText(entry, nowMs)}）`;
