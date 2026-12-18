@@ -482,3 +482,32 @@ describe('journal and absence', () => {
 		expect(line).not.toContain('guild-123');
 	});
 });
+
+describe('flush joining an in-flight write', () => {
+	it('flush also attempts a change that arrived while the joined write was in flight', async () => {
+		const bridge = bridgeWith({});
+		let resolveWrite: ((value: unknown) => void) | null = null;
+		bridge.updateProfile.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveWrite = resolve;
+				}),
+		);
+		const mod = await fresh(memoryStorage(), bridge);
+		await mod.loadStudioUiState();
+		mod.patchStudioUiState({mixerOpen: true});
+		const first = mod.flushStudioUiState();
+		await advance(0);
+		expect(bridge.updateProfile).toHaveBeenCalledTimes(1);
+		mod.patchStudioUiState({discordDetailsOpen: {a: true}});
+		const joined = mod.flushStudioUiState();
+		resolveWrite?.(OK);
+		await first;
+		await joined;
+		// Flush means attempt now: the in-flight arrival must
+		// not be left to the debounce timer after flush
+		// resolved (pagehide relies on this).
+		expect(writtenPatches(bridge)).toEqual([{mixerOpen: true}, {discordDetailsOpen: {a: true}}]);
+		expect(mod.getStudioUiStateDiagnostics().pendingFields).toEqual([]);
+	});
+});
