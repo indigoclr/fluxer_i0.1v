@@ -113,8 +113,9 @@
 //! changes and shutdown.
 
 use super::{
-    emit_capture_recovered, record_identity_refusal, CaptureActivity, CaptureHealthAnnouncer,
-    CaptureKind, EventSink, Ring, TerminalCause, CAPTURE_REOPEN_BACKOFF_CAP_MS,
+    emit_capture_recovered, expected_identity_refusal, record_identity_refusal,
+    CaptureActivity, CaptureHealthAnnouncer, CaptureKind, EventSink, Ring, TerminalCause,
+    CAPTURE_REOPEN_BACKOFF_CAP_MS,
     CAPTURE_REOPEN_BACKOFF_FLOOR_MS, CAPTURE_RING_TARGET_FRAMES, CAPTURE_RING_TRIM_FRAMES,
     CAPTURE_STALL_MS, CAPTURE_STALL_START_GRACE_MS,
 };
@@ -717,11 +718,23 @@ pub fn run_capture(
     // capture_once when the layout cannot be verified, retrying so
     // a device that appears later recovers without a restart.)
     let mut process_identity = None;
-    if let CaptureKind::ProcessLoopback { target_process_id } = kind {
+    if let CaptureKind::ProcessLoopback {
+        target_process_id,
+        expected_process_name,
+        expected_creation_time,
+    } = &kind
+    {
+        let target_process_id = *target_process_id;
         // Snapshot the target identity first: upstream validation
         // (name + own-tree against the live process table) ran
-        // just before this thread spawned, so the process seen
-        // here is the validated one. Every later retry must see
+        // just before this thread spawned, but the process seen
+        // here is NOT assumed to be the validated one -- the
+        // target may have exited and its pid been reused in
+        // between, and adopting the replacement as the snapshot
+        // identity would capture the wrong app for the whole
+        // generation. The snapshot is therefore checked against
+        // the expected name / start time propagated in the
+        // capture kind (below). Every later retry must see
         // this exact process, never a pid reuser.
         process_identity = if target_process_id == 0 {
             None
@@ -767,7 +780,23 @@ pub fn run_capture(
                  reselect the app output"
             )))
         } else {
-            None
+            // Live, not own-tree: the snapshot must still be
+            // the validated process. A name mismatch (pid
+            // reused by another app after validation), a
+            // start-time mismatch (same-named reuser), or a
+            // missing expected name is a named terminal
+            // refusal, counted like every identity refusal
+            // below -- never adopt the replacement.
+            let identity = process_identity.as_ref().expect("live identity");
+            let mut actual_names: Vec<&str> = vec![identity.comm.as_str()];
+            actual_names.extend(identity.aliases.iter().map(String::as_str));
+            expected_identity_refusal(
+                target_process_id,
+                expected_process_name.as_deref(),
+                *expected_creation_time,
+                &actual_names,
+                identity.start_time,
+            )
         };
         if let Some((stage, message)) = refusal {
             ring.set_terminal(TerminalCause::Refusal);
@@ -1731,6 +1760,14 @@ struct ProcessIdentity {
     pid: u32,
     start_time: u64,
     comm: String,
+    /// Other names this process is known by (exe basename,
+    /// argv[0] basename): the same alias set upstream
+    /// validation matched the saved expected name against,
+    /// so the snapshot-time expected-name check accepts
+    /// exactly what validation accepted -- comm alone would
+    /// refuse a target validated by alias (truncated /
+    /// renamed comm).
+    aliases: Vec<String>,
     state: char,
 }
 
@@ -1758,13 +1795,48 @@ fn parse_proc_start_time(stat: &str) -> Option<u64> {
     stat[close + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Exe / argv[0] basename aliases for one pid, excluding
+/// comm itself and duplicates. Shared by the process table
+/// (validation) and the identity snapshot, so both match the
+/// saved expected name against the same name set.
+fn process_aliases(pid: u32, comm: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    let mut add_alias = |candidate: Option<String>| {
+        if let Some(candidate) = candidate {
+            let candidate = display_comm(&candidate);
+            if !candidate.is_empty()
+                && candidate != comm
+                && !aliases.contains(&candidate)
+            {
+                aliases.push(candidate);
+            }
+        }
+    };
+    add_alias(
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|path| basename_of(&path.to_string_lossy())),
+    );
+    add_alias(
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .and_then(|raw| {
+                let argv0 = raw.split(|byte| *byte == 0).next()?;
+                basename_of(&String::from_utf8_lossy(argv0))
+            }),
+    );
+    aliases
+}
+
 fn process_identity_of(pid: u32) -> Option<ProcessIdentity> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (comm, _, state) = parse_proc_stat(&stat)?;
+    let comm = display_comm(&comm);
     Some(ProcessIdentity {
         pid,
         start_time: parse_proc_start_time(&stat)?,
-        comm: display_comm(&comm),
+        aliases: process_aliases(pid, &comm),
+        comm,
         state,
     })
 }
@@ -2819,35 +2891,22 @@ pub fn list_processes() -> Vec<crate::config::ProcessInfo> {
         if matches!(state, 'Z' | 'X' | 'x') {
             continue;
         }
-        let mut aliases: Vec<String> = Vec::new();
-        let mut add_alias = |candidate: Option<String>| {
-            if let Some(candidate) = candidate {
-                if !candidate.is_empty()
-                    && candidate != comm
-                    && !aliases.contains(&candidate)
-                {
-                    aliases.push(candidate);
-                }
-            }
-        };
-        add_alias(
-            std::fs::read_link(format!("/proc/{pid}/exe"))
-                .ok()
-                .and_then(|path| basename_of(&path.to_string_lossy())),
-        );
-        add_alias(
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .ok()
-                .and_then(|raw| {
-                    let argv0 = raw.split(|byte| *byte == 0).next()?;
-                    basename_of(&String::from_utf8_lossy(argv0))
-                }),
-        );
+        // comm is display-filtered the same way the identity
+        // snapshot filters it, so validation and the
+        // snapshot-time expected-name check match against
+        // the identical name set.
+        let comm = display_comm(&comm);
+        let aliases = process_aliases(pid, &comm);
         out.push(crate::config::ProcessInfo {
             pid,
             parent_pid,
             name: comm,
             aliases,
+            // Start time from the same stat read as comm:
+            // name + start time describe one process, and
+            // resolve propagates it as the expected creation
+            // material for the snapshot check.
+            creation_time: parse_proc_start_time(&stat),
         });
     }
     out
@@ -3709,6 +3768,13 @@ Sink Input #10
             .expect("own pid in /proc table");
         assert!(!me.name.is_empty());
         assert!(me.parent_pid > 0);
+        // The row carries the /proc start time from the same
+        // stat read, so resolve can propagate it as expected
+        // creation material for the snapshot check.
+        assert_eq!(
+            me.creation_time,
+            process_identity_of(me.pid).map(|identity| identity.start_time)
+        );
         // A live target validates by comm and by alias; a
         // reused PID (name mismatch) still refuses.
         // Unrelated own pid: neither ancestor nor descendant.
@@ -4134,6 +4200,7 @@ Source #55\n\
             pid: u32::MAX - 1,
             start_time: 1,
             comm: "DAW".to_string(),
+            aliases: Vec::new(),
             state: 'S',
         };
         let error = check_process_identity(&dead).unwrap_err();
@@ -4337,6 +4404,7 @@ Source #55\n\
             pid: u32::MAX - 1,
             start_time: 1,
             comm: "DAW".to_string(),
+            aliases: Vec::new(),
             state: 'S',
         });
         let error = process_session(u32::MAX - 1, &ring, &events, "audio-share", &stop, &mut state)
@@ -4366,7 +4434,11 @@ Source #55\n\
         let events: EventSink = Arc::new(|_| {});
         let stop = Arc::new(AtomicBool::new(false));
         run_capture(
-            CaptureKind::ProcessLoopback { target_process_id: u32::MAX - 1 },
+            CaptureKind::ProcessLoopback {
+                target_process_id: u32::MAX - 1,
+                expected_process_name: Some("DAW".to_string()),
+                expected_creation_time: Some(1),
+            },
             ring.clone(),
             events,
             "audio-share",
@@ -4377,6 +4449,47 @@ Source #55\n\
         // Identity refusal, not zombie: the engine must not
         // respawn it under the same selection.
         assert_eq!(ring.terminal_cause(), TerminalCause::Refusal);
+    }
+
+    #[test]
+    fn run_capture_snapshot_replacement_is_terminal_refusal() {
+        // TOCTOU window: validation proved pid + name + start
+        // time, then the target exited and the pid was reused
+        // before the capture thread's snapshot. A same-named
+        // reuser (name still matches, start time differs) must
+        // be refused terminally at snapshot time, never
+        // adopted as the legitimate identity. (Name-mismatch
+        // and missing-name stages are fixed by the pure
+        // expected_identity_refusal test in capture.rs; this
+        // exercises the Linux snapshot wiring end to end.)
+        let target_pid = spawn_detached_sleep();
+        let identity = process_identity_of(target_pid).expect("target identity");
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let events: EventSink = Arc::new(move |value| sink.lock().unwrap().push(value));
+        let ring = Arc::new(Ring::new(1024));
+        let stop = Arc::new(AtomicBool::new(false));
+        run_capture(
+            CaptureKind::ProcessLoopback {
+                target_process_id: target_pid,
+                expected_process_name: Some(identity.comm.clone()),
+                // The validated process's start time was a
+                // different one: this live process is the
+                // reuser, not the selected instance.
+                expected_creation_time: Some(identity.start_time + 1),
+            },
+            ring.clone(),
+            events,
+            "audio-share",
+            stop,
+        );
+        assert_eq!(ring.activity(), CaptureActivity::Terminal);
+        assert_eq!(ring.terminal_cause(), TerminalCause::Refusal);
+        let reported = captured.lock().unwrap();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0]["stage"], "target-pid-reused");
+        drop(reported);
+        kill_pid(target_pid);
     }
 
     #[test]
@@ -4422,7 +4535,11 @@ Source #55\n\
             .unwrap_err();
         assert!(error.is_terminal(), "{error:?}");
         run_capture(
-            CaptureKind::ProcessLoopback { target_process_id: pid },
+            CaptureKind::ProcessLoopback {
+                target_process_id: pid,
+                expected_process_name: Some("sleep".to_string()),
+                expected_creation_time: Some(identity.start_time),
+            },
             ring.clone(),
             events,
             "audio-share",
