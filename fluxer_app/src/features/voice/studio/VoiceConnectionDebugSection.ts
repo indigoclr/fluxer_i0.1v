@@ -69,6 +69,9 @@ export interface VoiceConnectionDebugInput {
 	 * Aggregated by direction+kind below; ssrc/mid/rid/track
 	 * identity never enters. */
 	readonly perTrackStats?: ReadonlyArray<VoiceConnectionDebugTrackInput> | null | undefined;
+	/** Room reconnections this session: a counter reset or a
+	 * gap spanning a reconnect is not a ring/stall verdict. */
+	readonly reconnectionCount?: number | null | undefined;
 }
 
 export interface VoiceConnectionDebugTrackInput {
@@ -175,6 +178,31 @@ function perTrackSection(
 	return out;
 }
 
+/** Outbound audio rows, one per track, identity-free and
+ * sorted by packets sent: the direction+kind sums above merge
+ * Master and the direct share into one send-audio total, so
+ * loss/retransmission on one could not be told from the
+ * other. Rows pair with the per-bus localEgress packet counts
+ * in the same copy; no ssrc/mid/rid/track id enters. */
+function outboundAudioTracks(
+	tracks: ReadonlyArray<VoiceConnectionDebugTrackInput> | null | undefined,
+): Array<Record<string, unknown>> | null {
+	if (tracks == null) return null;
+	return tracks
+		.filter((track) => (track.direction === 'send' || track.direction === 'outbound') && track.kind === 'audio')
+		.map((track) => ({
+			active: track.active ?? null,
+			packetsSent: finiteOrNull(track.packetsSent),
+			packetsLost: finiteOrNull(track.packetsLost),
+			packetsDiscarded: finiteOrNull(track.packetsDiscarded),
+			retransmittedPacketsSent: finiteOrNull(track.retransmittedPacketsSent),
+			nackCount: finiteOrNull(track.nackCount),
+			jitterMs: finiteOrNull(track.jitterMs),
+			packetsLossPercent: finiteOrNull(track.packetsLossPercent),
+		}))
+		.sort((a, b) => (b.packetsSent ?? -1) - (a.packetsSent ?? -1));
+}
+
 export function voiceConnectionDebugSection(
 	input: VoiceConnectionDebugInput,
 ): Record<string, unknown> {
@@ -213,5 +241,7 @@ export function voiceConnectionDebugSection(
 		publisherTransport: transportSection(input.publisherTransport),
 		subscriberTransport: transportSection(input.subscriberTransport),
 		perTrackRtc: perTrackSection(input.perTrackStats),
+		outboundAudioTracks: outboundAudioTracks(input.perTrackStats),
+		reconnectionCount: finiteOrNull(input.reconnectionCount),
 	};
 }
