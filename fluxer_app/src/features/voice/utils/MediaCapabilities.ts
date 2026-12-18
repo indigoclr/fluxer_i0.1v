@@ -87,13 +87,20 @@ async function probeMediaCapabilities(): Promise<CapabilityResult> {
 		return fromStorage;
 	}
 	if (inflight) return inflight;
-	inflight = (async () => {
-		const result = await runProbes();
-		cached = result;
-		writeCached(result);
-		inflight = null;
-		return result;
+	const probe = (async () => {
+		try {
+			const result = await runProbes();
+			cached = result;
+			writeCached(result);
+			return result;
+		} finally {
+			// A rejected probe settles too: clearing only on
+			// success returned the same rejected promise to
+			// every later caller for the life of the page.
+			if (inflight === probe) inflight = null;
+		}
 	})();
+	inflight = probe;
 	return inflight;
 }
 
