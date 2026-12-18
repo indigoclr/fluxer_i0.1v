@@ -57,6 +57,7 @@ import {Button} from '@app/features/ui/button/Button';
 import * as ModalCommands from '@app/features/ui/commands/ModalCommands';
 import {modal} from '@app/features/ui/commands/ModalCommands';
 import {writeClipboardText} from '@app/features/ui/commands/TextCopyCommands';
+import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 import {getDiscordRendererDiagnostics} from '@app/features/voice/components/discord/DiscordRendererDiagnostics';
 import {
 	observeStudioAudioShareNotEvaluated,
@@ -100,7 +101,7 @@ function safeSection(title: string, read: () => unknown): AudioDebugSection {
 	}
 }
 
-type Hop = readonly [string, number | null];
+type Hop = readonly [string, number | null, boolean?];
 
 /**
  * Rendered-non-silent is a broken hop only when audible
@@ -146,7 +147,7 @@ function bridgeBusColumn(label: string, bus: BridgeBusHops | undefined): AudioDe
 	return {
 		label,
 		hops: [
-			['subscriber', bus.subscriberFrames],
+			['subscriber', bus.subscriberFrames, bus.firstZeroHop === 'subscriber'],
 			['accepted', bus.acceptedFrames],
 			['consumed', bus.consumedFrames],
 			['worklet-drawn', bus.workletDrawnFrames],
@@ -181,7 +182,7 @@ function playerBusColumn(label: string, bus: PlayerBusHops | undefined): AudioDe
 	return {
 		label,
 		hops: [
-			['subscriber', bus.subscriberFrames],
+			['subscriber', bus.subscriberFrames, bus.firstZeroHop === 'subscriber'],
 			['accepted', bus.acceptedFrames],
 			['consumed', bus.consumedFrames],
 			// No worklet report yet: drawn is unknown, not zero.
@@ -396,6 +397,7 @@ function AudioDebugPopup(): React.ReactElement {
 				voiceStats: MediaEngine.voiceStats,
 				publisherTransport: MediaEngine.publisherTransport,
 				subscriberTransport: MediaEngine.subscriberTransport,
+				perTrackStats: MediaEngine.perTrackStats,
 			}),
 		),
 		{title: '送信状態（全項目）', value: voice},
@@ -524,6 +526,23 @@ function AudioDebugPopup(): React.ReactElement {
 	const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
 	const copyGeneration = useRef(0);
 	const shownText = frozenText ?? liveText;
+	// Long-term persistent log (2026-12-18 18:17/18:18 JST):
+	// while the popup is open (e.g. left overnight), append a
+	// full counter snapshot every 60 s so change points can be
+	// traced later. Bounds/retention live main-side.
+	const shownTextRef = useRef(shownText);
+	shownTextRef.current = shownText;
+	useEffect(() => {
+		const append = (): void => {
+			void getElectronAPI()?.debugLogAppend?.(shownTextRef.current).catch(() => false);
+		};
+		append();
+		const timer = window.setInterval(append, 60_000);
+		return () => window.clearInterval(timer);
+	}, []);
+	const clearLog = (): void => {
+		void getElectronAPI()?.debugLogClear?.().catch(() => 0);
+	};
 	const copyShown = (): void => {
 		// Copy exactly the string on screen at click time (the
 		// 1 Hz tick must not swap counters mid-copy), through
@@ -532,6 +551,7 @@ function AudioDebugPopup(): React.ReactElement {
 		// selectable for manual copy.
 		const own = ++copyGeneration.current;
 		setCopyState('copying');
+		void getElectronAPI()?.debugLogAppend?.(shownText).catch(() => false);
 		void writeClipboardText(shownText).then(
 			() => { if (own === copyGeneration.current) setCopyState('copied'); },
 			() => { if (own === copyGeneration.current) setCopyState('failed'); },
@@ -547,6 +567,9 @@ function AudioDebugPopup(): React.ReactElement {
 					</Button>
 					<Button variant="secondary" onClick={() => setFrozenText(frozenText == null ? liveText : null)} data-flx="ui.action-menu.items.audio-debug.freeze">
 						{frozenText == null ? '更新を一時停止' : '更新を再開'}
+					</Button>
+					<Button variant="secondary" onClick={clearLog} data-flx="ui.action-menu.items.audio-debug.clear-log">
+						保存ログ削除
 					</Button>
 					<span role="status" style={{fontSize: 12}}>
 						{copyState === 'copied' ? 'コピーしました' : copyState === 'failed' ? 'コピー失敗（本文を選択して手動コピー可）' : frozenText != null ? '一時停止中（表示時刻の値）' : '1秒更新中'}
