@@ -305,14 +305,16 @@ describe('sanitizer shape probes (path / 18-digit / token / GUID must not pass)'
 
 describe('first-zero summary across all columns', () => {
 	it('computes each column, subscriber zero included', () => {
-		expect(audioDebugFirstZeroHop([['subscriber', 0], ['accepted', 0]])).toBe('subscriber');
+		expect(audioDebugFirstZeroHop([['subscriber', 0], ['accepted', 0]])).toBeNull();
+		expect(audioDebugFirstZeroHop([['subscriber', 0, true], ['accepted', 0]])).toBe('subscriber');
+		expect(audioDebugFirstZeroHop([['subscriber', 2], ['accepted', 0]])).toBeNull();
 		expect(audioDebugFirstZeroHop([['subscriber', 5], ['accepted', null], ['consumed', 0]])).toBe('consumed');
 		expect(audioDebugFirstZeroHop([['subscriber', 5], ['accepted', 5]])).toBeNull();
 		expect(audioDebugFirstZeroHop([['subscriber', null]])).toBeNull();
 		const text = formatAudioDebug({
 			...base,
 			firstZeroColumns: [
-				{label: 'Master送信', hops: [['subscriber', 0], ['accepted', 0], ['consumed', 0]]},
+				{label: 'Master送信', hops: [['subscriber', 0, true], ['accepted', 0], ['consumed', 0]]},
 				{label: '共有送信', hops: [['subscriber', 9], ['accepted', 9], ['consumed', 0]]},
 				{label: 'Monitor再生', hops: [['subscriber', 9], ['accepted', 9]]},
 				{label: 'Discord受信main', hops: [['udpPackets', null]]},
@@ -760,7 +762,7 @@ describe('latency stays in settings (stripped at any depth)', () => {
 
 describe('capture/engine upstream columns (audit 高5)', () => {
 	const snapshot = {
-		latencyDiagnostics: {fixedCaptureFrames: 100, additionalCaptureFrames: 0, shareCaptureFrames: 50},
+		latencyDiagnostics: {fixedCaptureFrames: 100, additionalCaptureFrames: 0, additionalCaptureAgeMs: 1600, shareCaptureFrames: 50, audioShareProofShareable: true},
 		pcmConsumerDebug: {
 			bus1: {routingOfferedFrames: 90, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
 			bus2: {routingOfferedFrames: 0, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
@@ -801,6 +803,7 @@ describe('Discord columns are scope-pure (audit 高4)', () => {
 					episode: {routingOfferedFrames: 10, ipcSentFrames: 0, preloadAckedFrames: 0, consumerAcceptedFrames: 0},
 				},
 				discordChain: {
+					activityDiscordSending: true,
 					receive: {udpPackets: 10, reorderReleasedPackets: 10, decodedPackets: 10, mainSinkFrames: 10, rendererWorkletSinkFrames: 0},
 					sendBus253: {
 						generatedFrames: 8888,
