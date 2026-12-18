@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type {PiPContent} from '@app/features/ui/state/PiP';
+import {
+	realScreenShareVideoPublications,
+	type AudioSharePublicationLike,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {pipOverlayLogger} from '@app/features/voice/components/pip_overlay/shared';
 import {parseStreamKey} from '@app/features/voice/components/StreamKeys';
 import ScreenSharePublicationMigration from '@app/features/voice/engine/ScreenSharePublicationMigration';
@@ -9,7 +13,7 @@ import {selectVoiceMediaGraphViewerStreamKeys} from '@app/features/voice/engine/
 import {voiceMediaGraphStore} from '@app/features/voice/engine/VoiceMediaGraphStore';
 import {VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {isTrackReference, type TrackReferenceOrPlaceholder, useTracks} from '@livekit/components-react';
-import {type Room, RoomEvent, type Track} from 'livekit-client';
+import {type Participant, type Room, RoomEvent, type Track} from 'livekit-client';
 import {useEffect, useMemo} from 'react';
 
 const CAMERA_SOURCE = VoiceTrackSource.Camera as Track.Source;
@@ -30,6 +34,22 @@ function summarizeTrackRef(trackRef: TrackReferenceOrPlaceholder): object {
 		isSubscribed: typeof publicationRecord.isSubscribed === 'boolean' ? publicationRecord.isSubscribed : null,
 		hasTrack: Boolean(trackRef.publication.track),
 	};
+}
+
+/** Track sids PiP may render for a stream: the single
+ * real-share definition (AudioShareOutput), presenting
+ * variant, same as ScreenSharePiPController. Migration
+ * selection and stream plumbing deliberately carry the audio
+ * share's black placeholder as a stream, so PiP intersects
+ * their choice with this set instead of rendering whichever
+ * ScreenShare publication enumerates first. */
+function presentingRealScreenShareTrackSids(participant: Participant): ReadonlySet<string | null | undefined> {
+	return new Set(
+		realScreenShareVideoPublications(
+			Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+			{muted: 'live-only', locality: participant.isLocal ? 'local' : 'peer'},
+		).map((publication) => publication.trackSid),
+	);
 }
 
 export function useFindTrackRef(content: PiPContent | null, room: Room): TrackReferenceOrPlaceholder | null {
@@ -61,14 +81,22 @@ export function useFindTrackRef(content: PiPContent | null, room: Room): TrackRe
 		const matchingTrackRefs = tracks.filter(
 			(tr) => tr.participant.identity === content.participantIdentity && tr.source === targetSource,
 		);
+		const realTrackRefs =
+			targetSource === SCREEN_SHARE_SOURCE
+				? matchingTrackRefs.filter(
+						(tr) =>
+							isTrackReference(tr) &&
+							presentingRealScreenShareTrackSids(tr.participant).has(tr.publication.trackSid),
+					)
+				: matchingTrackRefs;
 		const resolvedTrackRef =
 			targetSource === SCREEN_SHARE_SOURCE
-				? (matchingTrackRefs.find((tr) => {
+				? (realTrackRefs.find((tr) => {
 						if (!isTrackReference(tr)) return false;
 						const selected = ScreenSharePublicationMigration.selectScreenSharePublication(tr.participant);
 						return selected?.trackSid === tr.publication.trackSid;
 					}) ??
-					matchingTrackRefs[0] ??
+					realTrackRefs[0] ??
 					null)
 				: (matchingTrackRefs[0] ?? null);
 		if (resolvedTrackRef) return resolvedTrackRef;
@@ -88,15 +116,17 @@ export function useFindTrackRef(content: PiPContent | null, room: Room): TrackRe
 				? room.localParticipant
 				: (room.remoteParticipants.get(content.participantIdentity) ?? null);
 		if (!fallbackParticipant) return null;
+		const realTrackSids = presentingRealScreenShareTrackSids(fallbackParticipant);
+		const migrated = ScreenSharePublicationMigration.selectScreenSharePublication(fallbackParticipant);
 		const publication =
-			ScreenSharePublicationMigration.selectScreenSharePublication(fallbackParticipant) ??
-			fallbackParticipant.getTrackPublication(SCREEN_SHARE_SOURCE);
-		if (!publication) {
-			return {
-				participant: fallbackParticipant,
-				source: SCREEN_SHARE_SOURCE,
-			};
-		}
+			(migrated != null && realTrackSids.has(migrated.trackSid) ? migrated : undefined) ??
+			Array.from((fallbackParticipant as Participant).trackPublications.values()).find((candidate) =>
+				realTrackSids.has(candidate.trackSid),
+			);
+		// No presenting real share: no PiP picture (the controller
+		// closes the PiP); never the black placeholder, a muted
+		// share, or a publication-less placeholder tile.
+		if (!publication) return null;
 		return {
 			participant: fallbackParticipant,
 			source: SCREEN_SHARE_SOURCE,
