@@ -14,8 +14,12 @@ export type VoiceParticipantTileScreenShareStateValue =
 export interface VoiceParticipantTileScreenShareSignals {
 	graphTileState: VoiceMediaGraphStreamTileState;
 	isScreenShare: boolean;
-	/** Audio-only share tile (placeholder, no video publication):
-	 * watch prompt shows, stream-ended/buffering never do. */
+	/** Audio-only share tile (black placeholder presentation):
+	 * watch prompt shows; buffering, watch-failed and
+	 * stream-ended never do (~0 fps black is the intended
+	 * picture, so a first-frame/subscription failure of the
+	 * placeholder video must not cover the card -- the card
+	 * and its audio controls are the share surface). */
 	hasAudioOnlyScreenShare?: boolean;
 	isOwnScreenShare: boolean;
 	isFocusedPlaceholderTile: boolean;
@@ -108,6 +112,7 @@ function graphTileStateHoldsWatchIntent(graphTileState: VoiceMediaGraphStreamTil
 }
 
 function shouldShowWatchFailed(signals: VoiceParticipantTileScreenShareSignals): boolean {
+	if (signals.hasAudioOnlyScreenShare) return false;
 	if (!isRemoteVisibleScreenShare(signals)) return false;
 	return signals.graphTileState === 'failed';
 }
