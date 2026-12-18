@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import AccountEngineStore from '@app/features/account_engine/state/AccountEngine';
 import Config from '@app/features/app/config/Config';
 import {getFinalOutputMonitorDiagnostics} from '@app/features/user/components/modals/tabs/hooks/StudioFinalOutputMonitor';
 import {getAudioShareArrivalCounters} from '@app/features/voice/components/AudioShareArrivalProof';
@@ -243,10 +244,25 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 			const own = ++generation;
 			setState((prev) => ({...prev, attempts: prev.attempts + 1}));
 			const deadline = window.setTimeout(() => {
-				if (own !== generation) return;
+				// No generation guard here: cleanup bumps the
+				// generation, and guarding on it left a read that
+				// hung past popup close with attempts but no
+				// terminal (timeout uncounted, and discardedLate
+				// only if it ever settled). The timer is cleared
+				// on settle, so firing is itself the timeout
+				// terminal; a later settle still counts
+				// discardedLate via the generation check there.
+				const superseded = own !== generation;
 				generation += 1;
 				inFlight = false;
-				setState((prev) => ({...prev, read: 'timeout', timeouts: prev.timeouts + 1}));
+				// Count always; only a still-current read may
+				// move the shown state (a reopened popup's newer
+				// success must not regress to this timeout).
+				setState((prev) => ({
+					...prev,
+					...(superseded ? {} : {read: 'timeout' as const}),
+					timeouts: prev.timeouts + 1,
+				}));
 			}, READ_DEADLINE_MS);
 			let result: Promise<unknown>;
 			try {
@@ -441,6 +457,14 @@ function AudioDebugPopup(): React.ReactElement {
 			),
 		),
 		safeSection('Discord画面側計数', getDiscordRendererDiagnostics),
+		safeSection('Gatewayハンドラ失敗（切断再接続・04裁定）', () =>
+			Array.from(AccountEngineStore.summaries.values()).map((summary) => ({
+				state: summary.state,
+				gatewayHandlerFailures: summary.gatewayHandlerFailures ?? null,
+				gatewayHandlerFailureReason: summary.gatewayHandlerFailureReason ?? null,
+				nextRetryAt: summary.nextRetryAt,
+			})),
+		),
 		safeSection('ワークレット計数（経路別 underrun/破棄/再プライム）', studioWorkletCounterDebugSection),
 		safeSection('実効ミュート・デフ', () => getEffectiveAudioState()),
 		safeSection('デバッグ計測（完全性優先）', () => getAudioDebugSessionDiagnostics()),
