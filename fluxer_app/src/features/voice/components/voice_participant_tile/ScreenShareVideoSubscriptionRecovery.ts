@@ -60,11 +60,19 @@ interface ScreenShareVideoSubscriptionRecoveryGraph {
 
 interface ScreenShareVideoSubscriptionRecoverySession {
 	key: string;
-	leaseCount: number;
+	/**
+	 * Live leases by id, each with its own options. A session
+	 * can be closed by its timer while leases are still held;
+	 * those leases stay bound to THIS session object, so their
+	 * later release can never decrement or close a new session
+	 * acquired under the same key, and releasing the latest
+	 * lease restores the remaining lease's options instead of
+	 * running on the released lease's isStillWanted/publication.
+	 */
+	leases: Map<number, ScreenShareVideoSubscriptionRecoveryLeaseOptions>;
 	attempt: number;
 	timeoutId: number | null;
 	graphGeneration: number | null;
-	options: ScreenShareVideoSubscriptionRecoveryLeaseOptions;
 }
 
 const SCREEN_SHARE_VIDEO_SUBSCRIPTION_RETRY_INITIAL_DELAY_MS = 2500;
@@ -155,11 +163,12 @@ function selectScreenShareVideoSubscriptionRecoveryMode(attempt: number): Screen
 	return attempt <= SCREEN_SHARE_VIDEO_SUBSCRIPTION_REFRESH_ATTEMPTS ? 'refresh' : 'resubscribe';
 }
 
-class ScreenShareVideoSubscriptionRecoveryCoordinator {
+export class ScreenShareVideoSubscriptionRecoveryCoordinator {
 	private readonly sessions = new Map<string, ScreenShareVideoSubscriptionRecoverySession>();
 	private readonly firstFrameRecoveriesByWatch = new Map<string, number>();
 	private readonly scheduler: ScreenShareVideoSubscriptionRecoveryScheduler;
 	private readonly graph: ScreenShareVideoSubscriptionRecoveryGraph;
+	private nextLeaseId = 1;
 
 	constructor(
 		scheduler: ScreenShareVideoSubscriptionRecoveryScheduler = defaultScheduler,
@@ -175,22 +184,21 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 		if (!session) {
 			session = {
 				key: options.key,
-				leaseCount: 0,
+				leases: new Map(),
 				attempt: 0,
 				timeoutId: null,
 				graphGeneration: null,
-				options,
 			};
 			this.sessions.set(options.key, session);
 		}
-		session.leaseCount += 1;
-		session.options = options;
+		const leaseId = this.nextLeaseId++;
+		session.leases.set(leaseId, options);
 		this.ensureScheduled(session);
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			this.release(options.key);
+			this.release(session, leaseId);
 		};
 	}
 
@@ -207,17 +215,27 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 		);
 	}
 
-	private release(key: string): void {
-		const session = this.sessions.get(key);
-		if (!session) return;
-		session.leaseCount -= 1;
-		if (session.leaseCount > 0) return;
-		this.closeSession(session);
+	/** Latest live lease's options; null when no lease remains. */
+	private currentOptions(
+		session: ScreenShareVideoSubscriptionRecoverySession,
+	): ScreenShareVideoSubscriptionRecoveryLeaseOptions | null {
+		let latest: ScreenShareVideoSubscriptionRecoveryLeaseOptions | null = null;
+		for (const options of session.leases.values()) latest = options;
+		return latest;
+	}
+
+	private release(session: ScreenShareVideoSubscriptionRecoverySession, leaseId: number): void {
+		session.leases.delete(leaseId);
+		if (session.leases.size > 0) return;
+		// Only the session still registered under the key may be
+		// closed here: this lease may belong to a session the
+		// timer already closed and replaced.
+		if (this.sessions.get(session.key) === session) this.closeSession(session);
 	}
 
 	private closeSession(session: ScreenShareVideoSubscriptionRecoverySession): void {
 		this.clearTimer(session);
-		this.sessions.delete(session.key);
+		if (this.sessions.get(session.key) === session) this.sessions.delete(session.key);
 	}
 
 	private clearTimer(session: ScreenShareVideoSubscriptionRecoverySession): void {
@@ -228,15 +246,23 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 
 	private ensureScheduled(session: ScreenShareVideoSubscriptionRecoverySession): void {
 		if (session.timeoutId !== null) return;
-		const allowMuted = this.firstFrameStalledStreamKey(session) === null;
-		const delayMs = hasReceivableTrack(session.options.publication, {allowMuted})
+		const options = this.currentOptions(session);
+		if (options === null) return;
+		const allowMuted = this.firstFrameStalledStreamKey(options) === null;
+		const delayMs = hasReceivableTrack(options.publication, {allowMuted})
 			? SCREEN_SHARE_VIDEO_SUBSCRIPTION_HEALTH_CHECK_DELAY_MS
 			: getScreenShareVideoSubscriptionRetryDelayMs(session.attempt + 1);
 		this.schedule(session, delayMs);
 	}
 
 	private schedule(session: ScreenShareVideoSubscriptionRecoverySession, delayMs: number): void {
-		session.graphGeneration = this.captureGraphGeneration(session.options.streamKey ?? null);
+		// Never arm a timer for a session that is no longer the
+		// registered one (closed/replaced during a callback) or
+		// holds no lease: its firing would run whatever session
+		// now owns the key, ahead of that session's own timer.
+		if (this.sessions.get(session.key) !== session || session.leases.size === 0) return;
+		const options = this.currentOptions(session);
+		session.graphGeneration = this.captureGraphGeneration(options?.streamKey ?? null);
 		session.timeoutId = this.scheduler.setTimeout(() => this.run(session.key), delayMs);
 	}
 
@@ -249,8 +275,11 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 		return this.watchGeneration(streamKey);
 	}
 
-	private isGraphStateCurrent(session: ScreenShareVideoSubscriptionRecoverySession): boolean {
-		const streamKey = session.options.streamKey ?? null;
+	private isGraphStateCurrent(
+		session: ScreenShareVideoSubscriptionRecoverySession,
+		options: ScreenShareVideoSubscriptionRecoveryLeaseOptions,
+	): boolean {
+		const streamKey = options.streamKey ?? null;
 		if (!streamKey) return true;
 		const snapshot = this.graph.getGraphSnapshot();
 		if (!selectVoiceMediaGraphViewerStreamKeys(snapshot).includes(streamKey)) return false;
@@ -262,8 +291,10 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 		return failure?.code === ScreenShareWatchErrorCode.FirstFrameTimeout;
 	}
 
-	private firstFrameStalledStreamKey(session: ScreenShareVideoSubscriptionRecoverySession): string | null {
-		const streamKey = session.options.streamKey ?? null;
+	private firstFrameStalledStreamKey(
+		options: ScreenShareVideoSubscriptionRecoveryLeaseOptions,
+	): string | null {
+		const streamKey = options.streamKey ?? null;
 		if (!streamKey) return null;
 		return this.hasFirstFrameTimeout(streamKey) ? streamKey : null;
 	}
@@ -290,12 +321,35 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 		const session = this.sessions.get(key);
 		if (!session) return;
 		session.timeoutId = null;
-		const {options} = session;
-		if (session.leaseCount <= 0 || !options.isStillWanted() || !this.isGraphStateCurrent(session)) {
+		try {
+			this.runSession(session);
+		} catch (error) {
+			// A throwing isStillWanted/onRetry/recover must not
+			// leave a live, lease-holding session with no timer:
+			// that positive residue silently ends recovery until
+			// some unrelated re-acquire. Reschedule at the retry
+			// cadence, then let the error surface.
+			if (
+				this.sessions.get(session.key) === session &&
+				session.leases.size > 0 &&
+				session.timeoutId === null
+			) {
+				this.schedule(
+					session,
+					getScreenShareVideoSubscriptionRetryDelayMs(session.attempt + 1),
+				);
+			}
+			throw error;
+		}
+	}
+
+	private runSession(session: ScreenShareVideoSubscriptionRecoverySession): void {
+		const options = this.currentOptions(session);
+		if (options === null || !options.isStillWanted() || !this.isGraphStateCurrent(session, options)) {
 			this.closeSession(session);
 			return;
 		}
-		const stalledStreamKey = this.firstFrameStalledStreamKey(session);
+		const stalledStreamKey = this.firstFrameStalledStreamKey(options);
 		if (stalledStreamKey === null) {
 			if (hasReceivableTrack(options.publication, {allowMuted: true})) {
 				session.attempt = 0;
@@ -320,7 +374,7 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 			delayMs,
 			mode,
 		});
-		this.recoverPublication(session, mode);
+		this.recoverPublication(options, mode);
 		this.schedule(
 			session,
 			stalledStreamKey !== null
@@ -347,10 +401,9 @@ class ScreenShareVideoSubscriptionRecoveryCoordinator {
 	}
 
 	private recoverPublication(
-		session: ScreenShareVideoSubscriptionRecoverySession,
+		options: ScreenShareVideoSubscriptionRecoveryLeaseOptions,
 		mode: ScreenShareVideoSubscriptionRecoveryMode,
 	): void {
-		const {options} = session;
 		if (options.recover) {
 			options.recover(mode);
 			return;
