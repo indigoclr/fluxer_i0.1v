@@ -61,6 +61,11 @@ export interface AccountEngineAccountSummary {
 	readonly cacheUpdatedAt: number | null;
 	readonly degraded: boolean;
 	readonly revision: number;
+	/** Gateway dispatch/exit handler failures (04 ruling
+	 * 2026-12-18): count + last reason for the debug popup.
+	 * Optional so older persisted summaries stay readable. */
+	readonly gatewayHandlerFailures?: number;
+	readonly gatewayHandlerFailureReason?: string | null;
 }
 
 export interface AccountEngineChannelActivity {
