@@ -1066,10 +1066,15 @@ describe('parseEngineEvent editor diagnostics', () => {
 			engineAcked: true,
 			seq: 5,
 		});
+		// Exactly-once terminals: the stopped-engine attempt
+		// is named engineStopped, never residue that reads
+		// as still in flight (attempts = successes +
+		// failures + engineStopped).
 		expect(engine.getScreenAckCounters()).toMatchObject({
 			attempts: 3,
 			successes: 1,
 			failures: 1,
+			engineStopped: 1,
 		});
 	});
 
@@ -2809,6 +2814,31 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		expect(engine.getStatus().running).toBe(true);
 		expect(engine.getStatus().restartCount).toBe(0);
 	}, 15_000);
+	it('gate ack counters: engine-stopped attempts resolve exactly once, never residue', async () => {
+		const engine = new StudioEngine({});
+		const gate = {
+			voiceSendMuted: false,
+			pushToTalkGated: false,
+			masterSendBlocked: false,
+			playbackRoute: 'unknown' as const,
+		};
+		// Stopped + unlatched: accepted, not engine-acked.
+		await expect(engine.waitForGateAck(gate, 100)).resolves.toMatchObject({
+			ok: true,
+			engineAcked: false,
+			failed: false,
+		});
+		const counters = engine.getGateAckSnapshot().counters;
+		expect(counters).toMatchObject({attempts: 1, successes: 0, failures: 0, engineStopped: 1});
+		expect(counters.attempts).toBe(
+			counters.successes +
+				counters.failures +
+				counters.superseded +
+				counters.coalescedReports +
+				counters.engineStopped,
+		);
+	});
+
 	it('gate ack: engine ack proves the desired gate with counters', async () => {
 		const {engine} = makeEngine('gate-ack');
 		const profile = profileWithSlot();
@@ -3009,6 +3039,7 @@ describe('StudioEngine lifecycle (fake engine process)', () => {
 		);
 		expect(stopped).toMatchObject({ok: false, engineAcked: false, failed: true});
 		expect(engine.getGateAckSnapshot().counters.recoveries).toBe(0);
+		expect(engine.getGateAckSnapshot().counters.engineStopped).toBeGreaterThanOrEqual(1);
 	}, 20_000);
 
 
