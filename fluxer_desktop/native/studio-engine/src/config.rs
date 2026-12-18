@@ -2471,6 +2471,12 @@ pub struct Activity {
     /// the audio-share separation proof, re-evaluated by the
     /// engine on every change; absent = unknown = unproven.
     pub playback_route: PlaybackRoute,
+    /// Proof episode main has accepted as Proven (.94
+    /// Discord fallback): the bus-252 share mix is emitted
+    /// only while this matches the engine episode; otherwise
+    /// Discord receives Master-only bus 253 and only the
+    /// share component stops. Absent/null = none accepted.
+    pub main_share_proof_episode: Option<u64>,
 }
 
 impl Activity {
@@ -2499,6 +2505,9 @@ impl Activity {
                 Some("explicit") => PlaybackRoute::Explicit,
                 _ => PlaybackRoute::Unknown,
             },
+            main_share_proof_episode: value
+                .get("mainShareProofEpisode")
+                .and_then(|v| v.as_u64()),
         }
     }
     pub fn any_audio(&self) -> bool {
