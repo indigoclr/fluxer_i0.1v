@@ -4,10 +4,7 @@ import {handleMediaPermissionBlocked} from '@app/features/permissions/system/com
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import {isInsecureBrowserContext} from '@app/features/platform/utils/SecureContext';
 import {getElectronAPI, supportsDesktopScreenShareAudioCapture} from '@app/features/ui/utils/NativeUtils';
-import {
-	isAudioSharePlaceholderVideoPublication,
-	isScreenShareVideoSource,
-} from '@app/features/voice/components/mixer/AudioShareOutput';
+import {hasRealScreenShareVideo} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import {resolveConfiguredScreenShareTarget} from '@app/features/voice/engine/voice_screen_share_manager/shared';
@@ -264,11 +261,7 @@ function didScreenShareStart(): boolean {
 	// real share start after a cancelled/failed capture.
 	const participant = MediaEngine.room?.localParticipant;
 	if (!participant) return false;
-	return Array.from(participant.trackPublications.values()).some(
-		(publication) =>
-			isScreenShareVideoSource(publication.source) &&
-			!isAudioSharePlaceholderVideoPublication(publication),
-	);
+	return hasRealScreenShareVideo(participant);
 }
 
 function shouldIncludeAudioForShare(
