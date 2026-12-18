@@ -121,3 +121,35 @@ describe('Discord left-bottom layout', () => {
 		expect(pttSource()).not.toContain("styles.text}>PTT");
 	});
 });
+
+describe('Discord chat has a single scroll surface', () => {
+	it('message list is the only scroller in the chat column', () => {
+		const css = modeCss();
+		// Outer column does not scroll (was double with the list).
+		const body = between(css, '\n.body {', '\n}');
+		expect(body).toContain('overflow: hidden');
+		expect(body).toContain('min-height: 0');
+		expect(body).not.toContain('overflow-y: auto');
+		// The list fills the remaining height; no 40vh cap.
+		expect(css).toContain('.messageList { flex: 1; min-height: 0; overflow-y: auto; }');
+		expect(css).not.toContain('max-height: 40vh');
+		// Column chain passes the bounded height down to the list.
+		expect(css).toContain('.centerContent { flex: 1; min-height: 0;');
+		expect(css).toContain('.centerContent > .messageWrap { flex: 1; min-height: 0; }');
+		expect(css).toContain('.messageWrap { position: relative; display: flex; flex-direction: column; }');
+		// Composer is a fixed flex row, not sticky inside a scroller.
+		expect(css).not.toContain('.composer { position: sticky');
+		// Sidebar likewise: sidebarScroll only, no outer scroller.
+		const sidebar = between(css, '.sidebar { width:', '}');
+		expect(sidebar).toContain('overflow: hidden');
+		expect(css).toContain('.sidebarScroll { flex: 1; min-height: 0; overflow-y: auto; }');
+	});
+	it('emoji picker grid is its only scroller (same-pattern sweep)', () => {
+		const css = modeCss();
+		expect(css).toContain('.centerContent > .emojiPicker { flex: 0 1 auto; min-height: 0; overflow: hidden; }');
+		expect(css).not.toContain('.emojiPicker { flex: 0 1 auto; min-height: 0; overflow-y: auto; }');
+		expect(css).toContain('.emojiGrid { display: flex; flex-wrap: wrap; gap: 0.375rem; max-height: 14rem; min-height: 0; overflow-y: auto;');
+		// DM window and member list stay single scrollers too.
+		expect(css).toContain('.dmWindowList { overflow-y: auto; min-height: 0;');
+	});
+});
