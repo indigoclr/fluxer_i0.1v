@@ -129,6 +129,12 @@ pub struct GraphOutput {
     /// pre- versus post-fader from measured signal instead of
     /// from hearing alone (real-device .91 report).
     pub fixed_send_peak: f32,
+    /// Additional-input -> Bus contribution peak (same tap
+    /// discipline as fixed_send_peak): decides whether the
+    /// Bus strip silence is upstream of the Bus (no send
+    /// contribution) or inside it (contribution present,
+    /// Bus output silent). Diagnostics only.
+    pub additional_send_peak: f32,
 }
 
 /// Live state the graph plan cannot see, supplied by the
@@ -640,6 +646,7 @@ impl MixerGraph {
         output.suppressed_peak = 0.0;
         output.suppressed_routes = 0;
         output.fixed_send_peak = 0.0;
+        output.additional_send_peak = 0.0;
         output.node_outputs.retain(|id, _| order.iter().any(|node| node == id));
         self.post_taps.retain(|id, _| order.iter().any(|node| node == id));
 
@@ -824,6 +831,18 @@ impl MixerGraph {
                         }
                         contribution_samples =
                             contribution_samples.max(signal.len().min(BLOCK_FRAMES * 2));
+                    }
+                    if is_bus
+                        && config.additional_input_id.as_deref() == Some(route.from_id.as_str())
+                    {
+                        for frame in signal.chunks_exact(2) {
+                            let (l, r) = pan.apply(frame[0], frame[1]);
+                            let peak = (l * gain).abs().max((r * gain).abs());
+                            if peak.is_finite() {
+                                output.additional_send_peak =
+                                    output.additional_send_peak.max(peak);
+                            }
+                        }
                     }
                     if route.from_id == "voice-mic" && !route.main_output && is_bus {
                         for frame in signal.chunks_exact(2) {
