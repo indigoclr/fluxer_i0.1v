@@ -226,15 +226,39 @@ export async function startFinalOutputMonitor(options: {
 	// not-detected notice, with the stored selection preserved
 	// for reconnect. Callers may already pass the effective id;
 	// resolving again also covers a device vanishing since.
-	const sinkId = await resolveStoredOutputSinkId(options.outputDeviceId ?? '');
-	// Suppress Monitor playback BEFORE subscribing / waking the
-	// engine: frames arriving during setup must not play in both
-	// the Monitor player and this mic-test return (same Master
-	// OUT signal at two delays). Released on failure below and
-	// in stop().
-	setMicTestMonitorActive(true);
-	let suppressionHeld = true;
-	const context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
+	// Sink resolution, Monitor suppression and context
+	// creation are part of the counted start: a throw here
+	// (e.g. AudioContext construction refused) is the same
+	// start-failure terminal as a throw inside setup below,
+	// never an uncounted rejection leaving starts with no
+	// failure/stop/active accounting.
+	let sinkId: string;
+	let context: AudioContext;
+	let suppressionHeld = false;
+	try {
+		sinkId = await resolveStoredOutputSinkId(options.outputDeviceId ?? '');
+		// Suppress Monitor playback BEFORE subscribing / waking the
+		// engine: frames arriving during setup must not play in both
+		// the Monitor player and this mic-test return (same Master
+		// OUT signal at two delays). Released on failure below and
+		// in stop().
+		setMicTestMonitorActive(true);
+		suppressionHeld = true;
+		context = new AudioContext({sampleRate: 48000, latencyHint: 'interactive'});
+	} catch {
+		finalOutputDiagnostics.active = false;
+		finalOutputDiagnostics.startFailures += 1;
+		finalOutputDiagnostics.lastStartFailureReason = 'mic-test-monitor-start-failed';
+		options.onStartFailure?.('mic-test-monitor-start-failed');
+		if (suppressionHeld) {
+			try {
+				setMicTestMonitorActive(false);
+			} catch {
+				// Release is best-effort on an already-failed start.
+			}
+		}
+		return null;
+	}
 	let element: HTMLAudioElement | null = null;
 	let elementDestination: MediaStreamAudioDestinationNode | null = null;
 	let startPhase: MicTestUnavailableReason = 'mic-test-monitor-start-failed';
