@@ -368,3 +368,15 @@ describe('mixer popover coordination', () => {
 		]);
 	});
 });
+
+describe('mixer popover single scroll (same-pattern sweep)', () => {
+	it('insert picker list is the only scroller in its frame', () => {
+		const css = stripCss();
+		expect(css).toContain('.pluginPicker:has(> .pluginList) { display: flex; flex-direction: column; overflow: hidden; }');
+		expect(css).toContain('.pluginList { flex: 1 1 auto; min-height: 0; max-height: 16rem; overflow-y: auto;');
+		// The builtin-editor popover sharing .pluginPicker (no
+		// .pluginList child) keeps whole-surface scroll via the
+		// unscoped rule.
+		expect(css).toContain('max-height: min(26rem, calc(100vh - var(--window-bar-reserved, 0px) - 1rem)); overflow-y: auto;');
+	});
+});
