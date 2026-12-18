@@ -735,6 +735,30 @@ export interface StudioPcmBusHopCounters {
 	readonly workletTrimmedFrames?: number | null;
 	readonly workletOverflowFrames?: number | null;
 	readonly workletAsrcPpm?: number | null;
+	/** Parsed worklet evidence that never left this module
+	 * (.95): the ASRC integral is the LEARNED signed crystal
+	 * offset (drift sign+magnitude, where the instantaneous
+	 * ppm above is mostly standing error), flush/epoch drops
+	 * separate gate flushes from ring loss, and the report
+	 * stamp dates every worklet counter beside it. */
+	readonly workletAsrcIntegralPpm?: number | null;
+	readonly workletAsrcInputFrames?: number | null;
+	readonly workletFlushes?: number | null;
+	readonly workletFlushedFrames?: number | null;
+	readonly workletStaleEpochFrames?: number | null;
+	readonly workletLastReportAtMs?: number | null;
+	/** Full content meter, not the selected pcm* fields of the
+	 * send/share state: rate-window counts, seq gaps and the
+	 * gap/rate/jitter change points existed internally and
+	 * reached no debug copy, so a jitter/rate failure could
+	 * not be named from the copy alone. */
+	readonly pcmContent?: StudioPcmContentCounters;
+	/** Real samples actually posted to this bus's ring.
+	 * Intentional non-feed intervals (gate closed, muted
+	 * silence, not desired/suppressed, no track) break its
+	 * continuity instead of charging their seq/gap/jitter
+	 * to this bus as loss. */
+	readonly pcmFedContent?: StudioPcmContentCounters;
 	/** First hop still at zero ('subscriber' when nothing
 	 * ever arrived), or null when every hop moved. */
 	readonly firstZeroHop: string | null;
@@ -2609,6 +2633,7 @@ export async function startStudioPcmBridge(
 		// PCM, and drawn-frame evidence belongs to the old
 		// track/ring: none of it may prove the flipped track.
 		state.meter.resetEpisode();
+		state.fedMeter.resetEpisode();
 		state.lastPcmMonoMs = 0;
 		state.worklet = null;
 		// Episode start is the refusal start for a desired,
@@ -4039,6 +4064,14 @@ export async function startStudioPcmBridge(
 			workletTrimmedFrames: state.worklet?.trimmedFrames ?? null,
 			workletOverflowFrames: state.worklet?.overflowFrames ?? null,
 			workletAsrcPpm: state.worklet?.asrcPpm ?? null,
+			workletAsrcIntegralPpm: state.worklet?.asrcIntegralPpm ?? null,
+			workletAsrcInputFrames: state.worklet?.asrcInputFrames ?? null,
+			workletFlushes: state.worklet?.flushes ?? null,
+			workletFlushedFrames: state.worklet?.flushedFrames ?? null,
+			workletStaleEpochFrames: state.worklet?.staleEpochFrames ?? null,
+			workletLastReportAtMs: state.worklet?.lastReportAtMs ?? null,
+			pcmContent: state.meter.snapshot(),
+			pcmFedContent: state.fedMeter.snapshot(),
 			firstZeroHop: studioPcmFirstZeroHop({
 				subscriberFrames: hops.subscriberFrames,
 				acceptedFrames: hops.acceptedFrames,
@@ -4239,6 +4272,7 @@ export async function startStudioPcmBridge(
 			// followed without a settings flip.
 			if (frame.bus === 2) reconcilePlaceholder();
 			if (!state.desired || state.suppressed || stopped) {
+				state.fedMeter.noteNotFed();
 				dropPcmBus(state.bus, stopped ? 'bridge-stopped' : state.suppressed ? 'suppressed' : 'not-desired');
 				// Not-desired/suppressed is an intentional
 				// drop by the live bridge (ack true, like a
@@ -4253,9 +4287,6 @@ export async function startStudioPcmBridge(
 					dropPcmBus(1, 'no-track');
 				}
 				if (masterDecision.action !== 'drop' && state.created != null) {
-					if (masterDecision.action === 'feed') {
-						state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
-					}
 					pcmBusHops[1].consumedFrames += 1;
 					state.created.node.port.postMessage({
 						type: 'studio-pcm-frame',
@@ -4269,6 +4300,16 @@ export async function startStudioPcmBridge(
 								: new Float32Array(frame.samples.length),
 						gateEpoch: frame.gateEpoch,
 					});
+					// Fed only once the ring post succeeded;
+					// silence/drop/no-track breaks continuity
+					// instead of charging the interval here.
+					if (masterDecision.action === 'feed') {
+						state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
+					} else {
+						state.fedMeter.noteNotFed();
+					}
+				} else {
+					state.fedMeter.noteNotFed();
 				}
 			} else {
 				// Share feed gate, mirroring Master: publish-
@@ -4282,13 +4323,20 @@ export async function startStudioPcmBridge(
 				} else if (state.created == null) {
 					dropPcmBus(2, 'no-track');
 				} else {
-					if (shareDecision.action === 'feed') state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
 					pcmBusHops[2].consumedFrames += 1;
 					state.created.node.port.postMessage(
 						shareDecision.action === 'feed'
 							? frame.samples
 							: new Float32Array(frame.samples.length),
 					);
+					if (shareDecision.action === 'feed') {
+						state.fedMeter.note(frame.samples, frame.channels, nowMs, frame.seq);
+					} else {
+						state.fedMeter.noteNotFed();
+					}
+				}
+				if (shareDecision.action === 'drop' || state.created == null) {
+					state.fedMeter.noteNotFed();
 				}
 			}
 			if (
