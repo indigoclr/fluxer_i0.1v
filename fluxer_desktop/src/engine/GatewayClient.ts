@@ -68,7 +68,8 @@ export type GatewayClientExit =
 	| {readonly kind: 'zombie'}
 	| {readonly kind: 'decode_error'}
 	| {readonly kind: 'overflow'}
-	| {readonly kind: 'timeout'};
+	| {readonly kind: 'timeout'}
+	| {readonly kind: 'handler_error'; readonly reason: string};
 
 export interface GatewayResumeState {
 	readonly sessionId: string;
@@ -218,7 +219,11 @@ export class GatewayClient {
 				return;
 			case 'text':
 				if (this.pendingFrames === 0) {
-					this.handleText(event.data);
+					try {
+						this.handleText(event.data);
+					} catch (error) {
+						this.failHandler(error);
+					}
 				} else {
 					this.enqueueInbound(() => Promise.resolve(event.data), event.data.length);
 				}
@@ -245,11 +250,20 @@ export class GatewayClient {
 		this.pendingFrames += 1;
 		this.pendingBytes += bytes;
 		if (this.pendingFrames > GATEWAY_PENDING_FRAMES_MAX || this.pendingBytes > GATEWAY_PENDING_BYTES_MAX) {
+			// The overflowing frame is never queued, so it
+			// must not stay in the pending counts: pending is
+			// exactly the queued frames awaiting decode.
+			this.pendingFrames -= 1;
+			this.pendingBytes -= bytes;
 			this.finishLocally({kind: 'overflow'}, GatewayClose.ZOMBIE, 'overflow');
 			return;
 		}
 		this.inboundChain = this.inboundChain.then(async () => {
 			if (this.exited) {
+				// Dropped on exit: release its pending counts
+				// instead of leaving a residue no decode owns.
+				this.pendingFrames -= 1;
+				this.pendingBytes -= bytes;
 				return;
 			}
 			let text: string;
@@ -262,7 +276,11 @@ export class GatewayClient {
 				this.pendingFrames -= 1;
 				this.pendingBytes -= bytes;
 			}
-			this.handleText(text);
+			try {
+				this.handleText(text);
+			} catch (error) {
+				this.failHandler(error);
+			}
 		});
 	}
 
@@ -303,11 +321,22 @@ export class GatewayClient {
 				return;
 			}
 			case GatewayOp.DISPATCH:
+				if (frame.t !== null) {
+					// 04 ruling 2026-12-18: a handler failure (READY
+					// included, no exceptions) disconnects for a
+					// capped-backoff reconnect; never swallow and
+					// continue. Sequence advances only after the
+					// handler succeeds, so resume replays the
+					// failed dispatch instead of skipping it.
+					try {
+						this.options.handlers.onDispatch(frame.t, frame.d, frame.s, bytes);
+					} catch (error) {
+						this.failHandler(error);
+						return;
+					}
+				}
 				if (frame.s !== null) {
 					this.lastSequence = frame.s;
-				}
-				if (frame.t !== null) {
-					this.options.handlers.onDispatch(frame.t, frame.d, frame.s, bytes);
 				}
 				return;
 			default:
@@ -417,6 +446,14 @@ export class GatewayClient {
 		});
 	}
 
+	private failHandler(error: unknown): void {
+		this.finishLocally(
+			{kind: 'handler_error', reason: errorMessage(error)},
+			GatewayClose.ZOMBIE,
+			'handler error',
+		);
+	}
+
 	private failDecode(): void {
 		this.finishLocally({kind: 'decode_error'}, GatewayClose.DECODE_ERROR, 'decode error');
 	}
@@ -444,7 +481,7 @@ export class GatewayClient {
 		}
 		this.exited = true;
 		this.teardown(code, reason);
-		this.options.handlers.onExit(exit);
+		this.notifyExit(exit);
 	}
 
 	private finish(exit: GatewayClientExit): void {
@@ -453,7 +490,16 @@ export class GatewayClient {
 		}
 		this.exited = true;
 		this.teardown(null, '');
-		this.options.handlers.onExit(exit);
+		this.notifyExit(exit);
+	}
+
+	/** onExit reservation is the session's guarantee (04 ruling
+	 * D); containing a throw here keeps it from becoming an
+	 * uncaught exception that kills every account. */
+	private notifyExit(exit: GatewayClientExit): void {
+		try {
+			this.options.handlers.onExit(exit);
+		} catch {}
 	}
 
 	private teardown(code: number | null, reason: string): void {
