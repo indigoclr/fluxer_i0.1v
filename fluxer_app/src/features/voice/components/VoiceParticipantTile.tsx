@@ -393,6 +393,7 @@ const VoiceParticipantTileInner = observer(function VoiceParticipantTileInner({
 	const audioSharePresentation = isScreenShare
 		? selectAudioSharePresentation(
 				Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+				{locality: participant.isLocal ? 'local' : 'peer'},
 			)
 		: null;
 	const isAudioOnlyScreenShare =
