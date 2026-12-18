@@ -252,3 +252,72 @@ export function scopedFirstZeroHops(
 	}
 	return byScope;
 }
+
+/**
+ * Main-process event-loop stall evidence (.95 long run: PCM
+ * gaps and Discord tick debt grew while the renderer loop,
+ * engine tick-late and worklet counters could not say whether
+ * MAIN itself stalled — it forwards every PCM frame and runs
+ * the Discord receive tick, and no counter watched it). A
+ * fixed-interval timer records how late each tick ran;
+ * threshold counts plus first/last/max positions separate a
+ * startup transient from stalls still running at copy time.
+ * Pure counting only: the caller owns the timer and passes
+ * monotonic-anchored wall stamps, and no product path reads
+ * these counters back. A system sleep also lands here as one
+ * huge delay; the caller's suspend/resume counters beside it
+ * are what name that case.
+ */
+export class EventLoopStallCounters {
+	private samples = 0;
+	private over50 = 0;
+	private over100 = 0;
+	private over250 = 0;
+	private over1000 = 0;
+	private maxDelayMs = 0;
+	private maxDelayAtMs: number | null = null;
+	private firstOver50AtMs: number | null = null;
+	private lastOver50AtMs: number | null = null;
+	private lastDelayMs = 0;
+	private totalDelayMs = 0;
+
+	/** One timer tick: `delayMs` is lateness past the scheduled
+	 * instant (never negative), `atMs` its wall stamp. */
+	note(delayMs: number, atMs: number): void {
+		if (!Number.isFinite(delayMs) || !Number.isFinite(atMs)) return;
+		const delay = Math.max(0, delayMs);
+		this.samples += 1;
+		this.lastDelayMs = delay;
+		this.totalDelayMs += delay;
+		if (delay > 50) {
+			this.over50 += 1;
+			this.firstOver50AtMs ??= atMs;
+			this.lastOver50AtMs = atMs;
+		}
+		if (delay > 100) this.over100 += 1;
+		if (delay > 250) this.over250 += 1;
+		if (delay > 1000) this.over1000 += 1;
+		if (delay > this.maxDelayMs) {
+			this.maxDelayMs = delay;
+			this.maxDelayAtMs = atMs;
+		}
+	}
+
+	snapshot(sampleIntervalMs: number): Record<string, unknown> {
+		const round1 = (value: number): number => Math.round(value * 10) / 10;
+		return {
+			sampleIntervalMs,
+			samples: this.samples,
+			over50: this.over50,
+			over100: this.over100,
+			over250: this.over250,
+			over1000: this.over1000,
+			maxDelayMs: round1(this.maxDelayMs),
+			maxDelayAtMs: this.maxDelayAtMs,
+			firstOver50AtMs: this.firstOver50AtMs,
+			lastOver50AtMs: this.lastOver50AtMs,
+			lastDelayMs: round1(this.lastDelayMs),
+			avgDelayMs: this.samples === 0 ? null : round1(this.totalDelayMs / this.samples),
+		};
+	}
+}
