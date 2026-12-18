@@ -2649,18 +2649,33 @@ describe('audit B receive structural fixes', () => {
 		expect(queueReceiveLossConcealment('user-loss', 1)).toBe(1);
 	});
 
-	it('B6: stall schedule retains debt, forgives only past the bound, counted', () => {
+	it('B6: stall schedule retains debt only to the ring prebuffer, forgives past it, counted', () => {
 		expect(receiveStallSchedule(0)).toEqual({framesDue: 1, retainedDebtFrames: 0, forgivenFrames: 0});
 		expect(receiveStallSchedule(160)).toEqual({framesDue: 4, retainedDebtFrames: 5, forgivenFrames: 0});
-		// 1 s stall: 51 slots due, 4 now (bundle cap), 47 retained.
-		expect(receiveStallSchedule(1000)).toEqual({framesDue: 4, retainedDebtFrames: 47, forgivenFrames: 0});
+		// .95 regression: a ~400 ms main stall repaid 21 slots
+		// into the 320 ms renderer ring (120 ms prebuffer,
+		// 280 ms trim threshold), overflowing it and discarding
+		// oldest speech (overflow 22,588 / trimmed 15,744
+		// sample-frames). Retained debt is capped at the
+		// prebuffer (6 frames); the rest is forgiven counted,
+		// and queued speaker audio plays at realtime rate.
+		expect(receiveStallSchedule(400)).toEqual({framesDue: 4, retainedDebtFrames: 6, forgivenFrames: 11});
+		// 1 s stall: 51 slots due, 4 now (bundle cap), 6 retained.
+		expect(receiveStallSchedule(1000)).toEqual({framesDue: 4, retainedDebtFrames: 6, forgivenFrames: 41});
 		const huge = receiveStallSchedule(60_000);
 		expect(huge.framesDue).toBe(4);
 		expect(huge.retainedDebtFrames).toBe(RECEIVE_MAX_STALL_DEBT_FRAMES);
 		expect(huge.framesDue + huge.retainedDebtFrames + huge.forgivenFrames).toBe(3001);
+		// Invariant: one stall episode never repays more than
+		// bundle cap + prebuffer (10 frames = 200 ms), inside
+		// the ring capacity with headroom for a max chunk.
+		for (const lateMs of [0, 20, 60, 100, 160, 200, 400, 1000, 60_000]) {
+			const schedule = receiveStallSchedule(lateMs);
+			expect(schedule.framesDue + schedule.retainedDebtFrames).toBeLessThanOrEqual(10);
+		}
 	});
 
-	it('B6: tick after a stall keeps repaying debt instead of forgiving it', () => {
+	it('B6: tick after a stall repays bounded debt, forgives the stale excess counted', () => {
 		vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
 		setDiscordReceiving(false);
 		let nowMs = 2_000_000;
@@ -2682,13 +2697,17 @@ describe('audit B receive structural fixes', () => {
 		expect(out).toHaveLength(2);
 		expect(out[1]!.length).toBe(4 * 960 * 2);
 		expect(out[1]![0]).toBeCloseTo(0.05, 6); // sequential, no discard
+		// Debt past the ring prebuffer is forgiven counted
+		// (50 due at late 980 ms - 4 now - 6 retained), not
+		// repaid into ring overflow; queued audio remains
+		// for realtime playback.
 		expect(getDiscordBotState().receiveStallForgivenFrames)
-			.toBe(before.receiveStallForgivenFrames);
+			.toBe(before.receiveStallForgivenFrames + 40);
 		expect(getDiscordBotState().receiveCatchupExtraFrames)
 			.toBeGreaterThan(before.receiveCatchupExtraFrames);
 		// Deferred frames counted once, not per repayment tick.
 		expect(getDiscordBotState().receiveTickDeferredFrames)
-			.toBeLessThanOrEqual((before.receiveTickDeferredFrames ?? 0) + 47);
+			.toBeLessThanOrEqual((before.receiveTickDeferredFrames ?? 0) + 6);
 		dateSpy.mockRestore();
 	});
 
