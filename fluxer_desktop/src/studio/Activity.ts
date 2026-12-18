@@ -342,6 +342,21 @@ export class ScreenReportLease {
 			this.lastFailure = 'screen-report-owner-conflict';
 			return null;
 		}
+		if (this.expired(nowMs)) {
+			// The previous lease already expired but the 250 ms
+			// watchdog has not ticked yet (or main was blocked
+			// past it): this report — a takeover, the owner's
+			// late renewal, or a late clear — is the first
+			// observer of the expiry, so count it here exactly
+			// once instead of letting the takeover erase it.
+			// The seq step keeps seq = accepted + leaseExpiries
+			// + windowDestroyedClears; the new report's own
+			// contribution replaces the stale one below, so no
+			// separate clear is owed.
+			this.leaseExpiries += 1;
+			this.lastFailure = 'screen-report-lease-expired';
+			this.seq += 1;
+		}
 		this.ownerWindowId = liveSharing ? windowId : null;
 		this.liveSharing = liveSharing;
 		this.screenShareAudioDirect = liveSharing && screenShareAudioDirect;
