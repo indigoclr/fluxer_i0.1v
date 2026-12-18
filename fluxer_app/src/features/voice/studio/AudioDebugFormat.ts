@@ -120,7 +120,10 @@ export interface AudioDebugInput {
 
 export interface AudioDebugHopColumn {
 	readonly label: string;
-	readonly hops: ReadonlyArray<readonly [string, number | null]>;
+	/** [name, value, expected?]: expected=true is the
+	 * proof/desired evidence a FIRST-hop zero needs to be
+	 * named (.94 strict first-zero). */
+	readonly hops: ReadonlyArray<readonly [string, number | null, boolean?]>;
 }
 
 export interface AudioDebugWindowIdentity {
@@ -162,10 +165,20 @@ export function audioDebugWindowIdentity(input: {
  * is named like any other zero.
  */
 export function audioDebugFirstZeroHop(
-	hops: ReadonlyArray<readonly [string, number | null]>,
+	hops: ReadonlyArray<readonly [string, number | null, boolean?]>,
 ): string | null {
-	for (const [name, value] of hops) {
-		if (value != null && Number.isFinite(value) && value <= 0) return name;
+	// Strict (.94): a first-hop zero is named only with
+	// expected (desired/proof) evidence; a downstream zero
+	// only when the upstream hop moved sustained (>=5
+	// frames/packets), never on a transient or silent chain.
+	let upstream: number | null = null;
+	for (const [name, value, expected] of hops) {
+		if (value == null || !Number.isFinite(value)) continue;
+		if (value <= 0) {
+			if (upstream == null) return expected === true ? name : null;
+			return upstream >= 5 ? name : null;
+		}
+		upstream = value;
 	}
 	return null;
 }
@@ -215,6 +228,37 @@ export const AUDIO_DEBUG_KNOWN_HOPS: ReadonlySet<string> = new Set([
 	'opusPacketsSent',
 	'engineTapGeneratedCumulative',
 	'adapterAcceptedCumulative',
+	// .94 discard reasons / stall classifications / send diag
+	'send-gate-rejection',
+	'report-incomplete',
+	'report-missing-fields',
+	'retiring-diagnostics-inconsistent',
+	'future-emission-stamp',
+	'seq-gap',
+	'stopping-engine',
+	'duplicate-seq-contradiction',
+	'seq-regression',
+	'suppression-generation-regression',
+	'proof-generation-regression',
+	'counter-regression',
+	'emission-stamp-regression',
+	'proof-generation-without-episode-advance',
+	'proof-code-without-episode-advance',
+	'transition-generation-advance-unfunded-discarded',
+	'transition-episode-advance-unfunded',
+	'transition-episode-jump-exceeds-funding',
+	'not-receiving',
+	'flowing',
+	'tick-wedge',
+	'sink-wedge',
+	'no-subscription',
+	'subscription-or-udp-dead',
+	'upstream-silence',
+	'tick-not-started',
+	'sink-not-started',
+	'no-rtp-yet',
+	'busStrip',
+	'masterOut',
 ]);
 
 /**
@@ -501,6 +545,10 @@ function isLatencyKey(key: string, value: unknown, inPrebufferContext: boolean):
 	// .91 receive log carried raw gaps with no cadence-normalized
 	// distribution. The MaxMs duration beside them still strips.
 	if (/^receiveArrivalGapExcessOver\d+Ms$/.test(key)) return false;
+	// Jitter-buffer emitted COUNT is PLC evidence (.94 send
+	// crackle), not a delay value; jitterBufferDelayMs beside
+	// it still strips via the jitterBuffer shape below.
+	if (key === 'jitterBufferEmittedCount') return false;
 	return (
 		/latency/i.test(key) ||
 		key === 'captureMs' ||
@@ -752,12 +800,12 @@ export function audioDebugEngineUpstreamColumns(
 	const snapshot = recordOf(engineSnapshot);
 	const diagnostics = recordOf(snapshot?.latencyDiagnostics);
 	const consumerDebug = recordOf(snapshot?.pcmConsumerDebug);
-	const busColumn = (label: string, bus: string): AudioDebugHopColumn => {
+	const busColumn = (label: string, bus: string, expected: boolean): AudioDebugHopColumn => {
 		const totals = recordOf(consumerDebug?.[bus]);
 		return {
 			label,
 			hops: [
-				[`${bus}RoutingOffered`, numberOf(totals?.routingOfferedFrames)],
+				[`${bus}RoutingOffered`, numberOf(totals?.routingOfferedFrames), expected],
 				[`${bus}IpcSent`, numberOf(totals?.ipcSentFrames)],
 				[`${bus}PreloadAcked`, numberOf(totals?.preloadAckedFrames)],
 				[`${bus}ConsumerAccepted`, numberOf(totals?.consumerAcceptedFrames)],
@@ -767,18 +815,37 @@ export function audioDebugEngineUpstreamColumns(
 	return [
 		{
 			label: '固定捕捉（エンジン累積）',
-			hops: [['fixedCaptureFrames', numberOf(diagnostics?.fixedCaptureFrames)]],
+			hops: [['fixedCaptureFrames', numberOf(diagnostics?.fixedCaptureFrames), diagnostics != null]],
 		},
 		{
 			label: '追加捕捉（エンジン累積）',
-			hops: [['additionalCaptureFrames', numberOf(diagnostics?.additionalCaptureFrames)]],
+			hops: [[
+				'additionalCaptureFrames',
+				numberOf(diagnostics?.additionalCaptureFrames),
+				diagnostics?.additionalCaptureAgeMs != null ||
+					diagnostics?.additionalCaptureStalled != null,
+			]],
 		},
 		{
 			label: '共有捕捉（エンジン累積）',
-			hops: [['shareCaptureFrames', numberOf(diagnostics?.shareCaptureFrames)]],
+			hops: [[
+				'shareCaptureFrames',
+				numberOf(diagnostics?.shareCaptureFrames),
+				diagnostics?.audioShareWanted === true &&
+					diagnostics?.audioShareProofShareable === true,
+			]],
 		},
-		busColumn('Master上流main（累積）', 'bus1'),
-		busColumn('共有上流main（累積）', 'bus2'),
+		busColumn(
+			'Master上流main（累積）',
+			'bus1',
+			(numberOf(diagnostics?.fixedCaptureFrames) ?? 0) >= 5,
+		),
+		busColumn(
+			'共有上流main（累積）',
+			'bus2',
+			(numberOf(diagnostics?.shareCaptureFrames) ?? 0) >= 5 &&
+				diagnostics?.audioShareProofShareable === true,
+		),
 	];
 }
 
@@ -808,7 +875,7 @@ export function audioDebugDiscordChainColumns(
 		{
 			label: 'Discord受信main（episode）',
 			hops: [
-				['udpPackets', numberOf(receive?.udpPackets)],
+				['udpPackets', numberOf(receive?.udpPackets), (numberOf(receive?.speakingUsers) ?? 0) > 0],
 				['reorderReleasedPackets', numberOf(receive?.reorderReleasedPackets)],
 				['decodedPackets', numberOf(receive?.decodedPackets)],
 				['mainSinkFrames', numberOf(receive?.mainSinkFrames)],
@@ -822,7 +889,11 @@ export function audioDebugDiscordChainColumns(
 		{
 			label: 'Discord送信main（episode）',
 			hops: [
-				['engineTapGenerated', numberOf(sendEpisode?.generatedFrames)],
+				[
+					'engineTapGenerated',
+					numberOf(sendEpisode?.generatedFrames),
+					discordChain?.activityDiscordSending === true,
+				],
 				['adapterPushAttempted', numberOf(sendEpisode?.adapterPushAttemptedFrames)],
 				['adapterAccepted', numberOf(sendEpisode?.adapterAcceptedFrames)],
 				['adapterSentFrames', numberOf(send?.adapterSentFrames)],
@@ -830,7 +901,11 @@ export function audioDebugDiscordChainColumns(
 		},
 		{
 			label: 'Discord送信opus（接続累積）',
-			hops: [['opusPacketsSent', numberOf(send?.opusPacketsSent)]],
+			hops: [[
+				'opusPacketsSent',
+				numberOf(send?.opusPacketsSent),
+				(numberOf(sendEpisode?.adapterAcceptedFrames) ?? 0) >= 5,
+			]],
 		},
 	];
 }
