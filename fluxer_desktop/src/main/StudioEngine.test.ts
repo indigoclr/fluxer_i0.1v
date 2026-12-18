@@ -5006,3 +5006,176 @@ describe('main send gate: engine verdict AND, contradictory tuples rejected', ()
 		).not.toBe(base);
 	});
 });
+
+describe('.94 suppression discard reasons, anchor resync, diag separation', () => {
+	const proven = {
+		type: 'suppression-state',
+		screenShareDirect: false,
+		audioShareWanted: true,
+		audioShareDirectLive: true,
+		audioShareSuppressed: false,
+		suppressedSourceIds: [] as string[],
+		suppressedPeakDb: -120,
+		suppressedEpisodePeakDb: -120,
+		suppressedRoutes: 0,
+		suppressionVerdict: 'none',
+		suppressionReason: 'no-direct-suppression',
+		suppressionGeneration: 1,
+		suppressionReportSeq: 10,
+		suppressionStartedEvents: 0,
+		suppressionReleasedEvents: 0,
+		suppressionUnprovenEvents: 1,
+		audioShareProofShareable: true,
+		audioShareProofCode: 'proven',
+		audioShareProofReason: '',
+		audioShareProofEvaluations: 10,
+		audioShareProofBlockedEvents: 1,
+		audioShareProofResumedEvents: 1,
+		audioShareProofAgeMs: 10,
+		audioShareProofStaleEvents: 0,
+		audioShareProofGeneration: 2,
+		audioShareProofDiscardedEvents: 0,
+		audioShareSpawnAttempts: 2,
+		audioShareSpawnFailures: 0,
+		audioShareCaptureLive: true,
+		audioShareCaptureStopping: false,
+		audioShareEngineWantedIntent: true,
+		audioShareEngineCaptureNeeded: true,
+		audioShareSeparationProven: true,
+		audioShareCaptureEstablished: true,
+		audioShareSendGate: 'live',
+		audioShareSendGateLive: true,
+		audioShareProofStopEvents: 1,
+		audioShareProofEpisode: 5,
+	};
+	it('unfunded generation advance is reason-counted, resyncs after 3, proof stays fail-closed until a clean report', () => {
+		const engine = new StudioEngine({});
+		const priv = engine as unknown as {applyEngineEvent: (event: unknown) => void};
+		const apply = (patch: Record<string, unknown>) =>
+			priv.applyEngineEvent(
+				parseEngineEvent(
+					JSON.stringify({...proven, ...patch, suppressionReportEmittedAtMs: Date.now()}),
+				),
+			);
+		apply({});
+		expect(engine.getSuppressionState()).toMatchObject({audioShareProofCode: 'proven'});
+		// Engine generation advanced with discarded unmoved
+		// (the .94 verdict=None funding gap): discarded with a
+		// named reason, never silently.
+		for (const seq of [11, 12, 13]) {
+			apply({
+				suppressionReportSeq: seq,
+				audioShareProofGeneration: 3,
+				audioShareProofEpisode: 6,
+				audioShareProofEvaluations: 11,
+			});
+		}
+		const discarded = engine.getSuppressionState() as unknown as Record<string, unknown>;
+		expect(discarded.audioShareProofCode).toBe('suppression-report-incomplete');
+		expect(discarded.suppressionDiscardLastReason).toBeTruthy();
+		const counts = discarded.suppressionDiscardReasonCounts as Record<string, number>;
+		expect(Object.values(counts).reduce((a, b) => a + b, 0)).toBe(3);
+		expect(discarded.suppressionAnchorResyncEvents).toBe(1);
+		// Next clean report against the resynced anchor is
+		// accepted and proof can be proven again.
+		apply({
+			suppressionReportSeq: 14,
+			audioShareProofGeneration: 3,
+			audioShareProofEpisode: 6,
+			audioShareProofEvaluations: 12,
+		});
+		expect(engine.getSuppressionState()).toMatchObject({audioShareProofCode: 'proven'});
+		engine.shutdownNow();
+	});
+	it('latency diagnostics fold while suppression report is discarded (no freeze)', () => {
+		const engine = new StudioEngine({});
+		const priv = engine as unknown as {applyEngineEvent: (event: unknown) => void};
+		priv.applyEngineEvent(
+			parseEngineEvent(JSON.stringify({...proven, suppressionReportEmittedAtMs: Date.now()})),
+		);
+		priv.applyEngineEvent(
+			parseEngineEvent(
+				JSON.stringify({
+					...proven,
+					type: 'latency-diagnostics',
+					tickLateMs: 1,
+					captureRingMs: 2,
+					captureRingMicMs: 2,
+					captureRingInputMs: 0,
+					engineProcessMsMax: 1,
+					suppressionReportSeq: 11,
+					audioShareProofGeneration: 3,
+					audioShareProofEpisode: 6,
+					audioShareProofEvaluations: 11,
+					fixedCaptureFrames: 424242,
+					busMuted: true,
+					additionalSendGainDb: -6,
+					discordMasterOnlyFallbackFrames: 77,
+					suppressionReportEmittedAtMs: Date.now(),
+				}),
+			),
+		);
+		expect(engine.getSuppressionState()).toMatchObject({
+			audioShareProofCode: 'suppression-report-incomplete',
+		});
+		expect(engine.getStatus().latencyDiagnostics).toMatchObject({
+			fixedCaptureFrames: 424242,
+			busMuted: true,
+			additionalSendGainDb: -6,
+			discordMasterOnlyFallbackFrames: 77,
+		});
+		engine.shutdownNow();
+	});
+	it('Bus recent expires past the freshness window; fallback stays with explicit age/stale', () => {
+		const engine = new StudioEngine({});
+		const priv = engine as unknown as {
+			applyEngineEvent: (event: unknown) => void;
+			sendDiagFoldMonoMs: number | null;
+		};
+		priv.applyEngineEvent(
+			parseEngineEvent(
+				JSON.stringify({
+					...proven,
+					type: 'latency-diagnostics',
+					tickLateMs: 1, captureRingMs: 2, captureRingMicMs: 2,
+					captureRingInputMs: 0, engineProcessMsMax: 1,
+					fixedSendRecentPeakDb: -9,
+					fixedSendRecentWindowMs: 1000,
+					additionalSendRecentPeakDb: -12,
+					additionalSendRecentWindowMs: 1000,
+					additionalSendPeakDb: -3,
+					busFaderGainDb: -3,
+					discordMasterOnlyFallbackFrames: 77,
+					suppressionReportEmittedAtMs: Date.now(),
+				}),
+			),
+		);
+		const fresh = engine.getLatencyDiagnostics();
+		expect(fresh).toMatchObject({
+			fixedSendRecentPeakDb: -9,
+			fixedSendRecentWindowMs: 1000,
+			additionalSendRecentPeakDb: -12,
+			additionalSendRecentWindowMs: 1000,
+			additionalSendPeakDb: -3,
+			discordMasterOnlyFallbackFrames: 77,
+			sendDiagStale: false,
+		});
+		expect(typeof fresh?.sendDiagAtMs).toBe('number');
+		// No fresh fold for >2500 ms: recent (windowed) drops,
+		// cumulative fallback remains beside age + stale flag.
+		priv.sendDiagFoldMonoMs = performance.now() - 60_000;
+		const stale = engine.getLatencyDiagnostics();
+		expect(stale?.fixedSendRecentPeakDb).toBeUndefined();
+		expect(stale?.fixedSendRecentWindowMs).toBeUndefined();
+		// additional recent expires with fixed; cumulative stays.
+		expect(stale?.additionalSendRecentPeakDb).toBeUndefined();
+		expect(stale?.additionalSendRecentWindowMs).toBeUndefined();
+		expect(stale?.additionalSendPeakDb).toBe(-3);
+		expect(stale).toMatchObject({
+			discordMasterOnlyFallbackFrames: 77,
+			sendDiagStale: true,
+		});
+		expect(stale?.sendDiagAgeMs).toBeGreaterThan(2500);
+		engine.shutdownNow();
+	});
+});
