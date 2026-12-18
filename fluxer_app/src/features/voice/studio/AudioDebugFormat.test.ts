@@ -534,7 +534,7 @@ describe('latency stays in settings (stripped at any depth)', () => {
 					rebufferCount: 5555,
 				},
 			}),
-			discord: okRead({receiveDtxGapFrames: 5656, decodedPackets: 6262}),
+			discord: okRead({receiveDtxGapFrames: 5656, decodedPackets: 6262, receiveArrivalGapExcessOver20Ms: 5959, receiveArrivalGapExcessMaxMs: 9890, receiveUdpGapsOver100Ms: 6060, receiveOpusCode3: 6162}),
 			sections: [{
 				title: 'renderer',
 				value: {
@@ -566,9 +566,72 @@ describe('latency stays in settings (stripped at any depth)', () => {
 		expect(text).toContain('maxBufferedPackets=5454');
 		expect(text).toContain('rebufferCount=5555');
 		expect(text).toContain('receiveDtxGapFrames=5656');
+		// .91: cadence-normalized excess COUNTS survive; the
+		// MaxMs duration beside them does not.
+		expect(text).toContain('receiveArrivalGapExcessOver20Ms=5959');
+		expect(text).not.toContain('receiveArrivalGapExcessMaxMs');
+		expect(text).toContain('receiveUdpGapsOver100Ms=6060');
+		expect(text).toContain('receiveOpusCode3=6162');
 		expect(text).toContain('pcmGapsOver50Ms=5757');
 		expect(text).toContain('pcmInvalidJitterGaps=5858');
 		expect(text).toContain('workletDrawnFrames=6363');
+	});
+	it('every Discord receive counter survives the debug copy (no sanitizer eats a count)', () => {
+		// Counting completeness: each counter gets a distinct
+		// value; a latency/sensitive pattern silently eating
+		// any one of them fails by name. Durations beside the
+		// counts (…MaxMs, adaptive window, jitter p95) still strip.
+		const counters: Record<string, number> = {};
+		const keys = [
+			'receiveUdpGapsMeasured', 'receiveUdpGapsOver100Ms', 'receiveUdpGapsOver300Ms',
+			'receiveUdpToQueueMeasured', 'receiveUdpToQueueOver20Count', 'receiveUdpToQueueOver50Count',
+			'receiveDtxGapEvents', 'receiveTickPlcRetroDtxFrames', 'receiveTickPlcRetroLossFrames',
+			'receiveTickPlcRetroContiguousFrames', 'receiveTickPlcRetroUnresolvedFrames', 'receiveQueueEmptyAtArrivalPackets',
+			'receiveTickCatchupTicks', 'receiveUdpOpusPackets', 'receiveQueuedPackets',
+			'receiveSeqIncrement1', 'receiveSeqIncrement2', 'receiveSeqIncrement3',
+			'receiveSeqIncrementOver3', 'receiveSeqNonPositive', 'receiveSeqMissingPackets',
+			'receiveRtpContiguousTsStep960', 'receiveRtpContiguousTsStep1920', 'receiveRtpContiguousTsStep2880',
+			'receiveRtpContiguousTsStepOver2880', 'receiveRtpContiguousTsStepOther', 'receiveUdpPacketBytesUnder200',
+			'receiveUdpPacketBytes200To500', 'receiveUdpPacketBytesOver500', 'receiveOpusCode0',
+			'receiveOpusCode1', 'receiveOpusCode2', 'receiveOpusCode3',
+			'receiveOpusFramesPerPacket1', 'receiveOpusFramesPerPacket2', 'receiveOpusFramesPerPacket3',
+			'receiveOpusFramesPerPacketOther', 'receiveOpusFrameDuration20Count', 'receiveOpusFrameDuration60Count',
+			'receiveOpusFrameDurationOtherCount', 'receiveOpusTocUnparsed', 'receiveDecodedSpeakerCount',
+			'receiveUdpNonOpusPackets', 'receiveUdpBufferedPackets', 'receiveDeliverFailedPackets',
+			'receiveSeqFirstPackets', 'receiveTickPlcRetroPendingFrames', 'receiveOpusTocPackets',
+			'receiveDataNoDecoderPackets', 'receiveDecodeFailedPackets', 'receiveQueueDeafenedDroppedPackets',
+			// Decoder rebuild / rebuild-failure counts (2026-12-18):
+			// the Discord snapshot is dumped whole, so these pin that
+			// no sanitizer or latency pattern eats them either.
+			'receiveDecoderRebuilds', 'receiveDecoderRebuildFailures',
+			'receiveQueueFailedPackets',
+			'receiveNotReceivingPackets', 'receiveReleasedUnknownSsrcPackets', 'receiveArrivalGapsMeasured',
+			'receiveArrivalGapsOver100Ms', 'receiveArrivalGapsOver300Ms', 'receiveArrivalGapExcessOver20Ms',
+			'receiveArrivalGapExcessOver50Ms', 'receiveArrivalGapExcessOver100Ms', 'receiveArrivalGapExcessOver300Ms',
+			'receiveUdpPackets', 'receiveUdpReleasedPackets', 'receivedPackets',
+			'decodedPackets', 'receivedLatePackets', 'receiveReorderDroppedPackets',
+			'receiveUnknownSsrcExpiredPackets', 'receiveUnsubscribedPackets', 'receiveDecryptDroppedPackets',
+			'receiveRtcpPackets', 'receiveTickPlcFrames', 'receiveDtxGapFrames',
+			'receiveFecRecoveredFrames',
+		];
+		keys.forEach((key, index) => { counters[key] = 710000 + index; });
+		const text = formatAudioDebug({
+			...base,
+			discord: okRead({...counters, receiveArrivalGapExcessMaxMs: 719901, receiveAdaptiveWindowMs: 719902, receiveJitterP95Ms: 719903}),
+		});
+		keys.forEach((key, index) => {
+			expect(text, key).toContain(`${key}=${710000 + index}`);
+		});
+		expect(text).not.toContain('receiveArrivalGapExcessMaxMs');
+		expect(text).not.toContain('71990');
+		// A measured 0 renders too, never omitted as absent:
+		// no rebuild yet is evidence, distinct from 不明.
+		const zero = formatAudioDebug({
+			...base,
+			discord: okRead({receiveDecoderRebuilds: 0, receiveDecoderRebuildFailures: 0}),
+		});
+		expect(zero).toContain('receiveDecoderRebuilds=0');
+		expect(zero).toContain('receiveDecoderRebuildFailures=0');
 	});
 	it('drops prebuffer durations/targets at any depth, keeps counts/booleans/stamps', () => {
 		const text = formatAudioDebug({
