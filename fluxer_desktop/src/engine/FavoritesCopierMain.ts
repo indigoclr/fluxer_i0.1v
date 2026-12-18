@@ -356,7 +356,12 @@ export class FavoritesCopier {
 		if (root === null || !entry?.fetchUrl || !item) return;
 		const relative = entry.item.file ? safeRelativePath(entry.item.file, root) : null;
 		if (relative === null) {
+			// Terminal failure, exactly like the attempts-exhausted
+			// path: the item already left the queue and counts in
+			// batchTotal, so it must also count in batchDone or
+			// done + queue + active < total forever.
 			this.failed.add(id);
+			this.batchDone++;
 			return;
 		}
 		const generation = this.generation;
