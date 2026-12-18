@@ -32,10 +32,18 @@ export class DispatchPump {
 
 	private run(): void {
 		this.scheduled = false;
-		this.runSlice();
-		if (this.pending.size > 0 && !this.scheduled) {
-			this.scheduled = true;
-			setImmediate(() => this.run());
+		try {
+			this.runSlice();
+		} finally {
+			// A consumer whose processNext throws (its item is
+			// already dequeued, so progress is possible) must
+			// not strand every consumer behind it: reschedule
+			// the remaining pending work, then let the throw
+			// propagate to the uncaught handler as before.
+			if (this.pending.size > 0 && !this.scheduled) {
+				this.scheduled = true;
+				setImmediate(() => this.run());
+			}
 		}
 	}
 
