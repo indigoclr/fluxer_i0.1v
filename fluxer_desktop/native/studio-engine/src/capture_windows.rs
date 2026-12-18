@@ -12,7 +12,10 @@
 //!   Activation takes a bare pid, so the target's identity (pid +
 //!   process creation time + image name, via OpenProcess /
 //!   GetProcessTimes / QueryFullProcessImageNameW) is snapshotted
-//!   when the capture generation starts and revalidated before
+//!   when the capture generation starts -- checked against the
+//!   expected name / creation time validation propagated in the
+//!   capture kind, so a pid reused between validation and the
+//!   snapshot is refused instead of adopted -- and revalidated before
 //!   every (re)open and once a second while running (mirrors the
 //!   Linux pid + start-time identity and target watch). A target
 //!   that exited, whose pid was reused by a different process, or
@@ -41,7 +44,9 @@
 #![cfg(windows)]
 
 use crate::capture::{
-    emit_capture_recovered, record_identity_refusal, record_share_wasapi_open_failure,
+    emit_capture_recovered, expected_identity_refusal, record_identity_probe,
+    record_identity_refusal,
+    record_share_wasapi_open_failure,
     CaptureActivity,
     CaptureHealthAnnouncer, CaptureKind, EventSink, Ring, ShareWasapiOpenStage,
     TerminalCause, CAPTURE_REOPEN_BACKOFF_CAP_MS, CAPTURE_REOPEN_BACKOFF_FLOOR_MS,
@@ -57,14 +62,80 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, FILETIME, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetProcessTimes,
-    OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+/// SYNCHRONIZE (0x0010_0000): WaitForSingleObject requires it
+/// on the handle. The windows crate exposes it only as
+/// FILE_ACCESS_RIGHTS, so the process mask is built from the
+/// documented value. Opening with
+/// PROCESS_QUERY_LIMITED_INFORMATION alone made every
+/// identity probe fail WAIT_FAILED (access denied) before any
+/// identity field was read: process loopback could never
+/// start, for the additional input or the audio share
+/// (real-device .91, 2026-12-18).
+const PROCESS_SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
+/// STILL_ACTIVE exit code (259), for the no-SYNCHRONIZE path.
+const STILL_ACTIVE_CODE: u32 = 259;
 use windows::Win32::System::Variant::VT_BLOB;
+
+/// RPC_E_CHANGED_MODE: the thread already lives in an
+/// apartment of the other model. CoInitializeEx did NOT
+/// increment the apartment reference count, so the caller
+/// must NOT CoUninitialize (that would tear down the
+/// apartment owner's initialization); COM calls proceed in
+/// the existing apartment.
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+/// Pure CoInitializeEx outcome classification:
+/// Some(true) = S_OK/S_FALSE, this call owns one
+/// CoUninitialize; Some(false) = RPC_E_CHANGED_MODE,
+/// borrowed apartment, never uninitialize; None = hard
+/// failure, no apartment, COM must not be used.
+/// Discarding the HRESULT and uninitializing
+/// unconditionally (the old list_audio_json) can close an
+/// apartment this code never opened; never uninitializing
+/// (the old default_render_endpoint_id) leaks one
+/// reference per call and pins the apartment forever.
+fn classify_com_init(hr: i32) -> Option<bool> {
+    match hr {
+        0 | 1 => Some(true), // S_OK | S_FALSE (already initialized, still counted)
+        RPC_E_CHANGED_MODE => Some(false),
+        _ => None,
+    }
+}
+
+/// RAII COM apartment: uninitializes exactly when this
+/// enter() incremented the reference count.
+struct ComApartment {
+    owns_uninitialize: bool,
+}
+
+impl ComApartment {
+    fn enter() -> Result<Self, HRESULT> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        match classify_com_init(hr.0) {
+            Some(owns_uninitialize) => Ok(Self { owns_uninitialize }),
+            None => Err(hr),
+        }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.owns_uninitialize {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 struct Format {
     channels: usize,
@@ -151,13 +222,32 @@ unsafe extern "system" fn handler_qi(
     iid: *const GUID,
     out: *mut *mut std::ffi::c_void,
 ) -> HRESULT {
+    if out.is_null() {
+        return HRESULT(0x8000_4003_u32 as i32); // E_POINTER
+    }
+    *out = std::ptr::null_mut();
+    if iid.is_null() || this.is_null() {
+        return HRESULT(0x8000_4003_u32 as i32); // E_POINTER
+    }
     let iid = &*iid;
-    if *iid == windows::core::IUnknown::IID || *iid == IActivateAudioInterfaceCompletionHandler::IID {
+    // IAgileObject is not optional: ActivateAudioInterfaceAsync
+    // calls the handler from an MTA worker thread and rejects a
+    // non-agile handler synchronously with E_ILLEGAL_METHOD_CALL
+    // (0x8000000E), before looking at the activation params.
+    // Answering only IUnknown + the handler made process
+    // loopback activation impossible even once the identity
+    // probe passed (the in-repo win-process-loopback handler
+    // implements IAgileObject for exactly this reason). The
+    // handler state is Arc/Mutex/atomics only, so it is in fact
+    // free-threaded.
+    if *iid == windows::core::IUnknown::IID
+        || *iid == IActivateAudioInterfaceCompletionHandler::IID
+        || *iid == IAgileObject::IID
+    {
         *out = this;
         handler_add_ref(this);
         HRESULT(0)
     } else {
-        *out = std::ptr::null_mut();
         HRESULT(-2147467262) // E_NOINTERFACE
     }
 }
@@ -180,19 +270,42 @@ unsafe extern "system" fn handler_completed(
     let handler = &*(this as *const ActivationHandler);
     let outcome = (|| -> WinResult<IAudioClient> {
         if operation.is_null() {
-            return Err(windows::core::Error::from_win32());
+            // Distinct codes, never Error::from_win32(): the
+            // thread last-error here is whatever an unrelated
+            // earlier call left behind, so it would name a
+            // failure that never happened.
+            return Err(windows::core::Error::from_hresult(HRESULT(
+                0x8000_4003_u32 as i32, // E_POINTER
+            )));
         }
-        let operation = IActivateAudioInterfaceAsyncOperation::from_raw(operation);
+        // Borrowed: the callback does not own the operation;
+        // from_raw would Release the caller's reference on drop.
+        let operation = IActivateAudioInterfaceAsyncOperation::from_raw_borrowed(&operation)
+            .ok_or_else(|| {
+                windows::core::Error::from_hresult(HRESULT(0x8000_4003_u32 as i32))
+            })?;
         let mut hr = HRESULT(0);
         let mut interface: Option<windows::core::IUnknown> = None;
         operation.GetActivateResult(&mut hr, &mut interface)?;
         hr.ok()?;
-        let unknown = interface.ok_or_else(windows::core::Error::from_win32)?;
+        let unknown = interface.ok_or_else(|| {
+            windows::core::Error::from_hresult(HRESULT(0x8000_4005_u32 as i32)) // E_FAIL
+        })?;
         unknown.cast::<IAudioClient>()
     })();
-    if let Ok(mut guard) = handler.result.lock() {
+    // Poison recovery: a panicked waiter must not make the
+    // callback silently drop the outcome while still
+    // signalling done (the waiter then read a code-less
+    // generic failure). First outcome wins: a duplicate
+    // callback never replaces a delivered client.
+    let mut guard = handler
+        .result
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
         *guard = Some(outcome);
     }
+    drop(guard);
     handler.done.store(true, Ordering::SeqCst);
     HRESULT(0)
 }
@@ -241,14 +354,19 @@ fn activate_process_loopback(target_process_id: u32) -> WinResult<IAudioClient> 
     }));
     let handler: IActivateAudioInterfaceCompletionHandler =
         unsafe { IActivateAudioInterfaceCompletionHandler::from_raw(handler_ptr as *mut std::ffi::c_void) };
-    unsafe {
+    // Keep the operation alive until the callback ran:
+    // Windows holds the handler only until the operation
+    // completes AND the application releases the operation,
+    // so dropping it here could tear the activation down
+    // before completion.
+    let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
             Some(&*propvariant),
             &handler,
-        )?;
-    }
+        )?
+    };
     // Bounded wait: activation failure must not hang the engine.
     for _ in 0..500 {
         if done.load(Ordering::SeqCst) {
@@ -256,11 +374,94 @@ fn activate_process_loopback(target_process_id: u32) -> WinResult<IAudioClient> 
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let outcome = result.lock().ok().and_then(|mut guard| guard.take());
+    let outcome = result
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     match outcome {
         Some(result) => result,
-        None => Err(windows::core::Error::from_win32()),
+        None => {
+            // Timeout: the callback may still arrive. The
+            // operation and handler must stay alive until it
+            // does (dropping the operation early can tear the
+            // activation down under an in-flight callback),
+            // so a reaper thread owns both until done, then
+            // drops them; the late outcome (incl. a client)
+            // is released with the handler's Arc state. If
+            // Windows never calls back, the pair is forgotten
+            // rather than dropped before the callback: a
+            // bounded leak on a wedged activation, never a
+            // use-after-release.
+            // windows interfaces are not Send; ownership of
+            // both references moves to the reaper as raw
+            // addresses and is reconstructed there. The
+            // handler is agile and the operation is a
+            // free-threaded async object, so releasing them
+            // from the reaper thread is the documented use.
+            struct ActivationPair {
+                handler: usize,
+                operation: usize,
+            }
+            unsafe impl Send for ActivationPair {}
+            impl Drop for ActivationPair {
+                fn drop(&mut self) {
+                    unsafe {
+                        drop(IActivateAudioInterfaceCompletionHandler::from_raw(
+                            self.handler as *mut std::ffi::c_void,
+                        ));
+                        drop(IActivateAudioInterfaceAsyncOperation::from_raw(
+                            self.operation as *mut std::ffi::c_void,
+                        ));
+                    }
+                }
+            }
+            let pair = ActivationPair {
+                handler: handler.into_raw() as usize,
+                operation: operation.into_raw() as usize,
+            };
+            let reaper_done = done.clone();
+            let spawned = std::thread::Builder::new()
+                .name("fluxer-activation-reaper".to_string())
+                .spawn(move || {
+                    for _ in 0..600 {
+                        if reaper_done.load(Ordering::SeqCst) {
+                            return; // pair drops here, post-callback
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    std::mem::forget(pair);
+                });
+            if spawned.is_err() {
+                // No reaper: keep the contract by leaking the
+                // pair instead of dropping it pre-callback.
+                // (spawn failure returns the closure, which
+                // owns the pair, inside the error -- dropping
+                // that error would drop the pair, so forget
+                // the whole error value.)
+                std::mem::forget(spawned);
+            }
+            // ERROR_TIMEOUT, distinct from every activation
+            // HRESULT so a wedged handler can never read as
+            // an environment failure (CI allowlist) or a
+            // generic stale-last-error code.
+            Err(windows::core::Error::from_hresult(HRESULT(
+                0x8007_05b4_u32 as i32,
+            )))
+        }
     }
+}
+
+/// Environment-only activation failures a CI runner without
+/// an audio service may legitimately produce. Everything
+/// else -- E_ILLEGAL_METHOD_CALL (handler/apartment
+/// contract), E_NOINTERFACE, access denied, our own
+/// activation timeout -- is a defect and must fail the
+/// Windows contract test, never be tolerated as
+/// environment.
+fn activation_error_is_environment(code: u32) -> bool {
+    code == AUDCLNT_E_SERVICE_NOT_RUNNING.0 as u32
+        || code == AUDCLNT_E_ENDPOINT_CREATE_FAILED.0 as u32
+        || code == 0x8007_0490 // ERROR_NOT_FOUND: virtual device absent
 }
 
 /// Classify a capture failure for DAW-coexistence diagnostics.
@@ -389,33 +590,111 @@ fn image_basename(path: &str) -> String {
         .collect()
 }
 
+/// Pure OpenProcess failure classification. Exited
+/// (invalid parameter: no process owns the pid) and
+/// access-denied (the process exists but this integrity
+/// level cannot prove it) are different facts and must
+/// never collapse into one another or into a code-less
+/// unverified: exited stops as target-exited, denied
+/// stops as identity-unverified naming the denial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenProcessClass {
+    NotFound,
+    AccessDenied,
+    Other,
+}
+
+fn classify_open_process_error(code: u32) -> OpenProcessClass {
+    match code {
+        // ERROR_INVALID_PARAMETER (87), raw or HRESULT form.
+        87 | 0x8007_0057 => OpenProcessClass::NotFound,
+        // ERROR_ACCESS_DENIED (5), raw or HRESULT form.
+        5 | 0x8007_0005 => OpenProcessClass::AccessDenied,
+        _ => OpenProcessClass::Other,
+    }
+}
+
 fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
-    // QUERY_LIMITED_INFORMATION is enough for creation time +
-    // image name and is the least privilege that proves them;
-    // no handle is held past the probe, so nothing here keeps
-    // a dead target's pid (or object) alive.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .map_err(|error| {
-            // ERROR_INVALID_PARAMETER (87): no such pid. Any
-            // other failure (notably access denied for a
-            // protected process) proves nothing either way and
-            // must not be reported as an exit.
-            let code = error.code().0 as u32;
-            if code == 0x8007_0057 || code == 87 {
-                ProbeFailure::NotFound(Some(error.code().0))
-            } else {
-                ProbeFailure::Unverified(format!("OpenProcess failed: {error}"), Some(error.code().0))
-            }
-        })?;
-    let probe = (|| -> Result<ProcessProbe, ProbeFailure> {
-        let wait = unsafe { WaitForSingleObject(handle, 0) };
-        if wait == WAIT_FAILED {
-            return Err(ProbeFailure::Unverified(
-                "process exit check failed".to_string(),
-                None,
-            ));
+    probe_process_inner(pid, true)
+}
+
+/// `record` gates the identity-probe counters: the snapshot /
+/// revalidation probes count (they are the capture thread's
+/// identity discipline), the validation-time target probe in
+/// probe_target_creation_time does not -- it runs on the
+/// resolve cadence and would inflate the probe breakdown
+/// with non-capture probes.
+fn probe_process_inner(pid: u32, record: bool) -> Result<ProcessProbe, ProbeFailure> {
+    let record_probe = |stage: &str| {
+        if record {
+            record_identity_probe(stage);
         }
-        let exited = wait == WAIT_OBJECT_0;
+    };
+    // QUERY_LIMITED_INFORMATION proves creation time + image
+    // name; SYNCHRONIZE is additionally REQUIRED by
+    // WaitForSingleObject for the exit check (Microsoft:
+    // "The handle must have the SYNCHRONIZE access right").
+    // Without it the wait fails for every process, however
+    // healthy. No handle is held past the probe, so nothing
+    // here keeps a dead target's pid (or object) alive.
+    let opened = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    };
+    // A target that grants limited query but not SYNCHRONIZE
+    // (e.g. another integrity level) must not become
+    // unverifiable for that alone: reopen query-only and judge
+    // exit by GetExitCodeProcess instead of the wait.
+    let (handle, can_wait) = match opened {
+        Ok(handle) => (handle, true),
+        Err(error) => {
+            if classify_open_process_error(error.code().0 as u32)
+                == OpenProcessClass::NotFound
+            {
+                return Err(ProbeFailure::NotFound(Some(error.code().0)));
+            }
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                Ok(handle) => {
+                    record_probe("sync-fallback");
+                    (handle, false)
+                }
+                Err(second) => {
+                    record_probe("open-process");
+                    // Classify by the SECOND (weakest-mask)
+                    // failure: the target may have exited
+                    // between the two opens, and that exit
+                    // must read as exited, not unverified.
+                    return Err(
+                        match classify_open_process_error(second.code().0 as u32) {
+                            OpenProcessClass::NotFound => {
+                                ProbeFailure::NotFound(Some(second.code().0))
+                            }
+                            OpenProcessClass::AccessDenied => ProbeFailure::Unverified(
+                                format!(
+                                    "OpenProcess access denied (target exists but                                      its identity cannot be proven at this                                      integrity level): {second}"
+                                ),
+                                Some(second.code().0),
+                            ),
+                            OpenProcessClass::Other => ProbeFailure::Unverified(
+                                format!("OpenProcess failed: {second}"),
+                                Some(second.code().0),
+                            ),
+                        },
+                    );
+                }
+            }
+        }
+    };
+    let probe = (|| -> Result<ProcessProbe, ProbeFailure> {
+        // Identity fields first, exit check LAST (freshest
+        // signal wins): all reads go through the same handle,
+        // so they describe the same process object even if it
+        // exits mid-probe; only the exited flag can go stale,
+        // and reading it last minimizes that window. The
+        // post-activation re-probe closes the rest.
         let (mut creation, mut exit, mut kernel, mut user) = (
             FILETIME::default(),
             FILETIME::default(),
@@ -426,16 +705,20 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
             GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
         }
         .map_err(|error| {
+            record_probe("process-times");
             ProbeFailure::Unverified(format!("GetProcessTimes failed: {error}"), Some(error.code().0))
         })?;
         let creation_time =
             ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
         if creation_time == 0 {
+            record_probe("creation-missing");
             return Err(ProbeFailure::Unverified(
                 "process creation time was not reported".to_string(),
                 None,
             ));
         }
+        let exit_time =
+            ((exit.dwHighDateTime as u64) << 32) | exit.dwLowDateTime as u64;
         // Long paths can exceed MAX_PATH; one retry at the
         // maximum Win32 path length before giving up.
         let mut image_name = String::new();
@@ -459,6 +742,7 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
                     let code = error.code().0 as u32;
                     // ERROR_INSUFFICIENT_BUFFER (122): retry larger.
                     if code != 0x8007_007a && code != 122 {
+                        record_probe("image-query");
                         return Err(ProbeFailure::Unverified(
                             format!("QueryFullProcessImageNameW failed: {error}"),
                             Some(error.code().0),
@@ -468,11 +752,60 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
             }
         }
         if image_name.is_empty() {
+            record_probe("image-missing");
             return Err(ProbeFailure::Unverified(
                 "process image name was not reported".to_string(),
                 None,
             ));
         }
+        let exited = if can_wait {
+            let wait = unsafe { WaitForSingleObject(handle, 0) };
+            if wait == WAIT_OBJECT_0 {
+                true
+            } else if wait == WAIT_TIMEOUT {
+                // Signalled-or-not is the whole contract; a
+                // nonzero exit time contradicts a timeout
+                // only if the process exited between the
+                // times read and the wait, in which case the
+                // wait would have signalled. Trust the wait.
+                false
+            } else if wait == WAIT_FAILED {
+                record_probe("wait");
+                // WAIT_FAILED carries its reason only in the
+                // thread last error; report it as the HRESULT
+                // so the debug copy names the denial instead
+                // of a code-less "unverified".
+                let last = unsafe { GetLastError() }.0;
+                return Err(ProbeFailure::Unverified(
+                    "process exit check failed".to_string(),
+                    (last != 0).then_some(0x8007_0000u32 as i32 | (last as i32 & 0xffff)),
+                ));
+            } else {
+                // WAIT_ABANDONED and friends cannot occur for
+                // a process handle; an unknown wait result is
+                // unverified, never silently "alive".
+                record_probe("wait");
+                return Err(ProbeFailure::Unverified(
+                    format!("process exit check returned unknown wait result 0x{:08x}", wait.0),
+                    None,
+                ));
+            }
+        } else {
+            let mut exit_code = 0u32;
+            unsafe { GetExitCodeProcess(handle, &mut exit_code) }.map_err(|error| {
+                record_probe("exit-code");
+                ProbeFailure::Unverified(
+                    format!("GetExitCodeProcess failed: {error}"),
+                    Some(error.code().0),
+                )
+            })?;
+            // Exit code 259 (STILL_ACTIVE) alone is ambiguous
+            // on this fallback path; a nonzero exit time from
+            // GetProcessTimes disambiguates a process that
+            // really exited with code 259.
+            exit_code != STILL_ACTIVE_CODE || exit_time != 0
+        };
+        record_probe("ok");
         Ok(ProcessProbe {
             identity: ProcessIdentity {
                 pid,
@@ -486,6 +819,31 @@ fn probe_process(pid: u32) -> Result<ProcessProbe, ProbeFailure> {
         let _ = CloseHandle(handle);
     }
     probe
+}
+
+/// Validation-time creation-time material for one selected
+/// target (main::process_table_for fills the target row with
+/// it). Some only when the live process still matches the
+/// saved expected name and has not exited: a replacement
+/// that already owns the pid at validation time yields None,
+/// validation/snapshot name checks then refuse it by name,
+/// and no creation time of the wrong process is ever
+/// propagated as expected material.
+pub fn probe_target_creation_time(pid: u32, expected_name: &str) -> Option<u64> {
+    let expected = expected_name.trim();
+    if pid == 0 || expected.is_empty() {
+        return None;
+    }
+    let probe = probe_process_inner(pid, false).ok()?;
+    if probe.exited
+        || !probe
+            .identity
+            .image_name
+            .eq_ignore_ascii_case(expected)
+    {
+        return None;
+    }
+    Some(probe.identity.creation_time)
 }
 
 /// Pure identity comparison: a creation-time or image-name
@@ -574,9 +932,22 @@ fn check_not_own_tree(pid: u32) -> Result<(), TargetRefusal> {
 /// Snapshot the target identity when the capture generation
 /// starts. Upstream validation (name + own-tree against the
 /// live process table) ran just before this thread spawned,
-/// so the process seen here is the validated one; every later
+/// but the process seen here is NOT assumed to be the
+/// validated one: the target may have exited and its pid
+/// been reused in between, and adopting the replacement as
+/// the snapshot identity would capture the wrong app for
+/// the whole generation. The snapshot therefore re-checks
+/// the live identity against the expected name (and the
+/// expected creation time when validation carried it)
+/// propagated in the capture kind; a mismatch or a missing
+/// expected name is the same named, counted terminal
+/// refusal as every other identity refusal. Every later
 /// (re)open must still see this exact process.
-fn snapshot_process_identity(pid: u32) -> Result<ProcessIdentity, TargetRefusal> {
+fn snapshot_process_identity(
+    pid: u32,
+    expected_name: Option<&str>,
+    expected_creation_time: Option<u64>,
+) -> Result<ProcessIdentity, TargetRefusal> {
     if pid == 0 {
         return Err(TargetRefusal::new(
             "target-not-selected",
@@ -614,6 +985,15 @@ fn snapshot_process_identity(pid: u32) -> Result<ProcessIdentity, TargetRefusal>
                 probe.identity.image_name
             ),
         ));
+    }
+    if let Some((stage, message)) = expected_identity_refusal(
+        pid,
+        expected_name,
+        expected_creation_time,
+        &[probe.identity.image_name.as_str()],
+        probe.identity.creation_time,
+    ) {
+        return Err(TargetRefusal::new(stage, message));
     }
     Ok(probe.identity)
 }
@@ -767,7 +1147,7 @@ fn open_client(
     let activate = || -> CaptureResult<ActivatedClient> {
         unsafe {
             match kind {
-                CaptureKind::ProcessLoopback { target_process_id } => {
+                CaptureKind::ProcessLoopback { target_process_id, .. } => {
                     // Revalidate the snapshotted identity before
                     // every activation (first open, low-latency
                     // fallback, retry): activation takes a bare
@@ -777,6 +1157,7 @@ fn open_client(
                     // capture; never fall back to a default.
                     let Some(identity) = identity.filter(|id| id.pid == *target_process_id)
                     else {
+                        record_identity_probe("no-snapshot");
                         return Err(CaptureError::Terminal {
                             refusal: TargetRefusal::new(
                             "target-identity-unverified",
@@ -795,6 +1176,27 @@ fn open_client(
                     })?;
                     let client = activate_process_loopback(*target_process_id)
                         .map_err(|e| CaptureError::open(e, ShareWasapiOpenStage::ClientActivate))?;
+                    // TOCTOU re-check AFTER activation: the
+                    // target may have exited and its pid been
+                    // reused between the pre-activation probe
+                    // and the activation binding the bare pid.
+                    // Activation binds the process object, so
+                    // once this re-probe proves the same
+                    // creation time + image, a later exit can
+                    // only silence/invalidate this stream, never
+                    // switch it to the pid's next owner. On
+                    // mismatch the client is dropped before
+                    // Initialize/Start: no audio from the wrong
+                    // app is ever delivered, and the refusal is
+                    // the same named, counted terminal as the
+                    // pre-activation check.
+                    if let Err(refusal) = check_process_identity(identity) {
+                        drop(client);
+                        return Err(CaptureError::Terminal {
+                            refusal,
+                            open_stage: Some(ShareWasapiOpenStage::TargetIdentity),
+                        });
+                    }
                     // Process loopback has no mix format; request 48 kHz float stereo.
                     let format = Box::new(WAVEFORMATEX {
                         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -841,7 +1243,7 @@ fn open_client(
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
                         return Err(CaptureError::open(
-                            windows::core::Error::from_win32(),
+                            windows::core::Error::from_hresult(HRESULT(0x8000_4005_u32 as i32)), // E_FAIL: unparseable mix format, no stale last-error
                             ShareWasapiOpenStage::MixFormat,
                         ));
                     };
@@ -877,7 +1279,7 @@ fn open_client(
                     let Some(format) = parse_format(mix) else {
                         CoTaskMemFree(Some(mix as *const _));
                         return Err(CaptureError::open(
-                            windows::core::Error::from_win32(),
+                            windows::core::Error::from_hresult(HRESULT(0x8000_4005_u32 as i32)), // E_FAIL: unparseable mix format, no stale last-error
                             ShareWasapiOpenStage::MixFormat,
                         ));
                     };
@@ -927,9 +1329,30 @@ pub fn run_capture(
     source_name: &str,
     stop: Arc<AtomicBool>,
 ) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // COM apartment for the whole capture thread, paired by
+    // RAII (see classify_com_init). A hard initialization
+    // failure is terminal and named: proceeding would make
+    // every WASAPI call fail with apartment errors that read
+    // as device failures, and uninitializing anyway would
+    // close an apartment this thread never opened.
+    let _com = match ComApartment::enter() {
+        Ok(apartment) => apartment,
+        Err(hr) => {
+            ring.set_terminal(TerminalCause::Refusal);
+            events(serde_json::json!({
+                "type": "error",
+                "source": source_name,
+                "stage": "com-init-failed",
+                "openStage": null,
+                "errorCode": format!("0x{:08x}", hr.0 as u32),
+                "message": format!(
+                    "capture '{source_name}': CoInitializeEx failed (0x{:08x});                      capture cannot start on this thread",
+                    hr.0 as u32
+                ),
+            }));
+            return;
+        }
+    };
     // MMCSS "Pro Audio": capture wakeups must not queue behind UI /
     // DAW background work; scheduling delay here is directly
     // audible as ring underrun or added standing latency.
@@ -942,8 +1365,17 @@ pub fn run_capture(
     // once, capture nothing, end the thread): retrying could
     // only succeed by capturing whatever later reuses the pid.
     let mut process_identity = None;
-    if let CaptureKind::ProcessLoopback { target_process_id } = kind {
-        match snapshot_process_identity(target_process_id) {
+    if let CaptureKind::ProcessLoopback {
+        target_process_id,
+        expected_process_name,
+        expected_creation_time,
+    } = &kind
+    {
+        match snapshot_process_identity(
+            *target_process_id,
+            expected_process_name.as_deref(),
+            *expected_creation_time,
+        ) {
             Ok(identity) => process_identity = Some(identity),
             Err(refusal) => {
                 // Terminal: end the thread (reaped by the
@@ -964,10 +1396,7 @@ pub fn run_capture(
                         let _ = AvRevertMmThreadCharacteristics(handle);
                     }
                 }
-                unsafe {
-                    CoUninitialize();
-                }
-                return;
+                return; // _com uninitializes iff this thread owned it
             }
         }
     }
@@ -1074,9 +1503,10 @@ pub fn run_capture(
             let _ = AvRevertMmThreadCharacteristics(handle);
         }
     }
-    unsafe {
-        CoUninitialize();
-    }
+    // _com drops last: every COM object above is already
+    // released, and the uninitialize is paired with the
+    // enter() that incremented the count (never on
+    // RPC_E_CHANGED_MODE).
 }
 
 fn capture_once(
@@ -1226,8 +1656,11 @@ fn capture_once(
 /// id space as enumerated render candidates. None when COM
 /// cannot prove it.
 pub fn default_render_endpoint_id() -> Option<String> {
+    // Paired RAII: the old code initialized and never
+    // uninitialized, leaking one apartment reference per
+    // call on the engine thread. Locals drop before _com.
+    let _com = ComApartment::enter().ok()?;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
@@ -1243,9 +1676,21 @@ pub fn default_render_endpoint_id() -> Option<String> {
 /// usable with GetDevice. Processes carry parent pid so Electron can
 /// exclude Fluxer's own tree. Failures degrade to empty lists + error.
 pub fn list_audio_json() -> serde_json::Value {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    // Paired RAII: the old code discarded the HRESULT and
+    // uninitialized unconditionally, which on
+    // RPC_E_CHANGED_MODE (or a hard failure) closes an
+    // apartment this call never opened.
+    let _com = match ComApartment::enter() {
+        Ok(apartment) => apartment,
+        Err(hr) => {
+            return serde_json::json!({
+                "capture": [],
+                "render": [],
+                "processes": list_processes_json(),
+                "error": format!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32),
+            });
+        }
+    };
     let mut error: Option<String> = None;
     let mut endpoints = |flow: EDataFlow| -> Vec<serde_json::Value> {
         let mut out = Vec::new();
@@ -1308,9 +1753,8 @@ pub fn list_audio_json() -> serde_json::Value {
     let capture = endpoints(eCapture);
     let render = endpoints(eRender);
     let processes = list_processes_json();
-    unsafe {
-        CoUninitialize();
-    }
+    // _com drops after the JSON value is built; every COM
+    // object was scoped inside the endpoints closure.
     serde_json::json!({
         "capture": capture,
         "render": render,
@@ -1360,6 +1804,11 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                         parent_pid: entry.th32ParentProcessID,
                         name,
                         aliases: Vec::new(),
+                        // Toolhelp carries no creation time;
+                        // the selected target row is filled by
+                        // probe_target_creation_time at capture
+                        // resolution (main::process_table_for).
+                        creation_time: None,
                     });
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
@@ -1415,6 +1864,151 @@ mod tests {
         assert_eq!(refusal.stage, "target-pid-reused");
     }
 
+    /// Real OS probe, run on Windows CI (this module is
+    /// cfg(windows), so Linux never compiles it): the probe
+    /// must prove THIS live process end to end --
+    /// OpenProcess, the exit wait, creation time and image
+    /// name. Regression: the handle was opened without
+    /// SYNCHRONIZE, WaitForSingleObject failed for every
+    /// target, and process loopback (additional input and
+    /// audio share) could never start on a real device while
+    /// every pure test stayed green.
+    #[test]
+    fn probe_process_proves_a_real_live_process() {
+        assert_eq!(PROCESS_SYNCHRONIZE.0, 0x0010_0000);
+        assert_ne!(
+            (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0
+                & PROCESS_SYNCHRONIZE.0,
+            0,
+            "the probe mask must carry SYNCHRONIZE for WaitForSingleObject"
+        );
+        let pid = std::process::id();
+        let probe = match probe_process(pid) {
+            Ok(probe) => probe,
+            Err(ProbeFailure::NotFound(code)) => {
+                panic!("own live pid {pid} read as not found: {code:?}")
+            }
+            Err(ProbeFailure::Unverified(detail, code)) => {
+                panic!("own live pid {pid} unverified: {detail} ({code:?})")
+            }
+        };
+        assert!(!probe.exited, "the test process is running");
+        assert_eq!(probe.identity.pid, pid);
+        assert_ne!(probe.identity.creation_time, 0);
+        assert!(!probe.identity.image_name.is_empty());
+        // A second probe sees the identical identity (the
+        // snapshot/revalidate contract capture relies on).
+        let again = probe_process(pid).ok().expect("second probe");
+        assert!(identity_mismatch(&probe.identity, &again.identity).is_none());
+        // A pid that cannot exist is NotFound, never a
+        // code-less unverified. Pids are multiples of 4 and
+        // far below this on every Windows; if the OS still
+        // refuses it another way, it must at least not prove
+        // a live identity.
+        assert!(probe_process(0xFFFF_FFF0).is_err());
+    }
+
+    /// Real COM contract, Windows CI: the activation handler
+    /// must answer QueryInterface for IAgileObject (else
+    /// ActivateAudioInterfaceAsync rejects it synchronously
+    /// with E_ILLEGAL_METHOD_CALL), and a real activation
+    /// attempt against this process must never fail that way.
+    /// A CI runner without an audio service may fail with a
+    /// service/endpoint code instead; only the narrow
+    /// environment allowlist is tolerated (see
+    /// activation_error_is_environment).
+    #[test]
+    fn activation_handler_is_agile_and_activation_is_not_rejected() {
+        let handler_ptr = Box::into_raw(Box::new(ActivationHandler {
+            vtable: &HANDLER_VTABLE,
+            ref_count: std::sync::atomic::AtomicU32::new(1),
+            result: Arc::new(Mutex::new(None)),
+            done: Arc::new(AtomicBool::new(false)),
+        }));
+        unsafe {
+            let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = handler_qi(
+                handler_ptr as *mut std::ffi::c_void,
+                &IAgileObject::IID,
+                &mut out,
+            );
+            assert_eq!(hr, HRESULT(0), "handler must be agile");
+            assert!(!out.is_null());
+            handler_release(handler_ptr as *mut std::ffi::c_void);
+            handler_release(handler_ptr as *mut std::ffi::c_void);
+        }
+        let _com = ComApartment::enter().expect("test thread COM apartment");
+        if let Err(error) = activate_process_loopback(std::process::id()) {
+            // Narrow allowlist only: a runner without an
+            // audio service may report service/endpoint
+            // environment codes, but E_ILLEGAL_METHOD_CALL
+            // (0x8000000E, the .91 handler contract break),
+            // E_NOINTERFACE, access denied and our own
+            // activation timeout are defects, not
+            // environment, and fail here.
+            assert!(
+                activation_error_is_environment(error.code().0 as u32),
+                "activation failed with non-environment code 0x{:08x}: {error}",
+                error.code().0 as u32
+            );
+        }
+    }
+
+    #[test]
+    fn com_init_classification_pairs_uninitialize_only_when_owned() {
+        assert_eq!(classify_com_init(0), Some(true)); // S_OK
+        assert_eq!(classify_com_init(1), Some(true)); // S_FALSE still counted
+        // Already in the other apartment: borrowed, the
+        // owner uninitializes, never us.
+        assert_eq!(classify_com_init(RPC_E_CHANGED_MODE), Some(false));
+        assert_eq!(classify_com_init(0x8000_4005_u32 as i32), None); // E_FAIL
+        assert_eq!(classify_com_init(0x8007_0005_u32 as i32), None);
+    }
+
+    #[test]
+    fn open_process_error_classification_distinguishes_exited_from_denied() {
+        assert_eq!(classify_open_process_error(87), OpenProcessClass::NotFound);
+        assert_eq!(
+            classify_open_process_error(0x8007_0057),
+            OpenProcessClass::NotFound
+        );
+        assert_eq!(
+            classify_open_process_error(5),
+            OpenProcessClass::AccessDenied
+        );
+        assert_eq!(
+            classify_open_process_error(0x8007_0005),
+            OpenProcessClass::AccessDenied
+        );
+        assert_eq!(classify_open_process_error(0x8007_0006), OpenProcessClass::Other);
+    }
+
+    #[test]
+    fn activation_environment_allowlist_rejects_contract_errors() {
+        assert!(activation_error_is_environment(
+            AUDCLNT_E_SERVICE_NOT_RUNNING.0 as u32
+        ));
+        assert!(activation_error_is_environment(
+            AUDCLNT_E_ENDPOINT_CREATE_FAILED.0 as u32
+        ));
+        // The .91 defects and their neighbours never pass as
+        // environment.
+        for code in [
+            0x8000_000e_u32, // E_ILLEGAL_METHOD_CALL
+            0x8000_4002,     // E_NOINTERFACE
+            0x8000_4003,     // E_POINTER
+            0x8000_4005,     // E_FAIL
+            0x8007_0005,     // access denied
+            0x8007_05b4,     // our activation timeout
+            0x8001_0106,     // RPC_E_CHANGED_MODE
+        ] {
+            assert!(
+                !activation_error_is_environment(code),
+                "0x{code:08x} must not be tolerated as environment"
+            );
+        }
+    }
+
     #[test]
     fn image_basename_strips_path_and_control_characters() {
         assert_eq!(
@@ -1434,6 +2028,7 @@ mod tests {
             parent_pid,
             name: format!("p{pid}.exe"),
             aliases: Vec::new(),
+            creation_time: None,
         };
         // Engine 100 under Electron 50; helper 101 under the
         // engine; unrelated app 200 under explorer 10.
