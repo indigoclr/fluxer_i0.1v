@@ -317,3 +317,28 @@ describe('.94 worklet node ownership', () => {
 		expect(after?.staleWorkletStatsDropped).toBe(2);
 	});
 });
+
+describe('worklet change points (.95 long run)', () => {
+	it('dates first/last increases, counts node resets and signs the ring balance', () => {
+		const stats = (over: Record<string, number>) => ({
+			type: 'studio-latency-stats', standingMs: 20, maxStandingMs: 30,
+			underrunFrames: 0, overflowFrames: 0, trimmedFrames: 0, reprimes: 0, ...over,
+		});
+		recordStudioWorkletStats('voice', stats({}), 1000);
+		recordStudioWorkletStats('voice', stats({underrunFrames: 480, reprimes: 1}), 2000);
+		recordStudioWorkletStats('voice', stats({underrunFrames: 480, reprimes: 1, trimmedFrames: 960}), 3000);
+		recordStudioWorkletStats('voice', stats({underrunFrames: 960, reprimes: 1, trimmedFrames: 960}), 9000);
+		let section = studioWorkletCounterDebugSection()[0];
+		expect(section).toMatchObject({
+			workletStatsReports: 4, workletCounterResets: 0,
+			firstUnderrunAtMs: 2000, lastUnderrunAtMs: 9000,
+			firstRingDiscardAtMs: 3000, lastRingDiscardAtMs: 3000,
+			lastReprimeAtMs: 2000, signedRingBalanceFrames: 0,
+		});
+		// Replacement node: totals restart, counted once.
+		recordStudioWorkletStats('voice', stats({underrunFrames: 10}), 10000);
+		section = studioWorkletCounterDebugSection()[0];
+		expect(section?.workletCounterResets).toBe(1);
+		expect(section?.signedRingBalanceFrames).toBe(-10);
+	});
+});
