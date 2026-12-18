@@ -155,7 +155,11 @@ jobs:
             xvfb
       - name: Engine tests and build
         run: |
-          cargo test --manifest-path fluxer_desktop/native/studio-engine/Cargo.toml
+          set -o pipefail
+          cargo test --manifest-path fluxer_desktop/native/studio-engine/Cargo.toml 2>&1 | tee /tmp/studio-engine-tests.log
+          passed=$(grep -oE '^test result: ok\. [0-9]+ passed' /tmp/studio-engine-tests.log | awk '{sum += $4} END {print sum + 0}')
+          echo "studio-engine tests passed: $passed"
+          test "$passed" -gt 0
           node fluxer_desktop/scripts/build-studio-engine.mjs
           test -x fluxer_desktop/native/studio-engine/dist-bin/studio-engine
           fluxer_desktop/native/studio-engine/dist-bin/studio-engine list-audio || true
