@@ -144,18 +144,20 @@ export function appendPendingFrame(
 	pending: Array<Float32Array>,
 	frame: Float32Array,
 	cap: number = STUDIO_PENDING_FRAME_CAP,
-): {pending: Array<Float32Array>; droppedFrames: number} {
+): {pending: Array<Float32Array>; droppedFrames: number; droppedChunks: number} {
 	const next = [...pending, frame];
-	if (next.length <= cap) return {pending: next, droppedFrames: 0};
+	if (next.length <= cap) return {pending: next, droppedFrames: 0, droppedChunks: 0};
 	const dropped = next.slice(0, next.length - cap);
 	let droppedFrames = 0;
 	for (const chunk of dropped) {
 		droppedFrames += Math.max(1, Math.round(chunk.length / 2 / 960));
 	}
-	return {pending: next.slice(next.length - cap), droppedFrames};
+	return {pending: next.slice(next.length - cap), droppedFrames, droppedChunks: dropped.length};
 }
 /**
- * Per-bus player hop counters (H-7/D-2): subscriber ->
+ * Per-bus player hop counters (H-7/D-2), all chunk-unit
+ * (droppedByReason included; 20ms-frame loss lives in the
+ * separate discordReceivePendingDroppedFrames): subscriber ->
  * accepted -> consumed (posted to the worklet) -> worklet
  * drawn -> rendered output, drops by reason. Discord receive
  * used to count only sink posts and ring discards, so "PCM
@@ -1094,6 +1096,9 @@ async function startPlayer(bus: number): Promise<void> {
 		if (element != null) element.srcObject = null;
 		elementDestination?.stream.getTracks().forEach((track) => track.stop());
 		await context.close().catch(() => undefined);
+		if (busState(bus).pendingFrames.length > 0) {
+			dropPlayerBus(bus, 'pending-start-failed', busState(bus).pendingFrames.length);
+		}
 		if (bus === DISCORD_RECEIVE_BUS) {
 			for (const chunk of busState(bus).pendingFrames) {
 				discordReceivePendingDroppedFrames += Math.max(
@@ -1112,6 +1117,9 @@ function stopPlayer(bus: number): void {
 	// neither may sound after the stop. Discord-receive drops
 	// are counted, not silent.
 	state.generation += 1;
+	if (state.pendingFrames.length > 0) {
+		dropPlayerBus(bus, 'pending-stop', state.pendingFrames.length);
+	}
 	if (bus === DISCORD_RECEIVE_BUS) {
 		for (const chunk of state.pendingFrames) {
 			discordReceivePendingDroppedFrames += Math.max(
@@ -1243,7 +1251,7 @@ export function ensureStudioLocalMonitor(): void {
 			const appended = appendPendingFrame(state.pendingFrames, frame.samples);
 			state.pendingFrames = appended.pending;
 			if (appended.droppedFrames > 0) {
-				dropPlayerBus(frame.bus, 'pending-cap', appended.droppedFrames);
+				dropPlayerBus(frame.bus, 'pending-cap', appended.droppedChunks);
 			}
 			if (frame.bus === DISCORD_RECEIVE_BUS) {
 				discordReceivePendingDroppedFrames += appended.droppedFrames;
