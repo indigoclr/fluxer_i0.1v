@@ -233,3 +233,46 @@ export function shouldShowVoiceInputLevelReason(input: {
 	if (input.reasonSinceMs == null) return false;
 	return input.nowMs - input.reasonSinceMs >= VOICE_INPUT_LEVEL_REASON_SHOW_AFTER_MS;
 }
+
+/**
+ * Send-state reasons whose face named silence on the call
+ * control bar (！Master無音 / ！出力段無音). The confirmed
+ * design (2026-12-18 01:12) puts the silence display only
+ * in the mixer's fixed-occupancy right-side slot; the call
+ * bar keeps the explicit no-send chip (！無送信, one-click
+ * retry, full reason in tooltip/aria) without naming
+ * silence or varying its width by reason. Regression:
+ * 45f25654 (2026-12-18 04:30 JST, interference loops)
+ * added those silence faces to the bar.
+ */
+export function isSilenceSendReason(sendReason: string): boolean {
+	return (
+		sendReason === 'master-content-silent' ||
+		sendReason === 'master-content-residue-silent' ||
+		sendReason.startsWith('master-worklet-') ||
+		sendReason === 'master-destination-track-muted'
+	);
+}
+
+/**
+ * The mixer slot is suppressed while the explicit no-send
+ * chip is up, whatever the send/input reason pair: the
+ * chip already names the failure state, and a second
+ * silence display beside it is the annoying double display
+ * reported on .95 (2026-12-18 19:26). Regression:
+ * 45f25654 narrowed this blanket suppression to exact
+ * same-cause pairs, so e.g. input-silent under a jitter
+ * no-send, or a non-silent input reason under a Master
+ * silence no-send, showed the slot again. Distinct input
+ * evidence remains in 音声デバッグ counters and the
+ * device menu, not on the active surface.
+ */
+export function isVoiceInputLevelReasonSlotSuppressed(input: {
+	readonly sendMode: string;
+	readonly sendReason: string;
+	readonly reason: VoiceInputLevelReason;
+}): boolean {
+	void input.sendReason;
+	void input.reason;
+	return input.sendMode === 'unavailable';
+}
