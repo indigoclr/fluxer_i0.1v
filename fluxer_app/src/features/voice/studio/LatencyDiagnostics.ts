@@ -110,6 +110,11 @@ export interface StudioPathLatencySnapshot {
 	 * dead worklet's standing fill look current, or vice versa. */
 	readonly pcmUpdatedAtMs: number;
 	readonly workletUpdatedAtMs: number;
+	/** Stats from a superseded worklet node dropped by
+	 * node-identity token (.94: multiple processors wrote
+	 * one path, last writer won, activation proof read a
+	 * dead node's counters). */
+	readonly staleWorkletStatsDropped: number;
 }
 
 interface MutablePathState {
@@ -136,6 +141,7 @@ interface MutablePathState {
 	pcmUpdatedAtMs: number;
 	workletUpdatedAtMs: number;
 	lastLogAtMs: number;
+	staleWorkletStatsDropped: number;
 }
 
 const pathStates = new Map<StudioLatencyPathId, MutablePathState>();
@@ -178,6 +184,7 @@ function stateFor(path: StudioLatencyPathId): MutablePathState {
 			pcmUpdatedAtMs: 0,
 			workletUpdatedAtMs: 0,
 			lastLogAtMs: 0,
+			staleWorkletStatsDropped: 0,
 		};
 		pathStates.set(path, state);
 	}
@@ -214,11 +221,30 @@ export function recordStudioPcmReceipt(
 	state.updatedAtMs = nowMs;
 }
 
+/** Node-identity ownership per path: exactly one live
+ * worklet node may write a path's stats. A replacement
+ * claims the path (new token); the old node's late stats
+ * are dropped+counted, never overwriting the live node. */
+const workletPathOwners = new Map<StudioLatencyPathId, object>();
+export function claimStudioWorkletPath(path: StudioLatencyPathId): object {
+	const token = {};
+	workletPathOwners.set(path, token);
+	return token;
+}
+export function releaseStudioWorkletPath(path: StudioLatencyPathId, token: object): void {
+	if (workletPathOwners.get(path) === token) workletPathOwners.delete(path);
+}
+
 export function recordStudioWorkletStats(
 	path: StudioLatencyPathId,
 	stats: unknown,
 	nowMs: number = Date.now(),
+	token?: object,
 ): void {
+	if (token != null && workletPathOwners.get(path) !== token) {
+		stateFor(path).staleWorkletStatsDropped += 1;
+		return;
+	}
 	if (stats == null || typeof stats !== 'object') return;
 	const record = stats as Record<string, unknown>;
 	if (record.type !== 'studio-latency-stats') return;
@@ -309,6 +335,7 @@ export function getStudioLatencySnapshot(): ReadonlyArray<StudioPathLatencySnaps
 			updatedAtMs: state.updatedAtMs,
 			pcmUpdatedAtMs: state.pcmUpdatedAtMs,
 			workletUpdatedAtMs: state.workletUpdatedAtMs,
+			staleWorkletStatsDropped: state.staleWorkletStatsDropped,
 		}));
 }
 
@@ -338,6 +365,7 @@ export function studioWorkletCounterDebugSection(): ReadonlyArray<Record<string,
 		nonFiniteSamples: entry.nonFiniteSamples,
 		partialFrameSamples: entry.partialFrameSamples,
 		workletUpdatedAtMs: entry.workletUpdatedAtMs,
+		staleWorkletStatsDropped: entry.staleWorkletStatsDropped,
 	}));
 }
 
