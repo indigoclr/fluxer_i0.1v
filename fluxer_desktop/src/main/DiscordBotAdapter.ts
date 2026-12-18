@@ -752,6 +752,21 @@ export interface DiscordBotState {
 	 * counts only its post-reset ticks). */
 	readonly receiveMaxMissingTicks: number;
 	readonly receiveTickPlcFrames: number;
+	/** Tick concealment is silence-fade, not waveform PLC
+	 * (.94: DTX gaps repeated the last frame and crackled;
+	 * PLC proper runs only for seq-declared loss). */
+	readonly receiveTickSilenceFadeFrames?: number;
+	/** Upstream-vs-wedge separation (.94d: sink/plc frozen
+	 * 216 s while keepalive advanced): last RTP arrival,
+	 * last tick, live subscription/speaker/speaking counts
+	 * and the named classification. */
+	readonly lastReceiveRtpAtMs?: number | null;
+	readonly lastReceiveTickAtMs?: number | null;
+	readonly receiveTickFrames?: number;
+	readonly receiveSubscriptionsActive?: number;
+	readonly receiveSpeakersActive?: number;
+	readonly receiveSpeakingUsers?: number;
+	readonly receiveStallClassification?: string;
 	/** Last PLC step before silence tail, declared-loss PLC,
 	 * and tick frames deferred by the catchup cap. Heading
 	 * receivedPlcFrames = tick + declared-loss. */
@@ -2533,6 +2548,16 @@ let receivePacketsOver60ms = 0;
 let receivePacketsOtherDuration = 0;
 let receiveMaxMissingTicks = 0;
 let receiveTickPlcFrames = 0;
+let receiveTickSilenceFadeFrames = 0;
+let lastReceiveRtpAtMs: number | null = null;
+// True once the UDP reorder hook is installed: then the
+// classified-Opus UDP stamp is authoritative and decrypted
+// stream data must not re-stamp (a reorder-held packet
+// released late would mask arrival stall). Data stamps
+// only as fallback when the hook never installed.
+let receiveUdpHookInstalled = false;
+let lastReceiveTickAtMs: number | null = null;
+let receiveTickFrames = 0;
 let receiveTickPlcTailFrames = 0;
 let receiveDeclaredLossPlcFrames = 0;
 let receiveTickDeferredFrames = 0;
@@ -2730,6 +2755,10 @@ export function resetReceiveHopCounters(): void {
 	receivePacketsOtherDuration = 0;
 	receiveMaxMissingTicks = 0;
 	receiveTickPlcFrames = 0;
+	receiveTickSilenceFadeFrames = 0;
+	lastReceiveRtpAtMs = null;
+	lastReceiveTickAtMs = null;
+	receiveTickFrames = 0;
 	receiveTickPlcTailFrames = 0;
 	receiveDeclaredLossPlcFrames = 0;
 	receiveTickDeferredFrames = 0;
@@ -3496,6 +3525,56 @@ export function plcFrame(lastFrame: Float32Array | null, step: number): Float32A
 	return out;
 }
 
+/** Tick concealment frame (.94): fade the previous end
+ * sample to silence over 5 ms, then silence. A tick whose
+ * packet has not arrived is undecided (DTX pause / late /
+ * loss); repeating the last waveform (old plcFrame tick
+ * use) droned and crackled on every DTX gap, which is most
+ * gaps (retro DTX >> retro loss). Waveform/opus PLC now
+ * runs only for seq-declared loss at decode. */
+export function silenceFadeFrame(lastFrame: Float32Array | null, step: number): Float32Array {
+	const out = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
+	if (lastFrame == null || step > 0) return out;
+	const fade = 240; // 5 ms
+	for (let frame = 0; frame < fade; frame++) {
+		const gain = 1 - frame / fade;
+		for (let ch = 0; ch < 2; ch++) {
+			out[frame * 2 + ch] =
+				(lastFrame[(RECEIVE_FRAME_FRAMES - 1) * 2 + ch] ?? 0) * gain * gain;
+		}
+	}
+	return out;
+}
+
+/** Named receive-stall classification from counters alone:
+ * tick dead = our wedge; tick alive + no RTP + speaking
+ * users present = subscription/UDP dead; tick alive + no
+ * RTP + nobody speaking = upstream silence (DTX/idle);
+ * RTP flowing but sink stale = sink wedge. */
+export function classifyReceiveStall(input: {
+	readonly receiving: boolean;
+	readonly lastRtpAgeMs: number | null;
+	readonly lastTickAgeMs: number | null;
+	readonly lastSinkAgeMs: number | null;
+	readonly subscriptionsActive: number;
+	readonly speakingUsers: number;
+}): string {
+	if (!input.receiving) return 'not-receiving';
+	// Null ages are not-yet, never proof (06 re-audit stall
+	// classification): no tick yet is not a wedge, RTP flowing
+	// with no sink frame ever is not flowing, and no RTP ever
+	// is not upstream silence after a flow.
+	if (input.lastTickAgeMs == null) return 'tick-not-started';
+	if (input.lastTickAgeMs > 1000) return 'tick-wedge';
+	if (input.lastRtpAgeMs != null && input.lastRtpAgeMs <= 1000) {
+		if (input.lastSinkAgeMs == null) return 'sink-not-started';
+		return input.lastSinkAgeMs > 5000 ? 'sink-wedge' : 'flowing';
+	}
+	if (input.subscriptionsActive === 0) return 'no-subscription';
+	if (input.speakingUsers > 0) return 'subscription-or-udp-dead';
+	return input.lastRtpAgeMs == null ? 'no-rtp-yet' : 'upstream-silence';
+}
+
 /** Opus TOC (RFC 6716 section 3.1) of one decrypted packet:
  * config, code, frames per packet and per-frame duration.
  * This is the only place 60 ms-as-sender-frame (SILK config,
@@ -3688,12 +3767,12 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			if (availableFrames > 0) {
 				// A sub-half-frame remainder is stretched into the
 				// PLC frame head rather than discarded.
-				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
+				frame = silenceFadeFrame(speaker.lastFrame, speaker.missingTicks);
 				const head = resampleStereoToFrame(speaker.buffer, availableFrames);
 				for (let i = 0; i < frame.length; i++) frame[i] = (frame[i] ?? 0) * 0.5 + (head[i] ?? 0) * 0.5;
 				speaker.buffer = new Float32Array(0);
 			} else {
-				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
+				frame = silenceFadeFrame(speaker.lastFrame, speaker.missingTicks);
 			}
 			// Two concealment layers, one timeline: this tick
 			// waveform PLC covers the undecided reorder window;
@@ -3704,6 +3783,7 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) {
 				receivedPlcFrames += 1;
 				receiveTickPlcFrames += 1;
+				receiveTickSilenceFadeFrames += 1;
 				speaker.pendingTickPlcFrames += 1;
 				if (speaker.missingTicks === RECEIVE_PLC_FRAMES - 1) receiveTickPlcTailFrames += 1;
 			}
@@ -3768,6 +3848,7 @@ function discordBotDeafened(): boolean {
 }
 
 function receiveTick(): void {
+	lastReceiveTickAtMs = Date.now();
 	if (discordBotDeafened()) {
 		// Drop queued receive audio instead of playing it out
 		// after a server/self deafen lands mid-utterance.
@@ -3812,6 +3893,7 @@ function receiveTick(): void {
 	}
 	const frames: Array<Float32Array> = [];
 	let realFrames = 0;
+	receiveTickFrames += framesDue;
 	try {
 		for (let i = 0; i < framesDue; i++) {
 			const mixed = mixOneReceiveFrame(now);
@@ -5421,13 +5503,13 @@ function clearReceiveReorder(): void {
  */
 const receiveReorderWrappedReceivers = new WeakSet<object>();
 export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): boolean {
-	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return false;
+	if (receiver == null || typeof receiver.onUdpMessage !== 'function') { receiveUdpHookInstalled = false; return false; }
 	// B2: idempotent. joinVoiceChannel returns the existing
 	// connection (same receiver) for a guild already joined,
 	// and a reconnect rebinds the same receiver.onUdpMessage;
 	// wrapping the wrapper would run every packet through two
 	// reorder layers and double-count every hop.
-	if (receiveReorderWrappedReceivers.has(receiver)) return true;
+	if (receiveReorderWrappedReceivers.has(receiver)) { receiveUdpHookInstalled = true; return true; }
 	let original: (msg: Buffer) => void;
 	try {
 		original = receiver.onUdpMessage.bind(receiver);
@@ -5770,6 +5852,10 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 	};
 	const onUdpMessage = (msg: Buffer): void => {
 		receiveUdpPackets += 1;
+		// lastReceiveRtpAtMs stamps ONLY classified Opus RTP
+		// below (06 re-audit update position): stamping every
+		// UDP datagram let RTCP/malformed traffic read as RTP
+		// flowing and mask upstream silence in stall class.
 		// Accounting flags for the outer catch: classification
 		// (Opus vs non-Opus), seq/gap evidence and the packet's
 		// final term are each applied exactly once, so a throw
@@ -5819,6 +5905,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			// is in the Opus term from here on and the outer
 			// catch owes it a right-hand term.
 			receiveUdpOpusPackets += 1;
+			lastReceiveRtpAtMs = Date.now();
 			if (msg.length < 200) receiveUdpPacketBytesUnder200 += 1;
 			else if (msg.length <= 500) receiveUdpPacketBytes200To500 += 1;
 			else receiveUdpPacketBytesOver500 += 1;
@@ -5949,6 +6036,7 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 		return false;
 	}
 	receiveReorderWrappedReceivers.add(receiver);
+	receiveUdpHookInstalled = true;
 	return true;
 }
 
@@ -7459,6 +7547,27 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveRtpLearnedOtherSpeakers: [...reorderBySsrc.values()].filter((e) => { const v = e.buffer.learnedFrameSamples(); return v != null && v !== 960 && v !== 1920 && v !== 2880; }).length,
 		receiveMaxMissingTicks,
 		receiveTickPlcFrames,
+		receiveTickSilenceFadeFrames,
+		lastReceiveRtpAtMs,
+		lastReceiveTickAtMs,
+		receiveTickFrames,
+		receiveSubscriptionsActive: receiveStreams.size,
+		receiveSpeakersActive: receiveSpeakers.size,
+		receiveSpeakingUsers: (() => {
+			try { return discordSpeakingUserIds(connection?.receiver?.speaking).length; }
+			catch { return 0; }
+		})(),
+		receiveStallClassification: classifyReceiveStall({
+			receiving,
+			lastRtpAgeMs: lastReceiveRtpAtMs == null ? null : Date.now() - lastReceiveRtpAtMs,
+			lastTickAgeMs: lastReceiveTickAtMs == null ? null : Date.now() - lastReceiveTickAtMs,
+			lastSinkAgeMs: lastReceiveSinkAtMs == null ? null : Date.now() - lastReceiveSinkAtMs,
+			subscriptionsActive: receiveStreams.size,
+			speakingUsers: (() => {
+				try { return discordSpeakingUserIds(connection?.receiver?.speaking).length; }
+				catch { return 0; }
+			})(),
+		}),
 		receiveTickPlcTailFrames,
 		receiveDeclaredLossPlcFrames,
 		receiveTickDeferredFrames,
@@ -9632,6 +9741,7 @@ export async function joinDiscordVoice(
 					if (!receiving) return;
 					receivedBytes += chunk.length;
 					receivedPackets += 1;
+					if (!receiveUdpHookInstalled) lastReceiveRtpAtMs = Date.now();
 					noteReceiveStreamData(userId);
 					if (decoder == null && opusDecoderCtor != null && Date.now() >= decoderRetryAtMs) {
 						// Construction can fail transiently (opusscript's
