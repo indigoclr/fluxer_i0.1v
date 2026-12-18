@@ -57,6 +57,8 @@ import {
 	noteMixerMeterAccepted,
 	noteMixerMeterDroppedInvisible,
 	noteMixerMeterRendered,
+	noteMixerMeterUnmounted,
+	noteMixerMeterVisibility,
 } from '@app/features/voice/components/mixer/MixerMeterProof';
 import {mixerLevelsMaterialKey} from '@app/features/voice/components/mixer/MixerRenderStability';
 import {attachWindowPointerDrag} from '@app/features/voice/components/mixer/WindowPointerDrag';
@@ -631,6 +633,9 @@ function StripMeter({
 	surface: MixerMeterSurface;
 }) {
 	const rootRef = useRef<HTMLButtonElement | null>(null);
+	// Stable per-instance id for the proof counters' visibility
+	// registry (never rendered or logged).
+	const stripId = useId();
 	// Dynamic-display gate: invisible (minimized/background/stored/
 	// scrolled away) meters do not accept frames, latch new peaks or
 	// run rAF. Existing peak/clip state is preserved untouched and
@@ -822,6 +827,38 @@ function StripMeter({
 		[kick, paintPeakClip, scheduleNumericTick, surface],
 	);
 
+	// Visibility gate first: effects run in declaration order, and
+	// the poll effect below accepts synchronously on mount, so the
+	// observer must set visibleRef before any accept() can run —
+	// otherwise a strip mounted hidden (stored panel, document
+	// visible) counted a poll acceptance and a render it never
+	// showed. Re-observation on kick/surface change re-reports the
+	// same strip state, which the proof registry dedupes; only
+	// unmount (separate effect, stable id) deregisters it, so a
+	// surface closed while visible stamps hidden instead of
+	// reading as stuck.
+	useEffect(() => observeDynamicDisplay(rootRef.current, (visible) => {
+		visibleRef.current = visible;
+		noteMixerMeterVisibility(surface, stripId, visible);
+		if (!visible) {
+			hiddenSinceRef.current = performance.now();
+			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+			rafRef.current = null;
+			if (numericTimerRef.current != null) window.clearTimeout(numericTimerRef.current);
+			numericTimerRef.current = null;
+			return;
+		}
+		if (hiddenSinceRef.current != null) {
+			const hiddenMs = performance.now() - hiddenSinceRef.current;
+			peakAtRef.current = peakAtRef.current.map((at) => (at > 0 ? at + hiddenMs : at));
+			hiddenSinceRef.current = null;
+		}
+		lastFeedAtRef.current = 0;
+		kick();
+	}), [kick, stripId, surface]);
+
+	useEffect(() => () => noteMixerMeterUnmounted(stripId), [stripId]);
+
 	// Live push subscription (display-rate path).
 	const hasFeed = feed != null;
 	useEffect(() => {
@@ -849,25 +886,6 @@ function StripMeter({
 		for (let index = 0; index < channelCount; index++) paintPeakClip(index);
 		kick();
 	}, [channelCount, kick, paintPeakClip]);
-
-	useEffect(() => observeDynamicDisplay(rootRef.current, (visible) => {
-		visibleRef.current = visible;
-		if (!visible) {
-			hiddenSinceRef.current = performance.now();
-			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
-			rafRef.current = null;
-			if (numericTimerRef.current != null) window.clearTimeout(numericTimerRef.current);
-			numericTimerRef.current = null;
-			return;
-		}
-		if (hiddenSinceRef.current != null) {
-			const hiddenMs = performance.now() - hiddenSinceRef.current;
-			peakAtRef.current = peakAtRef.current.map((at) => (at > 0 ? at + hiddenMs : at));
-			hiddenSinceRef.current = null;
-		}
-		lastFeedAtRef.current = 0;
-		kick();
-	}), [kick]);
 
 	useEffect(
 		() => () => {
