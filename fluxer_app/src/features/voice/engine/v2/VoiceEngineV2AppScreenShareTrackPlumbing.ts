@@ -8,7 +8,10 @@ import {
 	logger,
 	resolveActiveScreenShareTarget,
 } from '@app/features/voice/engine/voice_screen_share_manager/shared';
-import {getPrimaryLocalScreenShareAudioPublication} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
+import {
+	getPrimaryLocalScreenShareAudioPublication,
+	getPrimaryLocalScreenShareVideoPublication,
+} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import {prepareHighFidelityScreenShareAudioTrack} from '@app/features/voice/utils/AudioPublishOptions';
 import type {ScreenShareContentSource} from '@app/features/voice/utils/CodecCapabilityDetector';
@@ -18,7 +21,6 @@ import {
 	type LocalVideoTrack,
 	ParticipantEvent,
 	type Track as SdkTrack,
-	Track,
 	TrackEvent,
 	type VideoCodec,
 } from 'livekit-client';
@@ -71,7 +73,7 @@ export class VoiceEngineV2AppScreenShareTrackPlumbing {
 	ensureKeepAliveSink(participant: LocalParticipant, preferredTrack?: LocalVideoTrack): void {
 		const screenShareTrack =
 			preferredTrack ??
-			(participant.getTrackPublication(Track.Source.ScreenShare)?.videoTrack as LocalVideoTrack | undefined);
+			(getPrimaryLocalScreenShareVideoPublication(participant)?.videoTrack as LocalVideoTrack | undefined);
 		if (!screenShareTrack || screenShareTrack.mediaStreamTrack.readyState === 'ended') {
 			this.clearKeepAliveSink();
 			return;
@@ -118,7 +120,7 @@ export class VoiceEngineV2AppScreenShareTrackPlumbing {
 		contentSource: ScreenShareContentSource = this.host.getActiveContentSource(),
 		preferredTrack?: LocalVideoTrack,
 	): void {
-		const publication = preferredTrack ? undefined : participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = preferredTrack ? undefined : getPrimaryLocalScreenShareVideoPublication(participant);
 		const track = (preferredTrack ?? publication?.videoTrack) as LocalVideoTrack | undefined;
 		if (!track) {
 			return;
@@ -143,7 +145,7 @@ export class VoiceEngineV2AppScreenShareTrackPlumbing {
 		publishedCodec: VideoCodec | undefined,
 		preferredTrack?: LocalVideoTrack,
 	): Promise<boolean> {
-		const publication = preferredTrack ? undefined : participant.getTrackPublication(Track.Source.ScreenShare);
+		const publication = preferredTrack ? undefined : getPrimaryLocalScreenShareVideoPublication(participant);
 		const track = preferredTrack ?? (publication?.videoTrack as LocalVideoTrack | undefined);
 		if (!track) {
 			logger.warn('No screen share track found for sender parameter enforcement');
