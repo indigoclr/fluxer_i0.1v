@@ -532,12 +532,22 @@ function enumerateDevices(): void {
 		state.enumerateFailures += 1;
 		return;
 	}
+	if (pending == null || typeof pending.then !== 'function') {
+		// A non-promise result can never settle: count it as
+		// the failure it is instead of leaking enumeratePending.
+		state.enumerateFailures += 1;
+		return;
+	}
 	state.enumeratePending += 1;
 	void pending.then(
 		(devices) => {
 			state.enumeratePending = Math.max(0, state.enumeratePending - 1);
 			if (generation !== enumerateGeneration) {
 				state.enumerateDroppedStaleResults += 1;
+				return;
+			}
+			if (!Array.isArray(devices)) {
+				state.enumerateFailures += 1;
 				return;
 			}
 			const kinds: Record<string, number> = {};
@@ -995,8 +1005,12 @@ function probeAudio(): void {
 		gain.gain.value = 0.5;
 		oscillator.connect(gain).connect(offline.destination);
 		oscillator.start();
+		// Pending counts only a render actually in flight: a
+		// synchronous startRendering throw is the failure
+		// terminal below, never a pending residue beside it.
+		const rendering = offline.startRendering();
 		probe.offlinePending += 1;
-		void offline.startRendering().then(
+		void rendering.then(
 			(buffer) => {
 				probe.offlinePending = Math.max(0, probe.offlinePending - 1);
 				if (generation !== offlineGeneration) {
