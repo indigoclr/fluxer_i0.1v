@@ -434,23 +434,40 @@ mod platform {
         }
     }
 
-    struct ComApartment;
+    /// Paired COM apartment. S_OK/S_FALSE own one
+    /// CoUninitialize; RPC_E_CHANGED_MODE (0x80010106, the
+    /// calling thread already lives in an MTA) did not
+    /// increment the count, so it must neither fail the
+    /// call nor uninitialize the owner's apartment -- the
+    /// shell objects are used from the existing apartment.
+    /// Any other HRESULT is a hard failure with no
+    /// uninitialize.
+    struct ComApartment {
+        owns_uninitialize: bool,
+    }
 
     impl ComApartment {
         fn initialize() -> Result<Self> {
-            unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-                    .ok()
-                    .map_err(|err| hresult_error("CoInitializeEx failed", err))?;
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            match hr.0 {
+                0 | 1 => Ok(Self { owns_uninitialize: true }),
+                hr if hr == 0x8001_0106_u32 as i32 => {
+                    Ok(Self { owns_uninitialize: false })
+                }
+                _ => Err(hresult_error(
+                    "CoInitializeEx failed",
+                    windows::core::Error::from_hresult(hr),
+                )),
             }
-            Ok(Self)
         }
     }
 
     impl Drop for ComApartment {
         fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
+            if self.owns_uninitialize {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
