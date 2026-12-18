@@ -211,3 +211,24 @@ describe('voiceConnectionDebugSection (04 ruling 1: connection details only in é
 		expect(text).toContain('voiceStatus=ready');
 	});
 });
+
+describe('outbound audio rows + reconnections (.95)', () => {
+	it('separates Master from share loss without identity', () => {
+		const section = voiceConnectionDebugSection({
+			connected: true, connecting: false, currentLatencyMs: 10, averageLatencyMs: 10,
+			voiceStats: null, publisherTransport: null, subscriberTransport: null,
+			reconnectionCount: 2,
+			perTrackStats: [
+				{direction: 'send', kind: 'audio', active: true, packetsSent: 500, packetsLost: 40, nackCount: 30},
+				{direction: 'send', kind: 'audio', active: true, packetsSent: 9000, packetsLost: 0, nackCount: 0},
+				{direction: 'send', kind: 'video', active: true, packetsSent: 700},
+				{direction: 'recv', kind: 'audio', active: true, packetsReceived: 800},
+			],
+		});
+		expect(section.reconnectionCount).toBe(2);
+		const rows = section.outboundAudioTracks as Array<Record<string, unknown>>;
+		expect(rows.map((row) => row.packetsSent)).toEqual([9000, 500]);
+		expect(rows[1]).toMatchObject({packetsLost: 40, nackCount: 30});
+		expect(formatAudioDebugValue(section, NOW)).toContain('reconnectionCount=2');
+	});
+});
