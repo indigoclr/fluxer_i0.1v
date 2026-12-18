@@ -116,6 +116,7 @@ import {
 } from '@app/features/voice/engine/VoiceStreamWatchState';
 import {asVoiceTrackSource, type VoiceConnectionQuality, VoiceTrackSource} from '@app/features/voice/engine/VoiceTrackSource';
 import {isAudioSharePlaceholderPresenting, isStudioBridgeTrack} from '@app/features/voice/studio/StudioBridgeTracks';
+import {hasRealScreenShareVideo} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import {bindVoiceEngineV2AppAudioPreferencesSync} from '@app/features/voice/engine/v2/VoiceEngineV2AppAudioPreferencesSyncBinding';
 import {getCameraCaptureDimensions} from '@app/features/voice/engine/v2/VoiceEngineV2AppCameraResolutionPresets';
 import voiceEngineV2AppConnectionHostAdapter, {
@@ -2409,13 +2410,7 @@ class MediaEngineFacade extends Store {
 		// video also makes isScreenShareEnabled true, but it
 		// must not report liveSharing (that would suppress
 		// the very audio share presenting it).
-		const active =
-			participant != null &&
-			Array.from(participant.trackPublications.values()).some(
-				(publication) =>
-					asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShare &&
-					!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
-			);
+		const active = participant != null && hasRealScreenShareVideo(participant);
 		const audioDirect =
 			active &&
 			participant != null &&
@@ -3166,13 +3161,7 @@ class MediaEngineFacade extends Store {
 					getCameraCaptureDimensions(VoiceSettings.getCameraResolution()),
 				);
 			}
-			if (
-				!Array.from(room.localParticipant.trackPublications.values()).some(
-					(publication) =>
-						asVoiceTrackSource(publication.source) === VoiceTrackSource.ScreenShare &&
-						!isStudioBridgeTrack(publication.track?.mediaStreamTrack),
-				)
-			) {
+			if (!hasRealScreenShareVideo(room.localParticipant)) {
 				return;
 			}
 			await executeScreenShareOperation(() =>
@@ -3214,7 +3203,7 @@ class MediaEngineFacade extends Store {
 			// the bridge republishes placeholder+audio itself.
 			restoreStream:
 				LocalVoiceState.getSelfStream() &&
-				!participant.isScreenShareEnabled &&
+				!hasRealScreenShareVideo(participant) &&
 				!isAudioSharePlaceholderPresenting(),
 			screenShareSnapshot: pendingScreenShareReconnect,
 			toastWhenStreamNotRestored: false,
