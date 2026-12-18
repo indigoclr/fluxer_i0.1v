@@ -132,6 +132,8 @@ export class AccountSession implements SchedulerClient, DispatchConsumer {
 	private handshakeSucceeded = false;
 	private handshakeStartedAt = 0;
 	private invalidations = 0;
+	private gatewayHandlerFailures = 0;
+	private gatewayHandlerFailureReason: string | null = null;
 	private notificationTokens = NOTIFICATION_BURST;
 	private notificationsRefilledAt: number;
 
@@ -497,6 +499,8 @@ export class AccountSession implements SchedulerClient, DispatchConsumer {
 			cacheUpdatedAt: this.cacheUpdatedAt,
 			degraded: this.counts.degraded,
 			revision: this.revision,
+			gatewayHandlerFailures: this.gatewayHandlerFailures,
+			gatewayHandlerFailureReason: this.gatewayHandlerFailureReason,
 		};
 	}
 
@@ -557,16 +561,28 @@ export class AccountSession implements SchedulerClient, DispatchConsumer {
 				this.resume = {sessionId: this.resume.sessionId, sequence: item.sequence};
 			}
 		} catch (error) {
-			this.deps.log('warn', 'Account engine failed to reduce a dispatch', {
+			// 04 ruling 2026-12-18 (B): any dispatch handler
+			// failure, READY included, disconnects and reconnects
+			// with capped exponential backoff; swallow-and-continue
+			// and count-only are prohibited. Sequence/resume are
+			// not advanced past the failed dispatch (READY clears
+			// resume: its session was never established), so the
+			// reconnect replays it. Auto-reconnect never releases
+			// a claim disqualification. Count+reason surface in
+			// the summary for the debug popup.
+			this.gatewayHandlerFailures += 1;
+			this.gatewayHandlerFailureReason = `${item.type}: ${errorMessage(error)}`;
+			this.deps.log('warn', 'Account engine failed to reduce a dispatch, reconnecting', {
 				accountKey: this.accountKey,
 				type: item.type,
 				error: errorMessage(error),
+				gatewayHandlerFailures: this.gatewayHandlerFailures,
 			});
 			if (item.type === 'READY') {
 				this.resume = null;
-				this.disconnect(GatewayClose.NORMAL, 'ready rejected');
-				this.scheduleBackoff(0);
 			}
+			this.disconnect(GatewayClose.ZOMBIE, 'dispatch handler failed');
+			this.scheduleBackoff(SCHEDULER_LIMITS.backoffBaseMs);
 		}
 	}
 
@@ -690,6 +706,37 @@ export class AccountSession implements SchedulerClient, DispatchConsumer {
 			return;
 		}
 		this.client = null;
+		// 04 ruling 2026-12-18 (D): the reconnect reservation is
+		// guaranteed even if exit handling itself throws. Any
+		// failure before a retry is reserved falls through to a
+		// capped-backoff reservation (auth_failed is terminal and
+		// never re-reserved). Auto-reconnect does not release a
+		// claim disqualification.
+		try {
+			this.handleExitReserved(exit);
+		} catch (error) {
+			this.gatewayHandlerFailures += 1;
+			this.gatewayHandlerFailureReason = `onExit: ${errorMessage(error)}`;
+			try {
+				this.deps.log('warn', 'Account engine gateway exit handling failed, reserving reconnect', {
+					accountKey: this.accountKey,
+					error: errorMessage(error),
+					gatewayHandlerFailures: this.gatewayHandlerFailures,
+				});
+			} catch {}
+			if (
+				exit.kind !== 'auth_failed' &&
+				!this.stopped &&
+				!this.held &&
+				this.client === null &&
+				this.nextRetryAt === null
+			) {
+				this.scheduleBackoff(SCHEDULER_LIMITS.backoffBaseMs);
+			}
+		}
+	}
+
+	private handleExitReserved(exit: GatewayClientExit): void {
 		this.deps.scheduler.releaseSlot(this.accountKey);
 		this.dropQueue();
 		if (this.stopped || this.held) {
@@ -732,6 +779,11 @@ export class AccountSession implements SchedulerClient, DispatchConsumer {
 				this.compression = 'none';
 				this.resume = null;
 				this.scheduleRetry(DECODE_RETRY_DELAY_MS);
+				return;
+			case 'handler_error':
+				this.gatewayHandlerFailures += 1;
+				this.gatewayHandlerFailureReason = exit.reason;
+				this.scheduleBackoff(SCHEDULER_LIMITS.backoffBaseMs);
 				return;
 			case 'timeout':
 				this.scheduleBackoff(0);
