@@ -5,7 +5,7 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 
-import {Bus2ShareGate, DiscordSendTapCounters, firstZeroHop, scopedFirstZeroHops} from '@electron/studio/PcmChainDiagnostics';
+import {Bus2ShareGate, DiscordSendTapCounters, EventLoopStallCounters, firstZeroHop, scopedFirstZeroHops} from '@electron/studio/PcmChainDiagnostics';
 import {
 	normalizePcmAckOutcome,
 	PcmConsumerLease,
@@ -964,5 +964,22 @@ describe('C-2 explicit operation binding: new episode -> re-election -> proof th
 		expect(ackBody.indexOf('pcmConsumerLease.evaluate')).toBeLessThan(
 			ackBody.indexOf('pcmCreditGate.ack'),
 		);
+	});
+});
+
+describe('EventLoopStallCounters (main stall evidence, .95)', () => {
+	it('buckets delays with first/last/max positions', () => {
+		const counters = new EventLoopStallCounters();
+		counters.note(2, 1000);
+		counters.note(80, 2000);
+		counters.note(320, 3000);
+		counters.note(60, 9000);
+		counters.note(Number.NaN, 10000);
+		expect(counters.snapshot(100)).toMatchObject({
+			sampleIntervalMs: 100, samples: 4, over50: 3, over100: 1, over250: 1, over1000: 0,
+			maxDelayMs: 320, maxDelayAtMs: 3000, firstOver50AtMs: 2000, lastOver50AtMs: 9000,
+			lastDelayMs: 60,
+		});
+		expect(new EventLoopStallCounters().snapshot(100).avgDelayMs).toBeNull();
 	});
 });
