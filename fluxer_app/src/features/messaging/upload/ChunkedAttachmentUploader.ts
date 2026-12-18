@@ -79,7 +79,53 @@ class ConcurrencyGate {
 	}
 }
 
+function assertChunkedUploadPartEquation(plan: ChunkedUploadPlan): void {
+	// Part numbers are 1-indexed and their order is required for
+	// completion (AttachmentUploadSchemas), so the plan must satisfy
+	// the equation exactly: part numbers are precisely {1..N} and
+	// the parts cover the file with no gap and no part past EOF.
+	// Deriving a chunk from its array position instead silently
+	// assembled a corrupted file whenever the server returned the
+	// parts out of order, and a short plan uploaded a truncated
+	// file that completion then finalized.
+	const {file, partSize, parts} = plan;
+	if (parts.length === 0) {
+		throw new Error('Chunked upload plan has no parts');
+	}
+	if (!Number.isSafeInteger(partSize) || partSize < 0 || (file.size > 0 && partSize === 0)) {
+		throw new Error(`Chunked upload plan has an invalid part size ${partSize} for a ${file.size}-byte file`);
+	}
+	const seenPartNumbers = new Set<number>();
+	for (const part of parts) {
+		if (
+			!Number.isSafeInteger(part.partNumber) ||
+			part.partNumber < 1 ||
+			part.partNumber > parts.length ||
+			seenPartNumbers.has(part.partNumber)
+		) {
+			throw new Error(
+				`Chunked upload plan part numbers must be exactly 1..${parts.length}, got ${part.partNumber}`,
+			);
+		}
+		seenPartNumbers.add(part.partNumber);
+	}
+	if (file.size === 0) {
+		if (parts.length !== 1) {
+			throw new Error(`Chunked upload plan has ${parts.length} parts for an empty file`);
+		}
+		return;
+	}
+	const coveredBytes = parts.length * partSize;
+	const bytesBeforeLastPart = (parts.length - 1) * partSize;
+	if (file.size > coveredBytes || file.size <= bytesBeforeLastPart) {
+		throw new Error(
+			`Chunked upload plan of ${parts.length} parts of ${partSize} bytes does not cover a ${file.size}-byte file`,
+		);
+	}
+}
+
 export async function uploadFileInChunks(plan: ChunkedUploadPlan, hooks: ChunkedUploadHooks): Promise<void> {
+	assertChunkedUploadPartEquation(plan);
 	const {file, contentType, partSize, parts} = plan;
 	const {signal, onProgress} = hooks;
 	if (signal.aborted) {
@@ -105,7 +151,7 @@ export async function uploadFileInChunks(plan: ChunkedUploadPlan, hooks: Chunked
 	try {
 		await Promise.all(
 			parts.map(async (part, index): Promise<PartAttemptResult> => {
-				const offset = index * partSize;
+				const offset = (part.partNumber - 1) * partSize;
 				const end = Math.min(offset + partSize, file.size);
 				const chunk = file.slice(offset, end);
 				await gate.acquire();
