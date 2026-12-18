@@ -138,13 +138,22 @@ class ForumReadState {
 					threads.push({thread_id: postId, ack_message_id: entry.ackMessageId});
 				}
 			}
+			// Only a payload the socket actually sent counts as
+			// sent/awaiting. Marking an unsent request (compression
+			// failure, send throw) would suppress the same ack as
+			// already-sent until the awaiting entry lazily expires
+			// on a later request, awaiting a reply that cannot
+			// come. An unsent batch drops like the disconnected
+			// case above, leaving the ack requestable.
+			const sent = socket.requestForumUnreads({guild_id: head.guildId, channel_id: head.forumId, threads});
 			for (const entry of threads) {
 				this.queue.delete(entry.thread_id);
-				this.awaiting.set(entry.thread_id, now);
-				this.sentAcks.set(entry.thread_id, entry.ack_message_id);
+				if (sent) {
+					this.awaiting.set(entry.thread_id, now);
+					this.sentAcks.set(entry.thread_id, entry.ack_message_id);
+				}
 			}
-			this.sendTimes.push(now);
-			socket.requestForumUnreads({guild_id: head.guildId, channel_id: head.forumId, threads});
+			if (sent) this.sendTimes.push(now);
 		}
 	}
 
