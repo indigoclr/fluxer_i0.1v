@@ -135,12 +135,22 @@ export class PersistentStorageWriteQueue {
 		if (this.writeGenerations.get(identity)?.generation !== write.generation) {
 			return;
 		}
-		if (error != null) {
-			this.failedIdentities.add(identity);
-			this.options.onFailed(write, error);
-			return;
+		// The write itself has settled either way; a throwing
+		// settlement callback must not strand the rest of the
+		// batch in flight or reclassify committed writes as
+		// failed through the drain catch. Isolate it here,
+		// where the outcome is already recorded.
+		try {
+			if (error != null) {
+				this.failedIdentities.add(identity);
+				this.options.onFailed(write, error);
+				return;
+			}
+			this.options.onCommitted(write, write.generation);
+		} catch {
+			// Callback failure is the callback owner's bug;
+			// queue accounting above already stands.
 		}
-		this.options.onCommitted(write, write.generation);
 	}
 
 	private async commitStoredValues(
