@@ -54,16 +54,34 @@ export class SummaryPublisher {
 		if (this.changed.size === 0) {
 			return;
 		}
+		// Snapshot before emitting: an update reentered from
+		// emit() lands in the fresh set with its own timer and
+		// is never wiped by this batch's bookkeeping.
+		const keys = [...this.changed];
+		this.changed.clear();
 		const batch: Array<AccountEngineAccountSummary> = [];
-		for (const accountKey of this.changed) {
+		for (const accountKey of keys) {
 			const summary = this.summaries.get(accountKey);
 			if (summary !== undefined) {
 				batch.push(summary);
 			}
 		}
-		this.changed.clear();
-		if (batch.length > 0) {
+		if (batch.length === 0) {
+			return;
+		}
+		try {
 			this.options.emit(batch);
+		} catch (error) {
+			// Nothing was delivered: the batch stays changed
+			// (under any newer update) and retries on the
+			// coalesce timer instead of being silently lost.
+			for (const accountKey of keys) {
+				if (this.summaries.has(accountKey)) this.changed.add(accountKey);
+			}
+			if (this.emitTimer === null) {
+				this.emitTimer = this.options.clock.setTimeout(() => this.emitNow(), this.options.coalesceMs);
+			}
+			throw error;
 		}
 	}
 
@@ -72,12 +90,33 @@ export class SummaryPublisher {
 			this.options.clock.clearTimeout(this.persistTimer);
 			this.persistTimer = null;
 		}
-		for (const accountKey of this.unpersisted) {
+		// Snapshot before persisting: an update reentered from
+		// persist() lands in the fresh set with its own timer
+		// and is never wiped by this batch's clear.
+		const keys = [...this.unpersisted];
+		this.unpersisted.clear();
+		let firstError: unknown = null;
+		for (const accountKey of keys) {
 			const summary = this.summaries.get(accountKey);
-			if (summary !== undefined) {
+			if (summary === undefined) {
+				continue;
+			}
+			try {
 				this.options.persist(summary);
+			} catch (error) {
+				// One failed persist must not drop the rest of
+				// the batch, and the failed entry stays
+				// unpersisted for the retry timer below.
+				firstError ??= error;
+				this.unpersisted.add(accountKey);
 			}
 		}
-		this.unpersisted.clear();
+		if (this.unpersisted.size > 0 && this.persistTimer === null) {
+			this.persistTimer = this.options.clock.setTimeout(
+				() => this.persistNow(),
+				SUMMARY_PERSIST_DEBOUNCE_MS,
+			);
+		}
+		if (firstError !== null) throw firstError;
 	}
 }
