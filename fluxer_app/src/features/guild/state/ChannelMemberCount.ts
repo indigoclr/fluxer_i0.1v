@@ -141,17 +141,33 @@ class ChannelMemberCount {
 		if (this.pending.size === 0) return;
 		const socket = GatewaySessions.foregroundConnection.socket;
 		if (!socket || !GatewaySessions.foregroundConnection.isReady) {
-			this.pending.clear();
+			// Not sent is not dropped: pending stays until a
+			// later request flushes it on a ready socket
+			// (session invalidation still clears it).
 			return;
 		}
-		for (const [guildId, channelIds] of this.pending) {
-			if (channelIds.size === 0) continue;
-			socket.requestChannelMemberCounts({
+		for (const [guildId, channelIds] of Array.from(this.pending)) {
+			if (channelIds.size === 0) {
+				this.pending.delete(guildId);
+				continue;
+			}
+			const requested = Array.from(channelIds);
+			const sent = socket.requestChannelMemberCounts({
 				guildId,
-				channelIds: Array.from(channelIds),
+				channelIds: requested,
 			});
+			// Only ids the socket actually sent leave pending;
+			// an unsent payload (disconnect race, compression
+			// failure) is retained for the next flush instead
+			// of silently never being fetched, and ids added
+			// reentrantly during the send stay pending too.
+			if (sent) {
+				for (const channelId of requested) channelIds.delete(channelId);
+				if (channelIds.size === 0 && this.pending.get(guildId) === channelIds) {
+					this.pending.delete(guildId);
+				}
+			}
 		}
-		this.pending.clear();
 	}
 
 	private pruneEmptyPendingGuilds(): void {
