@@ -12,6 +12,12 @@ class AuthSessions {
 	authSessions: Array<AuthSessionModel> = [];
 	fetchStatus: FetchStatus = 'idle';
 	isDeleteError = false;
+	// Fetch ownership: only the latest fetch issued may
+	// settle the list, and a logout or reset retires any
+	// in-flight snapshot that may predate it. The counter
+	// never rewinds, so ids cannot collide across a reset.
+	private fetchCounter = 0;
+	private currentFetch: number | null = null;
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -25,16 +31,23 @@ class AuthSessions {
 		this.authSessionIdHash = authSessionIdHash;
 	}
 
-	fetchPending(): void {
+	fetchPending(): number {
+		const requestId = ++this.fetchCounter;
+		this.currentFetch = requestId;
 		this.fetchStatus = 'pending';
+		return requestId;
 	}
 
-	fetchSuccess(authSessions: ReadonlyArray<AuthSessionResponse>): void {
+	fetchSuccess(requestId: number, authSessions: ReadonlyArray<AuthSessionResponse>): void {
+		if (this.currentFetch !== requestId) return;
+		this.currentFetch = null;
 		this.authSessions = authSessions.map((session) => new AuthSessionModel(session));
 		this.fetchStatus = 'success';
 	}
 
-	fetchError(): void {
+	fetchError(requestId: number): void {
+		if (this.currentFetch !== requestId) return;
+		this.currentFetch = null;
 		this.fetchStatus = 'error';
 	}
 
@@ -43,6 +56,15 @@ class AuthSessions {
 	}
 
 	logoutSuccess(sessionIdHashes: ReadonlyArray<string>): void {
+		// Retire an in-flight snapshot that may still list
+		// the logged-out sessions; the locally filtered
+		// list is authoritative, so a pending scope settles
+		// to success instead of spinning with no refetch
+		// trigger (the tab fetches on mount only).
+		if (this.currentFetch !== null) {
+			this.currentFetch = null;
+			if (this.fetchStatus === 'pending') this.fetchStatus = 'success';
+		}
 		this.authSessions = this.authSessions.filter((session) => !sessionIdHashes.includes(session.id));
 	}
 
@@ -51,6 +73,7 @@ class AuthSessions {
 	}
 
 	reset(): void {
+		this.currentFetch = null;
 		this.authSessions = [];
 		this.fetchStatus = 'idle';
 		this.isDeleteError = false;
