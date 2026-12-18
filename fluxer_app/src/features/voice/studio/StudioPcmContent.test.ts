@@ -266,6 +266,47 @@ describe('StudioPcmContentMeter (content / rate / jitter evidence)', () => {
 		expect(meter.snapshot().windowCompletedAtMs).toBeGreaterThan(10_000);
 	});
 
+	it('fed meter: intentional non-feed interval is not charged as seq/gap/jitter/rate loss', () => {
+		// pcmFedContent regression: fed frames seq 0..120 at
+		// 5 ms, then a 2 s gate-closed/muted interval the
+		// bridge deliberately did not feed (seq advances
+		// 400 frames unseen), then feeding resumes. Before
+		// noteNotFed the resume frame charged seqGaps=399,
+		// gapsOver750Ms=1 and jitter-invalid to the fed bus.
+		const meter = new StudioPcmContentMeter();
+		for (let seq = 0; seq <= 120; seq += 1) meter.note(frame(240), 2, seq * 5, seq);
+		meter.noteNotFed();
+		meter.noteNotFed();
+		for (let seq = 521; seq <= 641; seq += 1) {
+			meter.note(frame(240), 2, 2600 + (seq - 521) * 5, seq);
+		}
+		const snap = meter.snapshot();
+		expect(snap.frames).toBe(242);
+		expect(snap.seqGaps).toBe(0);
+		expect(snap.seqGapEvents).toBe(0);
+		expect(snap.gapsOver50Ms).toBe(0);
+		expect(snap.gapsOver750Ms).toBe(0);
+		expect(snap.invalidJitterGaps).toBe(0);
+		expect(snap.jitterInvalidWindows).toBe(0);
+		expect(snap.invalidRateWindows).toBe(0);
+		expect(snap.rateValid).toBe(true);
+		expect(snap.jitterValid).toBe(true);
+		// One break per interval, however many non-fed frames.
+		expect(snap.episodeResets).toBe(1);
+		// A real loss while feeding still charges.
+		meter.note(frame(240), 2, 3205, 644);
+		expect(meter.snapshot().seqGaps).toBe(2);
+	});
+
+	it('resetEpisode re-baselines seq instead of charging the flip interval', () => {
+		const meter = new StudioPcmContentMeter();
+		meter.note(frame(240), 2, 0, 10);
+		meter.resetEpisode();
+		meter.note(frame(240), 2, 5000, 900);
+		expect(meter.snapshot().seqGaps).toBe(0);
+		expect(meter.snapshot().gapsOver750Ms).toBe(0);
+	});
+
 	it('proof current requires frames and a window after the episode start', () => {
 		const meter = new StudioPcmContentMeter();
 		for (let i = 0; i <= 120; i += 1) meter.note(frame(240), 2, 1000 + i * 5);
@@ -357,5 +398,55 @@ describe('studioPcmFirstZeroHop (copy names the first zero)', () => {
 		// Unknown worklet / intentional silence are not zeros.
 		expect(studioPcmFirstZeroHop({...moved, drawnFrames: null, renderedNonSilentFrames: null})).toBeNull();
 		expect(studioPcmFirstZeroHop({...moved, renderedNonSilentFrames: 0, nonSilentAccepted: false})).toBeNull();
+	});
+});
+
+describe('change-point / sign evidence (.95 long run)', () => {
+	it('buckets gaps and dates first/last, stall included', () => {
+		const meter = new StudioPcmContentMeter();
+		meter.note(frame(240), 2, 1000);
+		meter.note(frame(240), 2, 1120);
+		meter.note(frame(240), 2, 1420);
+		meter.note(frame(240), 2, 2220);
+		const snap = meter.snapshot();
+		expect(snap.gapsOver50Ms).toBe(3);
+		expect(snap.gapsOver250Ms).toBe(2);
+		expect(snap.gapsOver750Ms).toBe(1);
+		expect(snap.firstGapOver50MonoMs).toBe(1120);
+		expect(snap.lastGapOver50MonoMs).toBe(2220);
+	});
+	it('signs invalid rate windows and keeps extrema and longest run', () => {
+		const low = new StudioPcmContentMeter();
+		for (let i = 0; i <= 240; i += 1) low.note(frame(i % 2 === 0 ? 220 : 221), 2, i * 5);
+		const lowSnap = low.snapshot();
+		expect(lowSnap.invalidRateWindowsLow).toBe(lowSnap.invalidRateWindows);
+		expect(lowSnap.invalidRateWindowsHigh).toBe(0);
+		expect(lowSnap.maxConsecutiveInvalidRateWindows).toBeGreaterThanOrEqual(2);
+		expect(lowSnap.firstInvalidRateMonoMs).toBeGreaterThan(0);
+		expect(lowSnap.lastInvalidRateMonoMs).toBeGreaterThanOrEqual(lowSnap.firstInvalidRateMonoMs);
+		expect(lowSnap.lastInvalidRateHz).toBeLessThan(48000);
+		expect(lowSnap.measuredRateHzMin).toBeLessThanOrEqual(lowSnap.measuredRateHzMax ?? 0);
+		const high = new StudioPcmContentMeter();
+		for (let i = 0; i <= 240; i += 1) high.note(frame(264), 2, i * 5);
+		const highSnap = high.snapshot();
+		expect(highSnap.invalidRateWindowsHigh).toBeGreaterThan(0);
+		expect(highSnap.invalidRateWindowsLow).toBe(0);
+		expect(highSnap.lastInvalidRateHz).toBeGreaterThan(48000);
+	});
+	it('counts jitter-invalid windows with positions, seq gap events and resets', () => {
+		const meter = new StudioPcmContentMeter();
+		for (let t = 0; t <= 100; t += 5) meter.note(frame(240), 2, t);
+		for (let t = 400; t <= 900; t += 5) meter.note(frame(240), 2, t);
+		const snap = meter.snapshot();
+		expect(snap.jitterInvalidWindows).toBe(1);
+		expect(snap.maxConsecutiveJitterInvalidWindows).toBe(1);
+		expect(snap.firstJitterInvalidMonoMs).toBe(snap.lastJitterInvalidMonoMs);
+		expect(snap.firstJitterInvalidMonoMs).toBeGreaterThan(400);
+		const seq = new StudioPcmContentMeter();
+		seq.note(frame(240), 2, 0, 1);
+		seq.note(frame(240), 2, 5, 2);
+		seq.note(frame(240), 2, 10, 5);
+		seq.resetEpisode();
+		expect(seq.snapshot()).toMatchObject({seqGaps: 2, seqGapEvents: 1, lastSeqGapMonoMs: 10, episodeResets: 1});
 	});
 });
