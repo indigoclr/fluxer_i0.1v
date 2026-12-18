@@ -13,6 +13,17 @@ class Webhooks {
 	channelGuildMap: Map<string, string> = new Map();
 	channelFetchStatus: Map<string, FetchStatus> = new Map();
 	guildFetchStatus: Map<string, FetchStatus> = new Map();
+	// Fetch ownership: only the latest request issued for a
+	// channel or guild may settle it, and a mutation (create,
+	// delete, WEBHOOKS_UPDATE, channel/guild delete) retires
+	// any in-flight snapshot that may predate it, resetting
+	// the scope to idle so an open tab refetches instead of
+	// trusting a resurrected or truncated list. The counter
+	// never rewinds, so ids cannot collide across a reset.
+	private fetchCounter = 0;
+	private currentChannelFetch = new Map<string, number>();
+	private currentGuildFetch = new Map<string, number>();
+	private channelFetchGuild = new Map<string, string>();
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -40,11 +51,56 @@ class Webhooks {
 		return this.guildFetchStatus.get(guildId) ?? 'idle';
 	}
 
-	handleChannelWebhooksFetchPending(channelId: string): void {
-		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'pending');
+	private invalidateChannelFetch(channelId: string): void {
+		this.currentChannelFetch.delete(channelId);
+		this.channelFetchGuild.delete(channelId);
 	}
 
-	handleChannelWebhooksFetchSuccess(channelId: string, guildId: string, webhooks: Array<WireWebhook>): void {
+	private invalidateGuildFetch(guildId: string): void {
+		this.currentGuildFetch.delete(guildId);
+	}
+
+	// A mutation in one channel also retires the guild fetch,
+	// whose snapshot spans that channel.
+	private invalidateOverlappingFetches(channelId: string, guildId: string | null): void {
+		this.invalidateChannelFetch(channelId);
+		if (guildId) this.invalidateGuildFetch(guildId);
+	}
+
+	private invalidateAllFetches(): void {
+		this.currentChannelFetch.clear();
+		this.currentGuildFetch.clear();
+		this.channelFetchGuild.clear();
+		const resetPending = (statuses: Map<string, FetchStatus>): Map<string, FetchStatus> => {
+			const next = new Map(statuses);
+			for (const [id, status] of next) {
+				if (status === 'pending') next.set(id, 'idle');
+			}
+			return next;
+		};
+		this.channelFetchStatus = resetPending(this.channelFetchStatus);
+		this.guildFetchStatus = resetPending(this.guildFetchStatus);
+	}
+
+	handleChannelWebhooksFetchPending(channelId: string, guildId: string): number {
+		const requestId = ++this.fetchCounter;
+		this.currentChannelFetch.set(channelId, requestId);
+		this.channelFetchGuild.set(channelId, guildId);
+		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'pending');
+		return requestId;
+	}
+
+	handleChannelWebhooksFetchSuccess(
+		channelId: string,
+		guildId: string,
+		requestId: number,
+		webhooks: Array<WireWebhook>,
+	): void {
+		if (this.currentChannelFetch.get(channelId) !== requestId) return;
+		this.invalidateChannelFetch(channelId);
+		// This fresher channel list retires a guild snapshot
+		// still in flight, which could otherwise revert it.
+		this.invalidateGuildFetch(guildId);
 		const records = webhooks.map((webhook) => new Webhook(webhook));
 		const recordIds = records.map((record) => record.id);
 		const nextWebhooks = new Map(this.webhooks);
@@ -65,15 +121,30 @@ class Webhooks {
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'idle');
 	}
 
-	handleChannelWebhooksFetchError(channelId: string): void {
+	handleChannelWebhooksFetchError(channelId: string, requestId: number): void {
+		if (this.currentChannelFetch.get(channelId) !== requestId) return;
+		this.invalidateChannelFetch(channelId);
 		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'error');
 	}
 
-	handleGuildWebhooksFetchPending(guildId: string): void {
+	handleGuildWebhooksFetchPending(guildId: string): number {
+		const requestId = ++this.fetchCounter;
+		this.currentGuildFetch.set(guildId, requestId);
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'pending');
+		return requestId;
 	}
 
-	handleGuildWebhooksFetchSuccess(guildId: string, webhooks: Array<WireWebhook>): void {
+	handleGuildWebhooksFetchSuccess(guildId: string, requestId: number, webhooks: Array<WireWebhook>): void {
+		if (this.currentGuildFetch.get(guildId) !== requestId) return;
+		this.invalidateGuildFetch(guildId);
+		// Channel fetches for this guild still in flight may
+		// hold snapshots older than this guild list; retire
+		// them and let the guild list settle their channels.
+		const retiredChannels: Array<string> = [];
+		for (const [channelId, fetchGuildId] of this.channelFetchGuild) {
+			if (fetchGuildId === guildId) retiredChannels.push(channelId);
+		}
+		for (const channelId of retiredChannels) this.invalidateChannelFetch(channelId);
 		const records = webhooks.map((webhook) => new Webhook(webhook));
 		const newWebhookIds = new Set(records.map((record) => record.id));
 		const channelBuckets = new Map<string, Array<string>>();
@@ -122,6 +193,13 @@ class Webhooks {
 				nextChannelFetchStatus.set(channelId, 'success');
 			}
 		}
+		for (const channelId of retiredChannels) {
+			if (!nextChannelWebhooks.has(channelId)) {
+				nextChannelWebhooks.set(channelId, []);
+			}
+			nextChannelGuildMap.set(channelId, guildId);
+			nextChannelFetchStatus.set(channelId, 'success');
+		}
 		this.webhooks = nextWebhooks;
 		this.channelWebhooks = nextChannelWebhooks;
 		this.channelGuildMap = nextChannelGuildMap;
@@ -129,12 +207,15 @@ class Webhooks {
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'success');
 	}
 
-	handleGuildWebhooksFetchError(guildId: string): void {
+	handleGuildWebhooksFetchError(guildId: string, requestId: number): void {
+		if (this.currentGuildFetch.get(guildId) !== requestId) return;
+		this.invalidateGuildFetch(guildId);
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'error');
 	}
 
 	handleWebhookCreate(webhook: WireWebhook): void {
 		const record = new Webhook(webhook);
+		this.invalidateOverlappingFetches(record.channelId, record.guildId);
 		this.webhooks = new Map(this.webhooks).set(record.id, record);
 		const channelWebhooks = this.channelWebhooks.get(record.channelId) ?? [];
 		this.channelWebhooks = new Map(this.channelWebhooks).set(
@@ -142,7 +223,14 @@ class Webhooks {
 			channelWebhooks.includes(record.id) ? channelWebhooks : [...channelWebhooks, record.id],
 		);
 		this.channelGuildMap = new Map(this.channelGuildMap).set(record.channelId, record.guildId);
-		this.channelFetchStatus = new Map(this.channelFetchStatus).set(record.channelId, 'success');
+		// Only a channel list that was already fetched stays
+		// settled; otherwise this singleton is not the whole
+		// list, so leave the scope idle for the tab to fetch.
+		const channelStatus = this.channelFetchStatus.get(record.channelId);
+		this.channelFetchStatus = new Map(this.channelFetchStatus).set(
+			record.channelId,
+			channelStatus === 'success' ? 'success' : 'idle',
+		);
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(record.guildId, 'idle');
 	}
 
@@ -150,10 +238,14 @@ class Webhooks {
 		const nextWebhooks = new Map(this.webhooks);
 		const record = nextWebhooks.get(webhookId);
 		if (!record) {
+			// Scope unknown: any in-flight snapshot may still
+			// contain the deleted webhook, so retire them all.
+			this.invalidateAllFetches();
 			return;
 		}
 		nextWebhooks.delete(webhookId);
 		const actualChannelId = channelId ?? record.channelId;
+		this.invalidateOverlappingFetches(actualChannelId, guildId ?? record.guildId);
 		const nextChannelWebhooks = new Map(this.channelWebhooks);
 		const channelList = nextChannelWebhooks.get(actualChannelId);
 		if (channelList) {
@@ -175,6 +267,7 @@ class Webhooks {
 	}
 
 	handleWebhooksUpdate(guildId: string, channelId: string): void {
+		this.invalidateOverlappingFetches(channelId, guildId);
 		const nextWebhooks = new Map(this.webhooks);
 		for (const [id, record] of nextWebhooks) {
 			if (record.guildId === guildId && record.channelId === channelId) {
@@ -191,7 +284,18 @@ class Webhooks {
 	}
 
 	handleChannelDelete(channelId: string): void {
-		const guildId = this.channelGuildMap.get(channelId);
+		const guildId = this.channelGuildMap.get(channelId) ?? this.channelFetchGuild.get(channelId);
+		this.invalidateOverlappingFetches(channelId, guildId ?? null);
+		if (guildId == null) {
+			// Guild unknown: a first-load guild snapshot may
+			// still contain this channel's webhooks.
+			for (const fetchGuildId of [...this.currentGuildFetch.keys()]) {
+				this.invalidateGuildFetch(fetchGuildId);
+				if (this.guildFetchStatus.get(fetchGuildId) === 'pending') {
+					this.guildFetchStatus = new Map(this.guildFetchStatus).set(fetchGuildId, 'idle');
+				}
+			}
+		}
 		const nextWebhooks = new Map(this.webhooks);
 		for (const [id, record] of nextWebhooks) {
 			if (record.channelId === channelId) {
@@ -214,6 +318,12 @@ class Webhooks {
 	}
 
 	handleGuildDelete(guildId: string): void {
+		this.invalidateGuildFetch(guildId);
+		const retiredChannels: Array<string> = [];
+		for (const [channelId, fetchGuildId] of this.channelFetchGuild) {
+			if (fetchGuildId === guildId) retiredChannels.push(channelId);
+		}
+		for (const channelId of retiredChannels) this.invalidateChannelFetch(channelId);
 		const nextWebhooks = new Map(this.webhooks);
 		for (const [id, record] of nextWebhooks) {
 			if (record.guildId === guildId) {
@@ -230,6 +340,11 @@ class Webhooks {
 				nextChannelFetchStatus.delete(channelId);
 			}
 		}
+		for (const channelId of retiredChannels) {
+			nextChannelWebhooks.delete(channelId);
+			nextChannelGuildMap.delete(channelId);
+			nextChannelFetchStatus.delete(channelId);
+		}
 		const nextGuildFetchStatus = new Map(this.guildFetchStatus);
 		nextGuildFetchStatus.delete(guildId);
 		this.webhooks = nextWebhooks;
@@ -245,6 +360,9 @@ class Webhooks {
 		this.channelGuildMap = new Map();
 		this.channelFetchStatus = new Map();
 		this.guildFetchStatus = new Map();
+		this.currentChannelFetch.clear();
+		this.currentGuildFetch.clear();
+		this.channelFetchGuild.clear();
 	}
 }
 
