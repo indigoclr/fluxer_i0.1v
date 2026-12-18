@@ -1484,8 +1484,8 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 					failed: true, ownerFailed: true, transportUnproven: false,
 					desired: {voiceSendMuted: true, pushToTalkGated: false, masterSendBlocked: true, playbackRoute: 'explicit'},
 					lastAckAtMs: 97_000, lastError: 'gate-ack-boom',
-					counters: {attempts: 401, successes: 402, failures: 403, recoveries: 404, partialReports: 405, adoptedFields: 406, unknownExplicitReports: 407, unknownPushToTalkReports: 408, adoptedOpenPushToTalkExpirations: 409, coalescedReports: 410, deadlineExpirations: 411, gateTransitions: 412, gateCloses: 413, gateOpens: 414},
-					ownerCounters: {attempts: 501, successes: 502, failures: 503, recoveries: 504, superseded: 505, provisionalRollbacks: 506, staleEngineAcks: 507, gateSeqRegressions: 508, coalescedReports: 509, deadlineExpirations: 510, proofDiscards: 511, spawnFailures: 512, spawnRetries: 513},
+					counters: {reports: 400, attempts: 401, successes: 402, failures: 403, supersededReports: 415, recoveries: 404, partialReports: 405, adoptedFields: 406, unknownExplicitReports: 407, unknownPushToTalkReports: 408, adoptedOpenPushToTalkExpirations: 409, coalescedReports: 410, deadlineExpirations: 411, gateTransitions: 412, gateCloses: 413, gateOpens: 414},
+					ownerCounters: {attempts: 501, successes: 502, failures: 503, engineStopped: 514, recoveries: 504, superseded: 505, provisionalRollbacks: 506, staleEngineAcks: 507, gateSeqRegressions: 508, coalescedReports: 509, deadlineExpirations: 510, proofDiscards: 511, spawnFailures: 512, spawnRetries: 513},
 				},
 				shareProof: {
 					audioShareWanted: true, audioShareProofCode: 'not-evaluated', audioShareProofShareable: false,
@@ -1508,8 +1508,8 @@ describe('audit core: diagnostics reach + wanted single snapshot', () => {
 			'フリップ合流306・active合流307',
 			'lastMismatchReason master-worklet-content-silent',
 			'gate ack 失敗（無送信）', '最終ack 3000ms前', 'lastError gate-ack-boom',
-			'renderer 試行401・成功402・失敗403・回復404・部分報告405・採用field406・explicit不明報告407・PTT不明報告408・採用開PTT期限満了409・合流報告410・期限満了411・gate遷移412（閉413/開414）',
-			'owner 試行501・成功502・失敗503・回復504・置換505・暫定巻戻し506・古いengine ack507・gateSeq逆行508・合流報告509・期限満了510・証明破棄511・spawn失敗512・spawn再試行513',
+			'renderer 報告400・IPC試行401・成功402・失敗403・置換415・回復404・部分報告405・採用field406・explicit不明報告407・PTT不明報告408・採用開PTT期限満了409・合流報告410・期限満了411・gate遷移412（閉413/開414）',
+			'owner 試行501・成功502・失敗503・engine停止514・回復504・置換505・暫定巻戻し506・古いengine ack507・gateSeq逆行508・合流報告509・期限満了510・証明破棄511・spawn失敗512・spawn再試行513',
 			'不完全報告破棄601回',
 		]) {
 			expect(text).toContain(needle);
