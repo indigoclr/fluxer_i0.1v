@@ -20,6 +20,12 @@ export type LivekitParticipantSnapshot = Readonly<{
 	isMicrophoneEnabled: boolean;
 	isCameraEnabled: boolean;
 	isScreenShareEnabled: boolean;
+	/** Real screen share presenting a picture now: the single
+	 * real-share definition (AudioShareOutput) with muted
+	 * 'live-only', where isScreenShareEnabled is muted 'any'.
+	 * PiP reads this, never the existence flag. Absent on a
+	 * snapshot built before the field existed = not proven. */
+	isScreenSharePresenting?: boolean;
 	isScreenShareAudioEnabled: boolean;
 	/** Audio-only share presenting (no video): streaming UI. */
 	isAudioShareEnabled?: boolean;
