@@ -154,11 +154,15 @@ class GuildCount {
 		this.pending.clear();
 		const socket = GatewaySessions.foregroundConnection.socket;
 		if (!socket) return;
+		// Only a payload the socket actually sent is in flight.
+		// Marking an unsent request (compression failure, send
+		// throw) would suppress re-requests for the whole
+		// in-flight timeout awaiting a reply that cannot come.
+		if (!socket.requestGuildCounts(guildIds)) return;
 		const now = Date.now();
 		for (const guildId of guildIds) {
 			this.inFlight.set(guildId, now);
 		}
-		socket.requestGuildCounts(guildIds);
 	}
 }
 
