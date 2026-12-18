@@ -22,6 +22,13 @@ class SavedMessages {
 	isLoadingMore = false;
 	cursor: string | null = null;
 	private fetchGeneration = 0;
+	// Gateway saves, removals and channel deletes that land
+	// while a page is in flight: the page snapshot may predate
+	// them, so settling it must neither lose a save nor
+	// resurrect a removal (the Bookmarks store's rule).
+	private addedWhileLoading: Array<Message> = [];
+	private removedWhileLoading = new Set<string>();
+	private removedChannelsWhileLoading = new Set<string>();
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -48,16 +55,30 @@ class SavedMessages {
 
 	handleFetchPending(): number {
 		this.isLoadingMore = true;
+		this.addedWhileLoading = [];
+		this.removedWhileLoading.clear();
+		this.removedChannelsWhileLoading.clear();
 		this.fetchGeneration++;
 		return this.fetchGeneration;
 	}
 
+	private clearWhileLoading(): void {
+		this.addedWhileLoading = [];
+		this.removedWhileLoading.clear();
+		this.removedChannelsWhileLoading.clear();
+	}
+
 	fetchSuccess(requestId: number, entries: ReadonlyArray<SavedMessageEntry>, append: boolean): void {
 		if (requestId !== this.fetchGeneration) return;
-		const available = entries
+		const live = entries.filter(
+			(entry) =>
+				!this.removedWhileLoading.has(entry.messageId) &&
+				!this.removedChannelsWhileLoading.has(entry.channelId),
+		);
+		const available = live
 			.filter((entry) => entry.status === 'available' && entry.message)
 			.map((entry) => entry.message!);
-		const missing = entries
+		const missing = live
 			.filter((entry) => entry.status === 'missing_permissions' || entry.message === null)
 			.map((entry) => entry.toMissingEntry());
 		if (append) {
@@ -72,20 +93,28 @@ class SavedMessages {
 				...missing.filter((entry) => !knownMissingIds.has(entry.id)),
 			];
 		} else {
-			this.savedMessages = available.sort(byIdDescending);
-			this.missingSavedMessages = missing;
+			const addedIds = new Set(this.addedWhileLoading.map((message) => message.id));
+			this.savedMessages = [
+				...this.addedWhileLoading,
+				...available.filter((message) => !addedIds.has(message.id)),
+			].sort(byIdDescending);
+			this.missingSavedMessages = missing.filter((entry) => !addedIds.has(entry.messageId));
 		}
+		// Pagination follows the page as served, not the live
+		// remainder, or a removal mid-flight would end the list.
 		if (entries.length > 0) {
 			this.cursor = entries[entries.length - 1].messageId;
 		}
 		this.hasMore = entries.length === SAVED_MESSAGES_PAGE_SIZE;
 		this.isLoadingMore = false;
 		this.fetched = true;
+		this.clearWhileLoading();
 	}
 
 	fetchError(requestId: number, append: boolean): void {
 		if (requestId !== this.fetchGeneration) return;
 		this.isLoadingMore = false;
+		this.clearWhileLoading();
 		if (append) return;
 		this.reset();
 	}
@@ -97,6 +126,7 @@ class SavedMessages {
 	}
 
 	private invalidate(): void {
+		this.clearWhileLoading();
 		this.fetched = false;
 		this.hasMore = true;
 		this.isLoadingMore = false;
@@ -114,6 +144,10 @@ class SavedMessages {
 	}
 
 	handleChannelDelete(channel: Channel): void {
+		if (this.isLoadingMore) {
+			this.removedChannelsWhileLoading.add(channel.id);
+			this.addedWhileLoading = this.addedWhileLoading.filter((message) => message.channelId !== channel.id);
+		}
 		this.savedMessages = this.savedMessages.filter((message) => message.channelId !== channel.id);
 		this.missingSavedMessages = this.missingSavedMessages.filter((entry) => entry.channelId !== channel.id);
 	}
@@ -129,13 +163,32 @@ class SavedMessages {
 	}
 
 	handleMessageDelete(messageId: string): void {
-		this.savedMessages = this.savedMessages.filter((message) => message.id !== messageId);
-		this.missingSavedMessages = this.missingSavedMessages.filter((entry) => entry.id !== messageId);
+		this.handleMessagesDelete([messageId]);
+	}
+
+	handleMessagesDelete(messageIds: ReadonlyArray<string>): void {
+		const deleted = new Set(messageIds);
+		if (this.isLoadingMore) {
+			for (const messageId of deleted) this.removedWhileLoading.add(messageId);
+			this.addedWhileLoading = this.addedWhileLoading.filter((message) => !deleted.has(message.id));
+		}
+		this.savedMessages = this.savedMessages.filter((message) => !deleted.has(message.id));
+		this.missingSavedMessages = this.missingSavedMessages.filter((entry) => !deleted.has(entry.id));
 	}
 
 	handleMessageCreate(message: WireMessage): void {
+		const record = new Message(message, {missingReactions: 'preserve'});
+		if (this.isLoadingMore) {
+			this.removedWhileLoading.delete(message.id);
+			this.addedWhileLoading = [
+				record,
+				...this.addedWhileLoading.filter((added) => added.id !== message.id),
+			];
+		}
 		this.missingSavedMessages = this.missingSavedMessages.filter((entry) => entry.id !== message.id);
-		this.savedMessages = [new Message(message, {missingReactions: 'preserve'}), ...this.savedMessages];
+		// Exactly-once: a save already in the list (its page
+		// landed first) is replaced, never duplicated.
+		this.savedMessages = [record, ...this.savedMessages.filter((saved) => saved.id !== message.id)];
 	}
 
 	handleMessageReactionChange(messageId: string): void {
