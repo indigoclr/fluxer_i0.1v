@@ -139,3 +139,26 @@ describe('DeferredProfileSave retry backoff', () => {
 		expect(saver.pending).not.toBeNull();
 	});
 });
+
+describe('DeferredProfileSave reentrant schedule', () => {
+	it('an edit scheduled from inside persist is not wiped by the outer success', () => {
+		vi.useFakeTimers();
+		const persisted: Array<number> = [];
+		let saver: DeferredProfileSave<{revision: number}>;
+		saver = new DeferredProfileSave<{revision: number}>({
+			delayMs: 100, maxWaitMs: 30_000,
+			persist: (profile) => {
+				persisted.push(profile.revision);
+				if (profile.revision === 1) saver.schedule({revision: 2});
+				return profile;
+			},
+		});
+		saver.schedule({revision: 1});
+		vi.advanceTimersByTime(100);
+		expect(persisted).toEqual([1]);
+		expect(saver.pending).toEqual({revision: 2});
+		vi.advanceTimersByTime(100);
+		expect(persisted).toEqual([1, 2]);
+		expect(saver.pending).toBeNull();
+	});
+});
