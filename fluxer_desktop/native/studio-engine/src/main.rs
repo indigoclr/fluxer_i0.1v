@@ -924,8 +924,38 @@ fn read_command_line(
     }
 }
 
+/// Early CLI exits that must never fall through to `serve()`:
+/// `--help`/`--version` (and short forms) print and exit 0, and
+/// any other unrecognised first argument is a usage error
+/// (exit 2) instead of silently starting the JSON-lines server
+/// and hanging a terminal caller. `None` (no argument),
+/// `scan` and `list-audio` return `None` here and keep their
+/// existing paths; the Electron spawner passes no arguments.
+fn early_cli_exit(arg: Option<&str>) -> Option<(i32, String)> {
+    const USAGE: &str = "usage: studio-engine [--help | --version | scan <path-to-vst3> | list-audio]\n\
+        With no arguments, serves JSON-lines commands on stdin \
+        (configure, activity, open-editor, ping, shutdown); \
+        events are JSON lines on stderr.";
+    match arg {
+        None | Some("scan" | "list-audio") => None,
+        Some("--help" | "-h" | "help") => Some((0, USAGE.to_string())),
+        Some("--version" | "-V" | "version") => {
+            Some((0, format!("studio-engine {}", env!("CARGO_PKG_VERSION"))))
+        }
+        Some(other) => Some((2, format!("unknown argument: {other}\n{USAGE}"))),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some((code, message)) = early_cli_exit(args.get(1).map(String::as_str)) {
+        if code == 0 {
+            println!("{message}");
+        } else {
+            eprintln!("{message}");
+        }
+        std::process::exit(code);
+    }
     if args.get(1).map(String::as_str) == Some("scan") {
         std::process::exit(scan_main(args.get(2).map(String::as_str)));
     }
@@ -6879,6 +6909,29 @@ fn process_chain(chain: &mut [ChainSlot], block: &mut [f32], meters_visible: boo
 #[cfg(test)]
 mod editor_slot_tests {
     use super::*;
+
+    #[test]
+    fn early_cli_exit_never_falls_through_to_serve() {
+        // Existing paths keep serving / scanning / listing.
+        assert_eq!(early_cli_exit(None), None);
+        assert_eq!(early_cli_exit(Some("scan")), None);
+        assert_eq!(early_cli_exit(Some("list-audio")), None);
+        // Help and version print and exit 0.
+        for arg in ["--help", "-h", "help"] {
+            let (code, message) = early_cli_exit(Some(arg)).unwrap();
+            assert_eq!(code, 0, "{arg}");
+            assert!(message.contains("usage: studio-engine"), "{arg}: {message}");
+        }
+        for arg in ["--version", "-V", "version"] {
+            let (code, message) = early_cli_exit(Some(arg)).unwrap();
+            assert_eq!(code, 0, "{arg}");
+            assert_eq!(message, format!("studio-engine {}", env!("CARGO_PKG_VERSION")));
+        }
+        // Unknown arguments are a usage error, never serve().
+        let (code, message) = early_cli_exit(Some("--bogus")).unwrap();
+        assert_eq!(code, 2);
+        assert!(message.contains("unknown argument: --bogus"), "{message}");
+    }
 
     fn slot(id: &str) -> config::SlotConfig {
         config::SlotConfig {
