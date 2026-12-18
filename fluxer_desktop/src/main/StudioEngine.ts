@@ -293,6 +293,27 @@ export interface StudioEngineLatencyDiagnostics {
 	readonly identityRefusalOther?: number;
 	readonly identityRefusalLastKind?: string;
 	readonly identityRefusalLastErrorCode?: string;
+	/** Identity-probe sub-stages + engine-held fixed fader/send values and measured send peak (diagnostics only). */
+	readonly identityProbeOk?: number;
+	readonly identityProbeSyncFallback?: number;
+	readonly identityProbeOpenProcess?: number;
+	readonly identityProbeWait?: number;
+	readonly identityProbeExitCode?: number;
+	readonly identityProbeProcessTimes?: number;
+	readonly identityProbeCreationMissing?: number;
+	readonly identityProbeImageQuery?: number;
+	readonly identityProbeImageMissing?: number;
+	readonly identityProbeOwnPidMissing?: number;
+	readonly identityProbeNoSnapshot?: number;
+	readonly fixedFaderGainDb?: number;
+	readonly fixedSendGainDb?: number;
+	readonly fixedSendEffectiveGainDb?: number;
+	readonly busFaderGainDb?: number;
+	readonly fixedSendRecentPeakDb?: number;
+	readonly fixedSendPeakDb?: number;
+	readonly identityProbeLastStage?: string;
+	readonly fixedStripMuted?: boolean;
+	readonly additionalToBus?: boolean;
 	readonly hopPeaks?: unknown;
 	readonly pcmWriterDroppedBlocks?: number;
 	readonly pcmWriterDroppedBytes?: number;
@@ -498,6 +519,27 @@ export interface StudioSuppressionState {
 	readonly identityRefusalOther?: number;
 	readonly identityRefusalLastKind?: string;
 	readonly identityRefusalLastErrorCode?: string;
+	/** Identity-probe sub-stages + engine-held fixed fader/send values and measured send peak (diagnostics only). */
+	readonly identityProbeOk?: number;
+	readonly identityProbeSyncFallback?: number;
+	readonly identityProbeOpenProcess?: number;
+	readonly identityProbeWait?: number;
+	readonly identityProbeExitCode?: number;
+	readonly identityProbeProcessTimes?: number;
+	readonly identityProbeCreationMissing?: number;
+	readonly identityProbeImageQuery?: number;
+	readonly identityProbeImageMissing?: number;
+	readonly identityProbeOwnPidMissing?: number;
+	readonly identityProbeNoSnapshot?: number;
+	readonly fixedFaderGainDb?: number;
+	readonly fixedSendGainDb?: number;
+	readonly fixedSendEffectiveGainDb?: number;
+	readonly busFaderGainDb?: number;
+	readonly fixedSendRecentPeakDb?: number;
+	readonly fixedSendPeakDb?: number;
+	readonly identityProbeLastStage?: string;
+	readonly fixedStripMuted?: boolean;
+	readonly additionalToBus?: boolean;
 	readonly hopPeaks?: unknown;
 	readonly pcmWriterDroppedBlocks?: number;
 	readonly pcmWriterDroppedBytes?: number;
@@ -2841,12 +2883,38 @@ function parseSeparationFields(raw: Record<string, unknown>): Record<string, unk
 		'identityRefusals', 'identityRefusalNotSelected', 'identityRefusalExited',
 		'identityRefusalPidReused', 'identityRefusalOwnTree', 'identityRefusalUnverified',
 		'identityRefusalNameMismatch', 'identityRefusalNameMissing', 'identityRefusalOther',
+		'identityProbeOk',
+		'identityProbeSyncFallback',
+		'identityProbeOpenProcess',
+		'identityProbeWait',
+		'identityProbeExitCode',
+		'identityProbeProcessTimes',
+		'identityProbeCreationMissing',
+		'identityProbeImageQuery',
+		'identityProbeImageMissing',
+		'identityProbeOwnPidMissing',
+		'identityProbeNoSnapshot',
 	] as const) {
 		const value = parseSuppressionCount(raw[field]);
 		if (value != null) out[field] = value;
 	}
-	for (const field of ['identityRefusalLastKind', 'identityRefusalLastErrorCode'] as const) {
+	for (const field of ['identityRefusalLastKind', 'identityRefusalLastErrorCode', 'identityProbeLastStage'] as const) {
 		if (typeof raw[field] === 'string') out[field] = raw[field];
+	}
+	// Engine-held fader/send values (dB, may be negative) and
+	// route/mute flags: absence stays absent.
+	for (const field of [
+		'fixedFaderGainDb',
+		'fixedSendGainDb',
+		'fixedSendEffectiveGainDb',
+		'busFaderGainDb',
+		'fixedSendRecentPeakDb',
+		'fixedSendPeakDb',
+	] as const) {
+		if (typeof raw[field] === 'number' && Number.isFinite(raw[field])) out[field] = raw[field];
+	}
+	for (const field of ['fixedStripMuted', 'additionalToBus'] as const) {
+		if (typeof raw[field] === 'boolean') out[field] = raw[field];
 	}
 	return out;
 }
@@ -6911,6 +6979,26 @@ export class StudioEngine {
 					identityRefusalOther: event.identityRefusalOther,
 					identityRefusalLastKind: event.identityRefusalLastKind,
 					identityRefusalLastErrorCode: event.identityRefusalLastErrorCode,
+					identityProbeOk: event.identityProbeOk,
+					identityProbeSyncFallback: event.identityProbeSyncFallback,
+					identityProbeOpenProcess: event.identityProbeOpenProcess,
+					identityProbeWait: event.identityProbeWait,
+					identityProbeExitCode: event.identityProbeExitCode,
+					identityProbeProcessTimes: event.identityProbeProcessTimes,
+					identityProbeCreationMissing: event.identityProbeCreationMissing,
+					identityProbeImageQuery: event.identityProbeImageQuery,
+					identityProbeImageMissing: event.identityProbeImageMissing,
+					identityProbeOwnPidMissing: event.identityProbeOwnPidMissing,
+					identityProbeNoSnapshot: event.identityProbeNoSnapshot,
+					identityProbeLastStage: event.identityProbeLastStage,
+					fixedFaderGainDb: event.fixedFaderGainDb,
+					fixedSendGainDb: event.fixedSendGainDb,
+					fixedSendEffectiveGainDb: event.fixedSendEffectiveGainDb,
+					busFaderGainDb: event.busFaderGainDb,
+					fixedSendRecentPeakDb: event.fixedSendRecentPeakDb,
+					fixedSendPeakDb: event.fixedSendPeakDb,
+					fixedStripMuted: event.fixedStripMuted,
+					additionalToBus: event.additionalToBus,
 					audioShareProofStopEvents: proofCounters.proofStops,
 					audioShareProofEpisode: proofCounters.episode,
 					suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
@@ -7396,6 +7484,26 @@ export class StudioEngine {
 						identityRefusalOther: event.identityRefusalOther,
 						identityRefusalLastKind: event.identityRefusalLastKind,
 						identityRefusalLastErrorCode: event.identityRefusalLastErrorCode,
+						identityProbeOk: event.identityProbeOk,
+						identityProbeSyncFallback: event.identityProbeSyncFallback,
+						identityProbeOpenProcess: event.identityProbeOpenProcess,
+						identityProbeWait: event.identityProbeWait,
+						identityProbeExitCode: event.identityProbeExitCode,
+						identityProbeProcessTimes: event.identityProbeProcessTimes,
+						identityProbeCreationMissing: event.identityProbeCreationMissing,
+						identityProbeImageQuery: event.identityProbeImageQuery,
+						identityProbeImageMissing: event.identityProbeImageMissing,
+						identityProbeOwnPidMissing: event.identityProbeOwnPidMissing,
+						identityProbeNoSnapshot: event.identityProbeNoSnapshot,
+						identityProbeLastStage: event.identityProbeLastStage,
+						fixedFaderGainDb: event.fixedFaderGainDb,
+						fixedSendGainDb: event.fixedSendGainDb,
+						fixedSendEffectiveGainDb: event.fixedSendEffectiveGainDb,
+						busFaderGainDb: event.busFaderGainDb,
+						fixedSendRecentPeakDb: event.fixedSendRecentPeakDb,
+						fixedSendPeakDb: event.fixedSendPeakDb,
+						fixedStripMuted: event.fixedStripMuted,
+						additionalToBus: event.additionalToBus,
 						audioShareProofStopEvents: proofCounters.proofStops,
 						audioShareProofEpisode: proofCounters.episode,
 						suppressionReportEmittedAtMs: event.suppressionReportEmittedAtMs,
