@@ -101,6 +101,19 @@ class Invites {
 	channelFetchStatus: Map<string, FetchStatus> = new Map();
 	guildInviteCache: Map<string, Array<Invite>> = new Map();
 	guildFetchStatus: Map<string, FetchStatus> = new Map();
+	// List-fetch ownership, as for the single-invite fetch
+	// above: only the latest request issued for a channel or
+	// guild may settle it, and a create, delete or
+	// channel/guild delete retires any in-flight snapshot
+	// that may predate it (resetting a pending scope to idle
+	// so an open tab refetches). The counter never rewinds,
+	// so ids cannot collide across a reset. Channel and
+	// guild lists overlap without a recorded channel->guild
+	// link, so settling one kind retires the other kind's
+	// in-flight fetch and reconciles its settled cache.
+	private fetchCounter = 0;
+	private currentChannelFetch = new Map<string, number>();
+	private currentGuildFetch = new Map<string, number>();
 	private expiryTimers: Map<string, NodeJS.Timeout> = new Map();
 	private previews: Map<string, StoredPreview> = readStoredPreviews();
 
@@ -234,6 +247,27 @@ class Invites {
 		this.channelFetchStatus = new Map();
 		this.guildInviteCache = new Map();
 		this.guildFetchStatus = new Map();
+		this.currentChannelFetch.clear();
+		this.currentGuildFetch.clear();
+	}
+
+	private retireChannelFetch(channelId: string): void {
+		if (!this.currentChannelFetch.delete(channelId)) return;
+		if (this.channelFetchStatus.get(channelId) === 'pending') {
+			this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'idle');
+		}
+	}
+
+	private retireGuildFetch(guildId: string): void {
+		if (!this.currentGuildFetch.delete(guildId)) return;
+		if (this.guildFetchStatus.get(guildId) === 'pending') {
+			this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'idle');
+		}
+	}
+
+	private retireAllListFetches(): void {
+		for (const channelId of [...this.currentChannelFetch.keys()]) this.retireChannelFetch(channelId);
+		for (const guildId of [...this.currentGuildFetch.keys()]) this.retireGuildFetch(guildId);
 	}
 
 	dropFailedInviteSlots(): void {
@@ -310,49 +344,125 @@ class Invites {
 			throw error;
 		}
 	});
-	handleChannelInvitesFetchPending = action((channelId: string): void => {
+
+	// Other-side cache reconciliation: settling one kind
+	// with an authoritative list contradicts the other
+	// kind's settled cache wherever they overlap, and the
+	// other tab would keep showing the stale slice because
+	// its status stays success. Invites carry their
+	// channel (and guild) ids, so the overlap is exact:
+	// a channel list replaces that channel's slice of
+	// every guild cache (adding the fresh guild invites
+	// only to their own guild's cache, and never creating
+	// a partial guild list), while a guild list replaces
+	// the whole channel cache of each channel it
+	// identifies or that previously held this guild's
+	// invites, settling those channels as the guild list
+	// is complete for them.
+	private reconcileGuildCachesFromChannel(channelId: string, alive: Array<Invite>): void {
+		const next = new Map<string, Array<Invite>>();
+		for (const [guildId, list] of this.guildInviteCache) {
+			const kept = list.filter((invite) => invite.channel.id !== channelId);
+			const fresh = alive.filter((invite) => isGuildInvite(invite) && invite.guild.id === guildId);
+			next.set(guildId, [...kept, ...fresh]);
+		}
+		this.guildInviteCache = next;
+	}
+
+	private reconcileChannelCachesFromGuild(guildId: string, alive: Array<Invite>): void {
+		const nextCache = new Map(this.channelInviteCache);
+		const nextStatus = new Map(this.channelFetchStatus);
+		const channelIds = new Set<string>();
+		for (const invite of alive) channelIds.add(invite.channel.id);
+		for (const [channelId, list] of this.channelInviteCache) {
+			if (list.some((invite) => isGuildInvite(invite) && invite.guild.id === guildId)) {
+				channelIds.add(channelId);
+			}
+		}
+		for (const channelId of channelIds) {
+			nextCache.set(
+				channelId,
+				alive.filter((invite) => invite.channel.id === channelId),
+			);
+			nextStatus.set(channelId, 'success');
+		}
+		this.channelInviteCache = nextCache;
+		this.channelFetchStatus = nextStatus;
+	}
+
+	handleChannelInvitesFetchPending = action((channelId: string): number => {
+		const requestId = ++this.fetchCounter;
+		this.currentChannelFetch.set(channelId, requestId);
 		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'pending');
+		return requestId;
 	});
 	handleChannelInvitesFetchSuccess = action(
-		(channelId: string, invites: Array<Invite>, target: InstanceHTTPTarget): void => {
-			const merged = unionByCode(this.channelInviteCache.get(channelId) ?? [], invites);
-			const alive = this.filterAliveAll(merged, target);
+		(channelId: string, requestId: number, invites: Array<Invite>, target: InstanceHTTPTarget): void => {
+			if (this.currentChannelFetch.get(channelId) !== requestId) return;
+			this.currentChannelFetch.delete(channelId);
+			for (const guildId of [...this.currentGuildFetch.keys()]) this.retireGuildFetch(guildId);
+			// The fetched list is authoritative: a create or
+			// delete during the fetch retired it above, so
+			// unioning the old cache back in would only keep
+			// invites the server no longer lists.
+			const alive = this.filterAliveAll(unionByCode([], invites), target);
 			this.channelInviteCache = new Map(this.channelInviteCache).set(channelId, alive);
 			this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'success');
+			this.reconcileGuildCachesFromChannel(channelId, alive);
 		},
 	);
-	handleChannelInvitesFetchError = action((channelId: string): void => {
+	handleChannelInvitesFetchError = action((channelId: string, requestId: number): void => {
+		if (this.currentChannelFetch.get(channelId) !== requestId) return;
+		this.currentChannelFetch.delete(channelId);
 		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'error');
 	});
-	handleGuildInvitesFetchPending = action((guildId: string): void => {
+	handleGuildInvitesFetchPending = action((guildId: string): number => {
+		const requestId = ++this.fetchCounter;
+		this.currentGuildFetch.set(guildId, requestId);
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'pending');
+		return requestId;
 	});
 	handleGuildInvitesFetchSuccess = action(
-		(guildId: string, invites: Array<Invite>, target: InstanceHTTPTarget): void => {
-			const merged = unionByCode(this.guildInviteCache.get(guildId) ?? [], invites);
-			const alive = this.filterAliveAll(merged, target);
+		(guildId: string, requestId: number, invites: Array<Invite>, target: InstanceHTTPTarget): void => {
+			if (this.currentGuildFetch.get(guildId) !== requestId) return;
+			this.currentGuildFetch.delete(guildId);
+			for (const channelId of [...this.currentChannelFetch.keys()]) this.retireChannelFetch(channelId);
+			const alive = this.filterAliveAll(unionByCode([], invites), target);
 			this.guildInviteCache = new Map(this.guildInviteCache).set(guildId, alive);
 			this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'success');
+			this.reconcileChannelCachesFromGuild(guildId, alive);
 		},
 	);
-	handleGuildInvitesFetchError = action((guildId: string): void => {
+	handleGuildInvitesFetchError = action((guildId: string, requestId: number): void => {
+		if (this.currentGuildFetch.get(guildId) !== requestId) return;
+		this.currentGuildFetch.delete(guildId);
 		this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'error');
 	});
 	handleInviteCreate = action((invite: Invite, target: InstanceHTTPTarget): void => {
 		const alive = this.filterAlive(invite, target);
 		if (alive === null) return;
 		const channelId = alive.channel.id;
+		const channelWasSettled = this.channelFetchStatus.get(channelId) === 'success';
+		this.retireChannelFetch(channelId);
 		this.channelInviteCache = new Map(this.channelInviteCache).set(
 			channelId,
 			withInvite(this.channelInviteCache.get(channelId) ?? [], alive),
 		);
-		this.channelFetchStatus = new Map(this.channelFetchStatus).set(channelId, 'success');
+		// Only an already-fetched list stays settled; a
+		// singleton created before any fetch is not the whole
+		// list, so leave the scope idle for the tab to fetch.
+		this.channelFetchStatus = new Map(this.channelFetchStatus).set(
+			channelId,
+			channelWasSettled ? 'success' : 'idle',
+		);
 		if (isGuildInvite(alive)) {
 			const guildId = alive.guild.id;
+			const guildWasSettled = this.guildFetchStatus.get(guildId) === 'success';
+			this.retireGuildFetch(guildId);
 			const next = new Map(this.guildInviteCache);
 			next.set(guildId, withInvite(this.guildInviteCache.get(guildId) ?? [], alive));
 			this.guildInviteCache = next;
-			this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, 'success');
+			this.guildFetchStatus = new Map(this.guildFetchStatus).set(guildId, guildWasSettled ? 'success' : 'idle');
 		}
 		this.inviteSlots = new Map(this.inviteSlots).set(inviteResourceKey(alive.code, target), {
 			loading: false,
@@ -361,6 +471,28 @@ class Invites {
 		});
 	});
 	handleInviteDelete = action((inviteCode: string, target: InstanceHTTPTarget): void => {
+		// Retire in-flight snapshots that may still contain
+		// this invite: the scopes caching it, or every list
+		// fetch when its scope is not cached yet.
+		const channelScopes = [...this.channelInviteCache.entries()]
+			.filter(([, list]) => list.some((invite) => invite.code === inviteCode))
+			.map(([channelId]) => channelId);
+		const guildScopes = [...this.guildInviteCache.entries()]
+			.filter(([, list]) => list.some((invite) => invite.code === inviteCode))
+			.map(([guildId]) => guildId);
+		// A kind with no cached scope is unidentified, so all
+		// its in-flight fetches are retired: the invite may
+		// sit in a first-load snapshot of either kind.
+		if (channelScopes.length === 0) {
+			for (const channelId of [...this.currentChannelFetch.keys()]) this.retireChannelFetch(channelId);
+		} else {
+			for (const channelId of channelScopes) this.retireChannelFetch(channelId);
+		}
+		if (guildScopes.length === 0) {
+			for (const guildId of [...this.currentGuildFetch.keys()]) this.retireGuildFetch(guildId);
+		} else {
+			for (const guildId of guildScopes) this.retireGuildFetch(guildId);
+		}
 		this.dropTimer(inviteCode, target);
 		const removeFromList = (list: Array<Invite>): Array<Invite> => list.filter((i) => i.code !== inviteCode);
 		const nextChannel = new Map<string, Array<Invite>>();
@@ -377,6 +509,9 @@ class Invites {
 		this.guildInviteCache = nextGuild;
 	});
 	handleChannelDelete = action((channelId: string, target: InstanceHTTPTarget): void => {
+		// No recorded channel->guild link: a guild snapshot in
+		// flight may still list this channel's invites.
+		this.retireAllListFetches();
 		for (const invite of this.channelInviteCache.get(channelId) ?? []) this.dropTimer(invite.code, target);
 		const nextCache = new Map(this.channelInviteCache);
 		nextCache.delete(channelId);
@@ -384,8 +519,19 @@ class Invites {
 		nextStatus.delete(channelId);
 		this.channelInviteCache = nextCache;
 		this.channelFetchStatus = nextStatus;
+		// The guild lists hold the same invites; leaving them
+		// there keeps a deleted channel's invites listed.
+		const nextGuildCache = new Map<string, Array<Invite>>();
+		for (const [guildId, list] of this.guildInviteCache) {
+			nextGuildCache.set(
+				guildId,
+				list.filter((invite) => invite.channel.id !== channelId),
+			);
+		}
+		this.guildInviteCache = nextGuildCache;
 	});
 	handleGuildDelete = action((guildId: string, target: InstanceHTTPTarget): void => {
+		this.retireAllListFetches();
 		for (const invite of this.guildInviteCache.get(guildId) ?? []) this.dropTimer(invite.code, target);
 		const nextCache = new Map(this.guildInviteCache);
 		nextCache.delete(guildId);
@@ -393,6 +539,14 @@ class Invites {
 		nextStatus.delete(guildId);
 		this.guildInviteCache = nextCache;
 		this.guildFetchStatus = nextStatus;
+		const nextChannelCache = new Map<string, Array<Invite>>();
+		for (const [channelId, list] of this.channelInviteCache) {
+			nextChannelCache.set(
+				channelId,
+				list.filter((invite) => !(isGuildInvite(invite) && invite.guild.id === guildId)),
+			);
+		}
+		this.channelInviteCache = nextChannelCache;
 	});
 }
 
