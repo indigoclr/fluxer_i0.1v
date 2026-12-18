@@ -3,6 +3,7 @@
 import {getDesktopTroubleshootingSettings} from '@app/features/devtools/utils/DesktopTroubleshootingUtils';
 import {Logger} from '@app/features/platform/utils/AppLogger';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
+import {getPrimaryLocalScreenShareVideoPublication} from '@app/features/voice/engine/VoiceTrackPublicationUtils';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import SoftwareEncoderWarning from '@app/features/voice/state/SoftwareEncoderWarning';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
@@ -43,7 +44,6 @@ import {
 	type LocalVideoTrack,
 	type ScreenShareCaptureOptions,
 	supportsScalabilityMode,
-	Track,
 	type TrackPublishOptions,
 	type VideoCodec,
 	type VideoEncoding,
@@ -385,7 +385,9 @@ export function getNegotiatedSenderVideoCodec(sender: RTCRtpSender | undefined):
 export function getPublishedScreenShareMaxBitrateBps(
 	participant: LocalParticipant | null | undefined,
 ): number | undefined {
-	const sender = participant?.getTrackPublication(Track.Source.ScreenShare)?.videoTrack?.sender;
+	const sender = participant
+		? getPrimaryLocalScreenShareVideoPublication(participant)?.videoTrack?.sender
+		: undefined;
 	if (!sender) return undefined;
 	let total = 0;
 	for (const encoding of sender.getParameters().encodings ?? []) {
