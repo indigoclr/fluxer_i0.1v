@@ -259,6 +259,16 @@ class Invites {
 		});
 		try {
 			const fetched = await promise;
+			// reset() (account transition) drops the pending entry
+			// while this fetch runs, and a post-reset fetch installs
+			// its own promise under the same key. A completion that
+			// no longer owns the pending entry must not write slots
+			// or previews into the reset store, nor delete the
+			// newer fetch's pending entry; the caller that asked
+			// before the reset still receives its result.
+			if (this.pendingRequests.get(resourceKey) !== promise) {
+				return fetched;
+			}
 			runInAction(() => {
 				const nextPending = new Map(this.pendingRequests);
 				nextPending.delete(resourceKey);
@@ -276,6 +286,9 @@ class Invites {
 			}
 			return fetched;
 		} catch (error) {
+			if (this.pendingRequests.get(resourceKey) !== promise) {
+				throw error;
+			}
 			runInAction(() => {
 				const nextPending = new Map(this.pendingRequests);
 				nextPending.delete(resourceKey);
