@@ -41,6 +41,13 @@ function loadAppBootstrap() {
 
 async function bootstrap(): Promise<void> {
 	startupStage('entry');
+	// Debug error counters from the earliest boot point (2026-12-18
+	// 21:44 JST): counts by error name only, never message text.
+	void loadLazyModule(
+		() => import('@app/features/voice/studio/NonAudioDebugDiagnostics'),
+	)
+		.then((mod) => mod.installDebugErrorCounters())
+		.catch(() => undefined);
 	await whenBootFrameSettled();
 	startupStage('boot-frame-settled');
 	captureAccountHandoffFromLocation();
@@ -72,6 +79,14 @@ async function bootstrap(): Promise<void> {
 	startupStage('runApp-start');
 	await runApp(storageBootstrap);
 	startupStage('runApp-done');
+	// Closed-popup long-term debug recording (2026-12-18 21:42 JST):
+	// lazy-loaded after boot so startup never waits on the debug
+	// surface, and a load failure leaves the app untouched.
+	void loadLazyModule(
+		() => import('@app/features/ui/action_menu/items/AudioDebugMenuSection'),
+	)
+		.then((mod) => mod.startAudioDebugBackgroundRecording())
+		.catch(() => undefined);
 	confirmDesktopLaunch();
 }
 
