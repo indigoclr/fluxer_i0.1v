@@ -754,8 +754,13 @@ describe('C-2 explicit operation binding: new episode -> re-election -> proof th
 			expect(lease.isProvisional(kind, 20)).toBe(false);
 			expect(lease.isDisqualified(kind, 20)).toBe(false);
 			expect(lease.forwardingDecision(primary, kind, 20, LEASE + 122)).toBe('forward');
-			const snap = lease.snapshot(LEASE + 122) as {provisionalProofs: number; provisionalEpisodes: number};
-			expect(snap).toMatchObject({provisionalProofs: 1, provisionalEpisodes: 1});
+			const snap = lease.snapshot(LEASE + 122) as {
+				provisionalProofs: number;
+				provisionalEpisodes: number;
+				provisionalEpisodeEnds: number;
+			};
+			// Proof is a named subset of exactly-once ends.
+			expect(snap).toMatchObject({provisionalProofs: 1, provisionalEpisodes: 1, provisionalEpisodeEnds: 1});
 		},
 	);
 
@@ -773,6 +778,27 @@ describe('C-2 explicit operation binding: new episode -> re-election -> proof th
 		feed(lease, 20, 1, 'accepted', LEASE + 40, 0, 1);
 		expect(lease.isProvisional('voice', 20)).toBe(false);
 		expect(lease.isDisqualified('voice', 20)).toBe(false);
+	});
+
+	it('provisional counters: forget and reconcile ends resolve exactly once, never residue', () => {
+		const snapOf = (lease: PcmConsumerLease, nowMs: number) =>
+			lease.snapshot(nowMs) as {provisionalEpisodes: number; provisionalEpisodeEnds: number};
+
+		const forgotten = disqualify('voice', 20, 1).lease;
+		forgotten.beginExplicitEpisode('voice', 20, 'voice-join', LEASE + 10);
+		expect(snapOf(forgotten, LEASE + 10)).toMatchObject({provisionalEpisodes: 1, provisionalEpisodeEnds: 0});
+		forgotten.forgetWindow(20);
+		expect(forgotten.isProvisional('voice', 20)).toBe(false);
+		expect(snapOf(forgotten, LEASE + 11)).toMatchObject({provisionalEpisodes: 1, provisionalEpisodeEnds: 1});
+		// A second forget cannot recount the same end.
+		forgotten.forgetWindow(20);
+		expect(snapOf(forgotten, LEASE + 12).provisionalEpisodeEnds).toBe(1);
+
+		const reconciled = disqualify('voice', 21, 1).lease;
+		reconciled.beginExplicitEpisode('voice', 21, 'voice-join', LEASE + 10);
+		reconciled.reconcile(activity({}), LEASE + 11);
+		expect(reconciled.isProvisional('voice', 21)).toBe(false);
+		expect(snapOf(reconciled, LEASE + 11)).toMatchObject({provisionalEpisodes: 1, provisionalEpisodeEnds: 1});
 	});
 
 	it('re-election: explicit activity owner displaces promoted standby, named until proof, then bound', () => {
