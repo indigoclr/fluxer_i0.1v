@@ -75,3 +75,19 @@ describe('audio debug summary wiring (capture/engine + scope-pure Discord)', () 
 		expect(text).not.toContain("label: 'Discord受信main'");
 	});
 });
+
+describe('audio debug read deadline terminal (popup close while hung)', () => {
+	it('deadline counts the timeout even after cleanup bumped the generation', () => {
+		const text = source('./AudioDebugMenuSection.tsx');
+		const deadlineAt = text.indexOf('const deadline = window.setTimeout');
+		expect(deadlineAt).toBeGreaterThan(-1);
+		const block = text.slice(deadlineAt, deadlineAt + 900);
+		// The old generation guard returned before counting:
+		// attempts with no terminal for a read hung past close.
+		expect(block).not.toContain('if (own !== generation) return;');
+		expect(block).toContain('timeouts: prev.timeouts + 1');
+		// A superseded timeout counts but must not regress a
+		// reopened popup\'s newer shown state.
+		expect(block).toContain('superseded ? {} :');
+	});
+});
