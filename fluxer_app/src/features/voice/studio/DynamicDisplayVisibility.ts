@@ -51,6 +51,30 @@ function cssVisible(element: HTMLElement): boolean {
 }
 
 /**
+ * Synchronous viewport intersection from the layout rect.
+ * IntersectionObserver only reports asynchronously, so without
+ * this the gate's initial state had to assume "intersecting"
+ * and every off-screen mount reported visible once before the
+ * observer corrected it — a spurious visible transition (and,
+ * if the element unmounted or the debug copy was taken before
+ * the callback, a visible reading for a meter never shown).
+ * Returns true when geometry is unavailable (non-DOM test
+ * doubles), leaving the observer as the only source; a rect
+ * clipped by a scroll container but inside the viewport still
+ * needs the observer's correction, which always follows.
+ */
+function rectIntersectsViewport(element: HTMLElement): boolean {
+	if (typeof element.getBoundingClientRect !== 'function' || typeof window === 'undefined') return true;
+	const width = window.innerWidth;
+	const height = window.innerHeight;
+	if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return true;
+	const rect = element.getBoundingClientRect();
+	return (
+		rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < width && rect.top < height
+	);
+}
+
+/**
  * Observe whether an element is actually on screen: document not
  * hidden (minimized/background), intersecting the viewport (not
  * scrolled away, collapsed to zero area, or stored with display
@@ -73,7 +97,11 @@ export function observeDynamicDisplay(
 	const update = () => {
 		const visible = dynamicDisplayVisible({
 			documentHidden: document.visibilityState === 'hidden',
-			intersecting,
+			// The rect check also covers mutation-driven updates
+			// (ancestor class/style moved the element off-screen
+			// without an intersection threshold crossing the
+			// observer would report).
+			intersecting: intersecting && rectIntersectsViewport(element),
 			cssVisible: cssVisible(element),
 		});
 		if (visible !== last) {
