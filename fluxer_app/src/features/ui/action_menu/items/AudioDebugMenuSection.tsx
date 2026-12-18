@@ -67,6 +67,12 @@ import {
 import {studioWorkletCounterDebugSection} from '@app/features/voice/studio/LatencyDiagnostics';
 import {readStudioEngineStdin} from '@app/features/voice/studio/StudioEngineStdinDiagnostics';
 import {readStudioPcmRouting} from '@app/features/voice/studio/StudioPcmRoutingDiagnostics';
+import {createBackgroundRecorder} from '@app/features/voice/studio/AudioDebugBackgroundRecorder';
+import {
+	getNonAudioDebugDiagnostics,
+	installDebugErrorCounters,
+	refreshDebugStorageEstimate,
+} from '@app/features/voice/studio/NonAudioDebugDiagnostics';
 import {useEffect, useRef, useState} from 'react';
 
 /**
@@ -313,18 +319,14 @@ function useDiagnosticRead(method: 'engineStatus' | 'discordDebugState'): AudioD
 	return state;
 }
 
-function AudioDebugPopup(): React.ReactElement {
-	const [, setTick] = useState(0);
-	const engine = useDiagnosticRead('engineStatus');
-	const discord = useDiagnosticRead('discordDebugState');
-	useEffect(() => {
-		const timer = window.setInterval(() => setTick((value) => value + 1), TICK_MS);
-		return () => window.clearInterval(timer);
-	}, []);
-	// Sampled measurements run only while this popup is
-	// open (2026-12-18 user instruction); closing stops the
-	// timer/observer/listener, counters freeze as evidence.
-	useEffect(() => startAudioDebugSession(), []);
+/** Full counter snapshot text, shared by the popup (1 Hz display)
+ * and the background long-term recorder (60 s, popup closed too,
+ * 2026-12-18 21:42 JST user instruction): one builder, so the
+ * recorded evidence can never drift from what the popup shows. */
+function buildAudioDebugSnapshotText(
+	engine: AudioDebugReadState,
+	discord: AudioDebugReadState,
+): {text: string; formatCostMs: number} {
 	const voice = safeSection('voice', getStudioVoiceSendState).value as
 		| ReturnType<typeof getStudioVoiceSendState>
 		| {readFailed: true};
@@ -398,6 +400,7 @@ function AudioDebugPopup(): React.ReactElement {
 				publisherTransport: MediaEngine.publisherTransport,
 				subscriberTransport: MediaEngine.subscriberTransport,
 				perTrackStats: MediaEngine.perTrackStats,
+				reconnectionCount: MediaEngine.reconnectionCount,
 			}),
 		),
 		{title: '送信状態（全項目）', value: voice},
@@ -470,6 +473,10 @@ function AudioDebugPopup(): React.ReactElement {
 		safeSection('ワークレット計数（経路別 underrun/破棄/再プライム）', studioWorkletCounterDebugSection),
 		safeSection('実効ミュート・デフ', () => getEffectiveAudioState()),
 		safeSection('デバッグ計測（完全性優先）', () => getAudioDebugSessionDiagnostics()),
+		// Non-audio entanglement (2026-12-18 21:44 JST): renderer
+		// errors, visibility, heap, storage pressure — counts and
+		// sizes only, no names/ids/URLs/message text.
+		safeSection('非音声（エラー・可視・ヒープ・ストレージ）', getNonAudioDebugDiagnostics),
 		safeSection('音声共有未評価期限', () =>
 			observeStudioAudioShareNotEvaluated(
 				(engine.snapshot as {suppression?: StudioAudioShareProofState | null} | undefined)?.suppression,
@@ -478,7 +485,7 @@ function AudioDebugPopup(): React.ReactElement {
 		),
 	];
 	const formatStartedAt = performance.now();
-	const liveText = formatAudioDebug({
+	const text = formatAudioDebug({
 				voiceMode: voiceState?.mode ?? 'unknown',
 				voiceReason: voiceState?.reason ?? 'state-read-failed',
 				voicePublishedAtMs: voiceState?.publishedAtMs ?? null,
@@ -519,6 +526,111 @@ function AudioDebugPopup(): React.ReactElement {
 				windowIdentity,
 			});
 	const formatCostMs = performance.now() - formatStartedAt;
+	return {text, formatCostMs};
+}
+
+
+/** Popup-open count: while open, the popup's own 60 s append is
+ * the long-term cadence and the background recorder skips. */
+let audioDebugPopupOpenCount = 0;
+
+async function readDiagnosticOnce(method: 'engineStatus' | 'discordDebugState'): Promise<AudioDebugReadState> {
+	const prev = persistedDiagnosticReads.get(method) ?? INITIAL_READ;
+	const api = (window as unknown as {fluxerStudio?: StudioReadApi}).fluxerStudio;
+	const read = api?.[method];
+	if (typeof read !== 'function') {
+		const next = {...prev, read: 'absent-bridge' as const, absentChecks: prev.absentChecks + 1};
+		persistedDiagnosticReads.set(method, next);
+		return next;
+	}
+	const attempts = prev.attempts + 1;
+	let snapshot: unknown;
+	try {
+		snapshot = await Promise.race([
+			Promise.resolve(read()),
+			new Promise<never>((_resolve, reject) =>
+				window.setTimeout(() => reject(new Error('read-deadline')), READ_DEADLINE_MS),
+			),
+		]);
+	} catch (error) {
+		const timedOut = error instanceof Error && error.message === 'read-deadline';
+		const next: AudioDebugReadState = {
+			...prev,
+			attempts,
+			read: timedOut ? 'timeout' : 'failed',
+			timeouts: prev.timeouts + (timedOut ? 1 : 0),
+			failures: prev.failures + (timedOut ? 0 : 1),
+		};
+		persistedDiagnosticReads.set(method, next);
+		return next;
+	}
+	if (snapshot == null || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+		const next: AudioDebugReadState = {...prev, attempts, read: 'failed', failures: prev.failures + 1};
+		persistedDiagnosticReads.set(method, next);
+		return next;
+	}
+	const next: AudioDebugReadState = {
+		...prev,
+		attempts,
+		read: 'ok',
+		lastReadAtMs: Date.now(),
+		lastReadMonoMs: performance.now(),
+		snapshot,
+	};
+	persistedDiagnosticReads.set(method, next);
+	return next;
+}
+
+let backgroundRecorderStarted = false;
+
+/** Start closed-popup long-term recording (2026-12-18 21:42 JST).
+ * Called once after app boot via lazy import so startup never
+ * waits on the debug surface; failure to load leaves the popup
+ * path untouched. Full snapshot every 60 s, unchanged snapshots
+ * heartbeat-thinned, storage bounds main-side. */
+export function startAudioDebugBackgroundRecording(): void {
+	if (backgroundRecorderStarted) return;
+	backgroundRecorderStarted = true;
+	installDebugErrorCounters();
+	// Sampled measurements (event-loop stall etc.) run from boot,
+	// not only while the popup is open: closed-window stalls are
+	// exactly what the long-term log must be able to name.
+	startAudioDebugSession();
+	const recorder = createBackgroundRecorder({
+		isPopupOpen: () => audioDebugPopupOpenCount > 0,
+		buildSnapshot: async () => {
+			void refreshDebugStorageEstimate();
+			const [engine, discord] = await Promise.all([
+				readDiagnosticOnce('engineStatus'),
+				readDiagnosticOnce('discordDebugState'),
+			]);
+			return buildAudioDebugSnapshotText(engine, discord).text;
+		},
+		append: async (text) =>
+			(await getElectronAPI()?.debugLogAppend?.(text, 'background').catch(() => false)) ?? false,
+	});
+	recorder.start();
+}
+
+function AudioDebugPopup(): React.ReactElement {
+	const [, setTick] = useState(0);
+	const engine = useDiagnosticRead('engineStatus');
+	const discord = useDiagnosticRead('discordDebugState');
+	useEffect(() => {
+		const timer = window.setInterval(() => setTick((value) => value + 1), TICK_MS);
+		return () => window.clearInterval(timer);
+	}, []);
+	// Sampled measurements run only while this popup is
+	// open (2026-12-18 user instruction); closing stops the
+	// timer/observer/listener, counters freeze as evidence.
+	useEffect(() => startAudioDebugSession(), []);
+	useEffect(() => {
+		audioDebugPopupOpenCount += 1;
+		return () => {
+			audioDebugPopupOpenCount -= 1;
+		};
+	}, []);
+	const {text: liveText, formatCostMs} = buildAudioDebugSnapshotText(engine, discord);
 	useEffect(() => {
 		recordAudioDebugFormat(liveText.length, liveText.split('\n').length, formatCostMs);
 	}, [liveText, formatCostMs]);
@@ -538,11 +650,13 @@ function AudioDebugPopup(): React.ReactElement {
 	const liveTextRef = useRef(liveText);
 	liveTextRef.current = liveText;
 	useEffect(() => {
-		const append = (): void => {
-			void getElectronAPI()?.debugLogAppend?.(liveTextRef.current).catch(() => false);
+		// The trigger rides along so the log header can tell the 60 s
+		// cadence (and a stall in it) from an open or a copy.
+		const append = (trigger: 'open' | 'periodic'): void => {
+			void getElectronAPI()?.debugLogAppend?.(liveTextRef.current, trigger).catch(() => false);
 		};
-		append();
-		const timer = window.setInterval(append, 60_000);
+		append('open');
+		const timer = window.setInterval(() => append('periodic'), 60_000);
 		return () => window.clearInterval(timer);
 	}, []);
 	const clearLog = (): void => {
@@ -556,7 +670,7 @@ function AudioDebugPopup(): React.ReactElement {
 		// selectable for manual copy.
 		const own = ++copyGeneration.current;
 		setCopyState('copying');
-		void getElectronAPI()?.debugLogAppend?.(shownText).catch(() => false);
+		void getElectronAPI()?.debugLogAppend?.(shownText, 'copy').catch(() => false);
 		void writeClipboardText(shownText).then(
 			() => { if (own === copyGeneration.current) setCopyState('copied'); },
 			() => { if (own === copyGeneration.current) setCopyState('failed'); },
