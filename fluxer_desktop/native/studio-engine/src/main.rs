@@ -1470,6 +1470,9 @@ fn report_reason_episode(
         })
         .map_or(0, |open| open.suppressed);
     if let Some(stage) = failure.stage {
+        if stage == "target-identity-unverified" {
+            capture::record_identity_probe("own-pid-missing");
+        }
         capture::record_identity_refusal(stage, None);
         events(serde_json::json!({
             "type": "error",
@@ -2473,6 +2476,69 @@ impl HopPeak {
     }
 }
 
+/// Identity-probe stages + fixed-send evidence, inserted into
+/// both suppression reports (counting/values only, never pids
+/// or names). The send fields are what the ENGINE actually
+/// holds -- fader, saved/effective send gain, Bus fader, mute,
+/// whether the additional input also feeds the Bus directly,
+/// and the measured send contribution peak -- so one debug
+/// copy decides pre- versus post-fader (fader down + send
+/// peak down by the same dB = post; fader value not moving =
+/// configure; send silent but Bus loud = additional direct
+/// input or Bus chain tail).
+fn insert_identity_send_diag(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    config: &EngineConfig,
+    fixed_send_recent_peak: f32,
+    fixed_send_peak: f32,
+) {
+    let probe = capture::identity_probe_stats();
+    for (key, index) in [
+        ("identityProbeOk", 0), ("identityProbeSyncFallback", 1),
+        ("identityProbeOpenProcess", 2), ("identityProbeWait", 3),
+        ("identityProbeExitCode", 4), ("identityProbeProcessTimes", 5),
+        ("identityProbeCreationMissing", 6), ("identityProbeImageQuery", 7),
+        ("identityProbeImageMissing", 8), ("identityProbeOwnPidMissing", 9),
+        ("identityProbeNoSnapshot", 10),
+    ] {
+        object.insert(key.into(), probe.by_stage[index].into());
+    }
+    object.insert("identityProbeLastStage".into(), probe.last_failure_stage.into());
+    let bus_id = config.bus_id.as_deref().unwrap_or_default();
+    let send_index = config.routes.iter().position(|route| {
+        route.from_id == "voice-mic" && route.to_id == bus_id && !route.main_output
+    });
+    let db = |peak: f32| if peak > 0.0 { 20.0 * peak.log10() } else { -120.0 };
+    object.insert("fixedFaderGainDb".into(), config.voice_strip.gain_db.into());
+    object.insert("fixedStripMuted".into(), config.voice_strip.muted.into());
+    object.insert(
+        "fixedSendGainDb".into(),
+        send_index.map(|i| config.routes[i].gain_db).unwrap_or(-60.0).into(),
+    );
+    object.insert(
+        "fixedSendEffectiveGainDb".into(),
+        send_index
+            .and_then(|i| config.effective_route_gains().get(i).copied().flatten())
+            .unwrap_or(-60.0)
+            .into(),
+    );
+    object.insert(
+        "busFaderGainDb".into(),
+        config.node_strip(bus_id).map(|strip| strip.gain_db).unwrap_or(0.0).into(),
+    );
+    object.insert(
+        "additionalToBus".into(),
+        config.routes.iter().any(|route| {
+            Some(route.from_id.as_str()) == config.additional_input_id.as_deref()
+                && route.to_id == bus_id
+                && route.enabled
+                && !route.muted
+        }).into(),
+    );
+    object.insert("fixedSendRecentPeakDb".into(), db(fixed_send_recent_peak).into());
+    object.insert("fixedSendPeakDb".into(), db(fixed_send_peak).into());
+}
+
 fn audio_loop(
     shared: Arc<Mutex<Shared>>,
     events: EventSink,
@@ -2597,6 +2663,8 @@ fn audio_loop(
     // can tell fresh proof from a stale or lost report and can
     // count suppression starts, releases and unproven episodes.
     let mut suppressed_peak_max: f32 = 0.0;
+    let mut fixed_send_recent_peak: f32 = 0.0;
+    let mut fixed_send_peak: f32 = 0.0;
     let mut suppressed_episode_peak_max: f32 = 0.0;
     let mut last_suppression_key: Option<String> = None;
     let mut last_suppression_base_key: Option<String> = None;
@@ -4560,6 +4628,8 @@ fn audio_loop(
         // full suppression state so a lost state event heals
         // within a second instead of sticking forever.
         suppressed_peak_max = suppressed_peak_max.max(graph_out.suppressed_peak);
+        fixed_send_recent_peak = fixed_send_recent_peak.max(graph_out.fixed_send_peak);
+        fixed_send_peak = fixed_send_peak.max(graph_out.fixed_send_peak);
         // Two wanted definitions, kept mutually explicit in
         // every report: `audio_share_wanted` here is the
         // engine INTENT (enabled + designated + a live send,
@@ -4659,7 +4729,7 @@ fn audio_loop(
             suppression_unproven_events += unproven;
             prev_suppression_verdict = suppression_verdict;
             suppression_report_seq = suppression_report_seq.wrapping_add(1);
-            events(serde_json::json!({
+            let mut suppression_state = serde_json::json!({
                 "type": "suppression-state",
                 "screenShareDirect": activity.screen_share_audio_direct,
                 "audioShareWanted": audio_share_wanted,
@@ -4753,7 +4823,11 @@ fn audio_loop(
                 "audioShareCeilingPrePeakMax": share_ceiling_pre_peak_max,
                 "suppressionReportEmittedAtMs": epoch_ms_now(),
                 "suppressionReportEmittedMonoMs": monotonic_ms_now(),
-            }));
+            });
+            if let Some(object) = suppression_state.as_object_mut() {
+                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_peak);
+            }
+            events(suppression_state);
         }
         // (busId, leftDb, rightDb, clip) in profile order; JSON is
         // built only when a levels report is actually emitted.
@@ -5069,6 +5143,7 @@ fn audio_loop(
                 object.insert("identityRefusalOther".into(), identity_refusals.by_kind[7].into());
                 object.insert("identityRefusalLastKind".into(), identity_refusals.last_kind.into());
                 object.insert("identityRefusalLastErrorCode".into(), identity_refusals.last_error_code.map(|code| format!("0x{:08x}", code as u32)).unwrap_or_default().into());
+                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_peak);
                 // Zombie re-resolution failure reports: emitted
                 // once per reason episode, same-reason repeats
                 // aggregated as suppressed (never an unbounded
@@ -5087,6 +5162,7 @@ fn audio_loop(
             }
             events(latency_diag);
             suppressed_peak_max = 0.0;
+            fixed_send_recent_peak = 0.0;
             hop_fixed.reset_recent();
             hop_additional.reset_recent();
             hop_bus1.reset_recent();
@@ -5306,24 +5382,59 @@ fn audio_loop(
 fn process_table_for<'a>(
     inputs: impl Iterator<Item = &'a config::CaptureInputConfig>,
 ) -> Vec<config::ProcessInfo> {
+    let inputs: Vec<&config::CaptureInputConfig> = inputs.into_iter().collect();
     if !inputs
-        .into_iter()
+        .iter()
         .any(|input| input.capture_category() == "process")
     {
         return Vec::new();
     }
     #[cfg(windows)]
     {
-        crate::capture_windows::list_processes()
+        let mut processes = crate::capture_windows::list_processes();
+        // Toolhelp rows carry no creation time. Fill the
+        // selected target rows (only those, never the whole
+        // table) with a target-only identity probe taken at
+        // validation time, so resolve_capture_kind can
+        // propagate the expected creation time into the
+        // capture kind and the capture thread's snapshot can
+        // refuse even a same-named pid reuser that appeared
+        // after validation. The probe only fills the row
+        // when the live image still matches the saved name;
+        // otherwise the row stays creation-less and the
+        // snapshot's name check refuses the replacement.
+        for input in &inputs {
+            if input.capture_category() != "process" {
+                continue;
+            }
+            let (Some(target), Some(expected)) = (
+                input.target_process_id,
+                input.target_process_name.as_deref(),
+            ) else {
+                continue;
+            };
+            if let Some(creation) =
+                crate::capture_windows::probe_target_creation_time(target, expected)
+            {
+                if let Some(row) = processes.iter_mut().find(|proc| proc.pid == target) {
+                    row.creation_time = Some(creation);
+                }
+            }
+        }
+        processes
     }
     #[cfg(target_os = "linux")]
     {
         // /proc table: an empty table here refused every Linux
-        // app-output capture as "app not found" (H-1).
+        // app-output capture as "app not found" (H-1). Rows
+        // already carry the /proc start time from the same
+        // stat read as comm.
+        let _ = &inputs;
         crate::capture::list_processes()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
+        let _ = &inputs;
         Vec::new()
     }
 }
@@ -5380,8 +5491,26 @@ fn resolve_capture_kind(
                     config.own_process_id,
                     processes,
                 ) {
+                    // Propagate the validated identity material
+                    // into the capture kind: the capture
+                    // thread's snapshot re-checks the live
+                    // process against the saved name (and the
+                    // validated row's creation/start time when
+                    // the table carried it), so a target that
+                    // exits and whose pid is reused between
+                    // this validation and the snapshot is
+                    // refused terminally instead of being
+                    // adopted as the legitimate identity.
+                    // Both process-loopback selections (mixer
+                    // additional input and designated
+                    // audio-share output) resolve through here.
                     Ok(()) => Ok(CaptureKind::ProcessLoopback {
                         target_process_id: target,
+                        expected_process_name: input.target_process_name.clone(),
+                        expected_creation_time: processes
+                            .iter()
+                            .find(|proc| proc.pid == target)
+                            .and_then(|proc| proc.creation_time),
                     }),
                     Err((code, message)) => {
                         Err(CaptureKindFailure::unresolved(Some(code), message))
@@ -5421,6 +5550,9 @@ fn capture_kind_for(
         Ok(kind) => Some(kind),
         Err(failure) => {
             if let Some(stage) = failure.stage {
+                if stage == "target-identity-unverified" {
+                    capture::record_identity_probe("own-pid-missing");
+                }
                 capture::record_identity_refusal(stage, None);
                 events(serde_json::json!({
                     "type": "error",
@@ -8192,6 +8324,67 @@ mod editor_slot_tests {
     }
 
     #[test]
+    fn process_loopback_kind_carries_validated_identity_material() {
+        // The capture thread's snapshot must re-check against
+        // what validation proved, so resolve propagates the
+        // saved expected name and the validated row's
+        // creation/start time into the kind (both the mixer
+        // additional input and the designated audio-share
+        // output resolve through this same function). Without
+        // the propagation a pid reused between validation and
+        // snapshot was adopted as the legitimate identity.
+        let mut config = EngineConfig::default();
+        config.own_process_id = Some(100);
+        let input = config::CaptureInputConfig {
+            source_id: "additional".into(),
+            input_kind: "wasapi-process-loopback".into(),
+            input_group: Some("process-loopback".into()),
+            device_id: None,
+            target_process_id: Some(200),
+            target_process_name: Some("DAW.exe".into()),
+            channel_pair_start: Some(0),
+            device_name: None,
+        };
+        let processes = vec![
+            config::ProcessInfo {
+                pid: 100,
+                parent_pid: 1,
+                name: "Fluxer.exe".into(),
+                aliases: Vec::new(),
+                creation_time: Some(111),
+            },
+            config::ProcessInfo {
+                pid: 200,
+                parent_pid: 1,
+                name: "DAW.exe".into(),
+                aliases: Vec::new(),
+                creation_time: Some(12_345),
+            },
+        ];
+        assert_eq!(
+            resolve_capture_kind(&input, &config, &processes),
+            Ok(CaptureKind::ProcessLoopback {
+                target_process_id: 200,
+                expected_process_name: Some("DAW.exe".into()),
+                expected_creation_time: Some(12_345),
+            })
+        );
+        // A row without creation material (platform table did
+        // not carry it) propagates None; the snapshot then
+        // gates on the expected name alone, never bare pid.
+        let mut processes = processes;
+        processes[1].creation_time = None;
+        assert_eq!(
+            resolve_capture_kind(&input, &config, &processes),
+            Ok(CaptureKind::ProcessLoopback {
+                target_process_id: 200,
+                expected_process_name: Some("DAW.exe".into()),
+                expected_creation_time: None,
+            })
+        );
+    }
+
+    #[test]
     fn terminal_zombie_reresolve_failure_reports_once_per_reason_episode() {
         // Regression: an unresolved additional kind was
         // re-resolved on every backoff retry and each retry
@@ -8348,6 +8541,7 @@ mod editor_slot_tests {
             parent_pid: 1,
             name: "app".into(),
             aliases: Vec::new(),
+            creation_time: None,
         }];
         for _ in 0..2 {
             assert!(capture_kind_for(&input, &config, &events, &processes, "additional").is_none());
