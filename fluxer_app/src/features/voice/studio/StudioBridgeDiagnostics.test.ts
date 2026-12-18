@@ -1724,7 +1724,7 @@ describe('hop peaks + gate acked evidence (Master level disappearance hops)', ()
 		expect(text).toContain('ホップpeak');
 		expect(text).toContain('固定捕捉 -12.3dB');
 		expect(text).toContain('追加捕捉 -115.0dB');
-		expect(text).toContain('Bus1 -20.0dB');
+		expect(text).toContain('Busストリップ -20.0dB');
 		expect(text).toContain('Masterバス -115.0dB');
 		expect(text).toContain('有音900');
 		expect(text).toContain('bucket[10,20,30,40,50]');
