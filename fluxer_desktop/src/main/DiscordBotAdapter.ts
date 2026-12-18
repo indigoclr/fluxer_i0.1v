@@ -3695,10 +3695,12 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			} else {
 				frame = plcFrame(speaker.lastFrame, speaker.missingTicks);
 			}
-			// Single PLC layer: this tick concealment is the only
-			// PLC. Decode inserts no Opus PLC frames, so a gap the
-			// tick already concealed during the reorder wait is
-			// never lengthened a second time at decode.
+			// Two concealment layers, one timeline: this tick
+			// waveform PLC covers the undecided reorder window;
+			// declared loss later runs libopus PLC at decode
+			// (B-3), credited by concealedCreditFrames below so
+			// a slot the tick already played is generated for
+			// decoder state but never lengthened a second time.
 			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) {
 				receivedPlcFrames += 1;
 				receiveTickPlcFrames += 1;
