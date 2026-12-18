@@ -34,6 +34,8 @@ export class ReadStateAckQueue {
 	private readonly pendingAcks = new Map<string, PendingAck>();
 	private ackFlushTimer: ReturnType<typeof setTimeout> | null = null;
 	private isFlushingAcks = false;
+	private flushPromise: Promise<void> | null = null;
+	private queuedFlushMode: 'due' | 'all' | null = null;
 
 	constructor(private readonly callbacks: AckQueueCallbacks) {}
 
@@ -147,9 +149,62 @@ export class ReadStateAckQueue {
 	}
 
 	async flush(mode: 'due' | 'all'): Promise<void> {
-		if (this.isFlushingAcks) {
-			return;
+		if (this.flushPromise != null) {
+			// A flush requested mid-flight is not covered by the
+			// in-flight pass: it snapshotted its due set before
+			// entries enqueued since, and a 'due' pass never sends
+			// not-yet-due entries a flush('all') caller (bulk ack,
+			// shutdown flush) is waiting on. Queue one follow-up
+			// pass ('all' dominates) and resolve with it, instead
+			// of resolving immediately with acks still pending.
+			if (mode === 'all' || this.queuedFlushMode == null) {
+				this.queuedFlushMode = mode;
+			}
+			return this.flushPromise;
 		}
+		// Publish the promise before the first pass runs, so a
+		// flush requested re-entrantly from a callback queues
+		// behind it instead of starting a concurrent pass.
+		let resolveRun!: () => void;
+		let rejectRun!: (error: unknown) => void;
+		const run = new Promise<void>((resolve, reject) => {
+			resolveRun = resolve;
+			rejectRun = reject;
+		});
+		this.flushPromise = run;
+		void (async (): Promise<void> => {
+			let nextMode: 'due' | 'all' | null = mode;
+			try {
+				while (nextMode != null) {
+					const currentMode = nextMode;
+					nextMode = null;
+					await this.flushOnce(currentMode);
+					nextMode = this.queuedFlushMode;
+					this.queuedFlushMode = null;
+				}
+			} catch (error) {
+				this.queuedFlushMode = null;
+				throw error;
+			} finally {
+				// Clear synchronously with the final queued-mode
+				// check above: a flush arriving after this turn
+				// starts a fresh run instead of queueing behind
+				// a promise that is about to resolve without it.
+				if (this.flushPromise === run) {
+					this.flushPromise = null;
+				}
+			}
+		})().then(resolveRun, rejectRun);
+		try {
+			await run;
+		} finally {
+			if (this.flushPromise === run) {
+				this.flushPromise = null;
+			}
+		}
+	}
+
+	private async flushOnce(mode: 'due' | 'all'): Promise<void> {
 		this.clearAckFlushTimer();
 		this.dropOtherAccountAcks();
 		const now = Date.now();
