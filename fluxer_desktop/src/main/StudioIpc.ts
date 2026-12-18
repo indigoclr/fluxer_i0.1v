@@ -91,13 +91,13 @@ import {ActivityAggregator, IDLE_ACTIVITY, PowerManager, ScreenReportLease, type
 import {forgetKindOwnedCreditLanes, PCM_CREDIT_EXPIRY_MS, PcmCreditGate} from '@electron/studio/PcmCreditGate';
 import {PcmTargetClaim, ShareOnlyVoiceClaim, type PcmHubDestinations, type PcmTargetClaimKind, type PcmTargetClaimResult, type PcmTargetClaimStatus} from '@electron/studio/PcmTargetClaim';
 import {executePcmClaimRecovery, normalizePcmAckOutcome, PcmConsumerLease, type PcmExplicitOperation, type PcmKindActivity, type PcmLeaseEvent} from '@electron/studio/PcmConsumerLease';
-import {Bus2ShareGate, DiscordSendTapCounters, scopedFirstZeroHops} from '@electron/studio/PcmChainDiagnostics';
+import {Bus2ShareGate, DiscordSendTapCounters, EventLoopStallCounters, scopedFirstZeroHops} from '@electron/studio/PcmChainDiagnostics';
 import {DiscordPcmDeferredQueue, handleDeferredDiscordPcmFrame, type DiscordPcmFrameDeps} from '@electron/studio/DiscordPcmDeferredQueue';
 import type {StudioPcmRoutingSnapshot} from '@fluxer/desktop_ipc/src/StudioPcmRoutingContract';
 import type {MasterPcmStamp} from '@electron/studio/MasterPcmStamp';
 import {
 	allInsertSlots, defaultStudioProfile, FIXED_STUDIO_SETTINGS, isBuiltinSlot, type StudioProfile} from '@electron/studio/Types';
-import {app, BrowserWindow, ipcMain} from 'electron';
+import {app, BrowserWindow, ipcMain, powerMonitor} from 'electron';
 
 const logger = createChildLogger('StudioIpc');
 
@@ -386,6 +386,78 @@ function machineLoad(): StudioMachineLoad {
 	} catch {
 		return {cpuPercent: 0, systemCpuPercent: 0, appTreeCpuPercent: 0, mainCpuPercent: 0, memoryPressure01: 0, rssMB: 0};
 	}
+}
+
+/**
+ * Main-process debug evidence for the 音声デバッグ copy (.95:
+ * main forwards every PCM frame and runs the Discord receive
+ * tick, yet no counter watched main itself, its load, or which
+ * main session a long-term log entry came from). Counting
+ * only, read by engineStatus alone: a 100 ms unref timer
+ * (main already wakes per PCM frame in a call), suspend/resume
+ * counts so a sleep is not read as a stall, and the process
+ * start stamp as session identity without an id. The machine
+ * load is the EXISTING sampler's cache with its age, never a
+ * fresh sample here: process.getCPUUsage deltas belong to the
+ * auto-tier sampler and a debug read must not steal its window.
+ */
+const MAIN_STARTED_AT_MS = Math.round(Date.now() - process.uptime() * 1000);
+const MAIN_LOOP_SAMPLE_MS = 100;
+const mainLoopStalls = new EventLoopStallCounters();
+let mainLoopTimer: NodeJS.Timeout | null = null;
+let mainSuspends = 0;
+let mainResumes = 0;
+let mainLastSuspendAtMs: number | null = null;
+let mainLastResumeAtMs: number | null = null;
+
+function ensureMainLoopDebug(): void {
+	if (mainLoopTimer != null) return;
+	let expectedMonoMs = performance.now() + MAIN_LOOP_SAMPLE_MS;
+	mainLoopTimer = setInterval(() => {
+		const nowMonoMs = performance.now();
+		mainLoopStalls.note(nowMonoMs - expectedMonoMs, Date.now());
+		expectedMonoMs = nowMonoMs + MAIN_LOOP_SAMPLE_MS;
+	}, MAIN_LOOP_SAMPLE_MS);
+	mainLoopTimer.unref?.();
+	try {
+		powerMonitor.on('suspend', () => {
+			mainSuspends += 1;
+			mainLastSuspendAtMs = Date.now();
+		});
+		powerMonitor.on('resume', () => {
+			mainResumes += 1;
+			mainLastResumeAtMs = Date.now();
+		});
+	} catch {
+		// No power monitor on this platform: counts stay 0 and
+		// the stall positions still stand on their own.
+	}
+}
+
+function mainProcessDebug(): Record<string, unknown> {
+	const memory = process.memoryUsage();
+	const mb = (bytes: number): number => round1(bytes / (1024 * 1024));
+	return {
+		mainStartedAtMs: MAIN_STARTED_AT_MS,
+		mainUptimeMs: Math.round(process.uptime() * 1000),
+		eventLoop: mainLoopStalls.snapshot(MAIN_LOOP_SAMPLE_MS),
+		suspends: mainSuspends,
+		resumes: mainResumes,
+		lastSuspendAtMs: mainLastSuspendAtMs,
+		lastResumeAtMs: mainLastResumeAtMs,
+		// Cached auto-tier load sample + age (null until the
+		// sampler first runs); memory is read fresh, it has no
+		// delta window to steal.
+		machineLoad: machineLoadCache?.load ?? null,
+		machineLoadAgeMs: machineLoadCache == null ? null : Math.max(0, Date.now() - machineLoadCache.at),
+		memoryRssMb: mb(memory.rss),
+		memoryHeapUsedMb: mb(memory.heapUsed),
+		memoryHeapTotalMb: mb(memory.heapTotal),
+		memoryExternalMb: mb(memory.external),
+		systemMemoryTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
+		systemMemoryFreeMb: Math.round(os.freemem() / (1024 * 1024)),
+		cpuCores: os.cpus().length,
+	};
 }
 
 let registered = false;
@@ -2536,6 +2608,7 @@ function clearBlacklistForSlot(slotId: string): {profile: StudioProfile; cleared
 export function registerStudioIpcHandlers(): void {
 	if (registered) return;
 	registered = true;
+	ensureMainLoopDebug();
 	const dataBase = (): string => {
 		const configured = getConfiguredUserDataPaths();
 		if (configured == null) throw new Error('User data path is not configured yet');
@@ -4163,6 +4236,10 @@ export function registerStudioIpcHandlers(): void {
 				voiceStatus: discord.voiceStatus,
 			},
 			pcmClaimRecovery: pcmConsumerLease.recoveryStateForWindow(event.sender.id, leaseNowMs()),
+			// Main loop stalls / load cache / memory / session
+			// stamp (see ensureMainLoopDebug): the debug popup
+			// dumps this body, settings ignore the field.
+			mainProcess: mainProcessDebug(),
 		};
 	});
 	ipcMain.handle(STUDIO_IPC_CHANNELS.openEditor, (_event, raw: unknown) => {
