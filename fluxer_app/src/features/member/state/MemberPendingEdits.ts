@@ -100,7 +100,16 @@ class MemberPendingEdits {
 			} catch (error) {
 				if (this.sessions.get(key) !== session) return;
 				this.reject(key, session, field);
-				edit.onFailure(error);
+				try {
+					edit.onFailure(error);
+				} catch (onFailureError) {
+					// A throwing failure reporter (modal/logger)
+					// must not wedge the session: escaping here
+					// left running=true forever, so every later
+					// edit queued without ever sending and the
+					// optimistic desired value stuck.
+					console.error('Member pending edit onFailure threw:', onFailureError);
+				}
 				continue;
 			}
 			if (this.sessions.get(key) !== session) return;
