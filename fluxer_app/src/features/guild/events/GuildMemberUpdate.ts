@@ -20,7 +20,7 @@ export interface GuildMemberUpdatePayload extends GuildMemberData {
 export function handleGuildMemberUpdate(data: GuildMemberUpdatePayload, _context: GatewayHandlerContext): void {
 	Users.handleUserUpdate(data.user as User);
 	GuildMembers.handleMemberAdd(data.guild_id, data);
-	MemberPendingEdits.observeEcho(data.guild_id, data.user.id);
+	MemberPendingEdits.observeEcho(data.guild_id, data.user.id, {mute: data.mute, deaf: data.deaf, roles: data.roles});
 	Permission.handleGuildMemberUpdate(data.user.id);
 	GuildReadState.handleGuildMemberUpdate(data.user.id, data.guild_id);
 	Presence.handleGuildMemberUpdate(data.guild_id, data.user.id);
