@@ -561,6 +561,10 @@ const api: ElectronAPI = {
 	autostartIsEnabled: (): Promise<boolean> => ipcRenderer.invoke('autostart-is-enabled'),
 	autostartIsInitialized: (): Promise<boolean> => ipcRenderer.invoke('autostart-is-initialized'),
 	autostartMarkInitialized: (): Promise<void> => ipcRenderer.invoke('autostart-mark-initialized'),
+	debugLogAppend: (text: string): Promise<boolean> => ipcRenderer.invoke('debug-log-append', text),
+	debugLogClear: (): Promise<number> => ipcRenderer.invoke('debug-log-clear'),
+	debugLogStats: (): Promise<{files: number; totalBytes: number; retentionDays: number; maxTotalBytes: number}> =>
+		ipcRenderer.invoke('debug-log-stats'),
 	checkMediaAccess: (type: MediaAccessType): Promise<MediaAccessStatus> =>
 		ipcRenderer.invoke('check-media-access', type),
 	requestMediaAccess: (type: MediaAccessType): Promise<boolean> => ipcRenderer.invoke('request-media-access', type),
