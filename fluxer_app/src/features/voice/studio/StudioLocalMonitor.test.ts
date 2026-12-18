@@ -107,6 +107,8 @@ describe('Discord receive sink proof reporting', () => {
 		// A dropped catch-up chunk counts all of its frames.
 		const big = appendPendingFrame([chunk(9)], chunk(1), 1);
 		expect(big.droppedFrames).toBe(9);
+		// Hop counters are chunk-unit: one dropped chunk.
+		expect(big.droppedChunks).toBe(1);
 		expect(big.pending).toHaveLength(1);
 	});
 });
