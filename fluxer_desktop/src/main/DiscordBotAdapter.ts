@@ -80,7 +80,7 @@ export async function withDiscordJoinTimeout<T>(
 					() => reject(new Error('Discordボイス参加が時間切れになりました。再度参加してください。')),
 					timeoutMs,
 				);
-				timer.unref?.();
+				safeTimerUnref(timer);
 			}),
 		]);
 	} finally {
@@ -105,7 +105,7 @@ export async function withDiscordHistoryTimeout<T>(
 					() => reject(new Error(`Discord history fetch timed out after ${timeoutMs}ms`)),
 					timeoutMs,
 				);
-				timer.unref?.();
+				safeTimerUnref(timer);
 			}),
 		]);
 	} finally {
@@ -580,7 +580,10 @@ export interface DiscordBotState {
 	 * the tick already emitted for that gap), and declared-lost
 	 * frames that could not be concealed (unknown SSRC->user,
 	 * not receiving, deafened). Inserted + skipped + credited
-	 * accounts for every declared-lost frame. */
+	 * (receiveLossConcealmentCreditedFrames) + FEC-recovered/
+	 * skipped + pending-FEC/held-loss levels accounts for
+	 * every declared-lost frame, carryover included (see the
+	 * closure doc below). */
 	readonly receiveLossConcealmentFrames: number;
 	readonly receiveLossConcealmentSkippedFrames: number;
 	/** B6: stall schedule slots forgiven past the retained-debt
@@ -613,7 +616,12 @@ export interface DiscordBotState {
 	 * recovered (mapping arrived, held packets delivered in
 	 * order after a proactive subscribe), and packets whose
 	 * hold expired unmapped (also in receiveUnknownSsrcPackets).
-	 * Held = recovered + expired + currently held. */
+	 * Held + receiveEpisodeCarryoverHeldPackets = recovered +
+	 * expired + receiveHeldPackets (current level; the
+	 * carryover term is packets already held when the
+	 * episode reset; see the closure counters below). Held counts every packet taken into
+	 * the hold path, including SSRC-cap refusals counted
+	 * expired at once. */
 	readonly receiveUnknownSsrcHeldPackets: number;
 	readonly receiveUnknownSsrcRecoveredPackets: number;
 	readonly receiveUnknownSsrcExpiredPackets: number;
@@ -709,10 +717,15 @@ export interface DiscordBotState {
 	readonly receivePacketsOver60ms: number;
 	readonly receivePacketsOtherDuration: number;
 	/** Current speakers by ROUNDED maximum decoded packet
-	 * length, in 20 ms frames (monotonic per timeline, capped
-	 * at 6; 0 = timeline exists but nothing decoded yet, e.g.
-	 * concealment-only). Rounded-3 includes 50-69 ms packets
-	 * and must never be read as observed 60 ms; use
+	 * length THIS EPISODE, in 20 ms frames (monotonic per
+	 * timeline within the episode, capped at 6; 0 = timeline
+	 * exists but nothing decoded yet this episode, e.g.
+	 * concealment-only or a timeline carried over the reset).
+	 * The sizing maximum behind onset/servo is retained
+	 * across the reset (behaviour), but this evidence count
+	 * restarts with the episode counters it is read beside.
+	 * Rounded-3 includes 50-69 ms packets and must never be
+	 * read as observed 60 ms; use
 	 * receiveSpeakersExact60msObserved / receivePackets60ms
 	 * for the exact-length evidence. */
 	readonly receiveSpeakersRoundedMax0Frames: number;
@@ -721,18 +734,22 @@ export interface DiscordBotState {
 	readonly receiveSpeakersRoundedMax3Frames: number;
 	readonly receiveSpeakersRoundedMaxOtherFrames: number;
 	/** Current speakers observed decoding at least one packet
-	 * of EXACTLY 2880 samples/channel (60 ms). */
+	 * of EXACTLY 2880 samples/channel (60 ms) THIS EPISODE. */
 	readonly receiveSpeakersExact60msObserved: number;
 	/** Current SSRCs by RTP timestamp-step length actually
-	 * learned from contiguous packets; unlearned SSRCs still
-	 * carry the 20 ms default and prove nothing. */
+	 * learned from contiguous packets THIS EPISODE; unlearned
+	 * SSRCs still carry the 20 ms default (or a length learned
+	 * before the reset, retained for loss sizing) and prove
+	 * nothing this episode. */
 	readonly receiveRtpUnlearnedSpeakers: number;
 	readonly receiveRtpLearned20msSpeakers: number;
 	readonly receiveRtpLearned40msSpeakers: number;
 	readonly receiveRtpLearned60msSpeakers: number;
 	readonly receiveRtpLearnedOtherSpeakers: number;
 	/** Longest consecutive starved ticks on one started
-	 * speaker timeline (sustained underrun vs one tick PLC). */
+	 * speaker timeline THIS EPISODE (sustained underrun vs
+	 * one tick PLC; a run already starving at the reset
+	 * counts only its post-reset ticks). */
 	readonly receiveMaxMissingTicks: number;
 	readonly receiveTickPlcFrames: number;
 	/** Last PLC step before silence tail, declared-loss PLC,
@@ -760,9 +777,210 @@ export interface DiscordBotState {
 	readonly receiveArrivalGapExcessOver50Ms?: number;
 	readonly receiveArrivalExcessStreak?: number;
 	readonly receiveArrivalExcessStreakMax?: number;
+	/** Stage/cause counters (.91: 60 ms packets, queue gaps
+	 * >100 ms in 73% of packets, lost 0, yet tick PLC 5327
+	 * against 7586 decoded frames; RTP timestamps themselves
+	 * jumped 6375 DTX frames, so the missing timeline was
+	 * absent at the sender/SFU, not lost here — but the queue
+	 * stamp alone could not prove which stage). UDP gaps are
+	 * stamped in onUdpMessage before reorder/decrypt/decode;
+	 * UDP-to-queue buckets measure the synchronous
+	 * reorder+decrypt+decode path; tick PLC is classified
+	 * RETROSPECTIVELY by the next RTP release (DTX timestamp
+	 * jump / declared loss / contiguous = merely late), so a
+	 * future log names the starvation cause uniquely instead
+	 * of by arithmetic. Counters only: no buffer/PLC tuning
+	 * rides on them (06 ruling 2026-12-18, upstream absence
+	 * must be identified before any receive adjustment). */
+	readonly receiveUdpGapsMeasured?: number;
+	readonly receiveUdpGapsOver100Ms?: number;
+	readonly receiveUdpGapsOver300Ms?: number;
+	readonly receiveUdpToQueueMeasured?: number;
+	readonly receiveUdpToQueueOver20Count?: number;
+	readonly receiveUdpToQueueOver50Count?: number;
+	readonly receiveDtxGapEvents?: number;
+	readonly receiveTickPlcRetroDtxFrames?: number;
+	readonly receiveTickPlcRetroLossFrames?: number;
+	readonly receiveTickPlcRetroContiguousFrames?: number;
+	readonly receiveTickPlcRetroUnresolvedFrames?: number;
+	readonly receiveQueueEmptyAtArrivalPackets?: number;
+	readonly receiveTickCatchupTicks?: number;
+	/** Sender-identity counters (06 .91: 60 ms packets with
+	 * ~43% of the timeline absent upstream — is 60 ms a sender
+	 * frame length or 3x20 ms bundling, and where does the
+	 * timeline vanish?). Seq increments and contiguous-seq RTP
+	 * timestamp steps at the UDP socket, datagram size buckets,
+	 * and the decrypted Opus TOC (code, frames per packet,
+	 * per-frame duration: code 3 + 3 frames + 20 ms = bundled,
+	 * code 0 + 60 ms = native 60 ms SILK frame). Stage totals
+	 * UDP Opus -> released -> data -> decoded -> queued beside
+	 * the existing DAVE/decrypt-drop counters cut socket-before
+	 * from decrypt-stage absence. Counts and anonymous totals
+	 * only; no SSRC/user identity. */
+	readonly receiveUdpOpusPackets?: number;
+	readonly receiveQueuedPackets?: number;
+	readonly receiveSeqIncrement1?: number;
+	readonly receiveSeqIncrement2?: number;
+	readonly receiveSeqIncrement3?: number;
+	readonly receiveSeqIncrementOver3?: number;
+	readonly receiveSeqNonPositive?: number;
+	readonly receiveSeqMissingPackets?: number;
+	readonly receiveRtpContiguousTsStep960?: number;
+	readonly receiveRtpContiguousTsStep1920?: number;
+	readonly receiveRtpContiguousTsStep2880?: number;
+	readonly receiveRtpContiguousTsStepOver2880?: number;
+	readonly receiveRtpContiguousTsStepOther?: number;
+	readonly receiveUdpPacketBytesUnder200?: number;
+	readonly receiveUdpPacketBytes200To500?: number;
+	readonly receiveUdpPacketBytesOver500?: number;
+	readonly receiveOpusCode0?: number;
+	readonly receiveOpusCode1?: number;
+	readonly receiveOpusCode2?: number;
+	readonly receiveOpusCode3?: number;
+	readonly receiveOpusFramesPerPacket1?: number;
+	readonly receiveOpusFramesPerPacket2?: number;
+	readonly receiveOpusFramesPerPacket3?: number;
+	readonly receiveOpusFramesPerPacketOther?: number;
+	readonly receiveOpusFrameDuration20Count?: number;
+	readonly receiveOpusFrameDuration60Count?: number;
+	readonly receiveOpusFrameDurationOtherCount?: number;
+	readonly receiveOpusTocUnparsed?: number;
+	readonly receiveDecodedSpeakerCount?: number;
+	/** Counting-completeness closure (06 low, 2026-12-18;
+	 * reset-boundary carryover 2026-12-18): the terms that
+	 * make every stage equation exact within an episode
+	 * instead of arithmetic-by-subtraction, INCLUDING when
+	 * the reset lands with packets/frames still buffered/held in the
+	 * reorder buffer, the unknown-SSRC hold, a speaker queue
+	 * or a pending FEC token.Buffered/held state itself is never
+	 * discarded or re-tuned by the reset (behaviour); the
+	 * carryover counters below name exactly how much of it
+	 * the new episode inherited, so resolution events counted
+	 * in the new episode (release / late / dropped / expired /
+	 * decode / queue / conceal) close against the carryover
+	 * term instead of breaking the equation or being seeded
+	 * into the episode's own UDP/Opus proof counters. UDP:
+	 * receiveUdpPackets = receiveUdpOpusPackets +
+	 * receiveUdpNonOpusPackets (RTCP is a subset of non-Opus;
+	 * carryover packets were counted in the previous
+	 * episode's UDP/Opus, never re-counted here);
+	 * Opus + receiveEpisodeCarryoverPackets = released + late
+	 * + reorderDropped + unknownSsrcExpired +
+	 * receiveDeliverFailedPackets +
+	 * receiveUdpBufferedPackets (reorder + unknown-hold,
+	 * current level). Seq buckets + receiveSeqFirstPackets =
+	 * Opus, and UDP gaps measured = Opus - first (the UDP
+	 * seq/mono anchors restart at the reset, so no phantom
+	 * increment/gap crosses it). Released = data +
+	 * released-unknown/unsubscribed/decrypt-dropped hops +
+	 * receiveNotReceivingPackets (synchronous library data).
+	 * Data = receiveOpusTocPackets +
+	 * receiveDataNoDecoderPackets; TOC = decoded +
+	 * receiveDecodeFailedPackets, and each code/frames/
+	 * duration bucket sum + unparsed = TOC. Decoded =
+	 * queued - fecRecovered +
+	 * receiveQueueDeafenedDroppedPackets +
+	 * receiveQueueFailedPackets (a decoded packet whose
+	 * queueing threw; FEC-recovered PCM queues but is not a
+	 * decoded packet, so it moves neither the decoded-length
+	 * buckets nor the arrival/UDP-to-queue evidence below:
+	 * decoded-length bucket sum = decoded - deafenedDropped
+	 * - queueFailed, arrival gaps measured counts only
+	 * successfully queued decoded packets with a predecessor
+	 * anchor this episode, and UDP-to-queue measured counts
+	 * only successfully queued decoded packets carrying a
+	 * same-episode UDP stamp). Exception paths close the
+	 * same equations: a throw before a packet/frame reaches
+	 * its next stage is counted in that stage's named failure
+	 * term (deliverFailed / queueFailed / concealment or FEC
+	 * skipped), never dropped from both sides and never
+	 * counted in two terms.
+	 * (a FEC token armed before the reset still closes: its
+	 * recovered PCM queues and counts fecRecovered in the
+	 * episode that resolves it). Tick PLC = retro
+	 * DTX/loss/contiguous/unresolved +
+	 * receiveTickPlcRetroPendingFrames (current level;
+	 * pending classification restarts at the reset).
+	 * Declared loss: receiveDeclaredLostFrames +
+	 * receiveEpisodeCarryoverLossFrames =
+	 * receiveLossConcealmentFrames +
+	 * receiveLossConcealmentSkippedFrames +
+	 * receiveLossConcealmentCreditedFrames +
+	 * receiveFecRecoveredFrames + receiveFecSkippedFrames +
+	 * receivePendingFecFrames + receiveHeldLossFrames
+	 * (the last two are current levels: deferred FEC frames
+	 * and declared-lost frames still inside the unknown-SSRC
+	 * hold). receiveArrivalGapsMeasured is the denominator
+	 * of the arrival-gap/excess threshold counts (the
+	 * per-speaker queue anchors restart at the reset).
+	 * Counters only. */
+	readonly receiveUdpNonOpusPackets?: number;
+	readonly receiveUdpBufferedPackets?: number;
+	readonly receiveDeliverFailedPackets?: number;
+	readonly receiveSeqFirstPackets?: number;
+	readonly receiveTickPlcRetroPendingFrames?: number;
+	readonly receiveOpusTocPackets?: number;
+	readonly receiveDataNoDecoderPackets?: number;
+	readonly receiveDecodeFailedPackets?: number;
+	/** Decoder instances (re)built inside a stream data
+	 * handler: after the drop at 50 decode throws with no
+	 * successfully queued packet between them (the streak
+	 * resets only on a successfully queued packet,
+	 * never on decode alone) or after a failed initial
+	 * construction. receiveDecoderRebuildFailures counts
+	 * those constructions throwing; attempts are at most
+	 * one per second per speaker while construction keeps
+	 * failing, and a rebuilt instance must throw on 50
+	 * further packets before it is dropped again, so
+	 * rebuilds are bounded by packets and time, never a
+	 * spin. Initial subscribe-time construction is neither. */
+	readonly receiveDecoderRebuilds?: number;
+	readonly receiveDecoderRebuildFailures?: number;
+	readonly receiveQueueDeafenedDroppedPackets?: number;
+	readonly receiveQueueFailedPackets?: number;
+	readonly receiveNotReceivingPackets?: number;
+	/** Released packets whose hop was unknown-SSRC (the
+	 * receiveUnknownSsrcPackets total also includes held
+	 * packets that expired unreleased, so it cannot close
+	 * the released equation). */
+	readonly receiveReleasedUnknownSsrcPackets?: number;
+	readonly receiveArrivalGapsMeasured?: number;
+	/** Reset-boundary carryover, fixed at the last
+	 * resetReceiveHopCounters: packets buffered/held in
+	 * reorder + unknown-SSRC hold (receiveEpisodeCarryoverPackets, of
+	 * which receiveEpisodeCarryoverHeldPackets were in the
+	 * hold), declared-lost frames held as hold loss + pending
+	 * FEC tokens (receiveEpisodeCarryoverLossFrames), and
+	 * decoded/concealment PCM samples queued in speaker queues
+	 * (receiveEpisodeCarryoverQueuedSamples; its consumption
+	 * counts sink frames in the new episode, gated by the
+	 * playback proof's own decoded/recency legs). */
+	readonly receiveEpisodeCarryoverPackets?: number;
+	readonly receiveEpisodeCarryoverHeldPackets?: number;
+	readonly receiveEpisodeCarryoverLossFrames?: number;
+	readonly receiveEpisodeCarryoverQueuedSamples?: number;
+	/** Declared-lost frames the pacing tick had already
+	 * bridged (concealed credit) when concealment was
+	 * planned: the credited term of the declared-loss
+	 * equation above. Credit earned before a reset and
+	 * applied after it counts here when applied. */
+	readonly receiveLossConcealmentCreditedFrames?: number;
+	/** Current levels: declared-lost frames still inside the
+	 * unknown-SSRC hold, and deferred last-lost frames
+	 * awaiting a FEC carrier. */
+	readonly receiveHeldLossFrames?: number;
+	readonly receivePendingFecFrames?: number;
+	/** Current unknown-SSRC hold level in packets (including
+	 * cap-overflow drops not yet counted expired): the
+	 * held-equation level, and the hold share of
+	 * receiveUdpBufferedPackets. */
+	readonly receiveHeldPackets?: number;
 	readonly receiveLastPacketPeakDb: number;
 	/** B-4 adaptive jitter: current largest per-SSRC reorder window
-	 * and p95 relative transit delay (ms). Window starts at the
+	 * (sizing; transit samples retained across an episode reset)
+	 * and p95 relative transit delay THIS EPISODE (ms; evidence,
+	 * restarted at the reset like the counters it is read beside).
+	 * Window starts at the
 	 * 80 ms default and adapts 30..200 ms from the measured
 	 * distribution once enough timestamped packets exist. */
 	readonly receiveAdaptiveWindowMs: number;
@@ -793,7 +1011,7 @@ export interface DiscordBotState {
 	 * nackRequestsSent stays 0, inbound RTCP-shaped packets
 	 * (PT 200-207) are counted instead of vanishing, and every
 	 * declared-lost frame not recovered by in-band FEC is
-	 * unrecoverable (declaredLost - fecRecovered) — the loss
+	 * unrecoverable (declaredLost + carryoverLoss - fecRecovered) — the loss
 	 * ceiling is concealment, specified at
 	 * DISCORD_RECEIVE_LOSS_CEILING. */
 	readonly receiveNackAvailable: boolean;
@@ -1359,7 +1577,11 @@ export function discordVoiceContractFailureText(failures: ReadonlyArray<string>)
  * davey MediaType.AUDIO is 0 (@snazzah/davey const enum; the
  * package is not a direct dependency, so it is not imported).
  */
-const DAVE_DECRYPT_FIX = Symbol('fluxerDaveDecryptFix');
+// WeakSet markers, never properties on the foreign object: a
+// non-extensible prototype/receiver/speaking object accepted the
+// install but threw on the marker write, so the retry wrapped /
+// registered a second time. WeakSet membership cannot throw.
+const daveDecryptFixInstalledProtos = new WeakSet<object>();
 const DAVE_SILENCE_FRAME = Buffer.from([248, 255, 254]);
 
 interface DaveSessionLike {
@@ -1391,23 +1613,60 @@ export function discordDaveDecryptFixBlockReason(installed: boolean): string | n
 
 export function installDaveDecryptFix(voiceLibLike: Record<string, unknown> | null | undefined): boolean {
 	const ctor = voiceLibLike?.DAVESession as {prototype?: Record<string, unknown>} | undefined;
-	const proto = ctor?.prototype as
-		| (Record<string, unknown> & {[DAVE_DECRYPT_FIX]?: boolean})
-		| undefined;
+	const proto = ctor?.prototype as Record<string, unknown> | undefined;
 	if (proto == null || typeof proto.decrypt !== 'function' || typeof proto.recoverFromInvalidTransition !== 'function') {
 		receiveDaveDecryptFixInstalled = false;
 		return false;
 	}
-	if (proto[DAVE_DECRYPT_FIX] === true) {
+	if (daveDecryptFixInstalledProtos.has(proto)) {
 		receiveDaveDecryptFixInstalled = true;
 		return true;
 	}
-	proto[DAVE_DECRYPT_FIX] = true;
-	proto.decrypt = function (this: DaveSessionLike, packet: Buffer, userId: string): Buffer | null {
-		if (packet.equals(DAVE_SILENCE_FRAME) || this.session == null) return packet;
-		const canDecrypt =
-			this.session.ready === true &&
-			(this.protocolVersion !== 0 || this.session.canPassthrough(userId));
+	const noteDaveDecryptFailure = (self: DaveSessionLike): void => {
+		receiveDaveDecryptFailures += 1;
+		let recoveryWindow = false;
+		try {
+			recoveryWindow = !self.reinitializing && self.pendingTransitions.size === 0;
+		} catch {
+			recoveryWindow = false;
+		}
+		if (!recoveryWindow) return;
+		try {
+			self.consecutiveFailures += 1;
+		} catch {
+			return;
+		}
+		if (self.consecutiveFailures <= self.failureTolerance) return;
+		// Transition 0 is valid (the upstream falsy check
+		// threw here and silenced the session). With no
+		// transition yet, reset the streak instead of
+		// throwing into the UDP handler.
+		if (self.lastTransitionId != null) {
+			receiveDaveRecoveries += 1;
+			try {
+				self.recoverFromInvalidTransition(self.lastTransitionId);
+			} catch {
+				try { self.consecutiveFailures = 0; } catch { /* shape gone */ }
+			}
+		} else {
+			try { self.consecutiveFailures = 0; } catch { /* shape gone */ }
+		}
+	};
+	const decrypt = function (this: DaveSessionLike, packet: Buffer, userId: string): Buffer | null {
+		let canDecrypt: boolean;
+		try {
+			if (packet.equals(DAVE_SILENCE_FRAME) || this.session == null) return packet;
+			canDecrypt =
+				this.session.ready === true &&
+				(this.protocolVersion !== 0 || this.session.canPassthrough(userId));
+		} catch {
+			// Shape/session probe threw: a decrypt failure like
+			// any other (counted, streak/recovery below), never
+			// a throw into the UDP handler and never a silent
+			// permanent drop with no recovery path.
+			noteDaveDecryptFailure(this);
+			return null;
+		}
 		if (!canDecrypt) {
 			// Legacy plain channel keeps its audio; a DAVE channel
 			// whose MLS session is not ready holds encrypted bytes,
@@ -1429,29 +1688,19 @@ export function installDaveDecryptFix(voiceLibLike: Record<string, unknown> | nu
 				this.consecutiveFailures = 0;
 				return packet;
 			}
-			receiveDaveDecryptFailures += 1;
-			if (!this.reinitializing && this.pendingTransitions.size === 0) {
-				this.consecutiveFailures += 1;
-				if (this.consecutiveFailures > this.failureTolerance) {
-					// Transition 0 is valid (the upstream falsy check
-					// threw here and silenced the session). With no
-					// transition yet, reset the streak instead of
-					// throwing into the UDP handler.
-					if (this.lastTransitionId != null) {
-						receiveDaveRecoveries += 1;
-						try {
-							this.recoverFromInvalidTransition(this.lastTransitionId);
-						} catch {
-							this.consecutiveFailures = 0;
-						}
-					} else {
-						this.consecutiveFailures = 0;
-					}
-				}
-			}
+			noteDaveDecryptFailure(this);
 			return null;
 		}
 	};
+	try {
+		// Install first, mark after: a frozen prototype used to
+		// throw out of join/login with the marker already set.
+		proto.decrypt = decrypt;
+		daveDecryptFixInstalledProtos.add(proto);
+	} catch {
+		receiveDaveDecryptFixInstalled = false;
+		return false;
+	}
 	receiveDaveDecryptFixInstalled = true;
 	return true;
 }
@@ -1584,7 +1833,7 @@ export class DiscordMessageMutationGate {
 				operationPromise,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => reject(new DiscordMessageSendTimeoutError()), timeoutMs);
-					timer.unref?.();
+					safeTimerUnref(timer);
 				}),
 			]);
 		} finally {
@@ -2095,6 +2344,11 @@ export function evaluateDiscordReceivePlayback(input: {
 
 function resetReceivePlaybackProof(): void {
 	decodedPcmBytes = 0;
+	// receivedPcmBytes grows in lockstep with receiveSinkFrames
+	// at the sink; resetting one without the other (the call
+	// sites used to zero the bytes separately) would break
+	// that pair at any future unpaired call site.
+	receivedPcmBytes = 0;
 	receiveSinkFrames = 0;
 	lastReceiveSinkAtMs = null;
 	lastDecodedPcmAtMs = null;
@@ -2294,9 +2548,89 @@ let receiveArrivalGapExcessOver300Ms = 0;
 let receiveArrivalGapExcessMaxMs = 0;
 let receiveArrivalGapExcessOver20Ms = 0;
 let receiveArrivalGapExcessOver50Ms = 0;
-let receiveArrivalExcessStreak = 0;
 let receiveArrivalExcessStreakMax = 0;
 let receiveLastPacketPeakDb = -120;
+let receiveUdpGapsMeasured = 0;
+let receiveUdpGapsOver100Ms = 0;
+let receiveUdpGapsOver300Ms = 0;
+let receiveUdpToQueueMeasured = 0;
+let receiveUdpToQueueOver20Count = 0;
+let receiveUdpToQueueOver50Count = 0;
+let receiveDtxGapEvents = 0;
+let receiveTickPlcRetroDtxFrames = 0;
+let receiveTickPlcRetroLossFrames = 0;
+let receiveTickPlcRetroContiguousFrames = 0;
+let receiveTickPlcRetroUnresolvedFrames = 0;
+let receiveQueueEmptyAtArrivalPackets = 0;
+let receiveTickCatchupTicks = 0;
+let receiveUdpOpusPackets = 0;
+let receiveQueuedPackets = 0;
+let receiveSeqIncrement1 = 0;
+let receiveSeqIncrement2 = 0;
+let receiveSeqIncrement3 = 0;
+let receiveSeqIncrementOver3 = 0;
+let receiveSeqNonPositive = 0;
+let receiveSeqMissingPackets = 0;
+let receiveRtpContiguousTsStep960 = 0;
+let receiveRtpContiguousTsStep1920 = 0;
+let receiveRtpContiguousTsStep2880 = 0;
+let receiveRtpContiguousTsStepOver2880 = 0;
+let receiveRtpContiguousTsStepOther = 0;
+let receiveUdpPacketBytesUnder200 = 0;
+let receiveUdpPacketBytes200To500 = 0;
+let receiveUdpPacketBytesOver500 = 0;
+let receiveOpusCode0 = 0;
+let receiveOpusCode1 = 0;
+let receiveOpusCode2 = 0;
+let receiveOpusCode3 = 0;
+let receiveOpusFramesPerPacket1 = 0;
+let receiveOpusFramesPerPacket2 = 0;
+let receiveOpusFramesPerPacket3 = 0;
+let receiveOpusFramesPerPacketOther = 0;
+let receiveOpusFrameDuration20Count = 0;
+let receiveOpusFrameDuration60Count = 0;
+let receiveOpusFrameDurationOtherCount = 0;
+let receiveOpusTocUnparsed = 0;
+let receiveUdpNonOpusPackets = 0;
+let receiveDeliverFailedPackets = 0;
+let receiveSeqFirstPackets = 0;
+let receiveOpusTocPackets = 0;
+let receiveDataNoDecoderPackets = 0;
+let receiveDecodeFailedPackets = 0;
+let receiveDecoderRebuilds = 0;
+let receiveDecoderRebuildFailures = 0;
+let receiveQueueDeafenedDroppedPackets = 0;
+let receiveQueueFailedPackets = 0;
+let receiveSanitizedNonFiniteTotal = 0;
+let receiveSanitizedClippedTotal = 0;
+let receiveNotReceivingPackets = 0;
+let receiveReleasedUnknownSsrcPackets = 0;
+let receiveArrivalGapsMeasured = 0;
+/** Reset-boundary carryover (see state field): fixed at each
+ * resetReceiveHopCounters from the buffered/held state the
+ * new episode inherits; never incremented during an episode. */
+let receiveEpisodeCarryoverPackets = 0;
+let receiveEpisodeCarryoverHeldPackets = 0;
+let receiveEpisodeCarryoverLossFrames = 0;
+let receiveEpisodeCarryoverQueuedSamples = 0;
+let receiveLossConcealmentCreditedFrames = 0;
+/** Episode generation for UDP arrival stamps: a packet
+ * buffered before a reset and delivered after it must not
+ * inherit a pre-reset stamp as a phantom UDP-to-queue stage
+ * duration in the new episode. */
+let receiveEpisodeGeneration = 0;
+/** Stall-forgiven frames already due at the reset instant:
+ * the first tick after the reset subtracts this baseline
+ * once, so slots that fell due before the reset are not
+ * counted as forgiven in the new episode. */
+let receiveStallForgivenCarryoverBaseline = 0;
+/** Monotonic UDP stamp of the packet currently being delivered
+ * synchronously into the library (null outside that call), so
+ * queueReceivedPcm can bucket reorder+decrypt+decode time.
+ * A packet the library delivered asynchronously simply goes
+ * unmeasured; it can never inherit another packet's stamp
+ * because the stamp is cleared in a finally per packet. */
+let receiveDeliveringUdpMonoMs: number | null = null;
 /** B-6 per-speaker diagnostics (see state field). Bounded
  * like every per-user map; episode-reset with hop counters. */
 interface ReceiveSpeakerDiagnostics {
@@ -2411,9 +2745,130 @@ export function resetReceiveHopCounters(): void {
 	receiveArrivalGapExcessMaxMs = 0;
 	receiveArrivalGapExcessOver20Ms = 0;
 	receiveArrivalGapExcessOver50Ms = 0;
-	receiveArrivalExcessStreak = 0;
 	receiveArrivalExcessStreakMax = 0;
 	receiveLastPacketPeakDb = -120;
+	receiveUdpGapsMeasured = 0;
+	receiveUdpGapsOver100Ms = 0;
+	receiveUdpGapsOver300Ms = 0;
+	receiveUdpToQueueMeasured = 0;
+	receiveUdpToQueueOver20Count = 0;
+	receiveUdpToQueueOver50Count = 0;
+	receiveDtxGapEvents = 0;
+	receiveTickPlcRetroDtxFrames = 0;
+	receiveTickPlcRetroLossFrames = 0;
+	receiveTickPlcRetroContiguousFrames = 0;
+	receiveTickPlcRetroUnresolvedFrames = 0;
+	receiveQueueEmptyAtArrivalPackets = 0;
+	receiveTickCatchupTicks = 0;
+	receiveUdpOpusPackets = 0;
+	receiveQueuedPackets = 0;
+	receiveSeqIncrement1 = 0;
+	receiveSeqIncrement2 = 0;
+	receiveSeqIncrement3 = 0;
+	receiveSeqIncrementOver3 = 0;
+	receiveSeqNonPositive = 0;
+	receiveSeqMissingPackets = 0;
+	receiveRtpContiguousTsStep960 = 0;
+	receiveRtpContiguousTsStep1920 = 0;
+	receiveRtpContiguousTsStep2880 = 0;
+	receiveRtpContiguousTsStepOver2880 = 0;
+	receiveRtpContiguousTsStepOther = 0;
+	receiveUdpPacketBytesUnder200 = 0;
+	receiveUdpPacketBytes200To500 = 0;
+	receiveUdpPacketBytesOver500 = 0;
+	receiveOpusCode0 = 0;
+	receiveOpusCode1 = 0;
+	receiveOpusCode2 = 0;
+	receiveOpusCode3 = 0;
+	receiveOpusFramesPerPacket1 = 0;
+	receiveOpusFramesPerPacket2 = 0;
+	receiveOpusFramesPerPacket3 = 0;
+	receiveOpusFramesPerPacketOther = 0;
+	receiveOpusFrameDuration20Count = 0;
+	receiveOpusFrameDuration60Count = 0;
+	receiveOpusFrameDurationOtherCount = 0;
+	receiveOpusTocUnparsed = 0;
+	receiveUdpNonOpusPackets = 0;
+	receiveDeliverFailedPackets = 0;
+	receiveSeqFirstPackets = 0;
+	receiveOpusTocPackets = 0;
+	receiveDataNoDecoderPackets = 0;
+	receiveDecodeFailedPackets = 0;
+	receiveDecoderRebuilds = 0;
+	receiveDecoderRebuildFailures = 0;
+	receiveQueueDeafenedDroppedPackets = 0;
+	receiveQueueFailedPackets = 0;
+	receiveSanitizedNonFiniteTotal = 0;
+	receiveSanitizedClippedTotal = 0;
+	receiveNotReceivingPackets = 0;
+	receiveReleasedUnknownSsrcPackets = 0;
+	receiveArrivalGapsMeasured = 0;
+	receiveLossConcealmentCreditedFrames = 0;
+	receiveDeliveringUdpMonoMs = null;
+	receiveEpisodeGeneration += 1;
+	// Carryover terms: name exactly what the new episode
+	// inherits so every stage equation closes with an
+	// explicit carryover term (see the closure doc on the
+	// state fields). Buffered/held packets, speaker queues,
+	// FEC tokens, reorder expected/gap/learned-length and
+	// tick schedule are behaviour state and stay untouched;
+	// only counting anchors restart (below). Recomputed from
+	// current state at every reset, so a repeated reset
+	// re-names the same inheritance instead of doubling it.
+	receiveEpisodeCarryoverHeldPackets = receiveUnknownSsrcHold.packetCount;
+	receiveEpisodeCarryoverPackets =
+		[...reorderBySsrc.values()].reduce((sum, e) => sum + e.buffer.bufferedCount, 0) +
+		receiveEpisodeCarryoverHeldPackets;
+	receiveEpisodeCarryoverLossFrames =
+		receiveUnknownSsrcHold.lostFrameCount + receiveFecTokens.size;
+	receiveEpisodeCarryoverQueuedSamples = [...receiveSpeakers.values()].reduce(
+		(sum, sp) => sum + sp.buffer.length, 0);
+	// Episode boundary for the per-speaker/per-SSRC counting
+	// anchors too: pending tick PLC belongs to the old
+	// episode's tick counter (reset above), so classifying it
+	// into the new episode would inflate retro past tick PLC;
+	// a stale UDP seq/mono anchor would manufacture a first
+	// gap/increment (and phantom missing packets) across the
+	// boundary; a stale per-speaker queue anchor would
+	// manufacture an arrival gap/excess (and extend an excess
+	// streak) across it; packet-length/learned-length
+	// EVIDENCE restarts while the sizing values behind
+	// onset/servo/loss-sizing stay (behaviour); the starved-
+	// run maximum restarts from the current run length as its
+	// baseline while missingTicks itself (PLC step, retention
+	// drop) stays. Buffered packets and queued PCM themselves
+	// are untouched (counting only, no behaviour change);
+	// they stay visible as receiveUdpBufferedPackets and the
+	// carryover counters above.
+	for (const speaker of receiveSpeakers.values()) {
+		speaker.pendingTickPlcFrames = 0;
+		speaker.lastQueuedMonoMs = null;
+		speaker.lastPacketDurationMs = 0;
+		speaker.arrivalExcessStreak = 0;
+		speaker.episodeMaxPacketFrames = 0;
+		speaker.episodeObservedExact60msPacket = false;
+		speaker.missingTicksBaseline = speaker.missingTicks;
+	}
+	for (const entry of reorderBySsrc.values()) {
+		entry.lastUdpMonoMs = null;
+		entry.lastUdpSeq = null;
+		entry.lastUdpTimestamp = null;
+		entry.buffer.resetLearnedFrameEvidence();
+	}
+	// Tick schedule debt: retained-debt level and forgiven
+	// slots already due at the boundary belong to the old
+	// episode; seed the counting baselines from the live
+	// schedule instead of zeroing them into phantom deferred/
+	// forgiven counts on the first tick after the reset. The
+	// schedule itself (next tick due time) is behaviour and
+	// stays.
+	if (receiveTickTimer != null && receiveNextTickAtMs > 0) {
+		const schedule = receiveStallSchedule(Date.now() - receiveNextTickAtMs);
+		receivePrevRetainedDebtFrames = schedule.retainedDebtFrames;
+		receiveStallForgivenCarryoverBaseline = schedule.forgivenFrames;
+	} else {
+		receiveStallForgivenCarryoverBaseline = 0;
+	}
 }
 /** Renderer cumulative counters (pending drops, worklet
  * underrun/reprimes) never reset on join; the first report
@@ -2579,6 +3034,21 @@ function drainSendBacklogCounted(): number {
 }
 /** Per-speaker receive subscription for the current connection. */
 let subscribeReceiveUser: ((userId: string) => void) | null = null;
+/** Subscribe attempt that can never throw into its caller
+ * (UDP deliver, speaking-start, voice-state, receiving
+ * enable): the closure counts its own subscribe failures;
+ * an escape is named as a deliver error and the caller's
+ * packet/frame accounting proceeds to its named term. */
+export function trySubscribeReceiveUser(
+	userId: string,
+	subscribe: ((userId: string) => void) | null = subscribeReceiveUser,
+): void {
+	try {
+		subscribe?.(userId);
+	} catch {
+		receiveDeliverErrors += 1;
+	}
+}
 /** Decoded receive PCM (interleaved stereo float32 48 kHz) sink:
  * StudioIpc forwards it to the renderer output-device player.
  * Before 2026-12-15 received audio was only byte-counted and
@@ -2870,12 +3340,27 @@ interface ReceiveSpeaker {
 	maxPacketFrames: number;
 	/** At least one packet of exactly 2880 samples/channel. */
 	observedExact60msPacket: boolean;
+	/** Episode-scoped copies of the two fields above for the
+	 * state evidence counts: sizing (onset/servo) reads the
+	 * retained maximum across an episode reset, evidence
+	 * must not claim a packet length the new episode has not
+	 * decoded. Restarted by resetReceiveHopCounters. */
+	episodeMaxPacketFrames: number;
+	episodeObservedExact60msPacket: boolean;
+	/** missingTicks value at the last episode reset: the
+	 * episode starved-run maximum counts only ticks starved
+	 * after the boundary, while missingTicks itself (PLC
+	 * step / retention drop) is behaviour and continues. */
+	missingTicksBaseline: number;
 	/** Monotonic queue time of the previous decoded packet
 	 * and that packet's duration, for gap/excess counters. */
 	lastQueuedMonoMs: number | null;
 	lastPacketDurationMs: number;
 	/** Consecutive excess>50ms arrivals for THIS speaker. */
 	arrivalExcessStreak: number;
+	/** Tick PLC frames emitted since the last RTP release,
+	 * awaiting retrospective cause classification. */
+	pendingTickPlcFrames: number;
 }
 /** Standing frames required before a speaker starts playing. */
 export const RECEIVE_ONSET_PREBUFFER_FRAMES = 2;
@@ -3011,6 +3496,69 @@ export function plcFrame(lastFrame: Float32Array | null, step: number): Float32A
 	return out;
 }
 
+/** Opus TOC (RFC 6716 section 3.1) of one decrypted packet:
+ * config, code, frames per packet and per-frame duration.
+ * This is the only place 60 ms-as-sender-frame (SILK config,
+ * code 0, one 60 ms frame) is distinguishable from 3x20 ms
+ * bundling (code 3, three 20 ms frames); decoded PCM length
+ * is 2880 samples either way. Null on an empty packet. */
+export function parseOpusToc(packet: Uint8Array): {
+	config: number; code: number; frames: number; frameDurationMs: number;
+} | null {
+	if (packet.length === 0) return null;
+	const toc = packet[0] ?? 0;
+	const config = toc >> 3;
+	const code = toc & 0x03;
+	const durations = [
+		10, 20, 40, 60, 10, 20, 40, 60, 10, 20, 40, 60, 10, 20, 10, 20,
+		2.5, 5, 10, 20, 2.5, 5, 10, 20, 2.5, 5, 10, 20, 2.5, 5, 10, 20,
+	];
+	const frames = code === 0 ? 1 : code === 3 ? ((packet[1] ?? 0) & 0x3f) : 2;
+	// RFC 6716: code 3 carries a frame-count byte M >= 1; a
+	// missing/zero count is malformed, not a 0-frame packet
+	// bucketed as code 3 + other + a duration.
+	if (frames === 0) return null;
+	return {config, code, frames, frameDurationMs: durations[config] ?? 0};
+}
+
+function noteReceiveOpusToc(packet: Uint8Array): void {
+	receiveOpusTocPackets += 1;
+	const toc = parseOpusToc(packet);
+	if (toc == null) { receiveOpusTocUnparsed += 1; return; }
+	if (toc.code === 0) receiveOpusCode0 += 1;
+	else if (toc.code === 1) receiveOpusCode1 += 1;
+	else if (toc.code === 2) receiveOpusCode2 += 1;
+	else receiveOpusCode3 += 1;
+	if (toc.frames === 1) receiveOpusFramesPerPacket1 += 1;
+	else if (toc.frames === 2) receiveOpusFramesPerPacket2 += 1;
+	else if (toc.frames === 3) receiveOpusFramesPerPacket3 += 1;
+	else receiveOpusFramesPerPacketOther += 1;
+	if (toc.frameDurationMs === 20) receiveOpusFrameDuration20Count += 1;
+	else if (toc.frameDurationMs === 60) receiveOpusFrameDuration60Count += 1;
+	else receiveOpusFrameDurationOtherCount += 1;
+}
+
+/** One RTP release for a known speaker, BEFORE its packets
+ * decode/queue: classify the tick PLC emitted while waiting
+ * for it (DTX timestamp jump / declared loss / contiguous =
+ * merely late). Counting only; concealment is unchanged. A speaker
+ * already dropped after retention has no timeline to mark;
+ * its pending PLC was counted unresolved at the drop. */
+export function noteReceiveRtpRelease(
+	userId: string,
+	release: {readonly dtxGapFrames: number; readonly lostFrames: number; readonly packets: ReadonlyArray<unknown>},
+): void {
+	if (release.dtxGapFrames > 0) receiveDtxGapEvents += 1;
+	const speaker = receiveSpeakers.get(userId);
+	if (speaker == null || release.packets.length === 0) return;
+	if (speaker.pendingTickPlcFrames > 0) {
+		if (release.dtxGapFrames > 0) receiveTickPlcRetroDtxFrames += speaker.pendingTickPlcFrames;
+		else if (release.lostFrames > 0) receiveTickPlcRetroLossFrames += speaker.pendingTickPlcFrames;
+		else receiveTickPlcRetroContiguousFrames += speaker.pendingTickPlcFrames;
+		speaker.pendingTickPlcFrames = 0;
+	}
+}
+
 /**
  * B-6: mandatory per-speaker sanitize + clip BEFORE the mix
  * sum. One speaker's anomaly must never reach other speakers:
@@ -3059,6 +3607,32 @@ export function sanitizeReceiveSpeakerFrame(
 
 /** Mix one 20 ms frame from every speaker; null when no speaker
  * timeline remains (all dropped after their silence tails). */
+/** A speaker timeline ending without a next release (tail
+ * drop, eviction, deafen/teardown clear) leaves its pending
+ * tick PLC unclassifiable: count it unresolved exactly once
+ * so retro + pending always sums to tick PLC. */
+function flushPendingTickPlc(speaker: ReceiveSpeaker | undefined): void {
+	if (speaker == null) return;
+	receiveTickPlcRetroUnresolvedFrames += speaker.pendingTickPlcFrames;
+	speaker.pendingTickPlcFrames = 0;
+}
+function flushAllPendingTickPlc(): void {
+	for (const speaker of receiveSpeakers.values()) flushPendingTickPlc(speaker);
+}
+
+/** Drop every speaker timeline (deafen / teardown): pending
+ * tick PLC counts unresolved and queued PCM counts as queue-
+ * dropped samples instead of vanishing from every counter
+ * (carryover-queued PCM dropped in a later episode is named
+ * by the carryover term it was inherited under). */
+function clearReceiveSpeakersCounted(): void {
+	flushAllPendingTickPlc();
+	for (const speaker of receiveSpeakers.values()) {
+		receiveQueueDroppedSamples += speaker.buffer.length;
+	}
+	receiveSpeakers.clear();
+}
+
 function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; real: boolean} | null {
 	const mix = new Float32Array(RECEIVE_FRAME_FRAMES * 2);
 	let any = false;
@@ -3128,16 +3702,25 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 			if (speaker.missingTicks < RECEIVE_PLC_FRAMES) {
 				receivedPlcFrames += 1;
 				receiveTickPlcFrames += 1;
+				speaker.pendingTickPlcFrames += 1;
 				if (speaker.missingTicks === RECEIVE_PLC_FRAMES - 1) receiveTickPlcTailFrames += 1;
 			}
 			// B4: this PLC/silence frame already bridges one
 			// timeline slot; credit it against a later declared
 			// loss so insertion does not double-conceal.
 			speaker.concealedCreditFrames = Math.min(25, speaker.concealedCreditFrames + 1);
+			// A run starting after the reset counts from zero:
+			// the baseline only offsets a run that was already
+			// starving at the boundary.
+			if (speaker.missingTicks === 0) speaker.missingTicksBaseline = 0;
 			speaker.missingTicks += 1;
-			if (speaker.missingTicks > receiveMaxMissingTicks) receiveMaxMissingTicks = speaker.missingTicks;
+			const episodeMissingTicks = speaker.missingTicks - speaker.missingTicksBaseline;
+			if (episodeMissingTicks > receiveMaxMissingTicks) {
+				receiveMaxMissingTicks = episodeMissingTicks;
+			}
 			if (speaker.missingTicks > RECEIVE_SPEAKER_RETENTION_TICKS) {
 				receiveSpeakerTailDrops += 1;
+				flushPendingTickPlc(speaker);
 				receiveSpeakers.delete(userId);
 				continue;
 			}
@@ -3154,6 +3737,8 @@ function mixOneReceiveFrame(nowMs: number = Date.now()): {frame: Float32Array; r
 		if (sanitized.peak > diagnostics.peak) diagnostics.peak = sanitized.peak;
 		diagnostics.nonFiniteSamples += sanitized.nonFiniteSamples;
 		diagnostics.clippedSamples += sanitized.clippedSamples;
+		receiveSanitizedNonFiniteTotal += sanitized.nonFiniteSamples;
+		receiveSanitizedClippedTotal += sanitized.clippedSamples;
 		for (let i = 0; i < mix.length; i++) {
 			mix[i] = (mix[i] ?? 0) + (sanitized.samples[i] ?? 0);
 		}
@@ -3184,11 +3769,13 @@ function receiveTick(): void {
 	if (discordBotDeafened()) {
 		// Drop queued receive audio instead of playing it out
 		// after a server/self deafen lands mid-utterance.
-		receiveSpeakers.clear();
+		clearReceiveSpeakersCounted();
 		receiveKeepaliveArmed = false;
 		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 		receiveTickTimer = null;
 		receiveNextTickAtMs = 0;
+		receiveStallForgivenCarryoverBaseline = 0;
+		receivePrevRetainedDebtFrames = 0;
 		return;
 	}
 	const now = Date.now();
@@ -3200,8 +3787,12 @@ function receiveTick(): void {
 	// queue cap already dropped the oldest audio).
 	const schedule = receiveStallSchedule(now - receiveNextTickAtMs);
 	const framesDue = schedule.framesDue;
-	receiveStallForgivenFrames += schedule.forgivenFrames;
-	if (framesDue > 1) receiveCatchupExtraFrames += framesDue - 1;
+	// Forgiven slots already due at an episode reset belong
+	// to the old episode: subtract that baseline once.
+	receiveStallForgivenFrames += Math.max(
+		0, schedule.forgivenFrames - receiveStallForgivenCarryoverBaseline);
+	receiveStallForgivenCarryoverBaseline = 0;
+	if (framesDue > 1) { receiveCatchupExtraFrames += framesDue - 1; receiveTickCatchupTicks += 1; }
 	// Count each deferred frame once: retained debt is a
 	// level repaid over ticks, summing it per tick would
 	// multiply-count the same frames.
@@ -3219,12 +3810,24 @@ function receiveTick(): void {
 	}
 	const frames: Array<Float32Array> = [];
 	let realFrames = 0;
-	for (let i = 0; i < framesDue; i++) {
-		const mixed = mixOneReceiveFrame(now);
-		if (mixed == null) break;
-		frames.push(mixed.frame);
-		// Onset-prebuffer silence is timeline, not proof.
-		if (mixed.real) realFrames += 1;
+	try {
+		for (let i = 0; i < framesDue; i++) {
+			const mixed = mixOneReceiveFrame(now);
+			if (mixed == null) break;
+			frames.push(mixed.frame);
+			// Onset-prebuffer silence is timeline, not proof.
+			if (mixed.real) realFrames += 1;
+		}
+	} catch (error) {
+		// Mix failure: frames already consumed from speaker
+		// queues count sink-dropped by name instead of an
+		// uncaught interval exception with the audio vanished.
+		if (realFrames > 0) receiveSinkDroppedFrames += realFrames;
+		receiveDeliverErrors += 1;
+		noteReceiveSinkFailure(
+			`Discord受信のミックスでエラーが発生しました: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		return;
 	}
 	if (frames.length < framesDue && receiveKeepaliveArmed) {
 		// Silence keepalive (chosen over removing the worklet
@@ -3248,6 +3851,8 @@ function receiveTick(): void {
 		if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 		receiveTickTimer = null;
 		receiveNextTickAtMs = 0;
+		receiveStallForgivenCarryoverBaseline = 0;
+		receivePrevRetainedDebtFrames = 0;
 		return;
 	}
 	let chunk: Float32Array;
@@ -3317,8 +3922,15 @@ let receiveKeepaliveArmed = false;
 
 function ensureReceiveTick(): void {
 	if (receiveTickTimer == null && (receiveSpeakers.size > 0 || receiveKeepaliveArmed)) {
-		receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
-		receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
+		try {
+			receiveNextTickAtMs = Date.now() + RECEIVE_TICK_MS;
+			receiveTickTimer = setInterval(receiveTick, RECEIVE_TICK_MS);
+		} catch {
+			// Timer creation failed: the queued packet stays
+			// counted/queued and the next queue retries arming.
+			receiveTickTimer = null;
+			receiveDeliverErrors += 1;
+		}
 	}
 }
 
@@ -3330,23 +3942,45 @@ export const RECEIVE_MAX_SPEAKERS = 128;
 /** Queue one decoded packet (any frame size) for paced mixing.
  * The per-speaker queue is bounded (drop-oldest at
  * RECEIVE_QUEUE_CAP_FRAMES) so a stalled tick cannot accumulate
- * unbounded audio. */
-export function queueReceivedPcm(userId: string, samples: Float32Array): void {
+ * unbounded audio. `fecRecovered` queues FEC-recovered PCM: it
+ * counts as a queued packet (the decoded equation's queued
+ * term) but is NOT a decoded packet, so it moves neither the
+ * decoded-length buckets, per-speaker decoded diagnostics,
+ * decoded-bytes proof, arrival-gap/excess evidence nor the
+ * UDP-to-queue stage evidence — counting it there inflated
+ * every one of those denominators/numerators by one per FEC
+ * recovery and reset the carrier packet's arrival anchor.
+ * Accounting order is exception-exact: every allocation that
+ * can throw happens before the buffer assignment and before
+ * any counter for this packet moves, so a throw leaves the
+ * packet wholly unqueued for the caller to count in its named
+ * failure term (queueFailed / FEC skipped), never half-counted
+ * in the evidence and missing from the queue (or vice versa). */
+export function queueReceivedPcm(
+	userId: string,
+	samples: Float32Array,
+	options?: {readonly fecRecovered?: boolean},
+): boolean {
+	const fecRecovered = options?.fecRecovered === true;
 	// Deafened Bot: never queue receive audio for playback,
 	// even from a stream that outlived the deafen update.
 	// Proof reads 'deafened', distinct from stall/failure.
-	if (discordBotDeafened()) return;
-	decodedPcmBytes += samples.length * 2;
-	lastDecodedPcmAtMs = Date.now();
+	// FEC PCM is not a decoded packet: its deafened drop is
+	// the FEC frame's skipped term, counted by the caller.
+	if (discordBotDeafened()) {
+		if (!fecRecovered) receiveQueueDeafenedDroppedPackets += 1;
+		return false;
+	}
 	let speaker = receiveSpeakers.get(userId);
 	if (speaker == null) {
 		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
 			const oldest = receiveSpeakers.keys().next().value as string;
 			receiveQueueDroppedSamples += receiveSpeakers.get(oldest)?.buffer.length ?? 0;
 			receiveSpeakerEvictions += 1;
+			flushPendingTickPlc(receiveSpeakers.get(oldest));
 			receiveSpeakers.delete(oldest);
 		}
-		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0, maxPacketFrames: 0, observedExact60msPacket: false, lastQueuedMonoMs: null, lastPacketDurationMs: 0, arrivalExcessStreak: 0};
+		speaker = {buffer: new Float32Array(0), lastFrame: null, missingTicks: 0, started: false, firstQueuedAtMs: Date.now(), concealedCreditFrames: 0, maxPacketFrames: 0, observedExact60msPacket: false, episodeMaxPacketFrames: 0, episodeObservedExact60msPacket: false, missingTicksBaseline: 0, lastQueuedMonoMs: null, lastPacketDurationMs: 0, arrivalExcessStreak: 0, pendingTickPlcFrames: 0};
 		receiveSpeakers.set(userId, speaker);
 	} else {
 		// Real decoded audio ends the gap the tick PLC bridged:
@@ -3360,10 +3994,41 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 		receiveSpeakers.delete(userId);
 		receiveSpeakers.set(userId, speaker);
 	}
-	{
+	// Capture arrival evidence inputs before the append (the
+	// append itself fills the queue the empty-at-arrival test
+	// reads); counters move only after the append succeeds.
+	const queuedMonoMs = performance.now();
+	const prevQueuedMonoMs = speaker.lastQueuedMonoMs;
+	const prevPacketDurationMs = speaker.lastPacketDurationMs;
+	const queueWasEmpty = speaker.buffer.length === 0;
+	const deliveringUdpMonoMs = receiveDeliveringUdpMonoMs;
+	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
+	let nextBuffer: Float32Array;
+	let droppedSamples = 0;
+	if (speaker.buffer.length === 0 && samples.length <= capSamples) {
+		// No quadratic concat copy on the common empty-queue path.
+		nextBuffer = samples;
+	} else {
+		const joined = new Float32Array(speaker.buffer.length + samples.length);
+		joined.set(speaker.buffer);
+		joined.set(samples, speaker.buffer.length);
+		if (joined.length > capSamples) {
+			droppedSamples = joined.length - capSamples;
+			nextBuffer = joined.slice(joined.length - capSamples);
+		} else {
+			nextBuffer = joined;
+		}
+	}
+	speaker.buffer = nextBuffer;
+	receiveQueueDroppedSamples += droppedSamples;
+	receiveQueuedPackets += 1;
+	if (!fecRecovered) {
+		decodedPcmBytes += samples.length * 2;
+		lastDecodedPcmAtMs = Date.now();
 		const samplesPerChannel = Math.floor(samples.length / 2);
 		const pf = receivePacketFrames(samplesPerChannel);
 		if (pf > speaker.maxPacketFrames) speaker.maxPacketFrames = pf;
+		if (pf > speaker.episodeMaxPacketFrames) speaker.episodeMaxPacketFrames = pf;
 		receiveDecodedFrames20ms += samplesPerChannel / RECEIVE_FRAME_FRAMES;
 		// Exact decoded-length buckets: the evidence channel
 		// for the inferred 60 ms claim. Never bucket by the
@@ -3381,18 +4046,33 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 		if (samplesPerChannel === RECEIVE_FRAME_FRAMES * 3) {
 			diag.decodedPackets60ms += 1;
 			speaker.observedExact60msPacket = true;
+			speaker.episodeObservedExact60msPacket = true;
 		}
 		if (pf > diag.roundedMaxPacketFrames) diag.roundedMaxPacketFrames = pf;
-		// Monotonic, not wall clock: a clock step must not
-		// manufacture or erase a queue gap. Excess subtracts
-		// the PRECEDING packet's duration (cadence), so a
-		// 160 ms gap after a 60 ms packet (100 ms excess) is
-		// distinguishable from one after a 20 ms packet
-		// (140 ms excess); cause remains unnamed either way.
-		const queuedMonoMs = performance.now();
-		if (speaker.lastQueuedMonoMs != null) {
-			const gapMs = queuedMonoMs - speaker.lastQueuedMonoMs;
-			const excessMs = gapMs - speaker.lastPacketDurationMs;
+		if (deliveringUdpMonoMs != null) {
+			const stageMs = queuedMonoMs - deliveringUdpMonoMs;
+			receiveUdpToQueueMeasured += 1;
+			if (stageMs > 20) receiveUdpToQueueOver20Count += 1;
+			if (stageMs > 50) receiveUdpToQueueOver50Count += 1;
+		}
+		// Standing depth at arrival: an empty queue on most
+		// packets means no jitter headroom existed to absorb
+		// anything (sparse DTX sender), distinct from a deep
+		// queue the tick failed to drain. Denominator is
+		// receiveArrivalGapsMeasured (same predecessor rule).
+		if (prevQueuedMonoMs != null && queueWasEmpty) {
+			receiveQueueEmptyAtArrivalPackets += 1;
+		}
+		if (prevQueuedMonoMs != null) {
+			receiveArrivalGapsMeasured += 1;
+			// Monotonic, not wall clock: a clock step must not
+			// manufacture or erase a queue gap. Excess subtracts
+			// the PRECEDING packet's duration (cadence), so a
+			// 160 ms gap after a 60 ms packet (100 ms excess) is
+			// distinguishable from one after a 20 ms packet
+			// (140 ms excess); cause remains unnamed either way.
+			const gapMs = queuedMonoMs - prevQueuedMonoMs;
+			const excessMs = gapMs - prevPacketDurationMs;
 			if (gapMs > 100) receiveArrivalGapsOver100Ms += 1;
 			if (gapMs > 300) receiveArrivalGapsOver300Ms += 1;
 			if (excessMs > 20) receiveArrivalGapExcessOver20Ms += 1;
@@ -3401,7 +4081,8 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			if (excessMs > 300) receiveArrivalGapExcessOver300Ms += 1;
 			if (excessMs > receiveArrivalGapExcessMaxMs) receiveArrivalGapExcessMaxMs = excessMs;
 			// Per-speaker streak: a global counter would let
-			// interleaved speakers reset/extend each other.
+			// interleaved speakers reset/extend each other. The
+			// current-streak state field derives from these.
 			if (excessMs > 50) {
 				speaker.arrivalExcessStreak += 1;
 				if (speaker.arrivalExcessStreak > receiveArrivalExcessStreakMax) {
@@ -3410,32 +4091,14 @@ export function queueReceivedPcm(userId: string, samples: Float32Array): void {
 			} else {
 				speaker.arrivalExcessStreak = 0;
 			}
-			receiveArrivalExcessStreak = Math.max(
-				0,
-				...[...receiveSpeakers.values()].map((sp) => sp.arrivalExcessStreak),
-			);
 		}
 		speaker.lastQueuedMonoMs = queuedMonoMs;
 		speaker.lastPacketDurationMs = samplesPerChannel / 48;
 	}
-	const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
-	if (speaker.buffer.length === 0 && samples.length <= capSamples) {
-		// No quadratic concat copy on the common empty-queue path.
-		speaker.buffer = samples;
-	} else {
-		const joined = new Float32Array(speaker.buffer.length + samples.length);
-		joined.set(speaker.buffer);
-		joined.set(samples, speaker.buffer.length);
-		if (joined.length > capSamples) {
-			receiveQueueDroppedSamples += joined.length - capSamples;
-			speaker.buffer = joined.slice(joined.length - capSamples);
-		} else {
-			speaker.buffer = joined;
-		}
-	}
 	speaker.missingTicks = 0;
 	receiveKeepaliveArmed = true;
 	ensureReceiveTick();
+	return true;
 }
 
 /** Queued (not yet played) samples for one speaker; diagnostics/tests. */
@@ -3476,6 +4139,11 @@ export interface ReceiveLossConcealmentPlan {
 	readonly deferred: number;
 	/** Lost frames not covered by credit (inserted+deferred). */
 	readonly remaining: number;
+	/** Lost frames counted concealment-skipped by the plan
+	 * itself (deafened, or an exception before insertion):
+	 * inserted + credited + deferred + skipped = lost, so a
+	 * caller never adds a second skipped term for them. */
+	readonly skipped: number;
 }
 
 export function planReceiveLossConcealment(
@@ -3484,96 +4152,123 @@ export function planReceiveLossConcealment(
 	deferLastFrameForFec: boolean,
 ): ReceiveLossConcealmentPlan {
 	if (!Number.isFinite(lostFrames) || lostFrames <= 0) {
-		return {inserted: 0, credited: 0, deferred: 0, remaining: 0};
+		return {inserted: 0, credited: 0, deferred: 0, remaining: 0, skipped: 0};
 	}
 	const lost = Math.floor(lostFrames);
 	if (discordBotDeafened()) {
 		receiveLossConcealmentSkippedFrames += lost;
-		return {inserted: 0, credited: 0, deferred: 0, remaining: 0};
+		return {inserted: 0, credited: 0, deferred: 0, remaining: 0, skipped: lost};
 	}
-	let speaker = receiveSpeakers.get(userId);
-	if (speaker == null) {
-		while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
-			const oldest = receiveSpeakers.keys().next().value as string;
-			receiveQueueDroppedSamples += receiveSpeakers.get(oldest)?.buffer.length ?? 0;
-			receiveSpeakerEvictions += 1;
-			receiveSpeakers.delete(oldest);
+	// Exception-exact: allocations and PLC generation happen
+	// before any counter/credit for this gap moves, so a throw
+	// counts the whole gap skipped exactly once (credit stays
+	// for a later gap) instead of credited + a caller-added
+	// full-lost skipped term double-counting the credited part.
+	try {
+		let speaker = receiveSpeakers.get(userId);
+		if (speaker == null) {
+			while (receiveSpeakers.size >= RECEIVE_MAX_SPEAKERS) {
+				const oldest = receiveSpeakers.keys().next().value as string;
+				receiveQueueDroppedSamples += receiveSpeakers.get(oldest)?.buffer.length ?? 0;
+				receiveSpeakerEvictions += 1;
+				flushPendingTickPlc(receiveSpeakers.get(oldest));
+				receiveSpeakers.delete(oldest);
+			}
+			// The timeline is already established (packets were
+			// lost from it): no onset prebuffer silence in front
+			// of the concealment, which would lengthen the gap.
+			speaker = {
+				buffer: new Float32Array(0),
+				lastFrame: null,
+				missingTicks: 0,
+				started: true,
+				firstQueuedAtMs: Date.now(),
+				concealedCreditFrames: 0,
+				maxPacketFrames: 0,
+				observedExact60msPacket: false,
+				episodeMaxPacketFrames: 0,
+				episodeObservedExact60msPacket: false,
+				missingTicksBaseline: 0,
+				lastQueuedMonoMs: null,
+				lastPacketDurationMs: 0,
+				arrivalExcessStreak: 0,
+				pendingTickPlcFrames: 0,
+			};
+			receiveSpeakers.set(userId, speaker);
 		}
-		// The timeline is already established (packets were
-		// lost from it): no onset prebuffer silence in front
-		// of the concealment, which would lengthen the gap.
-		speaker = {
-			buffer: new Float32Array(0),
-			lastFrame: null,
-			missingTicks: 0,
-			started: true,
-			firstQueuedAtMs: Date.now(),
-			concealedCreditFrames: 0,
-			maxPacketFrames: 0,
-			observedExact60msPacket: false,
-			lastQueuedMonoMs: null,
-			lastPacketDurationMs: 0,
-			arrivalExcessStreak: 0,
-		};
-		receiveSpeakers.set(userId, speaker);
-	}
-	const credited = Math.min(speaker.concealedCreditFrames, lost);
-	speaker.concealedCreditFrames -= credited;
-	const remaining = lost - credited;
-	// Only the LAST lost frame is recoverable from the next
-	// packet's in-band FEC; earlier frames conceal now, in
-	// order, so a FEC success lands at its exact position.
-	const deferred = deferLastFrameForFec && remaining > 0 ? 1 : 0;
-	const inserted = remaining - deferred;
-	// B-3: declared loss runs the speaker decoder's real libopus
-	// PLC in decode order (the packets behind the gap have not
-	// decoded yet). Credited frames are generated too and then
-	// discarded — the tick already played those slots, but the
-	// decoder state must still advance through them or the next
-	// real packet decodes across a state jump. The deferred FEC
-	// frame is excluded: FEC decode owns that slot. No capable
-	// decoder (not subscribed yet / probe failed / PLC threw) =
-	// waveform fallback, counted by name.
-	const plcWanted = credited + inserted;
-	const opusPlc =
-		plcWanted > 0 && opusPlcCapable !== false
-			? decodeOpusPlcFrames(receiveDecoders.get(userId), plcWanted)
-			: null;
-	// Inserted frames only: credited frames advanced decoder
-	// state but were never played, so they are not PLC output.
-	if (opusPlc != null) receiveOpusPlcFrames += inserted;
-	else if (inserted > 0) receiveOpusPlcFallbackFrames += inserted;
-	if (inserted > 0) {
-		const concealment =
-			opusPlc != null
-				? opusPlc.slice(credited * RECEIVE_FRAME_FRAMES * 2)
-				: new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
-		if (opusPlc == null) {
-			for (let step = 0; step < inserted; step++) {
-				concealment.set(
-					plcFrame(speaker.lastFrame, step),
-					step * RECEIVE_FRAME_FRAMES * 2,
-				);
+		const credited = Math.min(speaker.concealedCreditFrames, lost);
+		const remaining = lost - credited;
+		// Only the LAST lost frame is recoverable from the next
+		// packet's in-band FEC; earlier frames conceal now, in
+		// order, so a FEC success lands at its exact position.
+		const deferred = deferLastFrameForFec && remaining > 0 ? 1 : 0;
+		const inserted = remaining - deferred;
+		// B-3: declared loss runs the speaker decoder's real libopus
+		// PLC in decode order (the packets behind the gap have not
+		// decoded yet). Credited frames are generated too and then
+		// discarded — the tick already played those slots, but the
+		// decoder state must still advance through them or the next
+		// real packet decodes across a state jump. The deferred FEC
+		// frame is excluded: FEC decode owns that slot. No capable
+		// decoder (not subscribed yet / probe failed / PLC threw) =
+		// waveform fallback, counted by name.
+		const plcWanted = credited + inserted;
+		const opusPlc =
+			plcWanted > 0 && opusPlcCapable !== false
+				? decodeOpusPlcFrames(receiveDecoders.get(userId), plcWanted)
+				: null;
+		let nextBuffer: Float32Array | null = null;
+		let droppedSamples = 0;
+		if (inserted > 0) {
+			const concealment =
+				opusPlc != null
+					? opusPlc.slice(credited * RECEIVE_FRAME_FRAMES * 2)
+					: new Float32Array(inserted * RECEIVE_FRAME_FRAMES * 2);
+			if (opusPlc == null) {
+				for (let step = 0; step < inserted; step++) {
+					concealment.set(
+						plcFrame(speaker.lastFrame, step),
+						step * RECEIVE_FRAME_FRAMES * 2,
+					);
+				}
+			}
+			const joined = new Float32Array(speaker.buffer.length + concealment.length);
+			joined.set(speaker.buffer);
+			joined.set(concealment, speaker.buffer.length);
+			const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
+			if (joined.length > capSamples) {
+				droppedSamples = joined.length - capSamples;
+				nextBuffer = joined.slice(joined.length - capSamples);
+			} else {
+				nextBuffer = joined;
 			}
 		}
-		const joined = new Float32Array(speaker.buffer.length + concealment.length);
-		joined.set(speaker.buffer);
-		joined.set(concealment, speaker.buffer.length);
-		const capSamples = RECEIVE_QUEUE_CAP_FRAMES * RECEIVE_FRAME_FRAMES * 2;
-		if (joined.length > capSamples) {
-			receiveQueueDroppedSamples += joined.length - capSamples;
-			speaker.buffer = joined.slice(joined.length - capSamples);
-		} else {
-			speaker.buffer = joined;
+		// Point of no throw: apply credit, buffer and counters.
+		speaker.concealedCreditFrames -= credited;
+		// Credited term of the declared-loss equation: counted
+		// when applied, including credit earned before an
+		// episode reset and applied after it.
+		receiveLossConcealmentCreditedFrames += credited;
+		// Inserted frames only: credited frames advanced decoder
+		// state but were never played, so they are not PLC output.
+		if (opusPlc != null) receiveOpusPlcFrames += inserted;
+		else if (inserted > 0) receiveOpusPlcFallbackFrames += inserted;
+		if (nextBuffer != null) {
+			speaker.buffer = nextBuffer;
+			receiveQueueDroppedSamples += droppedSamples;
+			receiveLossConcealmentFrames += inserted;
+			receivedPlcFrames += inserted;
+			receiveDeclaredLossPlcFrames += inserted;
+			speaker.missingTicks = 0;
+			receiveKeepaliveArmed = true;
+			ensureReceiveTick();
 		}
-		receiveLossConcealmentFrames += inserted;
-		receivedPlcFrames += inserted;
-		receiveDeclaredLossPlcFrames += inserted;
-		speaker.missingTicks = 0;
-		receiveKeepaliveArmed = true;
-		ensureReceiveTick();
+		return {inserted, credited, deferred, remaining, skipped: 0};
+	} catch {
+		receiveLossConcealmentSkippedFrames += lost;
+		receiveDeliverErrors += 1;
+		return {inserted: 0, credited: 0, deferred: 0, remaining: 0, skipped: lost};
 	}
-	return {inserted, credited, deferred, remaining};
 }
 
 export function queueReceiveLossConcealment(userId: string, lostFrames: number): number {
@@ -3591,6 +4286,31 @@ export function queueReceiveLossConcealment(userId: string, lostFrames: number):
  * before that loss is concealed, preserving queue order.
  * The timer bounds the utterance-end case (no next packet).
  */
+// Timer bookkeeping must never strand audio state: a throwing
+// unref/clear (foreign/fake timer shape) used to orphan armed
+// timers before registration or abort per-token isolation.
+function safeTimerUnref(timer: {unref?: () => void} | null | undefined): void {
+	try { timer?.unref?.(); } catch { /* timer still armed */ }
+}
+function safeClearTimeout(timer: ReturnType<typeof setTimeout> | null | undefined): void {
+	try { if (timer != null) clearTimeout(timer); } catch { /* identity guards own firing */ }
+}
+/** One deferred FEC frame to its named term: PLC inserted or
+ * already credited counts PLC. A skipped plan (deafened, or
+ * an exception before insertion) already counted the frame
+ * in receiveLossConcealmentSkippedFrames -- the plan's own
+ * contract is that a caller never adds a second skipped
+ * term, and both terms sit on the same side of the
+ * declared-loss equation, so also counting it
+ * receiveFecSkippedFrames double-counted one frame and
+ * broke that equation by one per skipped FEC resolution.
+ * receiveFecSkippedFrames stays what its definition says:
+ * a deferred frame dropped without concealment (teardown /
+ * not-receiving timer), which never runs a plan. */
+function resolveFecFrameToPlc(userId: string): void {
+	const plan = planReceiveLossConcealment(userId, 1, false);
+	receiveFecPlcFrames += plan.inserted + plan.credited;
+}
 export const RECEIVE_FEC_TOKEN_TIMEOUT_MS = 120;
 const receiveFecTokens = new Map<string, ReturnType<typeof setTimeout> | null>();
 
@@ -3603,16 +4323,27 @@ export function armReceiveFecToken(userId: string): void {
 	// deferred frame; resolve it to PLC first (queue order:
 	// its gap precedes the new one).
 	if (receiveFecTokens.has(userId)) resolveReceiveFecToken(userId, null, null);
+	// Timer first, map second: if timer creation throws, no
+	// token is pending and the caller counts the deferred
+	// frame skipped; the identity guard stops a timer whose
+	// token was already resolved/cleared from counting the
+	// frame a second time.
 	const timer = setTimeout(() => {
+		if (receiveFecTokens.get(userId) !== timer) return;
 		receiveFecTokens.delete(userId);
-		if (receiving) {
-			receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
-		} else {
+		try {
+			if (receiving) {
+				resolveFecFrameToPlc(userId);
+			} else {
+				receiveFecSkippedFrames += 1;
+			}
+		} catch {
 			receiveFecSkippedFrames += 1;
+			receiveDeliverErrors += 1;
 		}
 	}, RECEIVE_FEC_TOKEN_TIMEOUT_MS);
-	timer.unref?.();
 	receiveFecTokens.set(userId, timer);
+	safeTimerUnref(timer);
 }
 
 /**
@@ -3621,7 +4352,11 @@ export function armReceiveFecToken(userId: string): void {
  * position (before the carrier's own decode queues). Any
  * other outcome queues the PLC frame instead, so the
  * timeline length never depends on FEC success. Returns
- * 'none' when no token was pending.
+ * 'none' when no token was pending. Never throws: the token
+ * is removed before resolution, so any exception here used
+ * to vanish the deferred frame from the declared-loss
+ * equation (pending level gone, no recovered/PLC/skipped
+ * term); now it counts FEC-skipped exactly once.
  */
 export function resolveReceiveFecToken(
 	userId: string,
@@ -3630,37 +4365,58 @@ export function resolveReceiveFecToken(
 ): 'recovered' | 'plc' | 'none' {
 	const timer = receiveFecTokens.get(userId);
 	if (timer === undefined) return 'none';
-	if (timer != null) clearTimeout(timer);
+	safeClearTimeout(timer);
 	receiveFecTokens.delete(userId);
-	if (carrierPacket != null && decoder != null) {
-		const fec = tryDecodeOpusFec(decoder, carrierPacket);
-		if (fec.status === 'recovered' && !discordBotDeafened()) {
-			const samples = new Float32Array(Math.floor(fec.pcm.length / 2));
-			for (let i = 0; i < samples.length; i++) {
-				samples[i] = fec.pcm.readInt16LE(i * 2) / 32768;
+	try {
+		if (carrierPacket != null && decoder != null) {
+			const fec = tryDecodeOpusFec(decoder, carrierPacket);
+			if (fec.status === 'recovered' && !discordBotDeafened()) {
+				const samples = new Float32Array(Math.floor(fec.pcm.length / 2));
+				for (let i = 0; i < samples.length; i++) {
+					samples[i] = fec.pcm.readInt16LE(i * 2) / 32768;
+				}
+				if (!queueReceivedPcm(userId, samples, {fecRecovered: true})) {
+					// Deafened race: plan counts it skipped by name.
+					resolveFecFrameToPlc(userId);
+					return 'plc';
+				}
+				receiveFecRecoveredFrames += 1;
+				return 'recovered';
 			}
-			queueReceivedPcm(userId, samples);
-			receiveFecRecoveredFrames += 1;
-			return 'recovered';
+			if (fec.status === 'failed') receiveFecFailedFrames += 1;
 		}
-		if (fec.status === 'failed') receiveFecFailedFrames += 1;
+		resolveFecFrameToPlc(userId);
+		return 'plc';
+	} catch {
+		// Conversion/queue threw: the timeline still gets its
+		// PLC frame (or the plan's named skipped term), never
+		// a 'plc' return with nothing inserted.
+		receiveDeliverErrors += 1;
+		try { resolveFecFrameToPlc(userId); } catch { receiveFecSkippedFrames += 1; }
+		return 'plc';
 	}
-	receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
-	return 'plc';
 }
 
 /** Drop every pending token at teardown. Deferred frames
  * are counted skipped, never concealed into a dead session;
  * with conceal=true (reconnect epoch boundary, speakers and
- * tick survive) they resolve to PLC instead. */
+ * tick survive) they resolve to PLC instead. Per-token
+ * isolation: one token's failure counts it skipped and must
+ * not abort clearing (and counting) the remaining tokens. */
 export function clearReceiveFecTokens(conceal: boolean): void {
 	for (const [userId, timer] of [...receiveFecTokens.entries()]) {
-		if (timer != null) clearTimeout(timer);
+		if (receiveFecTokens.get(userId) !== timer) continue;
+		safeClearTimeout(timer);
 		receiveFecTokens.delete(userId);
-		if (conceal && receiving) {
-			receiveFecPlcFrames += queueReceiveLossConcealment(userId, 1);
-		} else {
+		try {
+			if (conceal && receiving) {
+				resolveFecFrameToPlc(userId);
+			} else {
+				receiveFecSkippedFrames += 1;
+			}
+		} catch {
 			receiveFecSkippedFrames += 1;
+			receiveDeliverErrors += 1;
 		}
 	}
 }
@@ -3772,14 +4528,32 @@ export function scheduleReceiveSubscribeRetry(
 			receiveSubscribeRetryPending.delete(oldest);
 		}
 	}
+	// Timer first, pending/counter after: a timer-creation
+	// throw used to leave the pending slot occupied forever
+	// (blocking every later retry) with a scheduled count for
+	// a timer that never existed.
+	let timer: ReturnType<typeof setTimeout>;
+	try {
+		timer = setTimeout(() => {
+			receiveSubscribeRetryPending.delete(userId);
+			try {
+				if (!isCurrent()) return;
+				receiveStreamResubscribes += 1;
+				subscribe(userId);
+			} catch {
+				// Subscribe closure counts its own failures; an
+				// escape here is named, never an uncaught timer
+				// exception that kills the main process.
+				receiveDeliverErrors += 1;
+			}
+		}, Math.max(0, delayMs));
+	} catch {
+		receiveDeliverErrors += 1;
+		return false;
+	}
 	receiveSubscribeRetryPending.add(userId);
+	safeTimerUnref(timer);
 	receiveSubscribeRetriesScheduled += 1;
-	setTimeout(() => {
-		receiveSubscribeRetryPending.delete(userId);
-		if (!isCurrent()) return;
-		receiveStreamResubscribes += 1;
-		subscribe(userId);
-	}, Math.max(0, delayMs)).unref?.();
 	return true;
 }
 
@@ -4098,6 +4872,19 @@ export class RtpReorderBuffer {
 	learnedFrameSamples(): number | null {
 		return this.frameSamplesLearned ? this.frameSamples : null;
 	}
+
+	/** Episode boundary for the learned-length and jitter
+	 * EVIDENCE only: frameSamples itself (loss sizing), the
+	 * timeline anchors and the transit samples behind the
+	 * adaptive window stay, so behaviour is unchanged; the
+	 * length reads unlearned and jitterP95Ms reads 0 until
+	 * the new episode re-observes them. (The p95 used to
+	 * keep reporting the previous episode's jitter beside
+	 * zeroed episode counters.) */
+	resetLearnedFrameEvidence(): void {
+		this.frameSamplesLearned = false;
+		this.episodeTransitsMs = [];
+	}
 	/** B-2/B-4: timestamp anchor + rolling transit delays
 	 * (arrival - timestamp/48, anchor-relative). RTP timestamp
 	 * origins are random per SSRC and Discord sends the Bot no
@@ -4107,9 +4894,20 @@ export class RtpReorderBuffer {
 	 * the local wall clock, origin-independent. */
 	private anchorTimestamp: number | null = null;
 	private transitsMs: Array<number> = [];
+	/** Transit samples since the last episode reset: the
+	 * jitterP95Ms evidence denominator. transitsMs above is
+	 * the retained sizing distribution for the window. */
+	private episodeTransitsMs: Array<number> = [];
 
 	get bufferedCount(): number {
 		return this.buffered.size;
+	}
+
+	/** Whether this sequence is currently buffered (exception
+	 * accounting in the UDP wrapper: a push that threw after
+	 * buffering must not also fallback-deliver the packet). */
+	hasBuffered(seq: number): boolean {
+		return this.buffered.has(seq % 0x10000);
 	}
 
 	get hasGap(): boolean {
@@ -4130,9 +4928,13 @@ export class RtpReorderBuffer {
 		return rel[Math.min(rel.length - 1, Math.floor(fraction * rel.length))] ?? 0;
 	}
 
-	/** Measured p95 arrival spread for this SSRC (ms). */
+	/** Measured p95 arrival spread for this SSRC THIS EPISODE
+	 * (ms; 0 until this episode has transit samples). */
 	jitterP95Ms(): number {
-		return this.percentileMs(0.95);
+		if (this.episodeTransitsMs.length === 0) return 0;
+		const min = Math.min(...this.episodeTransitsMs);
+		const rel = this.episodeTransitsMs.map((t) => t - min).sort((a, b) => a - b);
+		return rel[Math.min(rel.length - 1, Math.floor(0.95 * rel.length))] ?? 0;
 	}
 
 	/**
@@ -4185,10 +4987,13 @@ export class RtpReorderBuffer {
 			// signed arithmetic approach its ambiguity.
 			this.anchorTimestamp = timestamp;
 			this.transitsMs = [];
+			this.episodeTransitsMs = [];
 			diff = 0;
 		}
 		this.transitsMs.push(nowMs - diff / 48);
 		if (this.transitsMs.length > RECEIVE_JITTER_SAMPLE_CAP) this.transitsMs.shift();
+		this.episodeTransitsMs.push(nowMs - diff / 48);
+		if (this.episodeTransitsMs.length > RECEIVE_JITTER_SAMPLE_CAP) this.episodeTransitsMs.shift();
 	}
 
 	private clearTimeline(): void {
@@ -4198,6 +5003,7 @@ export class RtpReorderBuffer {
 		this.frameSamplesLearned = false;
 		this.anchorTimestamp = null;
 		this.transitsMs = [];
+		this.episodeTransitsMs = [];
 	}
 
 	/** Release one in-order packet, advancing the speech
@@ -4415,7 +5221,14 @@ export class RtpReorderBuffer {
 interface ReorderEntry {
 	buffer: RtpReorderBuffer;
 	timer: ReturnType<typeof setTimeout> | null;
+	/** Monotonic stamp of the previous UDP datagram (gap stage). */
+	lastUdpMonoMs: number | null;
+	lastUdpSeq: number | null;
+	lastUdpTimestamp: number | null;
 }
+/** UDP arrival stamp per datagram, read back at synchronous
+ * delivery; WeakMap so dropped packets need no cleanup. */
+const receiveUdpStampByPacket = new WeakMap<Buffer, {monoMs: number; generation: number}>();
 const reorderBySsrc = new Map<number, ReorderEntry>();
 
 /**
@@ -4455,6 +5268,23 @@ export class ReceiveUnknownSsrcHold {
 
 	has(ssrc: number): boolean {
 		return this.bySsrc.has(ssrc);
+	}
+
+	/** Packets currently held, including cap-overflow drops
+	 * not yet counted expired (they expire at flush/timeout). */
+	get packetCount(): number {
+		let total = 0;
+		for (const entry of this.bySsrc.values()) total += entry.packets.length + entry.overflowDropped;
+		return total;
+	}
+
+	/** Declared-lost frames still inside the hold (concealed
+	 * on flush, skipped on expiry): the held-loss level of
+	 * the declared-loss equation. */
+	get lostFrameCount(): number {
+		let total = 0;
+		for (const entry of this.bySsrc.values()) total += entry.lost;
+		return total;
 	}
 
 	/** Hold released packets; returns packets accepted and
@@ -4587,7 +5417,7 @@ function clearReceiveReorder(): void {
  * wrapper failure falls back to the original handler untouched —
  * receive must never break because of this layer.
  */
-const RECEIVE_REORDER_WRAPPED = Symbol('fluxerReceiveReorderWrapped');
+const receiveReorderWrappedReceivers = new WeakSet<object>();
 export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): boolean {
 	if (receiver == null || typeof receiver.onUdpMessage !== 'function') return false;
 	// B2: idempotent. joinVoiceChannel returns the existing
@@ -4595,17 +5425,26 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 	// and a reconnect rebinds the same receiver.onUdpMessage;
 	// wrapping the wrapper would run every packet through two
 	// reorder layers and double-count every hop.
-	const marked = receiver as VoiceReceiverLike & {[RECEIVE_REORDER_WRAPPED]?: boolean};
-	if (marked[RECEIVE_REORDER_WRAPPED] === true) return true;
-	marked[RECEIVE_REORDER_WRAPPED] = true;
-	const original = receiver.onUdpMessage.bind(receiver);
+	if (receiveReorderWrappedReceivers.has(receiver)) return true;
+	let original: (msg: Buffer) => void;
+	try {
+		original = receiver.onUdpMessage.bind(receiver);
+	} catch {
+		return false;
+	}
 	// B4 + FEC: conceal declared loss at its exact queue
 	// position before the packets behind it decode. With a
 	// FEC-capable decoder the last lost frame defers to the
 	// next packet's in-band FEC (token); without one (the
 	// opusscript reality) the gap counts FEC-unavailable and
-	// PLC concealment stands in full.
+	// PLC concealment stands in full. Exception-exact: the
+	// plan counts its own inserted/credited/skipped terms, so
+	// this catch adds skipped only for the part not yet
+	// accounted (a token-arm throw after the plan counted
+	// inserted+credited used to double-count both under a
+	// full-lost skipped term). Never throws.
 	const concealLoss = (userId: string, lost: number): void => {
+		let accounted = 0;
 		try {
 			// A token still pending here means its carrier
 			// never produced data; resolve to PLC before this
@@ -4613,91 +5452,170 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			resolveReceiveFecToken(userId, null, null);
 			const fecCapable = opusDecoderSupportsFec(receiveDecoders.get(userId));
 			const plan = planReceiveLossConcealment(userId, lost, fecCapable);
-			if (plan.deferred > 0) armReceiveFecToken(userId);
-			else if (!fecCapable && plan.remaining > 0) receiveFecUnavailableFrames += 1;
+			accounted = plan.inserted + plan.credited + plan.skipped;
+			if (plan.deferred > 0) {
+				armReceiveFecToken(userId);
+				accounted += plan.deferred;
+			} else if (!fecCapable && plan.remaining > 0) receiveFecUnavailableFrames += 1;
 		} catch {
-			receiveLossConcealmentSkippedFrames += lost;
+			receiveLossConcealmentSkippedFrames += Math.max(0, lost - accounted);
 			receiveDeliverErrors += 1;
 		}
 	};
+	// Hand packets to the library, one named outcome each:
+	// released (+ its hop term) or deliver-failed. A handler
+	// exception AFTER stream data advanced (our data handler
+	// or a library step behind it) still released the packet
+	// to data: counting it deliver-failed instead broke the
+	// released equation (data counted, released not). Never
+	// throws, never re-pushes, never discards later packets
+	// of the release (B3/D2).
 	const deliverPackets = (userId: string | null | undefined, packets: ReadonlyArray<Buffer>): void => {
 		for (const packet of packets) {
 			const hadStream = userId != null && receiveStreams.has(userId);
 			const dataBefore = receivedPackets;
+			const stamp = receiveUdpStampByPacket.get(packet);
+			// A packet buffered before an episode reset carries
+			// a pre-reset stamp: delivering it after the reset
+			// must not manufacture a UDP-to-queue stage
+			// duration in the new episode.
+			receiveDeliveringUdpMonoMs =
+				stamp != null && stamp.generation === receiveEpisodeGeneration ? stamp.monoMs : null;
 			try {
 				original(packet);
 				// Released counts packets actually handed to the
 				// library, not packets a release intended to
 				// hand over (B3: the old pre-count claimed
 				// discarded packets as released).
-				receiveUdpReleasedPackets += 1;
 				const hop = classifyReceiveReleaseHop({
 					userId,
 					hadStream,
 					receiving,
 					dataAdvanced: receivedPackets > dataBefore,
 				});
-				if (hop === 'unknown-ssrc') receiveUnknownSsrcPackets += 1;
+				receiveUdpReleasedPackets += 1;
+				if (hop === 'unknown-ssrc') { receiveUnknownSsrcPackets += 1; receiveReleasedUnknownSsrcPackets += 1; }
 				else if (hop === 'unsubscribed') receiveUnsubscribedPackets += 1;
 				else if (hop === 'decrypt-dropped') receiveDecryptDroppedPackets += 1;
+				else if (hop === 'not-receiving') receiveNotReceivingPackets += 1;
 			} catch {
-				// B3/D2: a library-handler exception must never
-				// re-push the current packet (double delivery /
-				// out-of-order decode), and must not discard the
-				// subsequent packets of this release either —
-				// they are consecutive sequence, already waited
-				// out the reorder window, and dropping them
-				// turned one handler failure into a burst loss.
-				// Count this packet by name and continue.
+				if (receivedPackets > dataBefore) {
+					receiveUdpReleasedPackets += 1;
+				} else {
+					receiveDeliverFailedPackets += 1;
+				}
 				receiveDeliverErrors += 1;
+			} finally {
+				receiveDeliveringUdpMonoMs = null;
 			}
 		}
+	};
+	// Fallback delivery for a packet the wrapper could not
+	// process (parse/push/entry failure): the library still
+	// gets it exactly once, counted released (+ hop) or
+	// deliver-failed like any other hand-off, instead of the
+	// old uncounted original() call that left the packet in
+	// the Opus term with no right-hand term at all.
+	const fallbackDeliver = (msg: Buffer, ssrc: number | null): void => {
+		let userId: string | null = null;
+		if (ssrc != null) {
+			try {
+				userId = receiver.ssrcMap?.get(ssrc)?.userId ?? null;
+			} catch {
+				userId = null;
+			}
+		}
+		deliverPackets(userId, [msg]);
 	};
 	// Unknown-SSRC recovery flush: mapping arrived. Subscribe
 	// first (speaking-start never fired for held packets, so
 	// without this the first held packet drops unsubscribed),
 	// conceal loss declared in front of the hold, then deliver
-	// in original order.
+	// in original order. Exception-exact: the entry is already
+	// removed from the hold, so a subscribe/conceal throw used
+	// to vanish its packets and held loss from every equation;
+	// now unrecovered packets count expired and unaccounted
+	// loss counts skipped. Never throws.
 	const flushUnknownSsrcHold = (ssrc: number, userId: string): void => {
 		const {action, entry} = receiveUnknownSsrcHold.poll(ssrc, userId, Date.now());
 		if (action !== 'deliver' || entry == null) return;
 		const timer = receiveUnknownSsrcHoldTimers.get(ssrc);
-		if (timer != null) clearTimeout(timer);
+		safeClearTimeout(timer);
 		receiveUnknownSsrcHoldTimers.delete(ssrc);
 		if (entry.overflowDropped > 0) {
 			receiveUnknownSsrcPackets += entry.overflowDropped;
 			receiveUnknownSsrcExpiredPackets += entry.overflowDropped;
 		}
-		if (!receiveSubscribeRetryPending.has(userId)) subscribeReceiveUser?.(userId);
-		if (entry.lost > 0) concealLoss(userId, entry.lost);
-		receiveUnknownSsrcRecoveredPackets += entry.packets.length;
-		deliverPackets(userId, entry.packets);
+		let lossAccounted = entry.lost === 0;
+		let recoveredAccounted = false;
+		try {
+			if (!receiveSubscribeRetryPending.has(userId)) trySubscribeReceiveUser(userId);
+			if (entry.lost > 0) {
+				concealLoss(userId, entry.lost);
+				lossAccounted = true;
+			}
+			receiveUnknownSsrcRecoveredPackets += entry.packets.length;
+			recoveredAccounted = true;
+			deliverPackets(userId, entry.packets);
+		} catch {
+			if (!lossAccounted) receiveLossConcealmentSkippedFrames += entry.lost;
+			if (!recoveredAccounted) {
+				receiveUnknownSsrcPackets += entry.packets.length;
+				receiveUnknownSsrcExpiredPackets += entry.packets.length;
+			}
+			receiveDeliverErrors += 1;
+		}
 	};
 	const armUnknownSsrcHoldPoll = (ssrc: number): void => {
 		if (receiveUnknownSsrcHoldTimers.has(ssrc)) return;
-		const timer = setTimeout(() => {
-			receiveUnknownSsrcHoldTimers.delete(ssrc);
-			if (!receiving) {
-				const {entry} = receiveUnknownSsrcHold.poll(
-					ssrc,
-					null,
-					Number.MAX_SAFE_INTEGER,
-				);
-				if (entry != null) expireUnknownSsrcHoldEntry(entry);
-				return;
-			}
-			const userId = receiver.ssrcMap?.get(ssrc)?.userId;
-			if (userId != null) {
-				flushUnknownSsrcHold(ssrc, userId);
-				return;
-			}
-			const {action, entry} = receiveUnknownSsrcHold.poll(ssrc, null, Date.now());
-			if (action === 'expired' && entry != null) expireUnknownSsrcHoldEntry(entry);
-			else if (action === 'held') armUnknownSsrcHoldPoll(ssrc);
-		}, RECEIVE_UNKNOWN_SSRC_HOLD_POLL_MS);
-		timer.unref?.();
+		let timer: ReturnType<typeof setTimeout>;
+		try {
+			timer = setTimeout(() => {
+				if (receiveUnknownSsrcHoldTimers.get(ssrc) !== timer) return;
+				receiveUnknownSsrcHoldTimers.delete(ssrc);
+				try {
+					if (!receiving) {
+						const {entry} = receiveUnknownSsrcHold.poll(
+							ssrc,
+							null,
+							Number.MAX_SAFE_INTEGER,
+						);
+						if (entry != null) expireUnknownSsrcHoldEntry(entry);
+						return;
+					}
+					const userId = receiver.ssrcMap?.get(ssrc)?.userId;
+					if (userId != null) {
+						flushUnknownSsrcHold(ssrc, userId);
+						return;
+					}
+					const {action, entry} = receiveUnknownSsrcHold.poll(ssrc, null, Date.now());
+					if (action === 'expired' && entry != null) expireUnknownSsrcHoldEntry(entry);
+					else if (action === 'held') armUnknownSsrcHoldPoll(ssrc);
+				} catch {
+					// Mapping lookup threw: the entry stays held
+					// (its level keeps the equations closed) and
+					// the poll re-arms instead of an uncaught
+					// timer exception stranding it forever.
+					receiveDeliverErrors += 1;
+					if (receiveUnknownSsrcHold.has(ssrc)) armUnknownSsrcHoldPoll(ssrc);
+				}
+			}, RECEIVE_UNKNOWN_SSRC_HOLD_POLL_MS);
+		} catch {
+			// No poll timer: packets stay held (level-counted)
+			// until a known release flushes them or teardown
+			// expires them; named, never silent.
+			receiveDeliverErrors += 1;
+			return;
+		}
 		receiveUnknownSsrcHoldTimers.set(ssrc, timer);
+		safeTimerUnref(timer);
 	};
+	// One reorder release: every packet and lost frame ends in
+	// exactly one named term even when the mapping lookup,
+	// subscribe or hold push throws (those used to propagate
+	// to a catch that counted only a generic deliver error,
+	// vanishing the release from the Opus and declared-loss
+	// equations). Never throws.
 	const deliver = (ssrc: number, release: RtpRelease): void => {
 		receivedLostPackets += release.lost;
 		receiveDeclaredLostFrames += release.lostFrames;
@@ -4705,56 +5623,98 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 		receivedReorderedPackets += release.reordered;
 		receivedLatePackets += release.droppedLate;
 		receiveReorderResyncs += release.resynced;
-		const releaseUserId = receiver.ssrcMap?.get(ssrc)?.userId;
-		if (releaseUserId == null && receiving) {
-			// Hold instead of handing to the library to drop:
-			// the mapping may land within the hold window.
-			const {accepted, dropped} = receiveUnknownSsrcHold.push(
-				ssrc,
-				release.packets,
-				release.lostFrames,
-				Date.now(),
-			);
-			if (!(dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc))) {
+		let packetsAccounted = false;
+		let lossAccounted = release.lostFrames === 0;
+		let dtxEventAccounted = release.dtxGapFrames === 0;
+		try {
+			const releaseUserId = receiver.ssrcMap?.get(ssrc)?.userId;
+			// DTX events count every release carrying a DTX gap,
+			// including unknown-SSRC/not-receiving releases that
+			// never reach noteReceiveRtpRelease (frames already
+			// counted above for all of them; events lagged).
+			if (release.dtxGapFrames > 0 && !(releaseUserId != null && receiving)) {
+				receiveDtxGapEvents += 1;
+				dtxEventAccounted = true;
+			}
+			if (releaseUserId == null && receiving) {
+				// Hold instead of handing to the library to drop:
+				// the mapping may land within the hold window.
+				const {accepted, dropped} = receiveUnknownSsrcHold.push(
+					ssrc,
+					release.packets,
+					release.lostFrames,
+					Date.now(),
+				);
 				// Held counts every packet taken into the hold
-				// path, including cap-overflow drops counted
-				// expired at flush: held = recovered + expired
-				// + currently held.
+				// path, including per-SSRC cap-overflow drops
+				// counted expired at flush and SSRC-cap refusals
+				// counted expired at once: held + carryoverHeld =
+				// recovered + expired + currently held.
 				receiveUnknownSsrcHeldPackets += release.packets.length;
+				packetsAccounted = true;
+				if (dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc)) {
+					// SSRC-cap refusal: nothing held, count the
+					// old drop immediately.
+					receiveUnknownSsrcPackets += dropped;
+					receiveUnknownSsrcExpiredPackets += dropped;
+					receiveLossConcealmentSkippedFrames += release.lostFrames;
+					lossAccounted = true;
+				} else {
+					// Held-loss level carries the lost frames
+					// until flush (conceal) or expiry (skipped).
+					lossAccounted = true;
+					armUnknownSsrcHoldPoll(ssrc);
+				}
+				return;
 			}
-			if (dropped > 0 && accepted === 0 && !receiveUnknownSsrcHold.has(ssrc)) {
-				// SSRC-cap refusal: nothing held, count the
-				// old drop immediately.
-				receiveUnknownSsrcPackets += dropped;
-				receiveUnknownSsrcExpiredPackets += dropped;
-				receiveLossConcealmentSkippedFrames += release.lostFrames;
-			} else {
-				armUnknownSsrcHoldPoll(ssrc);
-			}
-			return;
-		}
-		if (releaseUserId != null && receiving) {
-			// Held packets precede this release in sequence.
-			if (receiveUnknownSsrcHold.has(ssrc)) flushUnknownSsrcHold(ssrc, releaseUserId);
-			// Known speaker without a stream (speaking-start
-			// race): subscribe now instead of dropping this
-			// packet unsubscribed and waiting for the edge.
-			// Retry-pending guard: a failing subscribe must
-			// back off, not re-attempt at packet rate.
-			if (!receiveStreams.has(releaseUserId) && !receiveSubscribeRetryPending.has(releaseUserId)) {
-				subscribeReceiveUser?.(releaseUserId);
-			}
-		}
-		if (release.lostFrames > 0) {
 			if (releaseUserId != null && receiving) {
-				// B-2: conceal the timestamp-sized frame gap, not
-				// the packet count.
-				concealLoss(releaseUserId, release.lostFrames);
-			} else {
-				receiveLossConcealmentSkippedFrames += release.lostFrames;
+				// Held packets precede this release in sequence.
+				if (receiveUnknownSsrcHold.has(ssrc)) flushUnknownSsrcHold(ssrc, releaseUserId);
+				// Known speaker without a stream (speaking-start
+				// race): subscribe now instead of dropping this
+				// packet unsubscribed and waiting for the edge.
+				// Retry-pending guard: a failing subscribe must
+				// back off, not re-attempt at packet rate.
+				if (!receiveStreams.has(releaseUserId) && !receiveSubscribeRetryPending.has(releaseUserId)) {
+					trySubscribeReceiveUser(releaseUserId);
+				}
+				noteReceiveRtpRelease(releaseUserId, release);
+				dtxEventAccounted = true;
 			}
+			if (release.lostFrames > 0) {
+				if (releaseUserId != null && receiving) {
+					// B-2: conceal the timestamp-sized frame gap, not
+					// the packet count.
+					concealLoss(releaseUserId, release.lostFrames);
+				} else {
+					receiveLossConcealmentSkippedFrames += release.lostFrames;
+				}
+				lossAccounted = true;
+			}
+			deliverPackets(releaseUserId, release.packets);
+			packetsAccounted = true;
+		} catch {
+			if (!dtxEventAccounted) receiveDtxGapEvents += 1;
+			if (!lossAccounted) receiveLossConcealmentSkippedFrames += release.lostFrames;
+			if (!packetsAccounted) receiveDeliverFailedPackets += release.packets.length;
+			receiveDeliverErrors += 1;
 		}
-		deliverPackets(releaseUserId, release.packets);
+	};
+	// Flush one expired gap, exception-exact: if flushExpired
+	// throws after removing buffered packets into a release
+	// that then vanishes, those packets count reorder-dropped
+	// (their declared loss was never counted, so the loss
+	// equation stays closed) instead of leaving the buffered
+	// level with no right-hand term.
+	const flushExpiredCounted = (entry: ReorderEntry, ssrc: number): void => {
+		const bufferedBefore = entry.buffer.bufferedCount;
+		try {
+			deliver(ssrc, entry.buffer.flushExpired(Date.now()));
+		} catch {
+			const vanished = bufferedBefore - entry.buffer.bufferedCount;
+			if (vanished > 0) receiveReorderDroppedPackets += vanished;
+			receiveDeliverErrors += 1;
+		}
 	};
 	// Flush timer with re-arm: after a flush, a remaining gap
 	// (second missing sequence behind the released run) gets a
@@ -4767,44 +5727,60 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			entry.buffer.flushDueInMs(Date.now()) ?? RECEIVE_REORDER_WINDOW_MS,
 		);
 		const dueAtMs = Date.now() + delayMs;
-		entry.timer = setTimeout(() => {
-			entry.timer = null;
-			// B6: a flush timer firing far past its due time
-			// means the main process stalled; the missing
-			// packet may already sit in the OS socket queue,
-			// unread. Declaring loss now (timers phase, before
-			// the poll phase reads the socket) discards that
-			// packet as late when it is read a moment later.
-			// Defer one loop turn so queued UDP lands first;
-			// a genuinely lost packet is declared one turn
-			// later, still bounded by the re-armed flush.
-			if (Date.now() - dueAtMs > RECEIVE_REORDER_WINDOW_MS && entry.buffer.hasGap) {
-				receiveReorderStallFlushDeferred += 1;
-				entry.timer = setTimeout(() => {
-					entry.timer = null;
+		try {
+			entry.timer = setTimeout(() => {
+				entry.timer = null;
+				// B6: a flush timer firing far past its due time
+				// means the main process stalled; the missing
+				// packet may already sit in the OS socket queue,
+				// unread. Declaring loss now (timers phase, before
+				// the poll phase reads the socket) discards that
+				// packet as late when it is read a moment later.
+				// Defer one loop turn so queued UDP lands first;
+				// a genuinely lost packet is declared one turn
+				// later, still bounded by the re-armed flush.
+				if (Date.now() - dueAtMs > RECEIVE_REORDER_WINDOW_MS && entry.buffer.hasGap) {
+					receiveReorderStallFlushDeferred += 1;
 					try {
-						deliver(ssrc, entry.buffer.flushExpired(Date.now()));
+						entry.timer = setTimeout(() => {
+							entry.timer = null;
+							flushExpiredCounted(entry, ssrc);
+							armFlush(entry, ssrc);
+						}, 0);
+						safeTimerUnref(entry.timer);
 					} catch {
+						entry.timer = null;
 						receiveDeliverErrors += 1;
 					}
-					armFlush(entry, ssrc);
-				}, 0);
-				entry.timer.unref?.();
-				return;
-			}
-			try {
-				deliver(ssrc, entry.buffer.flushExpired(Date.now()));
-			} catch {
-				// Flush failure must not break the connection;
-				// buffered packets release on later arrivals.
-				receiveDeliverErrors += 1;
-			}
-			armFlush(entry, ssrc);
-		}, delayMs);
-		entry.timer.unref?.();
+					return;
+				}
+				flushExpiredCounted(entry, ssrc);
+				armFlush(entry, ssrc);
+			}, delayMs);
+		} catch {
+			// No flush timer: buffered packets stay level-counted
+			// and release on later arrivals; named, never silent.
+			entry.timer = null;
+			receiveDeliverErrors += 1;
+			return;
+		}
+		safeTimerUnref(entry.timer);
 	};
-	receiver.onUdpMessage = (msg: Buffer): void => {
+	const onUdpMessage = (msg: Buffer): void => {
 		receiveUdpPackets += 1;
+		// Accounting flags for the outer catch: classification
+		// (Opus vs non-Opus), seq/gap evidence and the packet's
+		// final term are each applied exactly once, so a throw
+		// at any stage closes UDP = Opus + non-Opus, the seq
+		// buckets and Opus + carryover = released + late +
+		// dropped + expired + deliverFailed + buffered.
+		let classified = false;
+		let opus = false;
+		let seqEvidenceCounted = false;
+		let packetAccounted = false;
+		let seq: number | null = null;
+		let ssrc: number | null = null;
+		let entry: ReorderEntry | null = null;
 		try {
 			// RTP v2, Opus payload type 120, 12-byte header — the
 			// only packets the library itself would accept.
@@ -4812,34 +5788,52 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 				// B-5: RTCP-shaped datagrams are counted as
 				// evidence, then handed to the library untouched
 				// (it drops non-Opus payload types). Never
-				// answered: no feedback was negotiated.
-				if (isRtcpShapedPacket(msg)) receiveRtcpPackets += 1;
+				// answered: no feedback was negotiated. If the
+				// library unexpectedly emits stream data for one,
+				// released counts it so the released equation
+				// still closes against the data term.
+				receiveUdpNonOpusPackets += 1;
+				classified = true;
+				try { if (isRtcpShapedPacket(msg)) receiveRtcpPackets += 1; } catch { receiveDeliverErrors += 1; }
+				const dataBefore = receivedPackets;
 				try {
 					original(msg);
 				} catch {
 					receiveDeliverErrors += 1;
 				}
+				if (receivedPackets > dataBefore) receiveUdpReleasedPackets += 1;
+				packetAccounted = true;
 				return;
 			}
-			const seq = msg.readUInt16BE(2);
+			seq = msg.readUInt16BE(2);
 			// B-2: RTP timestamp (48 kHz Opus clock), bytes 4..7 —
 			// speech timeline, gap length, DTX and jitter all read
 			// it; the library exposes none of this.
 			const rtpTimestamp = msg.readUInt32BE(4);
-			const ssrc = msg.readUInt32BE(8);
+			ssrc = msg.readUInt32BE(8);
+			opus = true;
+			// Opus + datagram-size evidence first, before any
+			// entry/eviction step that could throw: the packet
+			// is in the Opus term from here on and the outer
+			// catch owes it a right-hand term.
+			receiveUdpOpusPackets += 1;
+			if (msg.length < 200) receiveUdpPacketBytesUnder200 += 1;
+			else if (msg.length <= 500) receiveUdpPacketBytes200To500 += 1;
+			else receiveUdpPacketBytesOver500 += 1;
+			classified = true;
 			if (receiveUdpSsrcSet.size < 512) receiveUdpSsrcSet.add(ssrc);
-			let entry = reorderBySsrc.get(ssrc);
+			entry = reorderBySsrc.get(ssrc) ?? null;
 			if (entry == null) {
 				// Bounded by SSRC churn: evict the oldest entry
 				// (its buffered packets are at most 500 ms old).
 				while (reorderBySsrc.size >= RECEIVE_USER_MAP_CAP) {
 					const oldest = reorderBySsrc.keys().next().value as number;
 					const evicted = reorderBySsrc.get(oldest);
-					if (evicted?.timer != null) clearTimeout(evicted.timer);
 					receiveReorderDroppedPackets += evicted?.buffer.bufferedCount ?? 0;
+					safeClearTimeout(evicted?.timer);
 					reorderBySsrc.delete(oldest);
 				}
-				entry = {buffer: new RtpReorderBuffer(), timer: null};
+				entry = {buffer: new RtpReorderBuffer(), timer: null, lastUdpMonoMs: null, lastUdpSeq: null, lastUdpTimestamp: null};
 				reorderBySsrc.set(ssrc, entry);
 			}
 			// LRU touch: eviction must pick a churned SSRC, not
@@ -4847,39 +5841,122 @@ export function installReceiveReorder(receiver: VoiceReceiverLike | undefined): 
 			reorderBySsrc.delete(ssrc);
 			reorderBySsrc.set(ssrc, entry);
 			const current = entry;
-			const release = current.buffer.push(seq, msg, Date.now(), rtpTimestamp);
+			{
+				const udpMonoMs = performance.now();
+				receiveUdpStampByPacket.set(msg, {monoMs: udpMonoMs, generation: receiveEpisodeGeneration});
+				if (current.lastUdpMonoMs != null) {
+					const udpGapMs = udpMonoMs - current.lastUdpMonoMs;
+					receiveUdpGapsMeasured += 1;
+					if (udpGapMs > 100) receiveUdpGapsOver100Ms += 1;
+					if (udpGapMs > 300) receiveUdpGapsOver300Ms += 1;
+				}
+				current.lastUdpMonoMs = udpMonoMs;
+				if (current.lastUdpSeq == null) receiveSeqFirstPackets += 1;
+				if (current.lastUdpSeq != null) {
+					const increment = rtpSeqDiff(seq, current.lastUdpSeq);
+					if (increment === 1) {
+						receiveSeqIncrement1 += 1;
+						// Timestamp step on a contiguous sequence:
+						// 2880 = back-to-back 60 ms, over = sender
+						// silence between packets (DTX), 960 = 20 ms.
+						if (current.lastUdpTimestamp != null) {
+							const step = rtpTimestampDiff(rtpTimestamp, current.lastUdpTimestamp);
+							if (step === 960) receiveRtpContiguousTsStep960 += 1;
+							else if (step === 1920) receiveRtpContiguousTsStep1920 += 1;
+							else if (step === 2880) receiveRtpContiguousTsStep2880 += 1;
+							else if (step > 2880) receiveRtpContiguousTsStepOver2880 += 1;
+							else receiveRtpContiguousTsStepOther += 1;
+						}
+					} else if (increment === 2) { receiveSeqIncrement2 += 1; receiveSeqMissingPackets += 1; }
+					else if (increment === 3) { receiveSeqIncrement3 += 1; receiveSeqMissingPackets += 2; }
+					else if (increment > 3 && increment < 0x8000) {
+						receiveSeqIncrementOver3 += 1;
+						receiveSeqMissingPackets += increment - 1;
+					} else receiveSeqNonPositive += 1;
+				}
+				seqEvidenceCounted = true;
+				// Only a forward packet advances the UDP anchor; a
+				// reordered/duplicate datagram must not manufacture
+				// a second missing run on the next in-order packet.
+				if (current.lastUdpSeq == null || (rtpSeqDiff(seq, current.lastUdpSeq) > 0 && rtpSeqDiff(seq, current.lastUdpSeq) < 0x8000)) {
+					current.lastUdpSeq = seq;
+					current.lastUdpTimestamp = rtpTimestamp;
+				}
+			}
+			const bufferedBefore = current.buffer.bufferedCount;
+			let release: RtpRelease;
+			try {
+				release = current.buffer.push(seq, msg, Date.now(), rtpTimestamp);
+			} catch {
+				// Push threw mid-release: packets drained into
+				// the vanishing release count reorder-dropped;
+				// this packet fallback-delivers only if it is
+				// not still buffered (buffered level already
+				// counts it — delivering it too would double-
+				// count and double-play it at flush).
+				const stillBuffered = current.buffer.hasBuffered(seq);
+				const vanished = bufferedBefore -
+					(current.buffer.bufferedCount - (stillBuffered ? 1 : 0));
+				if (vanished > 0) receiveReorderDroppedPackets += vanished;
+				receiveDeliverErrors += 1;
+				if (!stillBuffered) fallbackDeliver(msg, ssrc);
+				packetAccounted = true;
+				armFlush(current, ssrc);
+				return;
+			}
 			// Deliver outside the fallback catch: if delivery
 			// throws, original(msg) here would re-push a packet
 			// the buffer may already have released (D2).
-			try {
-				deliver(ssrc, release);
-				armFlush(current, ssrc);
-			} catch {
-				receiveDeliverErrors += 1;
-			}
+			// deliver/armFlush are exception-exact themselves.
+			deliver(ssrc, release);
+			packetAccounted = true;
+			armFlush(current, ssrc);
 			return;
 		} catch {
-			// Parse/push failure before any release: fall back
-			// to the library handler untouched, exactly once.
-			try {
-				original(msg);
-			} catch {
-				receiveDeliverErrors += 1;
+			receiveDeliverErrors += 1;
+			if (!classified) {
+				// Header parse itself threw: the datagram is not
+				// proven Opus, so it counts non-Opus and still
+				// reaches the library exactly once.
+				receiveUdpNonOpusPackets += 1;
+				const dataBefore = receivedPackets;
+				try {
+					original(msg);
+				} catch {
+					receiveDeliverErrors += 1;
+				}
+				if (receivedPackets > dataBefore) receiveUdpReleasedPackets += 1;
+				return;
+			}
+			if (opus && !packetAccounted) {
+				// Seq/gap evidence never landed (entry/eviction
+				// failure): count the packet as a first packet
+				// so seq buckets + first = Opus and gaps
+				// measured = seq buckets both still close.
+				if (!seqEvidenceCounted) receiveSeqFirstPackets += 1;
+				if (entry != null && seq != null && entry.buffer.hasBuffered(seq)) return;
+				fallbackDeliver(msg, ssrc);
 			}
 		}
 	};
+	try {
+		receiver.onUdpMessage = onUdpMessage;
+	} catch {
+		// Frozen receiver shape: wrapper not installed, marker
+		// not set, caller counts the install failure by name.
+		return false;
+	}
+	receiveReorderWrappedReceivers.add(receiver);
 	return true;
 }
 
-const RECEIVE_SPEAKING_WRAPPED = Symbol('fluxerReceiveSpeakingWrapped');
+const receiveSpeakingWrappedObjects = new WeakSet<object>();
 /** Whether the speaking-start handler is already registered. */
 export function hasReceiveSpeakingHandler(
 	receiver: VoiceReceiverLike | undefined,
 ): boolean {
 	if (receiver?.speaking == null || typeof receiver.speaking.on !== 'function') return false;
-	return (receiver.speaking as VoiceReceiverLike['speaking'] & {
-		[RECEIVE_SPEAKING_WRAPPED]?: boolean;
-	})[RECEIVE_SPEAKING_WRAPPED] === true;
+	return receiveSpeakingWrappedObjects.has(receiver.speaking);
 }
 
 /** Speaking-start edge: count, name the speaker, subscribe.
@@ -4889,7 +5966,7 @@ export function hasReceiveSpeakingHandler(
 function handleReceiveSpeakingStart(userId: string): void {
 	receiveSpeakingStarts += 1;
 	lastSpeakerId = userId;
-	subscribeReceiveUser?.(userId);
+	trySubscribeReceiveUser(userId);
 }
 
 /** B2: register the speaking-start handler once per receiver.
@@ -4903,13 +5980,35 @@ export function registerReceiveSpeakingHandler(
 	handler: (userId: string) => void,
 ): boolean {
 	if (receiver?.speaking == null || typeof receiver.speaking.on !== 'function') return false;
-	const marked = receiver.speaking as VoiceReceiverLike['speaking'] & {
-		[RECEIVE_SPEAKING_WRAPPED]?: boolean;
-	};
-	if (marked[RECEIVE_SPEAKING_WRAPPED] === true) return false;
-	marked[RECEIVE_SPEAKING_WRAPPED] = true;
-	receiver.speaking.on('start', handler);
+	if (receiveSpeakingWrappedObjects.has(receiver.speaking)) return false;
+	try {
+		// Register first, mark after: a throwing on() used to
+		// leave the marker set with no handler registered, so
+		// every retry read as already-installed and the
+		// missing-handler counter never fired.
+		receiver.speaking.on('start', handler);
+	} catch {
+		return false;
+	}
+	receiveSpeakingWrappedObjects.add(receiver.speaking);
 	return true;
+}
+
+/** Destroy and forget every per-speaker receive stream: the
+ * one stream teardown shared by leave, receiving-off, deafen
+ * and connection destroyed, so no terminal path can leave a
+ * dead stream in the map (clearReceiveDecoders alone never
+ * touched the streams, which is how destroyed kept them).
+ * Callers set receiving=false FIRST: a stream whose destroy
+ * emits close/error synchronously then schedules no
+ * resubscribe, and the identity guard makes any late
+ * error/end/close after the clear a no-op that moves
+ * no counter. */
+function destroyReceiveStreams(): void {
+	for (const stream of receiveStreams.values()) {
+		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
+	}
+	receiveStreams.clear();
 }
 
 function clearReceiveDecoders(): void {
@@ -4920,7 +6019,9 @@ function clearReceiveDecoders(): void {
 	if (receiveTickTimer != null) clearInterval(receiveTickTimer);
 	receiveTickTimer = null;
 	receiveNextTickAtMs = 0;
-	receiveSpeakers.clear();
+	receiveStallForgivenCarryoverBaseline = 0;
+	receivePrevRetainedDebtFrames = 0;
+	clearReceiveSpeakersCounted();
 	receiveKeepaliveArmed = false;
 	receiveSubscribeRetryPending.clear();
 	// Every receive teardown invalidates pending resubscribe
@@ -6343,12 +7444,12 @@ export function getDiscordBotState(): DiscordBotState {
 		receivePackets60ms,
 		receivePacketsOver60ms,
 		receivePacketsOtherDuration,
-		receiveSpeakersRoundedMax0Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 0).length,
-		receiveSpeakersRoundedMax1Frame: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 1).length,
-		receiveSpeakersRoundedMax2Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 2).length,
-		receiveSpeakersRoundedMax3Frames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames === 3).length,
-		receiveSpeakersRoundedMaxOtherFrames: [...receiveSpeakers.values()].filter((s) => s.maxPacketFrames > 3).length,
-		receiveSpeakersExact60msObserved: [...receiveSpeakers.values()].filter((s) => s.observedExact60msPacket).length,
+		receiveSpeakersRoundedMax0Frames: [...receiveSpeakers.values()].filter((s) => s.episodeMaxPacketFrames === 0).length,
+		receiveSpeakersRoundedMax1Frame: [...receiveSpeakers.values()].filter((s) => s.episodeMaxPacketFrames === 1).length,
+		receiveSpeakersRoundedMax2Frames: [...receiveSpeakers.values()].filter((s) => s.episodeMaxPacketFrames === 2).length,
+		receiveSpeakersRoundedMax3Frames: [...receiveSpeakers.values()].filter((s) => s.episodeMaxPacketFrames === 3).length,
+		receiveSpeakersRoundedMaxOtherFrames: [...receiveSpeakers.values()].filter((s) => s.episodeMaxPacketFrames > 3).length,
+		receiveSpeakersExact60msObserved: [...receiveSpeakers.values()].filter((s) => s.episodeObservedExact60msPacket).length,
 		receiveRtpUnlearnedSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() == null).length,
 		receiveRtpLearned20msSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() === 960).length,
 		receiveRtpLearned40msSpeakers: [...reorderBySsrc.values()].filter((e) => e.buffer.learnedFrameSamples() === 1920).length,
@@ -6370,8 +7471,84 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveArrivalGapExcessMaxMs: Math.round(receiveArrivalGapExcessMaxMs * 10) / 10,
 		receiveArrivalGapExcessOver20Ms,
 		receiveArrivalGapExcessOver50Ms,
-		receiveArrivalExcessStreak,
+		// Current streak is a level over CURRENT speakers, derived
+		// at read time: a stored global stayed stale after the
+		// streaking speaker tail-dropped / was evicted / cleared.
+		receiveArrivalExcessStreak: Math.max(
+			0, ...[...receiveSpeakers.values()].map((sp) => sp.arrivalExcessStreak)),
 		receiveArrivalExcessStreakMax,
+		receiveUdpGapsMeasured,
+		receiveUdpGapsOver100Ms,
+		receiveUdpGapsOver300Ms,
+		receiveUdpToQueueMeasured,
+		receiveUdpToQueueOver20Count,
+		receiveUdpToQueueOver50Count,
+		receiveDtxGapEvents,
+		receiveTickPlcRetroDtxFrames,
+		receiveTickPlcRetroLossFrames,
+		receiveTickPlcRetroContiguousFrames,
+		receiveTickPlcRetroUnresolvedFrames,
+		receiveQueueEmptyAtArrivalPackets,
+		receiveTickCatchupTicks,
+		receiveUdpOpusPackets,
+		receiveQueuedPackets,
+		receiveSeqIncrement1,
+		receiveSeqIncrement2,
+		receiveSeqIncrement3,
+		receiveSeqIncrementOver3,
+		receiveSeqNonPositive,
+		receiveSeqMissingPackets,
+		receiveRtpContiguousTsStep960,
+		receiveRtpContiguousTsStep1920,
+		receiveRtpContiguousTsStep2880,
+		receiveRtpContiguousTsStepOver2880,
+		receiveRtpContiguousTsStepOther,
+		receiveUdpPacketBytesUnder200,
+		receiveUdpPacketBytes200To500,
+		receiveUdpPacketBytesOver500,
+		receiveOpusCode0,
+		receiveOpusCode1,
+		receiveOpusCode2,
+		receiveOpusCode3,
+		receiveOpusFramesPerPacket1,
+		receiveOpusFramesPerPacket2,
+		receiveOpusFramesPerPacket3,
+		receiveOpusFramesPerPacketOther,
+		receiveOpusFrameDuration20Count,
+		receiveOpusFrameDuration60Count,
+		receiveOpusFrameDurationOtherCount,
+		receiveOpusTocUnparsed,
+		// Speakers that actually decoded this episode: the
+		// diagnostics map also holds PLC/concealment-only entries
+		// (created by the mix), which must not read as decoded.
+		receiveDecodedSpeakerCount: [...receiveSpeakerDiagnostics.values()]
+			.filter((d) => d.decodedPackets > 0).length,
+		receiveUdpNonOpusPackets,
+		receiveUdpBufferedPackets:
+			[...reorderBySsrc.values()].reduce((sum, e) => sum + e.buffer.bufferedCount, 0) +
+			receiveUnknownSsrcHold.packetCount,
+		receiveDeliverFailedPackets,
+		receiveSeqFirstPackets,
+		receiveTickPlcRetroPendingFrames: [...receiveSpeakers.values()].reduce(
+			(sum, sp) => sum + sp.pendingTickPlcFrames, 0),
+		receiveOpusTocPackets,
+		receiveDataNoDecoderPackets,
+		receiveDecodeFailedPackets,
+		receiveDecoderRebuilds,
+		receiveDecoderRebuildFailures,
+		receiveQueueDeafenedDroppedPackets,
+		receiveQueueFailedPackets,
+		receiveNotReceivingPackets,
+		receiveReleasedUnknownSsrcPackets,
+		receiveArrivalGapsMeasured,
+		receiveEpisodeCarryoverPackets,
+		receiveEpisodeCarryoverHeldPackets,
+		receiveEpisodeCarryoverLossFrames,
+		receiveEpisodeCarryoverQueuedSamples,
+		receiveLossConcealmentCreditedFrames,
+		receiveHeldLossFrames: receiveUnknownSsrcHold.lostFrameCount,
+		receivePendingFecFrames: receiveFecTokens.size,
+		receiveHeldPackets: receiveUnknownSsrcHold.packetCount,
 		receiveLastPacketPeakDb: Math.round(receiveLastPacketPeakDb * 10) / 10,
 		receiveAdaptiveWindowMs:
 			reorderBySsrc.size === 0
@@ -6388,7 +7565,8 @@ export function getDiscordBotState(): DiscordBotState {
 		receiveRtcpPackets,
 		receiveUnrecoverableLostFrames: Math.max(
 			0,
-			receiveDeclaredLostFrames - receiveFecRecoveredFrames,
+			receiveDeclaredLostFrames + receiveEpisodeCarryoverLossFrames -
+				receiveFecRecoveredFrames,
 		),
 		receiveSpeakerDiagnostics: Object.fromEntries(
 			[...receiveSpeakerDiagnostics].map(([userId, d]) => [
@@ -6404,14 +7582,11 @@ export function getDiscordBotState(): DiscordBotState {
 				},
 			]),
 		),
-		receiveSanitizedNonFiniteSamples: [...receiveSpeakerDiagnostics.values()].reduce(
-			(sum, d) => sum + d.nonFiniteSamples,
-			0,
-		),
-		receiveSanitizedClippedSamples: [...receiveSpeakerDiagnostics.values()].reduce(
-			(sum, d) => sum + d.clippedSamples,
-			0,
-		),
+		// Episode totals, not sums over the bounded diagnostics
+		// map: evicting a speaker's entry past the map cap used
+		// to move these totals backwards mid-episode.
+		receiveSanitizedNonFiniteSamples: receiveSanitizedNonFiniteTotal,
+		receiveSanitizedClippedSamples: receiveSanitizedClippedTotal,
 		receiveArrivalStage: evaluateDiscordReceiveArrival({
 			receiving,
 			deafened: discordBotDeafened(),
@@ -7206,10 +8381,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 				// receive toggle was already off but PCM is still
 				// queued: drop streams/queue, not just the flag.
 				receiving = false;
-				for (const stream of receiveStreams.values()) {
-					try { stream.destroy?.(); } catch { /* keep cleaning up */ }
-				}
-				receiveStreams.clear();
+				destroyReceiveStreams();
 				clearReceiveDecoders();
 			}
 			notifyVoiceStateChanged();
@@ -7224,7 +8396,7 @@ if(message.guildId) prefetchDiscordGuild(message.guildId);
 			newState.channelId === voiceChannelId &&
 			typeof newState.id === 'string'
 		) {
-			subscribeReceiveUser?.(newState.id);
+			trySubscribeReceiveUser(newState.id);
 		}
 		// Voice state is overlaid live per listing; no invalidation
 		// (it used to force a full REST member re-pagination).
@@ -7827,6 +8999,50 @@ async function listDiscordMembersWithOverlay(
 	}
 }
 
+/** Test seam only: install the module state a completed
+ * login leaves behind (client with gateway handlers
+ * registered, loaded voice library + its version, and
+ * optionally a decoder constructor; pass null for the
+ * constructor to make join import the shipped opusscript
+ * itself), or clear it with null. Everything after this
+ * boundary is production code: tests call the real
+ * joinDiscordVoice, so the receive closure it installs,
+ * trySubscribeReceiveUser's default argument, the stream
+ * handlers, reorder/DAVE/speaking wiring and the
+ * stateChange edges are the shipped ones, never an
+ * injected stand-in. Production never calls this; it is
+ * not exposed over IPC. What it cannot prove is the login
+ * call sites themselves (dynamic discord.js/@discordjs/
+ * voice import, registerGatewayHandlers at login) and the
+ * real library/network behaviour behind the fakes. */
+export function installDiscordVoiceLoginStateForTests(
+	state: {
+		client: ClientLike;
+		voiceLib: Record<string, unknown>;
+		opusDecoderCtor?: (new (rate: number, channels: number) => OpusDecoderLike) | null;
+	} | null,
+): void {
+	if (state == null) {
+		client = null;
+		voiceLib = null;
+		receiveVoiceLibVersion = null;
+		opusDecoderCtor = null;
+		opusPlcCapable = null;
+		receiveDaveDecryptFixInstalled = false;
+		receiveContractFailure = null;
+		botVoiceStateFromGateway = false;
+		return;
+	}
+	client = state.client;
+	voiceLib = state.voiceLib;
+	receiveVoiceLibVersion = typeof state.voiceLib.version === 'string' ? state.voiceLib.version : null;
+	if ('opusDecoderCtor' in state) {
+		opusDecoderCtor = state.opusDecoderCtor ?? null;
+		opusPlcCapable = null;
+	}
+	registerGatewayHandlers(state.client);
+}
+
 /** Explicit user action (UI confirms first): join a voice channel. Does not start sending. */
 export async function joinDiscordVoice(
 	guildId: unknown,
@@ -8182,7 +9398,7 @@ export async function joinDiscordVoice(
 					clearReceiveReorderForReconnect();
 					if (receiving) {
 						for (const userId of discordSpeakingUserIds(current.receiver?.speaking)) {
-							subscribeReceiveUser?.(userId);
+							trySubscribeReceiveUser(userId);
 						}
 						subscribeCurrentVoiceOccupants();
 					}
@@ -8236,14 +9452,57 @@ export async function joinDiscordVoice(
 				if (connection === current) {
 					voiceReconnectPending = false;
 					// Destroyed is terminal for this episode: no
-					// auto-rejoin, so intent ends here too.
+					// auto-rejoin, so intent ends here too (the
+					// existing rule, unchanged). Only the retry
+					// TIMER is cancelled: a pending backoff
+					// deadline stays recorded, and the
+					// StudioIpc claim-disqualification guard is
+					// never touched here, so neither wait nor
+					// disqualification can be reset by a destroy.
 					sendingIntent = false;
 					cancelSendRetry();
+					// Receive ends with the episode, under the
+					// same discipline as leave. BEHAVIOUR CHANGE
+					// (2026-12-18): destroyed used to clear only
+					// the decoders, leaving state idle with
+					// receiving=true and every dead per-speaker
+					// stream in the map, plus the deafen
+					// auto-resume flag, Bot mute/deaf flags and
+						// DAVE transition of the dead connection.
+					// receiving=false lands before resetSending's
+					// notify and before the streams are
+					// destroyed, so no sink re-entry and no
+					// synchronous close/error can resubscribe.
+					// Hop counters and playback evidence survive
+					// exactly as on leave (proof reads idle while
+					// not receiving); join / receiving enable
+					// reset both scopes before any new packet.
+					// Deliberate differences from leave:
+					// voiceJoinGeneration is NOT bumped, so a
+					// join still in flight keeps its own error
+					// path instead of reading as cancelled
+					// (pending resubscribes die by receive
+					// generation + connection identity);
+					// resetSending keeps a failed send proof
+					// visible; the already-destroyed connection
+					// is not destroy()ed again; and the state
+					// sink is always notified, because this
+					// terminal edge is async, not a user action.
+					receiving = false;
+					receivingBeforeDeafen = false;
 					resetSending();
 					// The stream is abandoned here: settle any
 					// recorded residual into the counters
 					// before the drain handles are nulled.
 					settleSendBacklogResidual();
+					purgeRetainedVoiceNotifications();
+					daveTransitionId = null;
+					daveTransitionedAtMs = null;
+					botSelfMute = false;
+					botSelfDeaf = false;
+					botServerMute = false;
+					botServerDeaf = false;
+					botCanSpeak = true;
 					voiceStatus = 'idle';
 					voiceGuildId = null;
 					voiceChannelId = null;
@@ -8253,6 +9512,7 @@ export async function joinDiscordVoice(
 					sendBacklogFlush = null;
 					sendResourceDirty = false;
 					subscribeReceiveUser = null;
+					destroyReceiveStreams();
 					clearReceiveDecoders();
 					try { player?.stop(); } catch { /* already gone */ }
 					player = null;
@@ -8381,11 +9641,18 @@ export async function joinDiscordVoice(
 						try {
 							decoder = new opusDecoderCtor(48000, 2);
 							receiveDecoders.set(userId, decoder);
+							receiveDecoderRebuilds += 1;
 						} catch {
+							// Named, not silent: the packet below also
+							// counts no-decoder, but only this term
+							// says reconstruction itself threw (the
+							// 1 s retry deadline above bounds it).
+							receiveDecoderRebuildFailures += 1;
 							decoder = null;
 						}
 					}
 					if (decoder == null) {
+						receiveDataNoDecoderPackets += 1;
 						// A deferred FEC frame falls back to PLC
 						// even when this packet cannot decode.
 						resolveReceiveFecToken(userId, null, null);
@@ -8400,6 +9667,8 @@ export async function joinDiscordVoice(
 					// PCM queues at the exact gap position.
 					// No token (the opusscript norm) = no-op.
 					resolveReceiveFecToken(userId, chunk, decoder);
+					noteReceiveOpusToc(chunk);
+					let pcm: Buffer;
 					try {
 						// Single PLC layer: no PLC insertion HERE.
 						// Declared loss was concealed exactly once, at
@@ -8409,24 +9678,11 @@ export async function joinDiscordVoice(
 						// credited against tick PLC); inserting more
 						// frames at decode would lengthen the same gap
 						// a second time (double concealment/drone).
-						const pcm = decoder.decode(chunk);
-						decodeErrorStreak = 0;
-						// Decode is not playback: receivedPcmBytes
-						// only grows at the sink (receiveTick).
-						decodedPackets += 1;
-						const samples = new Float32Array(Math.floor(pcm.length / 2));
-						for (let i = 0; i < samples.length; i++) {
-							samples[i] = pcm.readInt16LE(i * 2) / 32768;
-						}
-						receiveLastPacketPeakDb = pcmPeakDb(samples);
-					// Episode max, not last packet: Discord ends an
-					// utterance with silence frames, so last-packet
-					// read -120 dB beside a 0 dB speaker peak (.88).
-					if (receiveLastPacketPeakDb > receivePeakDb) receivePeakDb = receiveLastPacketPeakDb;
-						queueReceivedPcm(userId, samples);
+						pcm = decoder.decode(chunk);
 					} catch {
 						// One bad packet must not drop receive; count it
 						// so DAVE/decode loss is visible numerically.
+						receiveDecodeFailedPackets += 1;
 						decodeErrors += 1;
 						decodeErrorStreak += 1;
 						// A long streak means this decoder instance (or
@@ -8440,6 +9696,37 @@ export async function joinDiscordVoice(
 							decoder = null;
 							decoderRetryAtMs = 0;
 						}
+						return;
+					}
+					// The streak is NOT reset here: decode returning
+					// is not recovery while conversion/queueing can
+					// still throw on every packet. It resets only
+					// once a packet is actually queued (below), so
+					// 50 decode throws with queue failures between
+					// them still drop the poisoned instance.
+					// Decode is not playback: receivedPcmBytes
+					// only grows at the sink (receiveTick).
+					decodedPackets += 1;
+					try {
+						const samples = new Float32Array(Math.floor(pcm.length / 2));
+						for (let i = 0; i < samples.length; i++) {
+							samples[i] = pcm.readInt16LE(i * 2) / 32768;
+						}
+						receiveLastPacketPeakDb = pcmPeakDb(samples);
+						// Episode max, not last packet: Discord ends an
+						// utterance with silence frames, so last-packet
+						// read -120 dB beside a 0 dB speaker peak (.88).
+						if (receiveLastPacketPeakDb > receivePeakDb) receivePeakDb = receiveLastPacketPeakDb;
+						if (queueReceivedPcm(userId, samples)) decodeErrorStreak = 0;
+					} catch {
+						// Decoded but not queued (conversion/queue
+						// throw): its own named term of the decoded
+						// equation. The old single catch also counted
+						// it decode-failed, so one packet sat in both
+						// decoded and decodeFailed and TOC no longer
+						// equalled their sum.
+						receiveQueueFailedPackets += 1;
+						receiveDeliverErrors += 1;
 					}
 				});
 				// An 'error' event without a listener throws in the
@@ -8631,10 +9918,7 @@ export function leaveDiscordVoice(): DiscordBotState {
 	botServerMute = false;
 	botServerDeaf = false;
 	botCanSpeak = true;
-	for (const stream of receiveStreams.values()) {
-		try { stream.destroy?.(); } catch { /* keep cleaning up */ }
-	}
-	receiveStreams.clear();
+	destroyReceiveStreams();
 	clearReceiveDecoders();
 	pcmPush = null;
 	restartSendResource = null;
@@ -9844,10 +11128,12 @@ function subscribeCurrentVoiceOccupants(): void {
 			voiceChannelId,
 			client.user?.id ?? null,
 		)) {
-			subscribeReceiveUser(userId);
+			trySubscribeReceiveUser(userId);
 		}
 	} catch {
-		// Speaking-start fallback still subscribes on speech.
+		// Speaking-start fallback still subscribes on speech;
+		// the occupant-collection failure itself is named.
+		receiveDeliverErrors += 1;
 	}
 }
 
@@ -9892,10 +11178,7 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		}
 	}
 	if (!receiving) {
-		for (const stream of receiveStreams.values()) {
-			try { stream.destroy?.(); } catch { /* keep cleaning up */ }
-		}
-		receiveStreams.clear();
+		destroyReceiveStreams();
 		clearReceiveDecoders();
 	} else {
 		// Subscribe to anyone already speaking: speaking 'start'
@@ -9903,7 +11186,7 @@ export function setDiscordReceiving(enabled: unknown): DiscordActionResult<Disco
 		// library shape is speaking.users (a Map); SpeakingMap
 		// itself has no keys() — reading it subscribed nobody.
 		for (const userId of discordSpeakingUserIds(connection?.receiver?.speaking)) {
-			subscribeReceiveUser?.(userId);
+			trySubscribeReceiveUser(userId);
 		}
 		// Proactive occupant subscriptions: hearing must not
 		// depend on catching the next speaking-start edge.
