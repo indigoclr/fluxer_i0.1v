@@ -203,6 +203,7 @@ export class SessionScheduler {
 		}
 		this.queue.sort((left, right) => right.client.priority - left.client.priority || left.order - right.order);
 		let earliestWait = Number.POSITIVE_INFINITY;
+		let grantError: unknown = null;
 		for (let index = 0; index < this.queue.length && this.held.size < SCHEDULER_LIMITS.totalHandshakes; ) {
 			const {client} = this.queue[index];
 			const origin = client.origin;
@@ -217,7 +218,17 @@ export class SessionScheduler {
 				continue;
 			}
 			this.queue.splice(index, 1);
-			this.grant(client, now);
+			try {
+				this.grant(client, now);
+			} catch (error) {
+				// The slot is already held (grant records it
+				// before the callback), so this client is
+				// accounted for; a throwing callback must not
+				// leave the grantable clients behind it
+				// unpumped until a slot timeout. Finish the
+				// pump, arm the stagger timer, then rethrow.
+				grantError ??= error;
+			}
 		}
 		if (Number.isFinite(earliestWait) && this.pumpTimer === null) {
 			this.pumpTimer = this.clock.setTimeout(() => {
@@ -225,6 +236,7 @@ export class SessionScheduler {
 				this.pump();
 			}, earliestWait);
 		}
+		if (grantError !== null) throw grantError;
 	}
 
 	private grant(client: SchedulerClient, now: number): void {
