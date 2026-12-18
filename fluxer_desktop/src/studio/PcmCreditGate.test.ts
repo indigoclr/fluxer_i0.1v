@@ -67,6 +67,11 @@ describe('PcmCreditGate (A-9 renderer backpressure)', () => {
 		gate.forget(7);
 		expect(gate.snapshot().queuedNow).toBe(0);
 		expect(gate.snapshot().droppedOldestFrames).toBeGreaterThan(before);
+		// Exactly-once frame resolution: forgotten in-flight
+		// frames expire counted, never residue.
+		const snap = gate.snapshot();
+		expect(snap.inFlightNow).toBe(0);
+		expect(snap.sentFrames).toBe(snap.ackedFrames + snap.expiredInFlightFrames + snap.inFlightNow);
 	});
 
 	it('acks that release nothing are not lease progress', () => {
