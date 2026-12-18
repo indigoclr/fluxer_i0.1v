@@ -91,3 +91,14 @@ describe('audio debug read deadline terminal (popup close while hung)', () => {
 		expect(block).toContain('superseded ? {} :');
 	});
 });
+
+describe('long-term debug log records live counters', () => {
+	it('the 60 s append reads the live text, not the frozen display', () => {
+		const text = source('./AudioDebugMenuSection.tsx');
+		expect(text).toContain('liveTextRef.current = liveText;');
+		expect(text).toContain('debugLogAppend?.(liveTextRef.current)');
+		// Pausing the popup must not append the same frozen
+		// snapshot under fresh timestamps all night.
+		expect(text).not.toContain('shownTextRef');
+	});
+});
