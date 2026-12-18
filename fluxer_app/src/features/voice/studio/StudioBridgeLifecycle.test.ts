@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {readFileSync} from 'node:fs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+	installStudioBridgeFakeTime,
+	pumpStudioBridgePromise,
+	waitForStudioFakeTime,
+} from '../../../../test/studio-bridge-fake-time';
 
 const bridgeMock = vi.hoisted(() => ({
 	startStudioPcmBridge: vi.fn(),
@@ -120,6 +125,7 @@ import {
 	getStudioMasterActivationCounters,
 	getStudioMasterGateOpenProofCounters,
 	getStudioShareDirectState,
+	getStudioShareActivationCounters,
 	getStudioVoiceSendState,
 	getStudioVoiceHopCounters,
 	shouldStudioSelfRecover,
@@ -155,6 +161,7 @@ import {
 	evaluateStudioActivityClaimReply,
 	shouldStudioReleaseOrphan,
 	STUDIO_ORPHAN_BIND_DEADLINE_MS,
+	rearmStudioBridgeImportTimersForTest,
 } from './StudioBridgeLifecycle';
 
 /**
@@ -164,11 +171,23 @@ import {
  * (fake performance starts at exactly 0).
  */
 function fakeDecisionTimers(): void {
-	vi.useFakeTimers({
-		now: 1_000_000,
-		toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date', 'performance'],
+	installStudioBridgeFakeTime();
+}
+
+/**
+ * Fake-time waitFor: every timer these tests wait on is a
+ * product decision timer (100 ms sender-proof poll, 250 ms
+ * watchdog, retry/backoff/lease intervals) over in-memory
+ * mocks — no real I/O — so the budget is nominal product
+ * time, immune to runner CPU starvation (the real-time
+ * vi.waitFor budgets here flaked under parallel load while
+ * passing alone). Failure carries the send/share state.
+ */
+function waitForState(assertion: () => void, options?: {timeout?: number}): Promise<void> {
+	return waitForStudioFakeTime(assertion, {
+		...options,
+		state: () => ({send: getStudioVoiceSendState(), share: getStudioShareDirectState()}),
 	});
-	vi.advanceTimersByTime(60_000);
 }
 
 describe('studioBridgeKey (restart identity)', () => {
@@ -216,20 +235,27 @@ describe('bridge retry backoff', () => {
 
 describe('bridge start/stop timeout', () => {
 	it('rejects a hung operation and stops a late resolve', async () => {
-		let lateStopped = false;
-		let resolveLate: (value: {stop: () => Promise<void>}) => void = () => undefined;
-		const hung = new Promise<{stop: () => Promise<void>}>((resolve) => {
-			resolveLate = resolve;
-		});
-		await expect(withStudioBridgeTimeout(hung, 10, 'start', (late) => void late.stop())).rejects.toThrow('timed out');
-		resolveLate({
-			stop: async () => {
-				lateStopped = true;
-			},
-		});
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(lateStopped).toBe(true);
+		fakeDecisionTimers();
+		try {
+			let lateStopped = false;
+			let resolveLate: (value: {stop: () => Promise<void>}) => void = () => undefined;
+			const hung = new Promise<{stop: () => Promise<void>}>((resolve) => {
+				resolveLate = resolve;
+			});
+			const assertion = expect(withStudioBridgeTimeout(hung, 10, 'start', (late) => void late.stop())).rejects.toThrow('timed out');
+			await vi.advanceTimersByTimeAsync(10);
+			await assertion;
+			resolveLate({
+				stop: async () => {
+					lateStopped = true;
+				},
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(lateStopped).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 
@@ -670,6 +696,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('real LiveKit order: Connected lands before roomReady, and the room holder still starts the bridge once', async () => {
+		fakeDecisionTimers();
 		// Vendored livekit-client emits RoomEvent.Connected
 		// synchronously inside room.connect(); the adapter
 		// dispatches connection.roomReady from the connect
@@ -710,9 +737,9 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(updateActivity).toHaveBeenCalledWith(
 			expect.objectContaining({inCall: true, source: 'voice', explicitOperation: 'voice-join'}),
 		);
-		await vi.waitFor(() => expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1));
+		await waitForState(() => expect(bridgeMock.startStudioPcmBridge).toHaveBeenCalledTimes(1));
 		expect(bridgeMock.startStudioPcmBridge.mock.calls[0]?.[0]).toBe(localParticipant);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 
 		// roomReady lands next and ensures again: same
 		// participant is already owned, never a restart.
@@ -802,6 +829,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('does not claim Master before the unmute succeeds', async () => {
+		fakeDecisionTimers();
 		let resolveUnmute: () => void = () => undefined;
 		const calls: Array<boolean> = [];
 		installBridge((active) => {
@@ -812,12 +840,12 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			});
 		});
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(calls).toEqual([true]));
+		await waitForState(() => expect(calls).toEqual([true]));
 		// Unmute still in flight: explicit non-Master state.
 		expect(getStudioVoiceSendState().mode).not.toBe('master');
 		expect(isStudioVoiceSendActive()).toBe(false);
 		resolveUnmute();
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
 
 	it('parallel reconciles join one unmute; its failure counts once and later recovers', async () => {
@@ -856,9 +884,10 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('restart drops the Master claim until the new unmute succeeds', async () => {
+		fakeDecisionTimers();
 		installBridge(async () => undefined);
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		// Settings change restarts the bridge; the replacement
 		// publication's unmute hangs.
 		let resolveUnmute: () => void = () => undefined;
@@ -950,14 +979,14 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				},
 			},
 		} as never);
-		await vi.waitFor(() =>
+		await waitForState(() =>
 			expect(getStudioVoiceSendState()).toMatchObject({
 				mode: 'unavailable',
 				reason: 'master-activation-proving',
 			}),
 		);
 		resolveUnmute();
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
 
 	it('0-byte sender never claims Master: explicit unproven no-send', async () => {
@@ -976,9 +1005,10 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('gate ack failure deactivates claimed Master; ack recovery re-proves and resumes', async () => {
+		fakeDecisionTimers();
 		installBridge(async () => undefined);
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		const windowRecord = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
 		windowRecord.fluxerStudio = {
 			updateActivity: async () => ({
@@ -1003,7 +1033,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				{timeoutMs: 50, maxAttempts: 1, retryDelayMs: () => 1},
 			),
 		).resolves.toBe(false);
-		await vi.waitFor(() =>
+		await waitForState(() =>
 			expect(getStudioVoiceSendState()).toMatchObject({
 				mode: 'unavailable',
 				reason: 'gate-ack-failed',
@@ -1042,9 +1072,10 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			}),
 		};
 		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
 	it('voice gate acked-closed blocks the send guard (counted, no unmute) until a real ack opens', async () => {
+		fakeDecisionTimers();
 		const calls: Array<boolean> = [];
 		installBridge(async (active) => {
 			calls.push(active);
@@ -1090,7 +1121,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		const refusalsBefore =
 			getStudioVoiceHopCounters().gateRefusalsByReason['voice-gate-closed'] ?? 0;
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() =>
+		await waitForState(() =>
 			expect(getStudioVoiceSendState()).toMatchObject({
 				mode: 'unavailable',
 				reason: 'voice-gate-closed',
@@ -1105,11 +1136,12 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		// pass; watchdog re-activation claims Master.
 		windowRecord.fluxerStudio = gateReply(1501, false);
 		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		expect(calls).toContain(true);
 	});
 
 	it('fixed-input failure during proving fails closed synchronously, then recovers', async () => {
+		fakeDecisionTimers();
 		let resolveUnmute: () => void = () => undefined;
 		const calls: Array<boolean> = [];
 		installBridge((active) => {
@@ -1121,7 +1153,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		});
 		const abortsBefore = getStudioMasterActivationCounters().aborts;
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(calls).toEqual([true]));
+		await waitForState(() => expect(calls).toEqual([true]));
 		expect(getStudioVoiceSendState()).toMatchObject({
 			mode: 'unavailable',
 			reason: 'master-activation-proving',
@@ -1141,17 +1173,138 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioMasterActivationCounters().aborts).toBeGreaterThan(abortsBefore);
 		// The hung unmute resolving late must not claim Master.
 		resolveUnmute();
-		await new Promise((resolve) => setTimeout(resolve, 300));
+		await vi.advanceTimersByTimeAsync(300);
 		expect(getStudioVoiceSendState().mode).not.toBe('master');
 		// Error cleared: activation re-proves and recovers.
 		onState?.(state);
-		await vi.waitFor(() => expect(calls.filter(Boolean)).toHaveLength(2));
+		await waitForState(() => expect(calls.filter(Boolean)).toHaveLength(2));
 		resolveUnmute();
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		expect(getStudioVoiceSendState().activationCounters?.proofs).toBe(getStudioMasterActivationCounters().proofs);
 	});
 
+	// Activation-counter invariant, both signs:
+	// attempts = proofs + failures + aborts + inProgress with
+	// inProgress >= 0 AND no positive residue once every
+	// activation has settled. Counters accumulate across this
+	// file, so every assertion is a delta.
+	it('activation counters: cancelling a blocked pre-attempt activation never drives inProgress negative', async () => {
+		fakeDecisionTimers();
+		let resolveMute: () => void = () => undefined;
+		const calls: Array<boolean> = [];
+		const handle = installBridge((active) => {
+			calls.push(active);
+			if (active) return Promise.resolve();
+			return new Promise<void>((resolve) => {
+				resolveMute = resolve;
+			});
+		});
+		// Blocked before the attempt is counted (sample-rate
+		// mismatch): the activation entry exists and its mute
+		// is in flight, but attempts must not move.
+		(handle as {contextSampleRate: () => number}).contextSampleRate = () => 44100;
+		const before = getStudioMasterActivationCounters();
+		notifyStudioRoomConnected({} as never);
+		await waitForState(() => expect(calls).toEqual([false]));
+		expect(getStudioMasterActivationCounters().attempts).toBe(before.attempts);
+		// Disconnect lands inside the pre-attempt window.
+		notifyStudioRoomDisconnected();
+		resolveMute();
+		await vi.advanceTimersByTimeAsync(300);
+		const after = getStudioMasterActivationCounters();
+		expect(after.attempts - before.attempts).toBe(0);
+		expect(after.aborts - before.aborts).toBe(0);
+		expect((after.outsideAborts ?? 0) - (before.outsideAborts ?? 0)).toBe(1);
+		expect(after.inProgress).toBe(before.inProgress);
+	});
+
+	it('activation counters: cancelling during claim publish after proof is outside, not a second terminal', async () => {
+		fakeDecisionTimers();
+		installBridge(async () => undefined);
+		let resolveClaim: () => void = () => undefined;
+		const unsubscribe = onStudioVoiceSendChange((sendState) =>
+			sendState.mode === 'master'
+				? new Promise<void>((resolve) => {
+						resolveClaim = resolve;
+					})
+				: undefined,
+		);
+		try {
+			const before = getStudioMasterActivationCounters();
+			notifyStudioRoomConnected({} as never);
+			await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+			// Proof already counted; claim delivery still hung,
+			// so the activation entry is still in flight.
+			expect(getStudioMasterActivationCounters().proofs).toBe(before.proofs + 1);
+			onState?.({
+				...state,
+				settings: {...state.settings, fixedInputError: 'capture died'},
+			} as never);
+			resolveClaim();
+			await vi.advanceTimersByTimeAsync(300);
+			const after = getStudioMasterActivationCounters();
+			expect(after.attempts - before.attempts).toBe(1);
+			expect(after.proofs - before.proofs).toBe(1);
+			expect(after.failures - before.failures).toBe(0);
+			expect(after.aborts - before.aborts).toBe(0);
+			expect((after.outsideAborts ?? 0) - (before.outsideAborts ?? 0)).toBe(1);
+			expect(after.inProgress).toBe(before.inProgress);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it('activation counters: restart superseding a proving attempt resolves it once, no positive residue', async () => {
+		fakeDecisionTimers();
+		let resolveUnmute: () => void = () => undefined;
+		let unmutes = 0;
+		let pcmFresh = false;
+		const handle = installBridge(
+			(active) => {
+				if (!active) return Promise.resolve();
+				unmutes += 1;
+				return unmutes === 1
+					? new Promise<void>((resolve) => {
+							resolveUnmute = resolve;
+						})
+					: Promise.resolve();
+			},
+			undefined,
+			{
+				lastMasterPcmMonoMs: () =>
+					pcmFresh ? performance.now() : performance.now() - 10_000,
+			},
+		);
+		// Activation must come from the watchdog, not the
+		// reconcile chain: a reconcile-awaited activation
+		// serializes the restart behind itself, while a
+		// watchdog activation can be superseded mid-proof.
+		(handle as {firstMasterPcm: Promise<boolean>}).firstMasterPcm =
+			new Promise<boolean>(() => undefined);
+		const before = getStudioMasterActivationCounters();
+		notifyStudioRoomConnected({} as never);
+		await vi.advanceTimersByTimeAsync(100);
+		pcmFresh = true;
+		await waitForState(() => expect(unmutes).toBe(1));
+		// Publish-shape flip restarts the bridge while the
+		// first attempt is still proving; the replacement
+		// activation queues behind it.
+		onState?.({
+			...state,
+			settings: {...state.settings, audioBitrateKbps: 128},
+		} as never);
+		await vi.advanceTimersByTimeAsync(50);
+		resolveUnmute();
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		const after = getStudioMasterActivationCounters();
+		expect(after.attempts - before.attempts).toBe(2);
+		expect(after.proofs - before.proofs).toBe(1);
+		expect(after.aborts - before.aborts).toBe(1);
+		expect(after.inProgress).toBe(before.inProgress);
+	});
+
 	it('gate ack failure during proving disables the unmuted track immediately', async () => {
+		fakeDecisionTimers();
 		let resolveUnmute: () => void = () => undefined;
 		const calls: Array<boolean> = [];
 		installBridge((active) => {
@@ -1162,7 +1315,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			});
 		});
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(calls).toEqual([true]));
+		await waitForState(() => expect(calls).toEqual([true]));
 		const windowRecord = (globalThis as Record<string, unknown>).window as Record<string, unknown>;
 		windowRecord.fluxerStudio = {
 			updateActivity: async () => ({
@@ -1194,7 +1347,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		});
 		expect(calls).toEqual([true, false]);
 		resolveUnmute();
-		await new Promise((resolve) => setTimeout(resolve, 300));
+		await vi.advanceTimersByTimeAsync(300);
 		expect(getStudioVoiceSendState().mode).not.toBe('master');
 		// Ack recovery re-proves and resumes.
 		windowRecord.fluxerStudio = {
@@ -1230,9 +1383,9 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			}),
 		};
 		await expect(reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false})).resolves.toBe(true);
-		await vi.waitFor(() => expect(calls.filter(Boolean)).toHaveLength(2));
+		await waitForState(() => expect(calls.filter(Boolean)).toHaveLength(2));
 		resolveUnmute();
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
 
 	it('sender counters advancing over a stopped PCM feed never claim Master', async () => {
@@ -1282,13 +1435,14 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('reconnect drops the stale Master claim synchronously and re-proves; watchdog survives', async () => {
+		fakeDecisionTimers();
 		let pcmLive = true;
 		installBridge(async () => undefined, undefined, {
 			lastMasterPcmMonoMs: () => (pcmLive ? performance.now() : performance.now() - 10_000),
 		});
 		const participant = {} as never;
 		notifyStudioRoomConnected(participant);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		const proofsBefore = getStudioMasterActivationCounters().proofs;
 		// Same-participant reconnect: old claim is stale
 		// evidence and must not span re-proof.
@@ -1298,20 +1452,20 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			reason: 'master-activation-proving',
 		});
 		expect(isStudioVoiceSendActive()).toBe(false);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		expect(getStudioMasterActivationCounters().proofs).toBeGreaterThan(proofsBefore);
 		// Watchdog still supervises this handle after the
 		// generation bump: PCM cessation deactivates, PCM
 		// recovery reactivates through proof.
 		pcmLive = false;
-		await vi.waitFor(() =>
+		await waitForState(() =>
 			expect(getStudioVoiceSendState()).toMatchObject({
 				mode: 'unavailable',
 				reason: 'studio-pcm-stopped',
 			}),
 		);
 		pcmLive = true;
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 	});
 
 	it('failed bridge stop retires the handle: watchdog never reactivates the old shape', async () => {
@@ -1368,6 +1522,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 	});
 
 	it('proof flips apply per track without bridge restart or Master drop', async () => {
+		fakeDecisionTimers();
 		const flips: Array<Record<string, unknown>> = [];
 		const handle = installBridge(async () => undefined, undefined, {
 			updateSettings: async (settings: never) => {
@@ -1379,7 +1534,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			},
 		});
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		const startsBefore = bridgeMock.startStudioPcmBridge.mock.calls.length;
 		// Share designation + screen-share suppression flips:
 		// Master claim and bridge survive untouched.
@@ -1399,7 +1554,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				},
 			},
 		} as never);
-		await vi.waitFor(() => expect(flips.length).toBeGreaterThan(0));
+		await waitForState(() => expect(flips.length).toBeGreaterThan(0));
 		expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBe(startsBefore);
 		expect(getStudioVoiceSendState().mode).toBe('master');
 		// Routing flip off: explicit no-send, still no restart.
@@ -1407,7 +1562,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			...state,
 			settings: {...state.settings, masterRouted: false},
 		} as never);
-		await vi.waitFor(() =>
+		await waitForState(() =>
 			expect(getStudioVoiceSendState()).toMatchObject({
 				mode: 'unavailable',
 				reason: 'master-not-routed',
@@ -1416,14 +1571,14 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBe(startsBefore);
 		// Routing flip back on: re-proves on the same bridge.
 		onState?.(state);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		expect(bridgeMock.startStudioPcmBridge.mock.calls.length).toBe(startsBefore);
 	});
 
-	// Inner waits 1 s + 2 s + 5 s: the 5 s recovery wait alone
-	// equals the default 5 s test timeout, so the outer budget
-	// is explicit and larger than every inner budget.
+	// Inner budgets (1 s + 2 s + 5 s) are fake product time;
+	// the outer real timeout only bounds host load.
 	it('claimed Master sender abnormality fails closed on the probe, not the stall deadline', {timeout: 15_000}, async () => {
+		fakeDecisionTimers();
 		let abnormal = false;
 		const handle = installBridge(async () => undefined);
 		const probe = handle.probeMasterSender;
@@ -1432,12 +1587,12 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			return abnormal ? {...proof, publicationMuted: true, error: 'Master sender muted'} : proof;
 		};
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		const failuresBefore = getStudioMasterActivationCounters().outsideFailures ?? 0;
 		abnormal = true;
 		// Watchdog probe is 250 ms: named failure well inside
 		// the old 6 s stall deadline.
-		await vi.waitFor(
+		await waitForState(
 			() =>
 				expect(getStudioVoiceSendState()).toMatchObject({
 					mode: 'unavailable',
@@ -1447,12 +1602,13 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		);
 		expect(getStudioMasterActivationCounters().outsideFailures ?? 0).toBeGreaterThan(failuresBefore);
 		abnormal = false;
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'), {
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'), {
 			timeout: 5_000,
 		});
 	});
 
 	it('hung sender probe during proving still hits the proof deadline (explicit unproven)', async () => {
+		fakeDecisionTimers();
 		const calls: Array<boolean> = [];
 		const handle = installBridge(async (active) => {
 			calls.push(active);
@@ -1463,7 +1619,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 			new Promise<never>(() => undefined);
 		const timeoutsBefore = getStudioMasterActivationCounters().probeTimeouts;
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(
+		await waitForState(
 			() =>
 				expect(getStudioVoiceSendState()).toMatchObject({
 					mode: 'unavailable',
@@ -1476,22 +1632,22 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioMasterActivationCounters().probeTimeouts).toBeGreaterThan(timeoutsBefore);
 	});
 
-	// Inner waits 1 s + 4 s + 6 s: the 6 s recovery wait exceeds
-	// the default 5 s test timeout, so the outer budget is
-	// explicit and larger than every inner budget.
+	// Inner budgets (1 s + 4 s + 6 s) are fake product time;
+	// the outer real timeout only bounds host load.
 	it('hung sender probe after claim still hits the stall deadline, then recovers', {timeout: 20_000}, async () => {
+		fakeDecisionTimers();
 		let hang = false;
 		const handle = installBridge(async () => undefined);
 		const probe = handle.probeMasterSender;
 		(handle as {probeMasterSender: () => Promise<unknown>}).probeMasterSender = () =>
 			hang ? new Promise<never>(() => undefined) : probe();
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'));
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'));
 		const timeoutsBefore = getStudioMasterActivationCounters().probeTimeouts;
 		hang = true;
 		// Stall is watchdog-tick owned: ~1.5 s after the last
 		// counter advance, hung probes notwithstanding.
-		await vi.waitFor(
+		await waitForState(
 			() =>
 				expect(getStudioVoiceSendState()).toMatchObject({
 					mode: 'unavailable',
@@ -1501,7 +1657,7 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		);
 		expect(getStudioMasterActivationCounters().probeTimeouts).toBeGreaterThan(timeoutsBefore);
 		hang = false;
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'), {
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'), {
 			timeout: 6_000,
 		});
 	});
@@ -1711,8 +1867,37 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioVoiceSendState().mode).toBe('master');
 	});
 
+	it('activity ack counters: synchronous bridge throw resolves as one failure', async () => {
+		fakeDecisionTimers();
+		installBridge(async () => undefined);
+		// Keep the bridge unwanted: this test isolates the ack
+		// counters and must not leave a start/orphan in flight
+		// for the next test.
+		((globalThis as Record<string, any>).window as Record<string, any>).fluxerStudioPcm.getState = async () => ({
+			...state,
+			activity: {inCall: false, liveSharing: false},
+		});
+		((globalThis as Record<string, any>).window as Record<string, unknown>).fluxerStudio = {
+			updateActivity: () => {
+				throw new Error('bridge torn down injected');
+			},
+		};
+		const before = getStudioVoiceHopCounters();
+		notifyStudioRoomConnected({} as never);
+		await vi.advanceTimersByTimeAsync(0);
+		const after = getStudioVoiceHopCounters();
+		expect(after.activityAckAttempts).toBeGreaterThan(before.activityAckAttempts);
+		expect(after.activityAckAttempts - before.activityAckAttempts).toBe(
+			after.activityAckSuccesses -
+				before.activityAckSuccesses +
+				(after.activityAckFailures - before.activityAckFailures),
+		);
+		expect(after.activityAckSuccesses).toBe(before.activityAckSuccesses);
+	});
+
 	it('superseded start becomes a bounded-retry orphan; no double claim beside it', async () => {
 		fakeDecisionTimers();
+		const hopBefore = getStudioVoiceHopCounters();
 		const handle = installBridge(async () => undefined);
 		let resolveFirstStart: (value: unknown) => void = () => undefined;
 		bridgeMock.startStudioPcmBridge.mockImplementationOnce(
@@ -1747,6 +1932,16 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		});
 		await vi.advanceTimersByTimeAsync(300);
 		expect(orphanStops).toBe(1);
+		// Exactly-once start terminals: the timed-out first
+		// start is a failure and the replacement a success;
+		// neither is residue, neither double-counted.
+		const hop = getStudioVoiceHopCounters();
+		expect(hop.bridgeStarts - hopBefore.bridgeStarts).toBe(
+			hop.bridgeStartSuccesses -
+				hopBefore.bridgeStartSuccesses +
+				(hop.bridgeStartFailures - hopBefore.bridgeStartFailures),
+		);
+		expect(hop.bridgeStartFailures).toBeGreaterThan(hopBefore.bridgeStartFailures);
 		expect(getStudioBridgeReconcileCounters().orphanedHandles).toBe(1);
 		expect(getStudioBridgeReconcileCounters().orphanRegistrations).toBeGreaterThan(before.orphanRegistrations);
 		expect(getStudioVoiceSendState()).toMatchObject({mode: 'unavailable', reason: 'bridge-stop-failed'});
@@ -1882,6 +2077,103 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		}
 	});
 
+	it('disconnect ends the gate-open episode: mismatch and open time do not accrue offline', async () => {
+		fakeDecisionTimers();
+		const handle = installBridge(async () => undefined);
+		let seq = 0;
+		const content = () => {
+			seq += 1;
+			return {
+				frames: seq,
+				samplesPerChannel: seq * 960,
+				silentFrames: seq,
+				nonSilentFrames: 0,
+				lastNonSilentFrameAtMs: 0,
+				nonFiniteSamples: 0,
+				peak: 0,
+				lastFrameAtMs: Date.now() + seq,
+				maxGapMs: 5,
+				gapsOver50Ms: 0,
+				lastGapMs: 5,
+				invalidJitterGaps: 0,
+				jitterValid: true,
+				measuredRateHz: 48000,
+				rateWindows: 1,
+				invalidRateWindows: 0,
+				rateValid: true,
+				windowCompletedAtMs: Date.now(),
+			};
+		};
+		let bytes = 0;
+		Object.assign(handle, {
+			masterContentCounters: content,
+			masterWorkletCounters: () => ({
+				processFrames: 10_000,
+				drawnFrames: 10_000,
+				drawnNonSilentFrames: 0,
+				renderedFrames: 10_000,
+				renderedNonSilentFrames: 0,
+				renderedAudibleFrames: 0,
+				renderedPeak: 0,
+				renderedPeakSinceReport: 0,
+				underrunFrames: 0,
+				lastReportAtMs: Date.now(),
+			}),
+			probeMasterSender: async () => ({
+				publicationPresent: true,
+				senderPresent: true,
+				publicationMuted: false,
+				senderTrackState: 'live',
+				localEgressBytesSent: (bytes += 100),
+				localEgressPacketsSent: null,
+				localEgressStatsTimestampMs: Date.now(),
+				localEgressStatsAgeMs: 0,
+				atMs: Date.now(),
+				contextState: 'running',
+				contextSampleRate: 48000,
+				contextCurrentTimeSec: Date.now() / 1000,
+				destinationTrackState: 'live',
+				destinationTrackMuted: false,
+				trackEnabled: true,
+				content: content(),
+				worklet: {
+					processFrames: seq * 960,
+					drawnFrames: seq * 960,
+					drawnNonSilentFrames: seq * 960,
+					renderedFrames: seq * 960,
+					renderedNonSilentFrames: seq * 960,
+					renderedAudibleFrames: seq * 960,
+					renderedPeak: 0.5,
+					renderedPeakSinceReport: 0.5,
+					underrunFrames: 0,
+					lastReportAtMs: Date.now(),
+				},
+				audioEnergy: null,
+				samplesDurationSec: null,
+				error: null,
+			}),
+		});
+		await reportMasterSendBlocked(false);
+		await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+		try {
+			notifyStudioRoomConnected({} as never);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(getStudioVoiceSendState().mode).toBe('master');
+			await reportStudioVoiceGate({voiceSendMuted: false, pushToTalkGated: false});
+			await vi.advanceTimersByTimeAsync(900);
+			expect(getStudioMasterGateOpenProofCounters().accumulatedOpenMismatchMs).toBeGreaterThanOrEqual(800);
+			notifyStudioRoomDisconnected();
+			const atDisconnect = getStudioMasterGateOpenProofCounters();
+			expect(atDisconnect.accumulatedOpenMismatchMs).toBe(0);
+			await vi.advanceTimersByTimeAsync(5_000);
+			const offline = getStudioMasterGateOpenProofCounters();
+			expect(offline.accumulatedOpenMismatchMs).toBe(0);
+			expect(offline.totalOpenMs).toBe(atDisconnect.totalOpenMs);
+		} finally {
+			await reportStudioVoiceGate({voiceSendMuted: true, pushToTalkGated: false});
+		}
+	});
+
 	it('rejecting sender probe is counted and named, not silent no-proof', async () => {
 		fakeDecisionTimers();
 		// Flush zombie reconciles/activations from prior tests.
@@ -1908,11 +2200,164 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		expect(getStudioMasterActivationCounters().lastProbeFailureReason).toContain('getStats exploded');
 	});
 
+	// Inner budgets are fake product time; the outer real
+	// timeout only bounds host load.
 	it('share activation in flight does not resurrect after a suppression flip', {timeout: 20_000}, async () => {
-		const handle = installBridge(async () => undefined);
+		// Fake time, via the import-timer seam: the 250 ms
+		// share-proof interval (like mic-reverify / gate-ack
+		// retry) is armed once at module import, so installing
+		// fake timers alone leaves it ticking in wall time and
+		// proof ticks never land inside a pumped fake budget
+		// (verified: stuck 'share-sender-waiting'). Re-arming
+		// moves all three onto the fake clock; the finally
+		// restores real timers and re-arms again so later
+		// real-time tests keep a live watcher. Budgets are
+		// nominal product time, immune to runner load; the
+		// 600 ms negative check spans two proof ticks exactly.
+		fakeDecisionTimers();
+		rearmStudioBridgeImportTimersForTest();
+		try {
+			const handle = installBridge(async () => undefined);
+			let shareSeq = 0;
+			let resolveShareActivate: () => void = () => undefined;
+			let shareActivateCalls = 0;
+			let sharePublished = true;
+			const shareContent = () => {
+				shareSeq += 1;
+				return {
+					frames: shareSeq,
+					samplesPerChannel: shareSeq * 960,
+					silentFrames: 0,
+					nonSilentFrames: shareSeq,
+					lastNonSilentFrameAtMs: Date.now(),
+					nonFiniteSamples: 0,
+					peak: 0.5,
+					lastFrameAtMs: Date.now() + shareSeq,
+					maxGapMs: 5,
+					gapsOver50Ms: 0,
+					lastGapMs: 5,
+					invalidJitterGaps: 0,
+					jitterValid: true,
+					measuredRateHz: 48000,
+					rateWindows: 1,
+					invalidRateWindows: 0,
+					rateValid: true,
+					windowCompletedAtMs: Date.now(),
+				};
+			};
+			Object.assign(handle, {
+				publishShareDirect: true,
+				lastShareDirectPcmMonoMs: () => performance.now(),
+				shareDirectPcmFrames: () => shareSeq,
+				shareDirectPublished: () => sharePublished,
+				shareDirectContentCounters: shareContent,
+				contextSampleRate: () => 48000,
+				setShareDirectActive: (active: boolean) => {
+					if (!active) {
+						sharePublished = false;
+						return Promise.resolve();
+					}
+					sharePublished = true;
+					shareActivateCalls += 1;
+					return new Promise<void>((resolve) => {
+						resolveShareActivate = resolve;
+					});
+				},
+				probeShareDirectSender: async () => ({
+					publicationPresent: true,
+					senderPresent: true,
+					publicationMuted: false,
+					senderTrackState: 'live',
+					localEgressBytesSent: shareSeq * 100 + 100,
+					localEgressPacketsSent: null,
+					localEgressStatsTimestampMs: Date.now(),
+					localEgressStatsAgeMs: 0,
+					atMs: Date.now(),
+					contextState: 'running',
+					contextSampleRate: 48000,
+					contextCurrentTimeSec: Date.now() / 1000,
+					destinationTrackState: 'live',
+					destinationTrackMuted: false,
+					trackEnabled: true,
+					content: shareContent(),
+					worklet: {
+						processFrames: shareSeq * 960,
+						drawnFrames: shareSeq * 960,
+						drawnNonSilentFrames: shareSeq * 960,
+						renderedFrames: shareSeq * 960,
+						renderedNonSilentFrames: shareSeq * 960,
+						renderedAudibleFrames: shareSeq * 960,
+						renderedPeak: 0.5,
+						renderedPeakSinceReport: 0.5,
+						underrunFrames: 0,
+						lastReportAtMs: Date.now(),
+					},
+					audioEnergy: null,
+					samplesDurationSec: null,
+					error: null,
+				}),
+			});
+			const shareState = {
+				...state,
+				settings: {
+					...state.settings,
+					audioShare: {
+						enabled: true,
+						destination: 'fluxer',
+						trackName: 'Share',
+						outputName: 'IF Loopback',
+						outputId: '{if-1}',
+						outputGroup: 'capture',
+						channelPairStart: 0,
+					},
+				},
+			};
+			// Initial getState returns the base state; push share on.
+			notifyStudioRoomConnected({} as never);
+			await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'), {timeout: 8_000});
+			onState?.(shareState as never);
+			await waitForState(() => expect(shareActivateCalls).toBe(1), {timeout: 4_000});
+			// Suppression flip lands while activation is in flight.
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			// The old activation resolving late must not resurrect
+			// shareActive for the suppressed episode.
+			resolveShareActivate();
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('suppressed');
+			// Lifting suppression re-activates fresh and proves.
+			onState?.(shareState as never);
+			await waitForState(() => expect(shareActivateCalls).toBe(2), {timeout: 4_000});
+			resolveShareActivate();
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+		} finally {
+			vi.useRealTimers();
+			rearmStudioBridgeImportTimersForTest();
+		}
+	});
+
+	// Share activation-counter invariant, both signs, mirroring
+	// the Master tests above: attempts = proofs + failures +
+	// aborts + inProgress, inProgress >= 0, no positive residue
+	// once settled, and post-proof interruptions/failures are
+	// outside evidence, never a second terminal (which would
+	// drive inProgress negative). Counters accumulate across
+	// this file, so every assertion is a delta.
+	function installShareBridge(options: {
+		readonly probeAdvances?: () => boolean;
+		readonly pcmFresh?: () => boolean;
+		readonly activate?: (call: number) => Promise<void>;
+		readonly updateSettings?: (settings: never) => Promise<void>;
+	} = {}) {
+		const handle = installBridge(async () => undefined, undefined, {
+			updateSettings: options.updateSettings,
+		});
 		let shareSeq = 0;
-		let resolveShareActivate: () => void = () => undefined;
-		let shareActivateCalls = 0;
+		let shareBytes = 0;
+		let activateCalls = 0;
 		let sharePublished = true;
 		const shareContent = () => {
 			shareSeq += 1;
@@ -1939,28 +2384,27 @@ describe('Master claim ordering and parallel unmute latch', () => {
 		};
 		Object.assign(handle, {
 			publishShareDirect: true,
-			lastShareDirectPcmMonoMs: () => performance.now(),
+			lastShareDirectPcmMonoMs: () =>
+				options.pcmFresh?.() === false ? performance.now() - 10_000 : performance.now(),
 			shareDirectPcmFrames: () => shareSeq,
 			shareDirectPublished: () => sharePublished,
 			shareDirectContentCounters: shareContent,
-			contextSampleRate: () => 48000,
 			setShareDirectActive: (active: boolean) => {
 				if (!active) {
 					sharePublished = false;
 					return Promise.resolve();
 				}
 				sharePublished = true;
-				shareActivateCalls += 1;
-				return new Promise<void>((resolve) => {
-					resolveShareActivate = resolve;
-				});
+				activateCalls += 1;
+				return options.activate?.(activateCalls) ?? Promise.resolve();
 			},
 			probeShareDirectSender: async () => ({
 				publicationPresent: true,
 				senderPresent: true,
 				publicationMuted: false,
 				senderTrackState: 'live',
-				localEgressBytesSent: shareSeq * 100 + 100,
+				localEgressBytesSent:
+					options.probeAdvances?.() === false ? shareBytes : (shareBytes += 100),
 				localEgressPacketsSent: null,
 				localEgressStatsTimestampMs: Date.now(),
 				localEgressStatsAgeMs: 0,
@@ -2004,32 +2448,410 @@ describe('Master claim ordering and parallel unmute latch', () => {
 				},
 			},
 		};
-		// Initial getState returns the base state; push share on.
+		return {handle, shareState, activateCalls: () => activateCalls};
+	}
+
+	async function shareCounterTest(run: () => Promise<void>): Promise<void> {
+		fakeDecisionTimers();
+		rearmStudioBridgeImportTimersForTest();
+		try {
+			await run();
+		} finally {
+			vi.useRealTimers();
+			rearmStudioBridgeImportTimersForTest();
+		}
+	}
+
+	async function startShare(shareState: unknown): Promise<void> {
 		notifyStudioRoomConnected({} as never);
-		await vi.waitFor(() => expect(getStudioVoiceSendState().mode).toBe('master'), {timeout: 8_000});
+		await waitForState(() => expect(getStudioVoiceSendState().mode).toBe('master'), {timeout: 8_000});
 		onState?.(shareState as never);
-		await vi.waitFor(() => expect(shareActivateCalls).toBe(1));
-		// Suppression flip lands while activation is in flight.
+	}
+
+	// End the episode and reset failure backoff/designation so
+	// the next test's fake clock (same epoch) inherits neither.
+	async function endShare(shareState: any): Promise<void> {
 		onState?.({
 			...shareState,
-			settings: {...shareState.settings, screenShareAudioDirect: true},
+			settings: {
+				...shareState.settings,
+				screenShareAudioDirect: false,
+				audioShare: {...shareState.settings.audioShare, enabled: false, outputId: '{if-2}'},
+			},
 		} as never);
-		await vi.waitFor(() => expect(getStudioShareDirectState().mode).toBe('suppressed'));
-		// The old activation resolving late must not resurrect
-		// shareActive for the suppressed episode.
-		resolveShareActivate();
-		await new Promise((resolve) => setTimeout(resolve, 600));
-		expect(getStudioShareDirectState().mode).toBe('suppressed');
-		// Lifting suppression re-activates fresh and proves.
-		onState?.(shareState as never);
-		await vi.waitFor(() => expect(shareActivateCalls).toBe(2));
-		resolveShareActivate();
-		await vi.waitFor(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 4_000});
+		await vi.advanceTimersByTimeAsync(300);
+	}
+
+	function shareDelta(before: ReturnType<typeof getStudioShareActivationCounters>) {
+		const after = getStudioShareActivationCounters();
+		expect(after.inProgress ?? -1).toBeGreaterThanOrEqual(0);
+		return {
+			attempts: after.attempts - before.attempts,
+			proofs: after.proofs - before.proofs,
+			failures: after.failures - before.failures,
+			aborts: after.aborts - before.aborts,
+			outsideFailures: (after.outsideFailures ?? 0) - (before.outsideFailures ?? 0),
+			outsideAborts: (after.outsideAborts ?? 0) - (before.outsideAborts ?? 0),
+			inProgress: (after.inProgress ?? 0) - (before.inProgress ?? 0),
+			failuresByReason: after.failuresByReason,
+			abortsByReason: after.abortsByReason,
+			outsideAbortsByReason: after.outsideAbortsByReason,
+		};
+	}
+
+	it('share counters: pre-proof decision failure resolves the attempt in-attempt, no residue', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState, activateCalls} = installShareBridge({probeAdvances: () => false});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(activateCalls()).toBe(1), {timeout: 4_000});
+			// Active but unproven: sender counters never advance.
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('failed'), {timeout: 6_000});
+			const delta = shareDelta(before);
+			expect(delta).toMatchObject({
+				attempts: 1,
+				proofs: 0,
+				failures: 1,
+				aborts: 0,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			expect(delta.failuresByReason?.['share-sender-unproven']).toBe(
+				(before.failuresByReason?.['share-sender-unproven'] ?? 0) + 1,
+			);
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: pre-proof suppression abort resolves in-attempt, no residue', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState, activateCalls} = installShareBridge({probeAdvances: () => false});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(activateCalls()).toBe(1), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 1,
+				proofs: 0,
+				failures: 0,
+				aborts: 1,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: post-proof suppression abort is outside, not a second terminal', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState} = installShareBridge();
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 1,
+				proofs: 1,
+				failures: 0,
+				aborts: 0,
+				outsideFailures: 0,
+				outsideAborts: 1,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: post-proof PCM-stopped failure is outside, no negative', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			let pcmFresh = true;
+			const {shareState} = installShareBridge({pcmFresh: () => pcmFresh});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+			pcmFresh = false;
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('failed'), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 1,
+				proofs: 1,
+				failures: 0,
+				aborts: 0,
+				outsideFailures: 1,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: stale sender evidence mints no proof for the next attempt before it activates', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			let resolveSecondActivate: () => void = () => undefined;
+			const {shareState, activateCalls} = installShareBridge({
+				activate: (call) =>
+					call === 1
+						? Promise.resolve()
+						: new Promise<void>((resolve) => {
+								resolveSecondActivate = resolve;
+							}),
+			});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			// Re-wanted: second attempt counted, activation held.
+			// The proven episode's sender-advance evidence must
+			// not prove this attempt before it even activates.
+			onState?.(shareState as never);
+			await waitForState(() => expect(activateCalls()).toBe(2), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 2,
+				proofs: 1,
+				failures: 0,
+				aborts: 0,
+				outsideAborts: 1,
+				inProgress: 1,
+			});
+			resolveSecondActivate();
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 2,
+				proofs: 2,
+				failures: 0,
+				aborts: 0,
+				outsideAborts: 1,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: activation rejection resolves in-attempt failure once', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState} = installShareBridge({
+				activate: () => Promise.reject(new Error('share unmute exploded')),
+			});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(
+				() => expect(getStudioShareActivationCounters().failures).toBe(before.failures + 1),
+				{timeout: 4_000},
+			);
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 1,
+				proofs: 0,
+				failures: 1,
+				aborts: 0,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('share counters: disconnect during pre-proof active resolves in-attempt abort', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState, activateCalls} = installShareBridge({probeAdvances: () => false});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(activateCalls()).toBe(1), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			notifyStudioRoomDisconnected();
+			const delta = shareDelta(before);
+			expect(delta).toMatchObject({
+				attempts: 1,
+				proofs: 0,
+				failures: 0,
+				aborts: 1,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			expect(delta.abortsByReason?.['room-disconnected']).toBe(
+				(before.abortsByReason?.['room-disconnected'] ?? 0) + 1,
+			);
+		});
+	});
+
+	it('share counters: reconnect after proof counts one outside abort, disconnect adds none', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {shareState} = installShareBridge();
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('proven'), {timeout: 8_000});
+			// Synchronous reset: assert before the async restart
+			// can start a replacement attempt.
+			notifyStudioRoomConnected({} as never);
+			const delta = shareDelta(before);
+			expect(delta).toMatchObject({
+				attempts: 1,
+				proofs: 1,
+				failures: 0,
+				aborts: 0,
+				outsideFailures: 0,
+				outsideAborts: 1,
+				inProgress: 0,
+			});
+			expect(delta.outsideAbortsByReason?.['room-connected']).toBe(
+				(before.outsideAbortsByReason?.['room-connected'] ?? 0) + 1,
+			);
+			notifyStudioRoomDisconnected();
+			expect(shareDelta(before).outsideAborts).toBe(1);
+			expect(shareDelta(before).aborts).toBe(0);
+		});
+	});
+
+	it('share counters: bridge restart handle change resolves pre-proof attempt, replacement settles', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			const {handle, shareState, activateCalls} = installShareBridge({probeAdvances: () => false});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(activateCalls()).toBe(1), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			// Publish-shape flip restarts onto a new handle object.
+			bridgeMock.startStudioPcmBridge.mockResolvedValue({...handle});
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, audioBitrateKbps: 128},
+			} as never);
+			await waitForState(() => expect(activateCalls()).toBe(2), {timeout: 8_000});
+			const mid = shareDelta(before);
+			expect(mid).toMatchObject({
+				attempts: 2,
+				proofs: 0,
+				failures: 0,
+				aborts: 1,
+				outsideAborts: 0,
+				inProgress: 1,
+			});
+			expect(mid.abortsByReason?.['bridge-handle-changed']).toBe(
+				(before.abortsByReason?.['bridge-handle-changed'] ?? 0) + 1,
+			);
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, audioBitrateKbps: 128, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 2,
+				proofs: 0,
+				failures: 0,
+				aborts: 2,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			await endShare({
+				...shareState,
+				settings: {...shareState.settings, audioBitrateKbps: 128},
+			});
+		});
+	});
+
+	it('share counters: bridge update failure during pre-proof active resolves in-attempt', {timeout: 20_000}, async () => {
+		await shareCounterTest(async () => {
+			let updateFails = false;
+			const {shareState, activateCalls} = installShareBridge({
+				probeAdvances: () => false,
+				updateSettings: async () => {
+					if (updateFails) throw new Error('settings flip exploded');
+				},
+			});
+			const before = getStudioShareActivationCounters();
+			await startShare(shareState);
+			await waitForState(() => expect(activateCalls()).toBe(1), {timeout: 4_000});
+			await vi.advanceTimersByTimeAsync(600);
+			expect(getStudioShareDirectState().mode).toBe('proving');
+			updateFails = true;
+			// Material change, same bridge key: same-handle flip.
+			onState?.({
+				...shareState,
+				settings: {
+					...shareState.settings,
+					audioShare: {...shareState.settings.audioShare, trackName: 'Share 2'},
+				},
+			} as never);
+			// Failure deactivates; the same reconcile re-drives a
+			// replacement attempt (no backoff on this path).
+			await waitForState(() => expect(activateCalls()).toBe(2), {timeout: 8_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 2,
+				proofs: 0,
+				failures: 1,
+				aborts: 0,
+				outsideFailures: 0,
+				inProgress: 1,
+			});
+			updateFails = false;
+			onState?.({
+				...shareState,
+				settings: {...shareState.settings, screenShareAudioDirect: true},
+			} as never);
+			await waitForState(() => expect(getStudioShareDirectState().mode).toBe('suppressed'), {timeout: 4_000});
+			expect(shareDelta(before)).toMatchObject({
+				attempts: 2,
+				proofs: 0,
+				failures: 1,
+				aborts: 1,
+				outsideFailures: 0,
+				outsideAborts: 0,
+				inProgress: 0,
+			});
+			await endShare(shareState);
+		});
+	});
+
+	it('import timers re-arm onto the installed clock: share snapshot advances only on fake ticks', async () => {
+		fakeDecisionTimers();
+		rearmStudioBridgeImportTimersForTest();
+		try {
+			// Flush zombie reconciles/activations from prior
+			// tests so only the periodic timers remain.
+			await vi.advanceTimersByTimeAsync(15_000);
+			const before = getStudioShareDirectState().publishedAtMs;
+			expect(before).not.toBeNull();
+			// No wall-time tick leaks in: 249 ms of fake time
+			// leaves the snapshot untouched, the 250 ms tick
+			// republishes it at the fake now.
+			await vi.advanceTimersByTimeAsync(249);
+			expect(getStudioShareDirectState().publishedAtMs).toBe(before);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(getStudioShareDirectState().publishedAtMs).toBe(Date.now());
+		} finally {
+			vi.useRealTimers();
+			rearmStudioBridgeImportTimersForTest();
+		}
 	});
 });
 
 describe('screen suppression report owner (intent -> engine ack)', () => {
+	afterEach(() => vi.useRealTimers());
 	it('acks only on complete echo with main seq; mismatch/deadline are named failures', async () => {
+		fakeDecisionTimers();
 		let seq = 0;
 		(globalThis as Record<string, unknown>).window = {
 			fluxerStudio: {
@@ -2077,10 +2899,10 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 			((globalThis as Record<string, unknown>).window as Record<string, unknown>).fluxerStudio = {
 				updateActivity: () => new Promise(() => undefined),
 			};
-			const hung = await reportStudioScreenShareIntent(true, true, null, 30);
+			const {value: hung} = await pumpStudioBridgePromise(reportStudioScreenShareIntent(true, true, null, 30));
 			expect(hung).toMatchObject({ok: false, error: 'screen-suppression-ack-deadline'});
 			expect(getStudioScreenShareReportState().counters.deadlineExpirations).toBeGreaterThan(0);
-			await clearStudioScreenShareReport(30);
+			await pumpStudioBridgePromise(clearStudioScreenShareReport(30));
 		} finally {
 			delete (globalThis as Record<string, unknown>).window;
 		}
@@ -2122,6 +2944,7 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 	});
 
 	it('re-reports periodically while live to renew the main lease', async () => {
+		fakeDecisionTimers();
 		let calls = 0;
 		const activities: Array<Record<string, unknown>> = [];
 		(globalThis as Record<string, unknown>).window = {
@@ -2150,7 +2973,7 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 			// explicit binding; lease-renewal re-reports never do.
 			expect(activities[0]).toMatchObject({explicitOperation: 'share-start'});
 			const afterFirst = calls;
-			await vi.waitFor(() => expect(calls).toBeGreaterThan(afterFirst), {
+			await waitForState(() => expect(calls).toBeGreaterThan(afterFirst), {
 				timeout: 3_000,
 			});
 			expect(getStudioScreenShareReportState().counters.periodicReports).toBeGreaterThan(0);
@@ -2161,6 +2984,60 @@ describe('screen suppression report owner (intent -> engine ack)', () => {
 			// Stopping disarms the 1 s interval instead of leaving
 			// it waking (guarded to a no-op) for the session.
 			expect(getStudioScreenShareReportState().periodicTimerArmed).toBe(false);
+		} finally {
+			delete (globalThis as Record<string, unknown>).window;
+		}
+	});
+
+	it('periodic lease renewal is serialized with explicit reports (no stale tuple overwrite)', async () => {
+		fakeDecisionTimers();
+		const activities: Array<Record<string, unknown>> = [];
+		let releasePeriodic: (() => void) | null = null;
+		let seq = 0;
+		const ackFor = (activity: Record<string, unknown>) => ({
+			screenAck: {
+				ok: true,
+				engineAcked: true,
+				error: null,
+				seq: ++seq,
+				liveSharing: activity.liveSharing,
+				screenShareAudioDirect: activity.screenShareAudioDirect,
+				screenShareAudioOutput: activity.screenShareAudioOutput,
+			},
+		});
+		(globalThis as Record<string, unknown>).window = {
+			fluxerStudio: {
+				updateActivity: (activity: Record<string, unknown>) => {
+					activities.push(activity);
+					if (activities.length === 2) {
+						// The periodic renewal hangs in main.
+						return new Promise((resolve) => {
+							releasePeriodic = () => resolve(ackFor(activity));
+						});
+					}
+					return Promise.resolve(ackFor(activity));
+				},
+			},
+		};
+		try {
+			await reportStudioScreenShareIntent(true, false, null);
+			expect(activities).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(activities).toHaveLength(2); // periodic renewal in flight
+			const explicit = reportStudioScreenShareIntent(true, true, null);
+			await Promise.resolve();
+			await Promise.resolve();
+			// Serialized behind the renewal: the newer explicit
+			// tuple must not race it into main.
+			expect(activities).toHaveLength(2);
+			releasePeriodic!();
+			const ack = await explicit;
+			expect(ack.ok).toBe(true);
+			expect(activities).toHaveLength(3);
+			expect(activities[2]).toMatchObject({liveSharing: true, screenShareAudioDirect: true});
+			const counters = getStudioScreenShareReportState().counters;
+			expect(counters.attempts).toBe(counters.successes + counters.failures);
+			await clearStudioScreenShareReport();
 		} finally {
 			delete (globalThis as Record<string, unknown>).window;
 		}
