@@ -159,9 +159,13 @@ impl Shared {
             return;
         }
         self.share_proof_generation = self.share_proof_generation.wrapping_add(1);
-        if self.share_proof.is_some() {
-            self.share_proof_discarded_events += 1;
-        }
+        // Every generation advance funds discarded, even when
+        // the verdict was already None (.94 invariant): main
+        // requires discardedDelta>=1 when its accepted anchor
+        // was evaluated, and an advance with verdict=None
+        // previously moved nothing, so main discarded every
+        // later report forever (permanent lockout).
+        self.share_proof_discarded_events += 1;
         self.share_proof = None;
         self.share_proof_at = None;
     }
@@ -2520,7 +2524,10 @@ fn insert_identity_send_diag(
     object: &mut serde_json::Map<String, serde_json::Value>,
     config: &EngineConfig,
     fixed_send_recent_peak: f32,
+    fixed_send_recent_window_ms: u64,
     fixed_send_peak: f32,
+    additional_send_recent_peak: f32,
+    additional_send_peak: f32,
 ) {
     let probe = capture::identity_probe_stats();
     for (key, index) in [
@@ -2566,7 +2573,36 @@ fn insert_identity_send_diag(
         }).into(),
     );
     object.insert("fixedSendRecentPeakDb".into(), db(fixed_send_recent_peak).into());
+    // Window the recent peak actually covers (06 re-audit:
+    // "recent" reset only at the 1 Hz diagnostics, so a
+    // mid-window suppression read covered an unnamed span).
+    object.insert("fixedSendRecentWindowMs".into(), fixed_send_recent_window_ms.into());
     object.insert("fixedSendPeakDb".into(), db(fixed_send_peak).into());
+    // Bus strip mute + additional->Bus send gain/peak: with
+    // fixedSendPeakDb and the Bus hop peak, one copy decides
+    // where Bus silence begins (send contribution absent /
+    // Bus muted or fader down / Bus chain silent).
+    object.insert(
+        "busMuted".into(),
+        config.node_strip(bus_id).map(|strip| strip.muted).unwrap_or(false).into(),
+    );
+    let additional_send_index = config.routes.iter().position(|route| {
+        Some(route.from_id.as_str()) == config.additional_input_id.as_deref()
+            && route.to_id == bus_id
+    });
+    object.insert(
+        "additionalSendGainDb".into(),
+        additional_send_index
+            .map(|i| config.routes[i].gain_db)
+            .unwrap_or(-60.0)
+            .into(),
+    );
+    // Additional->Bus recent peak, same window/reset as the
+    // fixed send (06 re-audit: cumulative-only additional peak
+    // could not show current Bus contribution or its absence).
+    object.insert("additionalSendRecentPeakDb".into(), db(additional_send_recent_peak).into());
+    object.insert("additionalSendRecentWindowMs".into(), fixed_send_recent_window_ms.into());
+    object.insert("additionalSendPeakDb".into(), db(additional_send_peak).into());
 }
 
 fn audio_loop(
@@ -2694,7 +2730,14 @@ fn audio_loop(
     // count suppression starts, releases and unproven episodes.
     let mut suppressed_peak_max: f32 = 0.0;
     let mut fixed_send_recent_peak: f32 = 0.0;
+    let mut fixed_send_recent_window_start = std::time::Instant::now();
     let mut fixed_send_peak: f32 = 0.0;
+    let mut additional_send_recent_peak: f32 = 0.0;
+    let mut additional_send_peak: f32 = 0.0;
+    // Discord Master-only fallback frames (.94): share live
+    // in the engine but main has not accepted this proof
+    // episode, so bus 253 carried Master alone.
+    let mut discord_master_only_fallback_frames: u64 = 0;
     let mut suppressed_episode_peak_max: f32 = 0.0;
     let mut last_suppression_key: Option<String> = None;
     let mut last_suppression_base_key: Option<String> = None;
@@ -4660,6 +4703,8 @@ fn audio_loop(
         suppressed_peak_max = suppressed_peak_max.max(graph_out.suppressed_peak);
         fixed_send_recent_peak = fixed_send_recent_peak.max(graph_out.fixed_send_peak);
         fixed_send_peak = fixed_send_peak.max(graph_out.fixed_send_peak);
+        additional_send_recent_peak = additional_send_recent_peak.max(graph_out.additional_send_peak);
+        additional_send_peak = additional_send_peak.max(graph_out.additional_send_peak);
         // Two wanted definitions, kept mutually explicit in
         // every report: `audio_share_wanted` here is the
         // engine INTENT (enabled + designated + a live send,
@@ -4855,7 +4900,7 @@ fn audio_loop(
                 "suppressionReportEmittedMonoMs": monotonic_ms_now(),
             });
             if let Some(object) = suppression_state.as_object_mut() {
-                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_peak);
+                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_recent_window_start.elapsed().as_millis() as u64, fixed_send_peak, additional_send_recent_peak, additional_send_peak);
             }
             events(suppression_state);
         }
@@ -4968,7 +5013,15 @@ fn audio_loop(
             // excluded from Master OUT above, so it is never
             // doubled. Screen-share direct
             // audio is a Fluxer publication and is not added here.
-            if share_direct_live {
+            // Master-only fallback (.94): the share mix rides
+            // bus 252 only while main has ACCEPTED this proof
+            // episode. A main-side proof lockout previously
+            // dropped the whole 252 mix, Master included;
+            // now only the share component stops and Master
+            // continues on bus 253 (never proof-gated).
+            let main_proof_accepted =
+                activity.main_share_proof_episode == Some(share_proof_episode);
+            if share_direct_live && main_proof_accepted {
                 let mut discord_mix = master_tap.clone();
                 // The Discord sum re-adds direct share after the
                 // Master ceiling, so the same final ceiling
@@ -4982,6 +5035,9 @@ fn audio_loop(
                 // flips blocked before this frame is forwarded.
                 encode_pcm_frame(discord_pcm_bus(true), 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &discord_mix, &mut frame_bytes);
             } else {
+                if share_direct_live {
+                    discord_master_only_fallback_frames += 1;
+                }
                 encode_pcm_frame(discord_pcm_bus(false), 2, discord_seq.fetch_add(1, Ordering::SeqCst) as u32, share_proof_episode as u32, &master_tap, &mut frame_bytes);
             }
         }
@@ -5021,11 +5077,17 @@ fn audio_loop(
             engine_process_ms_max = 0.0;
             last_latency_diag = Some(snapshot);
             suppression_report_seq = suppression_report_seq.wrapping_add(1);
+            // Canonical hop names (.94 表記統一): busStrip =
+            // Bus strip output, masterOut = Master OUT send.
+            // bus1/engineBus1 aliases stay for old readers;
+            // they are the same values, never separate hops.
             let hop_peaks_json = serde_json::json!({
                 "fixedCapture": hop_fixed.json(),
                 "additionalCapture": hop_additional.json(),
+                "busStrip": hop_bus1.json(),
                 "bus1": hop_bus1.json(),
                 "masterBus": hop_master_bus.json(),
+                "masterOut": hop_engine_bus1.json(),
                 "engineBus1": hop_engine_bus1.json(),
             });
             let mut latency_diag = serde_json::json!({
@@ -5153,6 +5215,7 @@ fn audio_loop(
                 "suppressionReportEmittedMonoMs": monotonic_ms_now(),
             });
             if let Some(object) = latency_diag.as_object_mut() {
+                object.insert("discordMasterOnlyFallbackFrames".into(), discord_master_only_fallback_frames.into());
                 object.insert("pcmWriterDroppedBlocks".into(), pcm_writer_dropped_blocks.into());
                 object.insert("eventWriterDropped".into(), event_dropped.load(Ordering::SeqCst).into());
                 object.insert("pcmWriterDroppedBytes".into(), pcm_writer_dropped_bytes.into());
@@ -5173,7 +5236,7 @@ fn audio_loop(
                 object.insert("identityRefusalOther".into(), identity_refusals.by_kind[7].into());
                 object.insert("identityRefusalLastKind".into(), identity_refusals.last_kind.into());
                 object.insert("identityRefusalLastErrorCode".into(), identity_refusals.last_error_code.map(|code| format!("0x{:08x}", code as u32)).unwrap_or_default().into());
-                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_peak);
+                insert_identity_send_diag(object, &config, fixed_send_recent_peak, fixed_send_recent_window_start.elapsed().as_millis() as u64, fixed_send_peak, additional_send_recent_peak, additional_send_peak);
                 // Zombie re-resolution failure reports: emitted
                 // once per reason episode, same-reason repeats
                 // aggregated as suppressed (never an unbounded
@@ -5193,6 +5256,8 @@ fn audio_loop(
             events(latency_diag);
             suppressed_peak_max = 0.0;
             fixed_send_recent_peak = 0.0;
+            additional_send_recent_peak = 0.0;
+            fixed_send_recent_window_start = std::time::Instant::now();
             hop_fixed.reset_recent();
             hop_additional.reset_recent();
             hop_bus1.reset_recent();
@@ -7823,9 +7888,12 @@ mod editor_slot_tests {
         shared.activity.playback_route = PlaybackRoute::Default;
         shared.invalidate_share_proof_if_identity_changed(&before);
         assert_eq!(shared.share_proof_generation, 2);
+        // .94: this advance had verdict=None and still funds
+        // discarded (main's transition funding invariant).
+        assert_eq!(shared.share_proof_discarded_events, 2);
         assert_eq!(shared.apply_share_proof(0, ShareProof::Proven, now), None);
         assert_eq!(shared.bound_share_proof(), None);
-        assert_eq!(shared.share_proof_discarded_events, 2);
+        assert_eq!(shared.share_proof_discarded_events, 3);
         assert_eq!(shared.share_proof_evaluations, 1);
         // The current generation re-proves and is honoured.
         assert_eq!(shared.apply_share_proof(2, ShareProof::Proven, now), None);
@@ -7841,7 +7909,7 @@ mod editor_slot_tests {
         shared.invalidate_share_proof_if_identity_changed(&before);
         assert_eq!(shared.share_proof_generation, 3);
         assert_eq!(shared.bound_share_proof(), None);
-        assert_eq!(shared.share_proof_discarded_events, 3);
+        assert_eq!(shared.share_proof_discarded_events, 4);
         // Same device, new device_name: the Stereo Mix proof
         // input. Identity must change or the old Proven would
         // gate a Stereo Mix capture until periodic re-eval.
@@ -7858,7 +7926,7 @@ mod editor_slot_tests {
         shared.invalidate_share_proof_if_identity_changed(&before);
         assert_eq!(shared.share_proof_generation, 4);
         assert_eq!(shared.bound_share_proof(), None);
-        assert_eq!(shared.share_proof_discarded_events, 4);
+        assert_eq!(shared.share_proof_discarded_events, 5);
         // Own-process identity (process-loopback own-tree
         // exclusion) is a proof input too.
         assert_eq!(shared.apply_share_proof(4, ShareProof::Proven, now), None);
@@ -7869,7 +7937,7 @@ mod editor_slot_tests {
         shared.invalidate_share_proof_if_identity_changed(&before);
         assert_eq!(shared.share_proof_generation, 5);
         assert_eq!(shared.bound_share_proof(), None);
-        assert_eq!(shared.share_proof_discarded_events, 5);
+        assert_eq!(shared.share_proof_discarded_events, 6);
     }
 
     #[test]
