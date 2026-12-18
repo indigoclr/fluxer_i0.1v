@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it, vi} from 'vitest';
+import {describe, expect, it} from 'vitest';
+import {
+	installStudioBridgeFakeTime,
+	pumpStudioBridgePromise,
+	restoreStudioBridgeRealTime,
+	waitForPublish,
+} from '../../../../test/studio-bridge-fake-time';
 import {startStudioPcmBridge} from './StudioPcmBridge';
-
-/** waitFor whose timeout failure names the internal publish
- * state (06 condition): a bare assertion timeout cannot tell
- * rate-invalid refusal from a dead bridge, so the failure
- * message carries the full publishCounters snapshot. */
-async function waitForPublish(
-	handle: {publishCounters(): unknown},
-	assertion: () => void,
-	options?: Parameters<typeof vi.waitFor>[1],
-): Promise<void> {
-	try {
-		await vi.waitFor(assertion, options);
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
-	}
-}
 
 /** 04 ruling injection: every placeholder failure kind keeps
  * proven bus-2 audio flowing; the card retries alone. */
@@ -30,8 +19,13 @@ class FakeTrack extends EventTarget {
 	stop(): void { this.readyState = 'ended'; }
 	clone(): FakeTrack { return new FakeTrack(this.kind, `${this.id}-c`); }
 }
-type Mode = 'reject' | 'create' | 'hang' | 'ok';
+type Mode = 'reject' | 'create' | 'hang' | 'ok' | 'request-frame';
 async function runScenario(initial: Mode) {
+	let requestFrameThrowsLeft = initial === 'request-frame' ? 1 : 0;
+	// Deterministic decision clock: the 5 ms feeder must not
+	// starve under host CPU load and trip the (correct)
+	// jitter gate. See test/studio-bridge-fake-time.ts.
+	installStudioBridgeFakeTime();
 	let mode: Mode = initial;
 	const posts: Array<unknown> = []; const startedAt = Date.now(); let seq = 0;
 	class Ctx {
@@ -56,6 +50,12 @@ async function runScenario(initial: Mode) {
 	g.document = {createElement: () => {
 		if (mode === 'create') throw new Error('canvas unavailable injected');
 		const v = new FakeTrack('video', `v-${++seq}`);
+		v.requestFrame = () => {
+			if (requestFrameThrowsLeft > 0) {
+				requestFrameThrowsLeft -= 1;
+				throw new Error('requestFrame on ended track injected');
+			}
+		};
 		return {width: 0, height: 0, getContext: () => ({fillStyle: '', fillRect: () => undefined}),
 			captureStream: () => ({getVideoTracks: () => [v]})};
 	}};
@@ -75,11 +75,10 @@ async function runScenario(initial: Mode) {
 		},
 		unpublishTrack: async (t: unknown) => { for (const [k, p] of pubs) if (p.track === t) pubs.delete(k); }};
 	const loud = new Float32Array(480).fill(0.5);
-	// Catch-up feeder: Windows timer resolution (~15.6 ms)
-	// makes a 5 ms interval deliver ~1/3 rate, which the
-	// publish gate rightly refuses as rate-invalid. Send
-	// every frame due by wall clock so aggregate rate is
-	// realtime on any timer granularity.
+	// Catch-up feeder: send every frame due by the (fake)
+	// clock so aggregate rate is exact realtime; under the
+	// fake decision clock the interval fires exactly every
+	// 5 ms and catch-up only absorbs manual feed() calls.
 	let feedStartMs = 0;
 	let fedFrames = 0;
 	const feed = () => {
@@ -94,53 +93,42 @@ async function runScenario(initial: Mode) {
 	const loudPosts = () => posts.filter((p) => p instanceof Float32Array && p.some((v) => v !== 0)).length;
 	let timer: ReturnType<typeof setInterval> | null = null;
 	try {
-		const handle = await startStudioPcmBridge(participant as never, {masterRouted: false,
-			audioShare: {enabled: true, intentEnabled: true, destination: 'both' as const, trackName: 'Share', outputName: 'Speakers', outputId: '{a}'}});
+		const handle = (await pumpStudioBridgePromise(startStudioPcmBridge(participant as never, {masterRouted: false,
+			audioShare: {enabled: true, intentEnabled: true, destination: 'both' as const, trackName: 'Share', outputName: 'Speakers', outputId: '{a}'}}))).value;
 		try {
 			timer = setInterval(feed, 5);
 			await waitForPublish(handle, () => expect(handle.shareDirectPublished()).toBe(true), {timeout: 5000, interval: 20});
 			// Hang mode: activation must not wait out the 2.5 s
-			// placeholder-publish timeout. Proof by poll count,
-			// not wall-clock elapsed: poll the settled flag
-			// every 50 ms; a correct activation settles within
-			// a few polls, while waiting out the timeout would
-			// need ~50 polls. Load stretches sleeps and the
-			// timeout timer together, so it can only lower the
-			// poll count at settle, never raise it past the
-			// bound (a sleep cannot return early).
-			let activationSettled = false;
-			const activation = handle.setShareDirectActive(true).then(
-				() => {
-					activationSettled = true;
-				},
-				(error: unknown) => {
-					activationSettled = true;
-					throw error;
-				},
+			// placeholder-publish timeout. Proof by fake
+			// decision-clock elapsed: a correct activation
+			// settles within 600 ms of fake time (the old
+			// real-time bound was 12 polls x 50 ms), while
+			// waiting out the timeout would need 2.5 s.
+			const {elapsedMs: activationElapsedMs} = await pumpStudioBridgePromise(
+				handle.setShareDirectActive(true),
 			);
-			let settledAtPoll: number | null = null;
-			for (let i = 0; i < 100; i++) {
-				if (activationSettled) {
-					settledAtPoll = i;
-					break;
-				}
-				await new Promise((resolve) => setTimeout(resolve, 50));
-			}
-			expect(settledAtPoll).not.toBeNull();
-			expect(settledAtPoll).toBeLessThanOrEqual(12);
-			await activation;
+			expect(activationElapsedMs).toBeLessThanOrEqual(600);
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 			feed(); expect(loudPosts()).toBeGreaterThan(0);
 			await waitForPublish(handle, () => expect(handle.publishCounters().placeholderFailuresAudioKept ?? 0).toBeGreaterThan(0), {timeout: 5000});
 			expect(handle.publishCounters().lastPlaceholderFailureReason).toBeTruthy();
+			if (initial === 'request-frame') {
+				// Exactly-once publish terminal: the publish
+				// landed (counted) before requestFrame threw,
+				// so the same attempt is not also a publish
+				// failure.
+				expect(handle.publishCounters().shareVideoPublishes).toBeGreaterThanOrEqual(1);
+				expect(handle.publishCounters().shareVideoPublishFailures ?? 0).toBe(0);
+			}
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
 			const before = loudPosts(); feed(); expect(loudPosts()).toBeGreaterThan(before);
 			// Card retries alone once the fault clears.
 			mode = 'ok';
 			await waitForPublish(handle, () => expect(handle.shareDirectVideoPublished()).toBe(true), {timeout: 6000, interval: 50});
 			expect(handle.publishCounters().shareFeed?.phase).toBe('active');
-		} finally { if (timer) clearInterval(timer); await handle.stop().catch(() => undefined); }
+		} finally { if (timer) clearInterval(timer); await pumpStudioBridgePromise(handle.stop()).catch(() => undefined); }
 	} finally {
+		restoreStudioBridgeRealTime();
 		for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete g[k]; else g[k] = v; }
 	}
 }
@@ -148,4 +136,5 @@ describe('placeholder failure never stops proven audio', () => {
 	it('publish reject + backoff', async () => runScenario('reject'), 20_000);
 	it('canvas create throw', async () => runScenario('create'), 20_000);
 	it('publish hang/timeout', async () => runScenario('hang'), 20_000);
+	it('throw after publish landed counts publish once, not failure too', async () => runScenario('request-frame'), 20_000);
 });
