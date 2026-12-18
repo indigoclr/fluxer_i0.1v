@@ -22,6 +22,18 @@ interface ChannelPinState {
 class ChannelPins {
 	private channelPins: Record<string, Array<ChannelPinEntry>> = {};
 	private channelState: Record<string, ChannelPinState> = {};
+	// Fetch ownership: only the latest request issued for a
+	// channel may settle it. The counter never rewinds, so a
+	// request id issued before a reset can never collide with
+	// one issued after it.
+	private fetchCounter = 0;
+	private currentFetch: Record<string, number> = {};
+	// Messages deleted while a page for their channel is in
+	// flight: the page snapshot may predate the deletion, so
+	// settling it must not resurrect the pin (the SavedMessages
+	// store's rule). A pins update invalidates the fetch
+	// outright, but a plain message deletion does not.
+	private removedWhileLoading = new Map<string, Set<string>>();
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -51,31 +63,55 @@ class ChannelPins {
 		return pins[pins.length - 1]?.pinnedAt;
 	}
 
-	handleFetchPending(channelId: string): void {
+	handleFetchPending(channelId: string): number {
+		const requestId = ++this.fetchCounter;
+		this.currentFetch = {...this.currentFetch, [channelId]: requestId};
+		this.removedWhileLoading.delete(channelId);
 		const state = this.channelState[channelId] ?? this.createDefaultState();
 		this.channelState = {
 			...this.channelState,
 			[channelId]: {...state, isLoading: true, error: null},
 		};
+		return requestId;
+	}
+
+	private invalidateFetch(channelId: string): void {
+		const {[channelId]: _dropped, ...remaining} = this.currentFetch;
+		this.currentFetch = remaining;
+		this.removedWhileLoading.delete(channelId);
 	}
 
 	handleChannelPinsFetchSuccess(
 		channelId: string,
+		requestId: number,
 		pins: ReadonlyArray<{
 			message: WireMessage;
 			pinned_at: string;
 		}>,
 		hasMore: boolean,
+		append: boolean,
 	): void {
+		// A pins update, channel delete or newer fetch since
+		// this request was issued owns the channel now: the
+		// stale page must neither replace the fresh list nor
+		// resurrect a cleared one. Append is the caller's
+		// stated intent, never inferred from flags a racing
+		// invalidation may have flipped.
+		if (this.currentFetch[channelId] !== requestId) return;
+		const removed = this.removedWhileLoading.get(channelId);
+		this.invalidateFetch(channelId);
 		const existingPins = this.channelPins[channelId] ?? [];
-		const newPins = pins.map(({message, pinned_at}) => ({
+		const livePins = removed ? pins.filter(({message}) => !removed.has(message.id)) : pins;
+		const newPins = livePins.map(({message, pinned_at}) => ({
 			message: new Message(message, {missingReactions: 'preserve'}),
 			pinnedAt: pinned_at ?? message.timestamp ?? new Date().toISOString(),
 		}));
-		const isLoadMore = this.channelState[channelId]?.fetched && this.channelState[channelId]?.isLoading;
+		const knownIds = new Set(existingPins.map((pin) => pin.message.id));
 		this.channelPins = {
 			...this.channelPins,
-			[channelId]: isLoadMore ? [...existingPins, ...newPins] : newPins,
+			[channelId]: append
+				? [...existingPins, ...newPins.filter((pin) => !knownIds.has(pin.message.id))]
+				: newPins,
 		};
 		this.channelState = {
 			...this.channelState,
@@ -89,7 +125,9 @@ class ChannelPins {
 		};
 	}
 
-	handleChannelPinsFetchError(channelId: string): void {
+	handleChannelPinsFetchError(channelId: string, requestId: number): void {
+		if (this.currentFetch[channelId] !== requestId) return;
+		this.invalidateFetch(channelId);
 		const state = this.channelState[channelId] ?? this.createDefaultState();
 		this.channelState = {
 			...this.channelState,
@@ -100,9 +138,12 @@ class ChannelPins {
 	handleGatewayReady(): void {
 		this.channelPins = {};
 		this.channelState = {};
+		this.currentFetch = {};
+		this.removedWhileLoading.clear();
 	}
 
 	handleChannelDelete(channel: Channel): void {
+		this.invalidateFetch(channel.id);
 		const {[channel.id]: _, ...remainingChannels} = this.channelPins;
 		const {[channel.id]: __, ...remainingState} = this.channelState;
 		this.channelPins = remainingChannels;
@@ -110,6 +151,7 @@ class ChannelPins {
 	}
 
 	handleChannelPinsUpdate(channelId: string, lastPinTimestamp: string | null): void {
+		this.invalidateFetch(channelId);
 		this.channelState = {
 			...this.channelState,
 			[channelId]: {
@@ -162,14 +204,23 @@ class ChannelPins {
 	}
 
 	handleMessageDelete(channelId: string, messageId: string): void {
+		this.handleMessagesDelete(channelId, [messageId]);
+	}
+
+	handleMessagesDelete(channelId: string, messageIds: ReadonlyArray<string>): void {
+		if (this.currentFetch[channelId] !== undefined) {
+			const removed = this.removedWhileLoading.get(channelId) ?? new Set<string>();
+			for (const messageId of messageIds) removed.add(messageId);
+			this.removedWhileLoading.set(channelId, removed);
+		}
 		const existingPins = this.channelPins[channelId] ?? [];
-		const existingIndex = existingPins.findIndex((pin) => pin.message.id === messageId);
-		if (existingIndex === -1) {
+		const deleted = new Set(messageIds);
+		if (!existingPins.some((pin) => deleted.has(pin.message.id))) {
 			return;
 		}
 		this.channelPins = {
 			...this.channelPins,
-			[channelId]: [...existingPins.slice(0, existingIndex), ...existingPins.slice(existingIndex + 1)],
+			[channelId]: existingPins.filter((pin) => !deleted.has(pin.message.id)),
 		};
 	}
 
