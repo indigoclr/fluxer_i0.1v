@@ -1,24 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {describe, expect, it, vi} from 'vitest';
+import {describe, expect, it} from 'vitest';
+import {
+	installStudioBridgeFakeTime,
+	pumpStudioBridgePromise,
+	restoreStudioBridgeRealTime,
+	waitForPublish,
+} from '../../../../test/studio-bridge-fake-time';
 import {startStudioPcmBridge} from './StudioPcmBridge';
-
-/** waitFor whose timeout failure names the internal publish
- * state (06 condition): a bare assertion timeout cannot tell
- * rate-invalid refusal from a dead bridge, so the failure
- * message carries the full publishCounters snapshot. */
-async function waitForPublish(
-	handle: {publishCounters(): unknown},
-	assertion: () => void,
-	options?: Parameters<typeof vi.waitFor>[1],
-): Promise<void> {
-	try {
-		await vi.waitFor(assertion, options);
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new Error(`${detail}\npublishCounters=${JSON.stringify(handle.publishCounters())}`, {cause: error});
-	}
-}
-
 
 /** A-3 integration: the real bridge (fake participant +
  * fake AudioContext) must regenerate a lost Master context,
@@ -108,6 +96,10 @@ class FakeContext {
 }
 
 async function startHarness(): Promise<Harness> {
+	// Deterministic decision clock: the 5 ms feeder must not
+	// starve under host CPU load and trip the (correct)
+	// jitter gate. See test/studio-bridge-fake-time.ts.
+	installStudioBridgeFakeTime();
 	FakeContext.instances = [];
 	FakeContext.failNextConstruction = false;
 	const posts: Array<unknown> = [];
@@ -192,10 +184,11 @@ async function startHarness(): Promise<Harness> {
 	};
 	const loud = new Float32Array(480).fill(0.5);
 	let seq = 0;
-	// Catch-up feeder (Windows ~15.6 ms timer resolution
-	// would otherwise deliver ~1/3 rate and the publish
-	// gate rightly refuses rate-invalid): send every
-	// frame due by wall clock.
+	// Catch-up feeder: send every frame due by the
+	// (fake) clock, so manual feed() calls and interval
+	// firings together hold exact realtime rate. Under
+	// the fake decision clock the interval fires exactly
+	// every 5 ms; catch-up only absorbs manual calls.
 	let feedStartMs = 0;
 	let fedFrames = 0;
 	const feed = () => {
@@ -228,17 +221,35 @@ async function startHarness(): Promise<Harness> {
 						: null;
 			return samples != null && samples.some((v) => v !== 0);
 		}).length;
-	const handle = await startStudioPcmBridge(participant as never, {});
-	const timer = setInterval(feed, 5);
-	feed();
-	await waitForPublish(handle, () => expect(handle.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
-	await handle.setSendActive(true);
-	await waitForPublish(handle, () => expect(handle.publishCounters().masterFeed?.phase).toBe('active'), {
-		timeout: 5000,
-		interval: 20,
-	});
-	feed();
-	expect(loudCount()).toBeGreaterThan(0);
+	let handle: Harness['handle'] | null = null;
+	let timer: ReturnType<typeof setInterval> | null = null;
+	const cleanup = async (): Promise<void> => {
+		if (timer != null) clearInterval(timer);
+		timer = null;
+		if (handle != null) await pumpStudioBridgePromise(handle.stop()).catch(() => undefined);
+		restoreStudioBridgeRealTime();
+		for (const [k, v] of Object.entries(prev)) {
+			if (v === undefined) delete g[k];
+			else g[k] = v;
+		}
+	};
+	try {
+		handle = (await pumpStudioBridgePromise(startStudioPcmBridge(participant as never, {}))).value;
+		timer = setInterval(feed, 5);
+		feed();
+		await waitForPublish(handle, () => expect(handle?.masterPublished()).toBe(true), {timeout: 5000, interval: 20});
+		await pumpStudioBridgePromise(handle.setSendActive(true));
+		await waitForPublish(handle, () => expect(handle?.publishCounters().masterFeed?.phase).toBe('active'), {
+			timeout: 5000,
+			interval: 20,
+		});
+		feed();
+		expect(loudCount()).toBeGreaterThan(0);
+	} catch (error) {
+		await cleanup();
+		throw error;
+	}
+	if (handle == null) throw new Error('harness bridge did not start');
 	return {
 		handle,
 		contexts: FakeContext.instances,
@@ -247,14 +258,7 @@ async function startHarness(): Promise<Harness> {
 		failNextContextConstruction: () => {
 			FakeContext.failNextConstruction = true;
 		},
-		stop: async () => {
-			clearInterval(timer);
-			await handle.stop().catch(() => undefined);
-			for (const [k, v] of Object.entries(prev)) {
-				if (v === undefined) delete g[k];
-				else g[k] = v;
-			}
-		},
+		stop: cleanup,
 	};
 }
 
