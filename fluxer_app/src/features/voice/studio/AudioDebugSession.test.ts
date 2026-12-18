@@ -656,3 +656,16 @@ describe('enumerate pending accounting', () => {
 		stop();
 	});
 });
+
+describe('session identity (.95 long run)', () => {
+	it('dates the renderer session and the wall-clock step without an id', () => {
+		const diag = getAudioDebugSessionDiagnostics();
+		expect(diag.rendererStartedAtMs).toBe(Math.round(performance.timeOrigin));
+		expect(Number(diag.rendererUptimeMs)).toBeGreaterThanOrEqual(0);
+		expect(Math.abs(Number(diag.wallClockStepMs))).toBeLessThan(60_000);
+		const loop = diag.eventLoopDelay as Record<string, unknown>;
+		expect(loop).toHaveProperty('maxAtMonoMs');
+		expect(loop).toHaveProperty('lastOver50AtMonoMs');
+		expect(diag.longTasks as Record<string, unknown>).toHaveProperty('maxStartMonoMs');
+	});
+});
