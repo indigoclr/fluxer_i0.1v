@@ -10,6 +10,8 @@ import {
 	recordStudioContextLatency,
 	recordStudioPcmReceipt,
 	recordStudioWorkletStats,
+	claimStudioWorkletPath,
+	releaseStudioWorkletPath,
 	setStudioLatencyLogSink,
 	studioLatencyPathForBus,
 	studioWorkletCounterDebugSection,
@@ -290,5 +292,28 @@ describe('formatStudioPluginLatencyBreakdown', () => {
 		]);
 		expect(text).toContain('a 0.00ms（0 samples）・バイパス中（0ms扱い）');
 		expect(text).toContain('固定チェーン: b 5.00ms（240 samples）');
+	});
+});
+
+describe('.94 worklet node ownership', () => {
+	it('stale node stats are dropped+counted, live node wins', () => {
+		const stats = (standingMs: number) => ({
+			type: 'studio-latency-stats',
+			standingMs,
+			maxStandingMs: standingMs,
+		});
+		const oldToken = claimStudioWorkletPath('mix');
+		recordStudioWorkletStats('mix', stats(10), 1000, oldToken);
+		const newToken = claimStudioWorkletPath('mix');
+		recordStudioWorkletStats('mix', stats(99), 2000, oldToken);
+		recordStudioWorkletStats('mix', stats(20), 3000, newToken);
+		const mix = getStudioLatencySnapshot().find((e) => e.path === 'mix');
+		expect(mix?.workletStandingMs).toBe(20);
+		expect(mix?.staleWorkletStatsDropped).toBe(1);
+		releaseStudioWorkletPath('mix', newToken);
+		recordStudioWorkletStats('mix', stats(77), 4000, newToken);
+		const after = getStudioLatencySnapshot().find((e) => e.path === 'mix');
+		expect(after?.workletStandingMs).toBe(20);
+		expect(after?.staleWorkletStatsDropped).toBe(2);
 	});
 });
