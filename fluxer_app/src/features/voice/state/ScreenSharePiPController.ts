@@ -7,6 +7,10 @@ import * as PiPCommands from '@app/features/ui/commands/PiPCommands';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
 import PiP from '@app/features/ui/state/PiP';
 import Users from '@app/features/user/state/Users';
+import {
+	hasRealScreenShareVideoPublication,
+	type AudioSharePublicationLike,
+} from '@app/features/voice/components/mixer/AudioShareOutput';
 import {getStreamKey} from '@app/features/voice/components/StreamKeys';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import {selectVoiceMediaGraphViewerStreamKeys} from '@app/features/voice/engine/VoiceMediaGraph';
@@ -59,27 +63,42 @@ function isWatchedScreenShare(guildId: string | null, channelId: string, connect
 	return selectVoiceMediaGraphViewerStreamKeys(voiceMediaGraphStore.getGraphSnapshot()).includes(streamKey);
 }
 
+/**
+ * PiP's one real-share decision (06 audit, 2026-12-18): the
+ * single definition in AudioShareOutput, presenting variant
+ * (muted 'live-only'), local ownership or peer evidence by
+ * locality. Every PiP path reads this or the snapshot flag
+ * derived from exactly it (isScreenSharePresenting) — never
+ * the muted-'any' existence flag, self_stream, a raw
+ * ScreenShare source, or mere watched/open state. A muted
+ * real share and the audio share's black placeholder are
+ * both not a picture for PiP.
+ */
+function isPresentingRealScreenShare(participant: Participant): boolean {
+	return hasRealScreenShareVideoPublication(
+		Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>,
+		{muted: 'live-only', locality: participant.isLocal ? 'local' : 'peer'},
+	);
+}
+
 function pickLiveKitScreenShare(
 	room: Room,
 	channelId: string,
 	guildId: string | null,
 ): ScreenSharePiPScreenShare | null {
 	for (const participant of room.remoteParticipants.values()) {
-		for (const publication of participant.trackPublications.values()) {
-			if (publication.source !== Track.Source.ScreenShare) continue;
-			if (publication.isMuted) continue;
-			const parsed = parseVoiceParticipantIdentity(participant.identity);
-			if (!parsed.userId || !parsed.connectionId) continue;
-			if (!isWatchedScreenShare(guildId, channelId, parsed.connectionId)) continue;
-			return buildScreenShare(
-				{
-					participantIdentity: participant.identity,
-					userId: parsed.userId,
-					connectionId: parsed.connectionId,
-				},
-				'livekit',
-			);
-		}
+		if (!isPresentingRealScreenShare(participant)) continue;
+		const parsed = parseVoiceParticipantIdentity(participant.identity);
+		if (!parsed.userId || !parsed.connectionId) continue;
+		if (!isWatchedScreenShare(guildId, channelId, parsed.connectionId)) continue;
+		return buildScreenShare(
+			{
+				participantIdentity: participant.identity,
+				userId: parsed.userId,
+				connectionId: parsed.connectionId,
+			},
+			'livekit',
+		);
 	}
 	return null;
 }
@@ -93,7 +112,10 @@ function pickRemoteScreenShareFromSnapshots(
 	for (const participantIdentity in snapshots) {
 		const snapshot = snapshots[participantIdentity];
 		if (!snapshot) continue;
-		if (!snapshot.isScreenShareEnabled) continue;
+		// Presenting (live-only), not existence (muted 'any'):
+		// the old flag re-added exactly the muted shares the
+		// LiveKit path had just skipped.
+		if (snapshot.isScreenSharePresenting !== true) continue;
 		const parsed = parseVoiceParticipantIdentity(snapshot.identity);
 		if (!parsed.userId || !parsed.connectionId) continue;
 		if (parsed.connectionId === MediaEngine.connectionId) continue;
@@ -113,7 +135,13 @@ function pickRemoteScreenShareFromSnapshots(
 }
 
 function pickLocalSelfShare(channelId: string): ScreenSharePiPScreenShare | null {
-	if (!LocalVoiceState.getSelfStream()) return null;
+	// The classifier alone decides: self_stream is also true
+	// for the audio share's black placeholder (and can lag a
+	// real share), and the local wrapper it used to read is
+	// muted 'any'. With no room there are no publications to
+	// judge and no track to render, so no local PiP opens.
+	const localParticipant = MediaEngine.room?.localParticipant;
+	if (!localParticipant || !isPresentingRealScreenShare(localParticipant)) return null;
 	const localConnectionId = MediaEngine.connectionId;
 	if (!localConnectionId) return null;
 	if (MediaEngine.channelId !== channelId) return null;
@@ -131,8 +159,26 @@ function pickLocalSelfShare(channelId: string): ScreenSharePiPScreenShare | null
 
 function pickRemoteScreenShare(channelId: string, guildId: string | null): ScreenSharePiPScreenShare | null {
 	const room = MediaEngine.room;
-	const fromRoom = room ? pickLiveKitScreenShare(room, channelId, guildId) : null;
-	return fromRoom ?? pickRemoteScreenShareFromSnapshots(channelId, guildId);
+	// A room in scope is authoritative: snapshots are derived
+	// from its participants, so falling through to them could
+	// only re-add a muted, ended or departed share the room
+	// just judged. Snapshots cover the room-absent window
+	// (reconnect; the overlay keeps its last room) only.
+	return room
+		? pickLiveKitScreenShare(room, channelId, guildId)
+		: pickRemoteScreenShareFromSnapshots(channelId, guildId);
+}
+
+function isOpenPiPStillPresenting(participantIdentity: string): boolean {
+	const room = MediaEngine.room;
+	if (room) {
+		const participant =
+			room.localParticipant.identity === participantIdentity
+				? room.localParticipant
+				: room.remoteParticipants.get(participantIdentity);
+		return participant != null && isPresentingRealScreenShare(participant);
+	}
+	return MediaEngine.participants[participantIdentity]?.isScreenSharePresenting === true;
 }
 
 function pickWatchedScreenShareFromOpenPiP(
@@ -145,6 +191,11 @@ function pickWatchedScreenShareFromOpenPiP(
 	if (content.channelId !== channelId || content.guildId !== guildId) return null;
 	const streamKey = getStreamKey(content.guildId, content.channelId, content.connectionId);
 	if (!selectVoiceMediaGraphViewerStreamKeys(voiceMediaGraphStore.getGraphSnapshot()).includes(streamKey)) return null;
+	// Stickiness is not a second definition: an open PiP whose
+	// share muted, ended, left, or became the audio share's
+	// black placeholder must close, not persist on watched
+	// state alone (this path runs first and judged nothing).
+	if (!isOpenPiPStillPresenting(content.participantIdentity)) return null;
 	return buildScreenShare(
 		{
 			participantIdentity: content.participantIdentity,
@@ -195,6 +246,8 @@ function summarizePublication(publication: ScreenSharePublicationDebugInfo): obj
 	};
 }
 
+/** Debug listing only: raw ScreenShare publications, the black
+ * placeholder included on purpose. No decision reads this. */
 function summarizeParticipantScreenSharePublications(participant: Participant): Array<object> {
 	return Array.from(participant.trackPublications.values())
 		.filter((publication) => publication.source === Track.Source.ScreenShare)
@@ -221,12 +274,12 @@ function summarizeParticipantSnapshots(channelId: string | null): Array<object> 
 	const summaries: Array<object> = [];
 	for (const participantIdentity in MediaEngine.participants) {
 		const snapshot = MediaEngine.participants[participantIdentity];
-		if (!snapshot?.isScreenShareEnabled) continue;
+		if (snapshot?.isScreenSharePresenting !== true) continue;
 		const parsed = parseVoiceParticipantIdentity(snapshot.identity);
 		const voiceState = parsed.connectionId ? MediaEngine.connectionVoiceStates[parsed.connectionId] : null;
 		summaries.push({
 			identity: snapshot.identity,
-			isScreenShareEnabled: snapshot.isScreenShareEnabled,
+			isScreenSharePresenting: snapshot.isScreenSharePresenting,
 			voiceStateChannelId: voiceState?.channel_id ?? null,
 			matchesConnectedChannel: channelId != null && voiceState?.channel_id === channelId,
 		});
