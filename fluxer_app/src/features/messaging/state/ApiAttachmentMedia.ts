@@ -258,7 +258,18 @@ class ApiAttachmentMedia {
 	}
 
 	private notify(): void {
-		for (const listener of this.listeners) listener();
+		// Snapshot + isolate: a listener that subscribes or
+		// unsubscribes during notify must not change who this
+		// notification reaches, and a throwing listener must
+		// not starve the rest or be mistaken by load() for a
+		// load failure that flips a ready entry to failed.
+		for (const listener of Array.from(this.listeners)) {
+			try {
+				listener();
+			} catch (error) {
+				logger.error('Attachment media listener failed', error);
+			}
+		}
 	}
 }
 
