@@ -603,7 +603,20 @@ export interface StudioBridgePublishCounters {
 	 * bridge still starts (PCM subscription + retry timer)
 	 * instead of latching no-publication. */
 	readonly workletReadyFailures?: number;
-	/** Activation (unmute) attempts/failures across buses. */
+	/** Activation (unmute) attempts/failures across buses.
+	 * No equation is claimed for this pair and
+	 * attempts - failures is NOT inProgress: attempts count
+	 * every accepted setActive(true) call (coalesced and
+	 * later-superseded calls included), failures count only
+	 * a current-sequence activation that rejected, and a
+	 * successful activation has no terminal counter here.
+	 * The positive difference after settling is therefore
+	 * successes plus superseded/coalesced calls; it can
+	 * never go negative, because a failure is counted only
+	 * inside the rejection handler of a call that already
+	 * counted its attempt. The attempts = proofs + failures
+	 * + aborts + inProgress equation belongs to the
+	 * lifecycle activationCounters, not to this pair. */
 	readonly activationAttempts?: number;
 	readonly activationFailures?: number;
 	/** Timer-driven activation retries from the
@@ -2438,6 +2451,10 @@ export async function startStudioPcmBridge(
 		const generation = placeholder.generation;
 		const publishName = shareState.name;
 		const run = (async (): Promise<'published' | 'suppressed' | 'not-wanted'> => {
+			// Exactly-once publish terminal: a throw after the
+			// publish landed (requestFrame, withdraw of a
+			// superseded card) is not also a publish failure.
+			let publishCounted = false;
 			try {
 				const created = createAudioSharePlaceholderVideo();
 				registerStudioBridgeTrack(created.track);
@@ -2459,6 +2476,7 @@ export async function startStudioPcmBridge(
 				publications.push(publication);
 				placeholder.publication = publication;
 				placeholder.publishedName = publishName;
+				publishCounted = true;
 				publishCounters.shareVideoPublishes += 1;
 				if (
 					!shareState.activeDesired ||
@@ -2481,9 +2499,11 @@ export async function startStudioPcmBridge(
 				syncPlaceholderSelfStream();
 				return 'published';
 			} catch (error) {
-				publishCounters.shareVideoPublishFailures += 1;
-				publishCounters.publishFailures += 1;
-				if (error instanceof Error && error.message.includes('timed out')) {
+				if (!publishCounted) {
+					publishCounters.shareVideoPublishFailures += 1;
+					publishCounters.publishFailures += 1;
+				}
+				if (!publishCounted && error instanceof Error && error.message.includes('timed out')) {
 					publishCounters.publishTimeouts += 1;
 					publishCounters.lastPublishFailureReason = 'Direct share placeholder video-publish-timeout';
 				} else {
@@ -2834,6 +2854,11 @@ export async function startStudioPcmBridge(
 		const publishName = state.name;
 		const publishIdentity = state.identity;
 		const run = (async (): Promise<LocalTrackPublication | null> => {
+			// Exactly-once publish terminal, as placeholder:
+			// a superseded publish whose self-unpublish throws
+			// already counted its publish, never also a
+			// publish failure for the same attempt.
+			let publishCounted = false;
 			try {
 				if (state.created == null) {
 					state.worklet = null;
@@ -2975,6 +3000,7 @@ export async function startStudioPcmBridge(
 					publishCounters.participantAbsentPublishes += 1;
 					throw new Error(`${state.label} publication absent from participant after publish`);
 				}
+				publishCounted = true;
 				if (state.bus === 1) publishCounters.masterPublishes += 1;
 				else publishCounters.sharePublishes += 1;
 				publishCounters.lastGateReason = null;
@@ -2998,8 +3024,8 @@ export async function startStudioPcmBridge(
 			} catch (error) {
 				if (state.bus === 1) closeMasterFeed();
 				if (state.bus === 2) closeShareFeed();
-				publishCounters.publishFailures += 1;
-				if (error instanceof Error && error.message.includes('timed out')) {
+				if (!publishCounted) publishCounters.publishFailures += 1;
+				if (!publishCounted && error instanceof Error && error.message.includes('timed out')) {
 					publishCounters.publishTimeouts += 1;
 					publishCounters.lastPublishFailureReason = `${state.label}-publish-timeout`;
 				} else {
