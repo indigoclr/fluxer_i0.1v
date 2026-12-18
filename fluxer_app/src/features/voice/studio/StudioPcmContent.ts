@@ -667,6 +667,12 @@ export function evaluateStudioPublishGate(input: {
  * copy alone could not name where audio stopped. Null now
  * means only that every applicable hop carried frames.
  */
+/** Sustained upstream evidence: at least this many frames
+ * moved before a downstream zero is blamed (.94 strict
+ * first-zero: 有音・持続・proof — a transient/silent/
+ * not-desired chain must not name a broken hop). */
+export const FIRST_ZERO_SUSTAINED_FRAMES = 5;
+
 export function studioPcmFirstZeroHop(input: {
 	readonly subscriberFrames: number;
 	readonly acceptedFrames: number;
@@ -676,13 +682,23 @@ export function studioPcmFirstZeroHop(input: {
 	/** Non-silent accepted content: rendered-non-silent is
 	 * only a broken hop when audible content existed. */
 	readonly nonSilentAccepted?: boolean;
+	/** This bus is desired/proof-expected to carry audio;
+	 * without it a subscriber zero is idle, not broken. */
+	readonly expected?: boolean;
 }): string | null {
-	if (input.subscriberFrames <= 0) return 'subscriber';
-	if (input.acceptedFrames <= 0) return 'accepted';
-	if (input.consumedFrames <= 0) return 'consumed';
-	if (input.drawnFrames != null && input.drawnFrames <= 0) return 'worklet-drawn';
+	if (input.subscriberFrames <= 0) return input.expected === true ? 'subscriber' : null;
+	if (input.acceptedFrames <= 0) {
+		return input.subscriberFrames >= FIRST_ZERO_SUSTAINED_FRAMES ? 'accepted' : null;
+	}
+	if (input.consumedFrames <= 0) {
+		return input.acceptedFrames >= FIRST_ZERO_SUSTAINED_FRAMES ? 'consumed' : null;
+	}
+	if (input.drawnFrames != null && input.drawnFrames <= 0) {
+		return input.consumedFrames >= FIRST_ZERO_SUSTAINED_FRAMES ? 'worklet-drawn' : null;
+	}
 	if (
 		input.nonSilentAccepted === true &&
+		input.consumedFrames >= FIRST_ZERO_SUSTAINED_FRAMES &&
 		input.renderedNonSilentFrames != null &&
 		input.renderedNonSilentFrames <= 0
 	) {
