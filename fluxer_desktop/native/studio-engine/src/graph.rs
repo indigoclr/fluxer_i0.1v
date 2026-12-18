@@ -121,6 +121,14 @@ pub struct GraphOutput {
     /// Suppressed routes that otherwise would have sounded
     /// this block (enabled, unmuted, not solo-gated).
     pub suppressed_routes: usize,
+    /// This block's fixed-track -> Bus send contribution peak
+    /// (post-fader tap, send pan and effective send gain
+    /// applied, before the Bus preamp/chain), 0 when the send
+    /// carried nothing. Diagnostics only: beside the engine's
+    /// fader/send gain values it lets one debug copy decide
+    /// pre- versus post-fader from measured signal instead of
+    /// from hearing alone (real-device .91 report).
+    pub fixed_send_peak: f32,
 }
 
 /// Live state the graph plan cannot see, supplied by the
@@ -631,6 +639,7 @@ impl MixerGraph {
         output.master.fill(0.0);
         output.suppressed_peak = 0.0;
         output.suppressed_routes = 0;
+        output.fixed_send_peak = 0.0;
         output.node_outputs.retain(|id, _| order.iter().any(|node| node == id));
         self.post_taps.retain(|id, _| order.iter().any(|node| node == id));
 
@@ -816,6 +825,15 @@ impl MixerGraph {
                         contribution_samples =
                             contribution_samples.max(signal.len().min(BLOCK_FRAMES * 2));
                     }
+                    if route.from_id == "voice-mic" && !route.main_output && is_bus {
+                        for frame in signal.chunks_exact(2) {
+                            let (l, r) = pan.apply(frame[0], frame[1]);
+                            let peak = (l * gain).abs().max((r * gain).abs());
+                            if peak.is_finite() {
+                                output.fixed_send_peak = output.fixed_send_peak.max(peak);
+                            }
+                        }
+                    }
                     add_scaled(&mut input, signal, gain, pan);
                 }
             }
@@ -947,6 +965,88 @@ mod tests {
         }));
         let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"]);
         assert!((out.master[0] - (0.5 + 0.5 * CENTRE)).abs() < 1e-6, "{}", out.master[0]);
+    }
+
+    #[test]
+    fn fixed_send_follows_intermediate_fader_and_mute_solo() {
+        // Real-device .91: "the send is pre". The tap is
+        // post-fader in code; this pins the INTERMEDIATE
+        // fader (the old test only proved unity and -inf+mute
+        // together): -12 dB fader must scale the Bus send
+        // contribution by exactly -12 dB, -inf alone must
+        // silence it, mute alone must silence it, and soloing
+        // the additional input must gate it. Pan stays the
+        // one deliberate pre- point: the tap is pre-pan, so a
+        // hard main pan does not move an independent send pan.
+        let evaluate = |strip: serde_json::Value, extra: serde_json::Value| {
+            let mut profile = json!({
+                "strips": [strip],
+                "buses": [{"id":"bus-1","gainDb":0,"panLeft":-1,"panRight":1,"preampPercent":100}],
+                "routes": [
+                    {"id":"send","fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":0,"pan":0}
+                ]
+            });
+            if let (Some(base), Some(more)) = (profile.as_object_mut(), extra.as_object()) {
+                for (key, value) in more {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+            let cfg = config(profile);
+            let inputs = HashMap::from([("voice-mic".to_string(), block(0.5))]);
+            MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic"])
+        };
+        let unity = evaluate(
+            json!({"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100}),
+            json!({}),
+        );
+        assert!((unity.fixed_send_peak - 0.5 * CENTRE).abs() < 1e-6, "{}", unity.fixed_send_peak);
+        let down = evaluate(
+            json!({"sourceId":"voice-mic","gainDb":-12,"muted":false,"preampPercent":100}),
+            json!({}),
+        );
+        let expected = 0.5 * CENTRE * 10f32.powf(-12.0 / 20.0);
+        assert!((down.fixed_send_peak - expected).abs() < 1e-6,
+            "send {} must follow the -12 dB fader ({expected}), not stay at unity",
+            down.fixed_send_peak);
+        // Bus node output (post Bus fader) drops by the same factor.
+        let bus_unity = unity.node_outputs["bus-1"][0];
+        let bus_down = down.node_outputs["bus-1"][0];
+        assert!((bus_down / bus_unity - 10f32.powf(-12.0 / 20.0)).abs() < 1e-5);
+        for strip in [
+            json!({"sourceId":"voice-mic","gainDb":-60,"muted":false,"preampPercent":100}),
+            json!({"sourceId":"voice-mic","gainDb":0,"muted":true,"preampPercent":100}),
+        ] {
+            let out = evaluate(strip, json!({}));
+            assert_eq!(out.fixed_send_peak, 0.0);
+            assert_eq!(out.node_outputs["bus-1"][0], 0.0);
+            assert_eq!(out.master[0], 0.0);
+        }
+        // Hard main pan: direct moves, independent send pan does not.
+        let panned = evaluate(
+            json!({"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100,"pan":-1}),
+            json!({}),
+        );
+        assert!((panned.fixed_send_peak - unity.fixed_send_peak).abs() < 1e-6);
+        // Soloing the additional input gates the fixed send
+        // (and the fixed direct path) out of Master.
+        let cfg = config(json!({
+            "sources": [{"id":"input-1","kind":"mixer-input","inputKind":"wasapi-loopback","inputGroup":"render-loopback","deviceId":"{spk}"}],
+            "strips": [
+                {"sourceId":"voice-mic","gainDb":0,"muted":false,"preampPercent":100},
+                {"sourceId":"input-1","gainDb":0,"muted":false,"solo":true,"preampPercent":100,"panLeft":-1,"panRight":1}
+            ],
+            "buses": [{"id":"bus-1","gainDb":0,"panLeft":-1,"panRight":1,"preampPercent":100}],
+            "routes": [
+                {"id":"send","fromId":"voice-mic","toId":"bus-1","enabled":true,"gainDb":0,"pan":0},
+                {"id":"main","fromId":"input-1","toId":"master-in","enabled":true,"gainDb":0,"mainOutput":true}
+            ]
+        }));
+        let inputs = HashMap::from([
+            ("voice-mic".to_string(), block(0.5)),
+            ("input-1".to_string(), block(0.25)),
+        ]);
+        let out = MixerGraph::new().evaluate(&cfg, &inputs, &["voice-mic", "input-1"]);
+        assert_eq!(out.fixed_send_peak, 0.0, "solo elsewhere must gate the send");
     }
 
     #[test]
