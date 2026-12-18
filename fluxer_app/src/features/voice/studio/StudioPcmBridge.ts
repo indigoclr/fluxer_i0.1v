@@ -2,8 +2,7 @@
 
 import {
 	audioShareTrackName,
-	isAudioSharePlaceholderVideoPublication,
-	isScreenShareVideoSource,
+	hasRealScreenShareVideoPublication,
 } from '@app/features/voice/components/mixer/AudioShareOutput';
 import {
 	buildStudioMasterPublishOptions,
@@ -24,7 +23,6 @@ import {
 	type AudioSharePlaceholderVideo,
 } from '@app/features/voice/studio/AudioSharePlaceholderVideo';
 import {
-	isStudioBridgeTrack,
 	registerAudioSharePlaceholderOwner,
 	registerStudioBridgeTrack,
 	syncAudioShareSelfStream,
@@ -2309,19 +2307,16 @@ export async function startStudioPcmBridge(
 
 	function realScreenShareVideoPresent(): boolean {
 		try {
-			for (const publication of participant.trackPublications.values()) {
-				if (!isScreenShareVideoSource(publication.source)) continue;
-				// Ours (bridge-owned / marker name) is not real
-				// video; anything else occupies the source,
-				// muted or not, and wins over the placeholder.
-				if (isStudioBridgeTrack(publication.track?.mediaStreamTrack)) continue;
-				if (isAudioSharePlaceholderVideoPublication(publication)) continue;
-				return true;
-			}
+			// The single real-share definition (AudioShareOutput),
+			// local, muted included: a real share occupies the
+			// source either way and wins over the placeholder.
+			return hasRealScreenShareVideoPublication(Array.from(participant.trackPublications.values()), {
+				muted: 'any',
+				locality: 'local',
+			});
 		} catch {
 			return false;
 		}
-		return false;
 	}
 
 	function placeholderWanted(): boolean {
