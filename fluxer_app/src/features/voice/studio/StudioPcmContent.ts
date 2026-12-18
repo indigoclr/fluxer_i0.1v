@@ -112,6 +112,35 @@ export interface StudioPcmContentCounters {
 	 * suppression flip is old-PCM evidence and must not
 	 * publish the flipped track. */
 	readonly windowCompletedAtMs: number;
+	/** Lifetime change-point / sign evidence (.95 long run:
+	 * cumulative totals alone cannot separate a startup
+	 * transient from an unrecovered tail, and the debug copy
+	 * strips gap DURATIONS as latency, so threshold counts,
+	 * first/last positions, longest runs and the invalid-rate
+	 * SIGN are what name the failure). Stamps are the meter's
+	 * monotonic clock (performance.now), named *MonoMs so no
+	 * wall-clock age is fabricated from them; 0 = never. */
+	readonly gapsOver250Ms: number;
+	readonly gapsOver750Ms: number;
+	readonly firstGapOver50MonoMs: number;
+	readonly lastGapOver50MonoMs: number;
+	readonly jitterInvalidWindows: number;
+	readonly maxConsecutiveJitterInvalidWindows: number;
+	readonly firstJitterInvalidMonoMs: number;
+	readonly lastJitterInvalidMonoMs: number;
+	/** Invalid-rate sign: low = under 48 kHz x (1-tolerance)
+	 * (lost/slow feed), high = over it (burst/fast feed). */
+	readonly invalidRateWindowsLow: number;
+	readonly invalidRateWindowsHigh: number;
+	readonly maxConsecutiveInvalidRateWindows: number;
+	readonly firstInvalidRateMonoMs: number;
+	readonly lastInvalidRateMonoMs: number;
+	readonly lastInvalidRateHz: number | null;
+	readonly measuredRateHzMin: number | null;
+	readonly measuredRateHzMax: number | null;
+	readonly seqGapEvents: number;
+	readonly lastSeqGapMonoMs: number;
+	readonly episodeResets: number;
 }
 
 const EMPTY_COUNTERS: StudioPcmContentCounters = {
@@ -141,6 +170,25 @@ const EMPTY_COUNTERS: StudioPcmContentCounters = {
 	seqResets: 0,
 	rateValid: null,
 	windowCompletedAtMs: 0,
+	gapsOver250Ms: 0,
+	gapsOver750Ms: 0,
+	firstGapOver50MonoMs: 0,
+	lastGapOver50MonoMs: 0,
+	jitterInvalidWindows: 0,
+	maxConsecutiveJitterInvalidWindows: 0,
+	firstJitterInvalidMonoMs: 0,
+	lastJitterInvalidMonoMs: 0,
+	invalidRateWindowsLow: 0,
+	invalidRateWindowsHigh: 0,
+	maxConsecutiveInvalidRateWindows: 0,
+	firstInvalidRateMonoMs: 0,
+	lastInvalidRateMonoMs: 0,
+	lastInvalidRateHz: null,
+	measuredRateHzMin: null,
+	measuredRateHzMax: null,
+	seqGapEvents: 0,
+	lastSeqGapMonoMs: 0,
+	episodeResets: 0,
 };
 
 export function emptyStudioPcmContentCounters(): StudioPcmContentCounters {
@@ -211,6 +259,26 @@ export class StudioPcmContentMeter {
 	/** Next frame opens a fresh measured window and is not
 	 * charged a gap against the previous episode (flip). */
 	private episodeResetPending = false;
+	private gapsOver250Ms = 0;
+	private gapsOver750Ms = 0;
+	private firstGapOver50MonoMs = 0;
+	private lastGapOver50MonoMs = 0;
+	private jitterInvalidWindows = 0;
+	private consecutiveJitterInvalidWindows = 0;
+	private maxConsecutiveJitterInvalidWindows = 0;
+	private firstJitterInvalidMonoMs = 0;
+	private lastJitterInvalidMonoMs = 0;
+	private invalidRateWindowsLow = 0;
+	private invalidRateWindowsHigh = 0;
+	private maxConsecutiveInvalidRateWindows = 0;
+	private firstInvalidRateMonoMs = 0;
+	private lastInvalidRateMonoMs = 0;
+	private lastInvalidRateHz: number | null = null;
+	private measuredRateHzMin: number | null = null;
+	private measuredRateHzMax: number | null = null;
+	private seqGapEvents = 0;
+	private lastSeqGapMonoMs = 0;
+	private episodeResets = 0;
 
 	note(samples: Float32Array, channels: number, nowMs: number = performance.now(), seq?: number): void {
 		if (channels <= 0 || samples.length === 0) return;
@@ -234,7 +302,11 @@ export class StudioPcmContentMeter {
 					this.resetEpisode();
 					seqSamples = 0;
 				} else {
-					if (delta > 1) this.seqGaps += delta - 1;
+					if (delta > 1) {
+						this.seqGaps += delta - 1;
+						this.seqGapEvents += 1;
+						this.lastSeqGapMonoMs = nowMs;
+					}
 					seqSamples = delta * perChannel;
 				}
 			}
@@ -252,6 +324,10 @@ export class StudioPcmContentMeter {
 			if (gapMs > this.windowMaxGapMs) this.windowMaxGapMs = gapMs;
 			if (gapMs > STUDIO_PCM_JITTER_MAX_GAP_MS) {
 				this.gapsOver50Ms += 1;
+				if (gapMs > STUDIO_PCM_JITTER_SEVERE_GAP_MS) this.gapsOver250Ms += 1;
+				if (gapMs > STUDIO_PCM_FRESH_MS) this.gapsOver750Ms += 1;
+				if (this.firstGapOver50MonoMs === 0) this.firstGapOver50MonoMs = nowMs;
+				this.lastGapOver50MonoMs = nowMs;
 				this.invalidJitterGaps += 1;
 				this.windowInvalidGaps += 1;
 				// Named jitter failure only when sustained or
@@ -293,6 +369,7 @@ export class StudioPcmContentMeter {
 				// post-stall window as "consecutive".
 				this.consecutiveInvalidRateWindows = 0;
 				this.jitterValid = null;
+				this.consecutiveJitterInvalidWindows = 0;
 				this.windowCompletedAtMs = 0;
 			}
 		}
@@ -366,10 +443,23 @@ export class StudioPcmContentMeter {
 			const windowMs = Math.max(1, elapsedMs - lostMs);
 			this.measuredRateHz = (this.windowSamples * 1000) / windowMs;
 			this.rateWindows += 1;
+			this.measuredRateHzMin =
+				this.measuredRateHzMin == null ? this.measuredRateHz : Math.min(this.measuredRateHzMin, this.measuredRateHz);
+			this.measuredRateHzMax =
+				this.measuredRateHzMax == null ? this.measuredRateHz : Math.max(this.measuredRateHzMax, this.measuredRateHz);
 			const windowValid = isStudioPcmRateValid(this.measuredRateHz);
 			if (windowValid === false) {
 				this.invalidRateWindows += 1;
+				if (this.measuredRateHz < STUDIO_PCM_SAMPLE_RATE) this.invalidRateWindowsLow += 1;
+				else this.invalidRateWindowsHigh += 1;
+				if (this.firstInvalidRateMonoMs === 0) this.firstInvalidRateMonoMs = nowMs;
+				this.lastInvalidRateMonoMs = nowMs;
+				this.lastInvalidRateHz = this.measuredRateHz;
 				this.consecutiveInvalidRateWindows += 1;
+				this.maxConsecutiveInvalidRateWindows = Math.max(
+					this.maxConsecutiveInvalidRateWindows,
+					this.consecutiveInvalidRateWindows,
+				);
 				// One invalid window is evidence, not yet
 				// the named failure: keep the prior verdict
 				// (or unmeasured) until consecutive windows
@@ -388,6 +478,18 @@ export class StudioPcmContentMeter {
 			// window. Counted single gaps stay in the
 			// cumulative counters as evidence.
 			this.jitterValid = !this.windowJitterInvalid;
+			if (this.windowJitterInvalid) {
+				this.jitterInvalidWindows += 1;
+				this.consecutiveJitterInvalidWindows += 1;
+				this.maxConsecutiveJitterInvalidWindows = Math.max(
+					this.maxConsecutiveJitterInvalidWindows,
+					this.consecutiveJitterInvalidWindows,
+				);
+				if (this.firstJitterInvalidMonoMs === 0) this.firstJitterInvalidMonoMs = nowMs;
+				this.lastJitterInvalidMonoMs = nowMs;
+			} else {
+				this.consecutiveJitterInvalidWindows = 0;
+			}
 			this.windowCompletedAtMs = nowMs;
 			this.windowStartMs = nowMs;
 			this.windowSamples = 0;
@@ -408,6 +510,15 @@ export class StudioPcmContentMeter {
 	 * prove the new designation with the old output's PCM.
 	 */
 	resetEpisode(): void {
+		this.episodeResets += 1;
+		// Seq continuity breaks with the episode too: the
+		// next frame's seq delta spans frames this meter
+		// never saw (flip / intentional non-feed), so charging
+		// it as seqGaps would attribute an intentional
+		// interval to this path as loss. note() re-baselines
+		// lastSeq from that frame.
+		this.lastSeq = null;
+		this.consecutiveJitterInvalidWindows = 0;
 		this.measuredRateHz = null;
 		this.rateValid = null;
 		this.consecutiveInvalidRateWindows = 0;
@@ -421,6 +532,25 @@ export class StudioPcmContentMeter {
 		this.windowGapExcessMs = 0;
 		this.lastCountedGapAtMs = 0;
 		this.episodeResetPending = true;
+	}
+
+	/**
+	 * Intentional non-feed break (fed meter only: gate
+	 * closed / muted silence / not desired / suppressed /
+	 * no track). The frames in between were deliberately
+	 * not fed to this path, so the next fed frame must not
+	 * be charged their seq delta, inter-frame gap, jitter
+	 * or a low rate window — that misattributed every
+	 * PTT/mute interval to the fed path as loss in
+	 * pcmFedContent. Cumulative content counters stay;
+	 * verdicts return to unmeasured and the next fed frame
+	 * opens a fresh window. Idempotent until the next
+	 * note(): one break per non-feed interval, however
+	 * many frames it held.
+	 */
+	noteNotFed(): void {
+		if (this.episodeResetPending || this.frames === 0) return;
+		this.resetEpisode();
 	}
 
 	snapshot(): StudioPcmContentCounters {
@@ -451,6 +581,25 @@ export class StudioPcmContentMeter {
 			seqResets: this.seqResets,
 			rateValid: this.rateValid,
 			windowCompletedAtMs: this.windowCompletedAtMs,
+			gapsOver250Ms: this.gapsOver250Ms,
+			gapsOver750Ms: this.gapsOver750Ms,
+			firstGapOver50MonoMs: this.firstGapOver50MonoMs,
+			lastGapOver50MonoMs: this.lastGapOver50MonoMs,
+			jitterInvalidWindows: this.jitterInvalidWindows,
+			maxConsecutiveJitterInvalidWindows: this.maxConsecutiveJitterInvalidWindows,
+			firstJitterInvalidMonoMs: this.firstJitterInvalidMonoMs,
+			lastJitterInvalidMonoMs: this.lastJitterInvalidMonoMs,
+			invalidRateWindowsLow: this.invalidRateWindowsLow,
+			invalidRateWindowsHigh: this.invalidRateWindowsHigh,
+			maxConsecutiveInvalidRateWindows: this.maxConsecutiveInvalidRateWindows,
+			firstInvalidRateMonoMs: this.firstInvalidRateMonoMs,
+			lastInvalidRateMonoMs: this.lastInvalidRateMonoMs,
+			lastInvalidRateHz: this.lastInvalidRateHz,
+			measuredRateHzMin: this.measuredRateHzMin,
+			measuredRateHzMax: this.measuredRateHzMax,
+			seqGapEvents: this.seqGapEvents,
+			lastSeqGapMonoMs: this.lastSeqGapMonoMs,
+			episodeResets: this.episodeResets,
 		};
 	}
 }
