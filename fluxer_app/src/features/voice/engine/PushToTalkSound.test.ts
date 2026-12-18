@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {waitForStudioFakeTime} from '../../../../test/studio-bridge-fake-time';
 import {
 	clampPushToTalkSoundVolumePercent,
 	PUSH_TO_TALK_SOUND_DEFAULT_VOLUME_PERCENT,
@@ -222,7 +223,10 @@ describe('push-to-talk sound', () => {
 		// First tone: stored sink refuses, tone sink drops to the
 		// default route (same effective sink as receive/Monitor).
 		player.play('on');
-		await vi.waitFor(() => expect(contexts[0].setSinkId).toHaveBeenLastCalledWith(''));
+		// Fake-time pump, not vi.waitFor (which ticks on real
+		// timers even under fake timers): the fallback is a
+		// rejected-promise microtask, no wall clock involved.
+		await waitForStudioFakeTime(() => expect(contexts[0].setSinkId).toHaveBeenLastCalledWith(''));
 		// Device reconnects: the next tone retries the stored
 		// device by itself, without reselection.
 		contexts[0].setSinkId.mockImplementation(async () => undefined);
