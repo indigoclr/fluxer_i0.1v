@@ -1034,18 +1034,21 @@ function hopPeaksText(
 	hopPeaks: StudioAudioShareProofState['hopPeaks'],
 ): string {
 	if (hopPeaks == null) return '・ホップpeak不明';
-	const labels: Record<string, string> = {
-		fixedCapture: '固定捕捉',
-		additionalCapture: '追加捕捉',
-		bus1: 'Bus1',
-		masterBus: 'Masterバス',
-		engineBus1: 'エンジンbus1送出',
-	};
+	// Canonical hop names (.94 表記統一): busStrip /
+	// masterOut, with legacy bus1 / engineBus1 read as
+	// fallback for older engines.
+	const labels: ReadonlyArray<readonly [string, string, string?]> = [
+		['fixedCapture', '固定捕捉'],
+		['additionalCapture', '追加捕捉'],
+		['busStrip', 'Busストリップ', 'bus1'],
+		['masterBus', 'Masterバス'],
+		['masterOut', 'Master OUT送出', 'engineBus1'],
+	];
 	return (
 		'・ホップpeak ' +
-		Object.entries(labels)
-			.map(([key, label]) => {
-				const hop = hopPeaks[key];
+		labels
+			.map(([key, label, legacyKey]) => {
+				const hop = hopPeaks[key] ?? (legacyKey != null ? hopPeaks[legacyKey] : undefined);
 				return hop == null
 					? `${label}不明`
 					: `${label} ${hop.peakDb.toFixed(1)}dB/直近${hop.recentPeakDb.toFixed(1)}dB・有音${hop.audibleFrames}/直近${hop.recentAudibleFrames}・bucket[${hop.peakBuckets.join(',')}]`;
