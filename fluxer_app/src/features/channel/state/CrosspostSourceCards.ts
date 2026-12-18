@@ -16,7 +16,12 @@ type CrosspostSourceCardState =
 
 class CrosspostSourceCards {
 	entries: Map<string, CrosspostSourceCardState> = new Map();
-	private inflight = new Set<string>();
+	// The token identifies the load that owns the in-flight
+	// marker: reset() clears the map while a load is running,
+	// and a post-reset ensure() installs a new token, so the
+	// stale load's completion must neither publish its card
+	// nor clear the marker the newer load owns.
+	private inflight = new Map<string, object>();
 
 	constructor() {
 		makeAutoObservable<CrosspostSourceCards, 'inflight'>(this, {inflight: false}, {autoBind: true});
@@ -34,25 +39,30 @@ class CrosspostSourceCards {
 		if (entry != null && entry.status !== 'loading' && Date.now() - entry.fetchedAt < CARD_TTL_MS) {
 			return;
 		}
-		this.inflight.add(sourceGuildId);
+		const token = {};
+		this.inflight.set(sourceGuildId, token);
 		if (entry == null) {
 			this.setEntry(sourceGuildId, {status: 'loading'});
 		}
-		void this.load(sourceGuildId, channelId, messageId);
+		void this.load(sourceGuildId, channelId, messageId, token);
 	}
 
-	private async load(sourceGuildId: string, channelId: string, messageId: string): Promise<void> {
+	private async load(sourceGuildId: string, channelId: string, messageId: string, token: object): Promise<void> {
 		try {
 			const response = await fetchCrosspostSource(channelId, messageId);
+			if (this.inflight.get(sourceGuildId) !== token) return;
 			this.setEntry(sourceGuildId, {status: 'ready', card: response.guild, fetchedAt: Date.now()});
 		} catch (error) {
+			if (this.inflight.get(sourceGuildId) !== token) return;
 			if (error instanceof HttpError && (error.status === 404 || error.status === 403)) {
 				this.setEntry(sourceGuildId, {status: 'unavailable', fetchedAt: Date.now()});
 			} else if (this.entries.get(sourceGuildId)?.status !== 'ready') {
 				this.setEntry(sourceGuildId, {status: 'failed', fetchedAt: 0});
 			}
 		} finally {
-			this.inflight.delete(sourceGuildId);
+			if (this.inflight.get(sourceGuildId) === token) {
+				this.inflight.delete(sourceGuildId);
+			}
 		}
 	}
 
