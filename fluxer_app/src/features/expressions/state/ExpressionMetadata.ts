@@ -25,6 +25,11 @@ class ExpressionMetadataState {
 	stickerMetadata: Map<string, ExpressionMetadataRequestState> = new Map();
 	private pendingEmojiRequests: Map<string, Promise<ExpressionMetadata>> = new Map();
 	private pendingStickerRequests: Map<string, Promise<ExpressionMetadata>> = new Map();
+	// Reset ownership: a fetch issued before a reset must
+	// neither repopulate the cleared cache nor evict the
+	// post-reset fetch for the same id. The generation
+	// never rewinds.
+	private generation = 0;
 
 	constructor() {
 		makeAutoObservable(this, {}, {autoBind: true});
@@ -46,6 +51,7 @@ class ExpressionMetadataState {
 		runInAction(() => {
 			this.emojiMetadata = new Map(this.emojiMetadata).set(emojiId, {loading: true, error: null, data: null});
 		});
+		const generation = this.generation;
 		const promise = ExpressionMetadataCommands.fetchEmojiMetadata(emojiId);
 		runInAction(() => {
 			this.pendingEmojiRequests = new Map(this.pendingEmojiRequests).set(emojiId, promise);
@@ -53,8 +59,9 @@ class ExpressionMetadataState {
 		try {
 			const metadata = await promise;
 			runInAction(() => {
+				if (this.generation !== generation) return;
 				const next = new Map(this.pendingEmojiRequests);
-				next.delete(emojiId);
+				if (next.get(emojiId) === promise) next.delete(emojiId);
 				this.pendingEmojiRequests = next;
 				this.emojiMetadata = new Map(this.emojiMetadata).set(emojiId, {
 					loading: false,
@@ -65,8 +72,9 @@ class ExpressionMetadataState {
 			return metadata;
 		} catch (error) {
 			runInAction(() => {
+				if (this.generation !== generation) return;
 				const next = new Map(this.pendingEmojiRequests);
-				next.delete(emojiId);
+				if (next.get(emojiId) === promise) next.delete(emojiId);
 				this.pendingEmojiRequests = next;
 				this.emojiMetadata = new Map(this.emojiMetadata).set(emojiId, {
 					loading: false,
@@ -85,6 +93,7 @@ class ExpressionMetadataState {
 		runInAction(() => {
 			this.stickerMetadata = new Map(this.stickerMetadata).set(stickerId, {loading: true, error: null, data: null});
 		});
+		const generation = this.generation;
 		const promise = ExpressionMetadataCommands.fetchStickerMetadata(stickerId);
 		runInAction(() => {
 			this.pendingStickerRequests = new Map(this.pendingStickerRequests).set(stickerId, promise);
@@ -92,8 +101,9 @@ class ExpressionMetadataState {
 		try {
 			const metadata = await promise;
 			runInAction(() => {
+				if (this.generation !== generation) return;
 				const next = new Map(this.pendingStickerRequests);
-				next.delete(stickerId);
+				if (next.get(stickerId) === promise) next.delete(stickerId);
 				this.pendingStickerRequests = next;
 				this.stickerMetadata = new Map(this.stickerMetadata).set(stickerId, {
 					loading: false,
@@ -104,8 +114,9 @@ class ExpressionMetadataState {
 			return metadata;
 		} catch (error) {
 			runInAction(() => {
+				if (this.generation !== generation) return;
 				const next = new Map(this.pendingStickerRequests);
-				next.delete(stickerId);
+				if (next.get(stickerId) === promise) next.delete(stickerId);
 				this.pendingStickerRequests = next;
 				this.stickerMetadata = new Map(this.stickerMetadata).set(stickerId, {
 					loading: false,
@@ -118,6 +129,7 @@ class ExpressionMetadataState {
 	});
 
 	reset(): void {
+		this.generation += 1;
 		this.emojiMetadata = new Map();
 		this.stickerMetadata = new Map();
 		this.pendingEmojiRequests.clear();
