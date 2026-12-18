@@ -94,3 +94,46 @@ describe('MemberSearch initialize partial failure', () => {
 		}
 	});
 });
+
+describe('MemberSearch worker death', () => {
+	it('an async worker error tears it down so search can rebuild and replay', () => {
+		const workers: Array<{
+			postMessage: ReturnType<typeof vi.fn>;
+			terminate: ReturnType<typeof vi.fn>;
+			listeners: Map<string, Array<() => void>>;
+		}> = [];
+		class FakeWorker {
+			postMessage = vi.fn();
+			terminate = vi.fn();
+			listeners = new Map<string, Array<() => void>>();
+			addEventListener = (type: string, listener: () => void) => {
+				this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+			};
+			removeEventListener = vi.fn();
+			constructor() {
+				workers.push(this);
+			}
+		}
+		vi.stubGlobal('Worker', FakeWorker);
+		const context = new SearchContext(() => undefined);
+		try {
+			MemberSearch.initialize();
+			context.beginSearch('a');
+			expect(workers).toHaveLength(1);
+			// Script-load failure / later death: 'error', not a
+			// constructor throw. Without teardown, initialize
+			// returned early forever and 'a' awaited a reply
+			// that could never come.
+			for (const listener of workers[0].listeners.get('error') ?? []) listener();
+			expect(workers[0].terminate).toHaveBeenCalledTimes(1);
+			MemberSearch.initialize();
+			expect(workers).toHaveLength(2);
+			const replay = workers[1].postMessage.mock.calls.at(-1)?.[0] as {payload: {query: string}};
+			expect(replay.payload.query).toBe('a');
+		} finally {
+			context.destroy();
+			MemberSearch.handleLogout();
+			vi.unstubAllGlobals();
+		}
+	});
+});
