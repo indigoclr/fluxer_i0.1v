@@ -272,7 +272,7 @@ export interface ElectronAPI {
 	autostartIsEnabled: () => Promise<boolean>;
 	autostartIsInitialized: () => Promise<boolean>;
 	autostartMarkInitialized: () => Promise<void>;
-	debugLogAppend: (text: string) => Promise<boolean>;
+	debugLogAppend: (text: string, trigger?: 'open' | 'periodic' | 'copy' | 'background') => Promise<boolean>;
 	debugLogClear: () => Promise<number>;
 	debugLogStats: () => Promise<{files: number; totalBytes: number; retentionDays: number; maxTotalBytes: number}>;
 	checkMediaAccess: (type: MediaAccessType) => Promise<MediaAccessStatus>;
