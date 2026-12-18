@@ -3307,13 +3307,23 @@ export const RECEIVE_QUEUE_CAP_FRAMES = 30; // 600 ms per speaker, drop oldest
  * ring where it belongs and restores its jitter headroom. */
 export const RECEIVE_MAX_CATCHUP_FRAMES = 4; // 80 ms per tick: main-load bundle cap, debt retained
 /** B6: schedule debt retained across ticks after a stall.
- * Debt past the per-tick catchup cap is NOT forgiven: the next
- * ticks keep emitting catchup bursts until the timeline slots
- * that fell due during the stall have all been emitted (real,
- * PLC or keepalive). Only debt beyond this bound (a stall over
- * ~1 s, whose audio the queue cap already bounded) is forgiven,
- * counted in receiveStallForgivenFrames. */
-export const RECEIVE_MAX_STALL_DEBT_FRAMES = 50; // 1 s of timeline slots
+ * Debt past the per-tick catchup cap is retained only up to
+ * the renderer ring's prebuffer (DISCORD_RECEIVE_JITTER_MS
+ * 120 ms = 6 frames): repayment exists to restore that
+ * standing fill, and every slot beyond it is timeline the
+ * ring already rendered as underrun silence during the
+ * stall. The old 50-frame (1 s) bound repaid far past the
+ * ring's 320 ms capacity / 280 ms trim threshold, so a
+ * ~400 ms main stall necessarily overflowed the ring and
+ * discarded its oldest speech, then left standing ratcheted
+ * near the trim threshold (.95 device: underrun 46,460,
+ * overflow 22,588, trimmed 15,744 sample-frames, deferred
+ * debt 109 frames). Debt beyond this bound is forgiven,
+ * counted in receiveStallForgivenFrames; queued speaker
+ * audio is not dropped with it — it stays in the 600 ms
+ * per-speaker queue and plays at realtime rate (drift servo
+ * drains the excess) instead of being discarded in the ring. */
+export const RECEIVE_MAX_STALL_DEBT_FRAMES = 6; // 120 ms: renderer ring prebuffer
 /** PLC: a missing frame repeats the last frame decaying; after
  * this many concealed frames the timeline continues as retained
  * explicit silence (retention bound below). The sink therefore always
