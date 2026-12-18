@@ -283,6 +283,57 @@ describe('B-3 real libopus PLC, no fake FEC', () => {
 		expect(decodeOpusPlcFrames({decode: () => Buffer.alloc(10), delete: () => {}}, 1)).toBeNull();
 		expect(decodeOpusPlcFrames(null, 1)).toBeNull();
 	});
+	it('60 ms decoder output is truncated to the wanted 20 ms slots, excess discarded', () => {
+		// The shipped decoder returns 2880 samples/channel (60 ms)
+		// per empty-input call (measured above and in the harness).
+		// This fake returns the same shape with a distinct constant
+		// per 20 ms segment, so truncation vs whole-append vs
+		// excess-carryover are distinguishable by content, not
+		// only by length: segment s of call c reads (c*3+s+1)*1000.
+		const makeFake = () => {
+			let calls = 0;
+			return {
+				calls: () => calls,
+				decode: () => {
+					const call = calls;
+					calls += 1;
+					const pcm = Buffer.alloc(2880 * 4);
+					for (let i = 0; i < 2880; i++) {
+						const segment = Math.floor(i / 960);
+						const value = (call * 3 + segment + 1) * 1000;
+						pcm.writeInt16LE(value, i * 4);
+						pcm.writeInt16LE(value, i * 4 + 2);
+					}
+					return pcm;
+				},
+				delete: () => {},
+			};
+		};
+		const segmentHeads = (out: Float32Array) =>
+			Array.from({length: out.length / (960 * 2)}, (_, s) =>
+				Math.round((out[s * 960 * 2] ?? 0) * 32768));
+		// One wanted slot: first 20 ms only, 40 ms excess discarded,
+		// exactly one decoder call (no append, no second call).
+		const one = makeFake();
+		const outOne = decodeOpusPlcFrames(one, 1);
+		expect(outOne!.length).toBe(960 * 2);
+		expect(segmentHeads(outOne!)).toEqual([1000]);
+		expect(one.calls()).toBe(1);
+		// Two wanted slots still come from the single 60 ms call.
+		const two = makeFake();
+		const outTwo = decodeOpusPlcFrames(two, 2);
+		expect(outTwo!.length).toBe(2 * 960 * 2);
+		expect(segmentHeads(outTwo!)).toEqual([1000, 2000]);
+		expect(two.calls()).toBe(1);
+		// Four wanted slots: 3 from the first call plus the head
+		// segment of the second; its remaining segments (5000,
+		// 6000) are discarded, never appended or carried over.
+		const four = makeFake();
+		const outFour = decodeOpusPlcFrames(four, 4);
+		expect(outFour!.length).toBe(4 * 960 * 2);
+		expect(segmentHeads(outFour!)).toEqual([1000, 2000, 3000, 4000]);
+		expect(four.calls()).toBe(2);
+	});
 	it.each([0.01, 0.05, 0.10])(
 		'loss %s: timeline frames exactly accounted (released + PLC = sent)',
 		async (rate) => {
