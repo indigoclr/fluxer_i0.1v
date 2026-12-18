@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {describe, expect, it} from 'vitest';
-import {startFinalOutputMonitor} from './StudioFinalOutputMonitor';
+import {getFinalOutputMonitorDiagnostics, startFinalOutputMonitor} from './StudioFinalOutputMonitor';
 
 describe('truthful PCM ack (H-2 subscribe return)', () => {
 	it('only a frame fed to the running mic-test player acks true; wrong bus/format and stopped ack false', async () => {
@@ -127,6 +127,44 @@ describe('truthful PCM ack (H-2 subscribe return)', () => {
 			await expect(refused?.ready).resolves.toBe(false);
 			expect(refused?.readyReason()).toBe('mic-test-claim-consumer-disqualified');
 			refused?.stop();
+		} finally {
+			for (const [key, value] of Object.entries(previous)) {
+				if (value === undefined) delete globals[key];
+				else globals[key] = value;
+			}
+		}
+	});
+
+	it('AudioContext construction throw is a counted start failure, not an uncounted rejection', async () => {
+		const globals = globalThis as Record<string, unknown>;
+		const previous = {window: globals.window, AudioContext: globals.AudioContext};
+		class ThrowingAudioContext {
+			constructor() {
+				throw new Error('context refused');
+			}
+		}
+		globals.window = {
+			fluxerStudio: {updateActivity: async () => ({})},
+			fluxerStudioPcm: {subscribe: () => () => undefined},
+		};
+		globals.AudioContext = ThrowingAudioContext;
+		try {
+			const before = getFinalOutputMonitorDiagnostics();
+			const failures: Array<string> = [];
+			await expect(
+				startFinalOutputMonitor({
+					outputGain: 1,
+					delaySeconds: 0,
+					onStartFailure: (reason) => failures.push(reason),
+				}),
+			).resolves.toBeNull();
+			const after = getFinalOutputMonitorDiagnostics();
+			expect(after.starts - before.starts).toBe(1);
+			expect(after.startFailures - before.startFailures).toBe(1);
+			expect(after.stops - before.stops).toBe(0);
+			expect(after.active).toBe(false);
+			expect(after.lastStartFailureReason).toBe('mic-test-monitor-start-failed');
+			expect(failures).toEqual(['mic-test-monitor-start-failed']);
 		} finally {
 			for (const [key, value] of Object.entries(previous)) {
 				if (value === undefined) delete globals[key];
