@@ -85,7 +85,7 @@ export function audioShareOnlyScreenShareTracks(
 	for (const participant of participants) {
 		if (existing.has(participant.identity)) continue;
 		const publications = Array.from(participant.trackPublications.values()) as Array<AudioSharePublicationLike>;
-		if (isAudioShareOnlyPublications(publications)) {
+		if (isAudioShareOnlyPublications(publications, {locality: participant.isLocal ? 'local' : 'peer'})) {
 			out.push({participant, source: VoiceTrackSource.ScreenShare as TrackReferenceOrPlaceholder['source']});
 		}
 	}
@@ -104,7 +104,9 @@ export function audioSharePresentationForTrackRef(
 	const publications = Array.from(
 		trackRef.participant.trackPublications.values(),
 	) as Array<AudioSharePublicationLike>;
-	const presentation = selectAudioSharePresentation(publications);
+	const presentation = selectAudioSharePresentation(publications, {
+		locality: trackRef.participant.isLocal ? 'local' : 'peer',
+	});
 	if (presentation == null) return null;
 	if (isTrackReference(trackRef)) {
 		// The ref must BE the presentation's placeholder video
@@ -116,7 +118,9 @@ export function audioSharePresentationForTrackRef(
 		if (
 			presentation.video == null ||
 			(publication !== presentation.video &&
-				!isAudioSharePlaceholderVideoPublication(publication))
+				!isAudioSharePlaceholderVideoPublication(publication, {
+					locality: trackRef.participant.isLocal ? 'local' : 'peer',
+				}))
 		) {
 			return null;
 		}
