@@ -125,6 +125,30 @@ describe('voiceConnectionDebugSection (04 ruling 1: connection details only in �
 		expect(text).toContain('subscriberTransport=なし');
 	});
 
+	it('aggregates per-track RTC send/receive counters for send-crackle judgment, identity-free', () => {
+		const section = voiceConnectionDebugSection({
+			connected: true,
+			connecting: false,
+			currentLatencyMs: 23,
+			averageLatencyMs: 31,
+			voiceStats: {audioSendBitrate: 64, jitter: 4},
+			publisherTransport: null,
+			subscriberTransport: null,
+			perTrackStats: [
+				{direction: 'send', kind: 'audio', active: true, packetsSent: 1000, retransmittedPacketsSent: 30, retransmittedBytesSent: 4000, nackCount: 25, jitterMs: 6},
+				{direction: 'recv', kind: 'audio', active: true, packetsReceived: 900, packetsLost: 40, packetsDiscarded: 5, concealedSamples: 9600, silentConcealedSamples: 4800, insertedSamplesForDeceleration: 960, removedSamplesForAcceleration: 480, jitterBufferEmittedCount: 950, jitterMs: 9},
+			],
+		});
+		const text = formatAudioDebugValue(section, NOW);
+		for (const expected of [
+			'trackCount=2', 'send-audio', 'packetsSent=1000',
+			'retransmittedPacketsSent=30', 'nackCount=25',
+			'recv-audio', 'packetsLost=40', 'concealedSamples=9600',
+			'insertedSamplesForDeceleration=960', 'jitterBufferEmittedCount=950',
+		]) expect(text).toContain(expected);
+		expect(text).not.toContain('other');
+	});
+
 	it('keeps unmeasured null distinct from a measured zero', () => {
 		const section = voiceConnectionDebugSection({
 			connected: false,
