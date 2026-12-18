@@ -53,7 +53,10 @@ function pinMessages(payload: ChannelPinsPayload): Array<Message> {
 }
 
 function handleBlockedPinsFetch(channelId: string): Array<Message> {
-	ChannelPins.handleChannelPinsFetchSuccess(channelId, [], false);
+	// Taking fetch ownership first also retires any page
+	// still in flight, so it cannot land after the block.
+	const requestId = ChannelPins.handleFetchPending(channelId);
+	ChannelPins.handleChannelPinsFetchSuccess(channelId, requestId, [], false, false);
 	return [];
 }
 
@@ -71,16 +74,21 @@ async function requestChannelPins(channelId: string, before?: string): Promise<C
 	};
 }
 
-function handlePinsFetchSuccess(channelId: string, payload: ChannelPinsPayload): Array<Message> {
+function handlePinsFetchSuccess(
+	channelId: string,
+	requestId: number,
+	payload: ChannelPinsPayload,
+	append: boolean,
+): Array<Message> {
 	const messages = pinMessages(payload);
 	MessageReferences.handleMessagesFetchSuccess(messages);
-	ChannelPins.handleChannelPinsFetchSuccess(channelId, payload.items, payload.has_more);
+	ChannelPins.handleChannelPinsFetchSuccess(channelId, requestId, payload.items, payload.has_more, append);
 	return messages;
 }
 
-async function fetchPinsPage(channelId: string, before?: string): Promise<Array<Message>> {
+async function fetchPinsPage(channelId: string, requestId: number, before?: string): Promise<Array<Message>> {
 	const payload = await requestChannelPins(channelId, before);
-	return handlePinsFetchSuccess(channelId, payload);
+	return handlePinsFetchSuccess(channelId, requestId, payload, before !== undefined);
 }
 
 async function requestPinMutation(action: 'pin' | 'unpin', channelId: string, messageId: string): Promise<void> {
@@ -109,12 +117,12 @@ export async function fetch(channelId: string): Promise<Array<Message>> {
 	if (shouldBlockPinsFetch(channelId)) {
 		return handleBlockedPinsFetch(channelId);
 	}
-	ChannelPins.handleFetchPending(channelId);
+	const requestId = ChannelPins.handleFetchPending(channelId);
 	try {
-		return await fetchPinsPage(channelId);
+		return await fetchPinsPage(channelId, requestId);
 	} catch (error) {
 		logger.error(`Failed to fetch pins for channel ${channelId}:`, error);
-		ChannelPins.handleChannelPinsFetchError(channelId);
+		ChannelPins.handleChannelPinsFetchError(channelId, requestId);
 		return [];
 	}
 }
@@ -130,13 +138,13 @@ export async function loadMore(channelId: string): Promise<Array<Message>> {
 	if (!before) {
 		return [];
 	}
-	ChannelPins.handleFetchPending(channelId);
+	const requestId = ChannelPins.handleFetchPending(channelId);
 	try {
 		logger.debug(`Loading more pins for channel ${channelId} before ${before}`);
-		return await fetchPinsPage(channelId, before);
+		return await fetchPinsPage(channelId, requestId, before);
 	} catch (error) {
 		logger.error(`Failed to load more pins for channel ${channelId}:`, error);
-		ChannelPins.handleChannelPinsFetchError(channelId);
+		ChannelPins.handleChannelPinsFetchError(channelId, requestId);
 		return [];
 	}
 }
