@@ -530,11 +530,16 @@ function AudioDebugPopup(): React.ReactElement {
 	// while the popup is open (e.g. left overnight), append a
 	// full counter snapshot every 60 s so change points can be
 	// traced later. Bounds/retention live main-side.
-	const shownTextRef = useRef(shownText);
-	shownTextRef.current = shownText;
+	// The persistent log records the LIVE counters, never the
+	// frozen display: pausing the popup and leaving it open
+	// overnight used to append the same frozen snapshot every
+	// 60 s under fresh timestamps, so the log showed no change
+	// points exactly when it was left running to capture them.
+	const liveTextRef = useRef(liveText);
+	liveTextRef.current = liveText;
 	useEffect(() => {
 		const append = (): void => {
-			void getElectronAPI()?.debugLogAppend?.(shownTextRef.current).catch(() => false);
+			void getElectronAPI()?.debugLogAppend?.(liveTextRef.current).catch(() => false);
 		};
 		append();
 		const timer = window.setInterval(append, 60_000);
