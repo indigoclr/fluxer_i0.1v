@@ -740,6 +740,18 @@ export class PcmConsumerLease {
 		return this.beginExplicitEpisode(kind, id, 'claim-recovery', nowMs);
 	}
 
+	/** Exactly-once provisional terminal: every removal of a
+	 * provisional episode (proof, deadline, rollback, explicit
+	 * end, forget, lease expiry, reconcile) counts one end, so
+	 * provisionalEpisodes = provisionalEpisodeEnds + live
+	 * provisional count. Proof/deadline/rollback counters are
+	 * named subsets of ends, never separate terminals. */
+	private endProvisional(key: string): boolean {
+		if (!this.provisional.delete(key)) return false;
+		this.provisionalEpisodeEnds += 1;
+		return true;
+	}
+
 	/** Denied badge claim rollback: the provisional episode
 	 * is opened before the claim result is known (the claim
 	 * itself needs the episode to re-elect), so a denial
@@ -755,7 +767,7 @@ export class PcmConsumerLease {
 		const key = `${kind}:${id}`;
 		const provisional = this.provisional.get(key);
 		if (provisional == null || provisional.operation !== 'claim-recovery' || provisional.episode !== episode) return false;
-		this.provisional.delete(key);
+		this.endProvisional(key);
 		this.explicitClaimRecoveryRollbacks += 1;
 		return true;
 	}
@@ -785,7 +797,7 @@ export class PcmConsumerLease {
 		const key = `${kind}:${id}`;
 		const provisional = this.provisional.get(key);
 		if (provisional == null || provisional.episode !== episode) return false;
-		this.provisional.delete(key);
+		this.endProvisional(key);
 		this.explicitEpisodeRollbacks += 1;
 		return true;
 	}
@@ -841,7 +853,7 @@ export class PcmConsumerLease {
 	 * join/receiving failure): provisional ends, the
 	 * disqualification remains for the next explicit attempt. */
 	endExplicitEpisode(kind: PcmTargetClaimKind, id: number): void {
-		if (this.provisional.delete(`${kind}:${id}`)) this.provisionalEpisodeEnds += 1;
+		this.endProvisional(`${kind}:${id}`);
 	}
 
 	/** Global episode end for a kind (Discord leave /
@@ -849,7 +861,7 @@ export class PcmConsumerLease {
 	 * with it; disqualifications are reconcile's to clear. */
 	endExplicitEpisodesForKind(kind: PcmTargetClaimKind): void {
 		for (const key of [...this.provisional.keys()]) {
-			if (key.startsWith(`${kind}:`) && this.provisional.delete(key)) this.provisionalEpisodeEnds += 1;
+			if (key.startsWith(`${kind}:`)) this.endProvisional(key);
 		}
 	}
 
@@ -1119,7 +1131,7 @@ export class PcmConsumerLease {
 					// bus 252) never validates a provisional
 					// Master/receive consumer.
 					if (bus === PRIMARY_BUS[kind]) {
-						this.provisional.delete(key);
+						this.endProvisional(key);
 						this.disqualified.delete(key);
 						this.provisionalProofs += 1;
 					}
@@ -1193,7 +1205,7 @@ export class PcmConsumerLease {
 		for (const bus of BUSES) this.windowBuses.delete(`${id}:${bus}`);
 		for (const kind of KINDS) {
 			this.disqualified.delete(`${kind}:${id}`);
-			this.provisional.delete(`${kind}:${id}`);
+			this.endProvisional(`${kind}:${id}`);
 		}
 	}
 
@@ -1241,7 +1253,7 @@ export class PcmConsumerLease {
 			const separator = key.indexOf(':');
 			const kind = key.slice(0, separator) as PcmTargetClaimKind;
 			const id = Number(key.slice(separator + 1));
-			this.provisional.delete(key);
+			this.endProvisional(key);
 			const promoted =
 				this.claim.claimantId(kind) === id ? this.claim.expireKind(kind, id) : null;
 			this.provisionalDeadlineExpirations += 1;
@@ -1326,7 +1338,7 @@ export class PcmConsumerLease {
 				// Provisional recovery proven dead again: the
 				// episode ends, standby promotion stands, and
 				// only a new explicit operation may retry.
-				this.provisional.delete(`${kind}:${id}`);
+				this.endProvisional(`${kind}:${id}`);
 			}
 			// Fresh evidence only after a re-claim.
 			this.windows.delete(id);
@@ -1406,7 +1418,7 @@ export class PcmConsumerLease {
 			const expiredId = destination.webContentsId;
 			const promoted = this.claim.expireKind(kind, expiredId);
 			this.disqualified.set(`${kind}:${expiredId}`, {reason, atMs: nowMs});
-			this.provisional.delete(`${kind}:${expiredId}`);
+			this.endProvisional(`${kind}:${expiredId}`);
 			this.windowBuses.delete(`${expiredId}:${bus}`);
 			changed.push(
 				this.note({
@@ -1444,7 +1456,7 @@ export class PcmConsumerLease {
 					if (key.startsWith(`${kind}:`)) this.disqualified.delete(key);
 				}
 				for (const key of [...this.provisional.keys()]) {
-					if (key.startsWith(`${kind}:`)) this.provisional.delete(key);
+					if (key.startsWith(`${kind}:`)) this.endProvisional(key);
 				}
 				name = claimant == null ? 'idle' : 'claim-without-activity';
 				const previous = this.mismatches.get(kind);
