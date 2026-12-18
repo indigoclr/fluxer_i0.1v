@@ -140,7 +140,11 @@ const getOneShotSoundPolicy = (soundType: SoundType): OneShotSoundPolicy => {
 
 class Sound {
 	private logger = new Logger('Sound');
-	private inFlightLoopSounds = new Set<SoundType>();
+	// Keyed by the attempt token that owns the marker: stop
+	// deletes the marker and a replay installs a new token, so
+	// a stopped attempt settling late must not clear the
+	// marker (or stop the audible loop) of the newer attempt.
+	private inFlightLoopSounds = new Map<SoundType, number>();
 	private pendingLoopSounds = new Set<SoundType>();
 	private loopPlayTokens = new Map<SoundType, number>();
 	private pendingOneShotSounds = new Map<string, PendingOneShotSound>();
@@ -267,21 +271,29 @@ class Sound {
 			if (this.isPlayingSound(sound) || this.inFlightLoopSounds.has(sound) || this.pendingLoopSounds.has(sound)) {
 				return;
 			}
-			this.inFlightLoopSounds.add(sound);
 		}
 		const token = loop ? this.bumpLoopToken(sound) : 0;
+		if (loop) {
+			this.inFlightLoopSounds.set(sound, token);
+		}
 		SoundUtils.playSound(sound, loop, effectiveVolume, () => {
-			if (loop) {
+			if (loop && this.getLoopToken(sound) === token) {
 				this.queuePendingLoopSound(sound);
 			}
 		})
 			.then((result) => {
-				if (loop) {
+				if (loop && this.inFlightLoopSounds.get(sound) === token) {
 					this.inFlightLoopSounds.delete(sound);
 				}
 				if (result) {
 					if (loop && this.getLoopToken(sound) !== token) {
-						void SoundUtils.stopSound(sound);
+						// A newer attempt owns this sound when it is
+						// in flight or already playing; stopping the
+						// util here would silence that attempt. Only
+						// stop when no newer attempt took over.
+						if (!this.inFlightLoopSounds.has(sound) && !this.isPlayingSound(sound)) {
+							void SoundUtils.stopSound(sound);
+						}
 						return;
 					}
 					this.clearPendingLoopSound(sound);
@@ -289,7 +301,7 @@ class Sound {
 				}
 			})
 			.catch((error) => {
-				if (loop) {
+				if (loop && this.inFlightLoopSounds.get(sound) === token) {
 					this.inFlightLoopSounds.delete(sound);
 				}
 				this.logger.warn('Failed to play sound:', error);
@@ -356,7 +368,13 @@ class Sound {
 		this.clearPendingOneShotSounds();
 		this.clearPendingLoopSounds();
 		this.inFlightLoopSounds.clear();
-		this.loopPlayTokens.clear();
+		// Invalidate outstanding attempts without restarting the
+		// token counter: clearing it would recycle token values
+		// onto later attempts, letting an abandoned attempt that
+		// settles late pass the current-token check.
+		for (const sound of this.loopPlayTokens.keys()) {
+			this.bumpLoopToken(sound);
+		}
 		SoundUtils.stopAllSounds();
 		this.currentlyPlaying = new Set();
 		this.incomingCallActive = false;
