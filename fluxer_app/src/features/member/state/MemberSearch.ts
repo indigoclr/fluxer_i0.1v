@@ -164,13 +164,23 @@ export class SearchContext {
 				return;
 			}
 			const isLatestGeneration = resultsMessage.generation === this._latestGeneration;
-			if (isLatestGeneration && this._inFlightQuery !== false) {
-				this._deliverResults(resultsMessage.payload);
-			}
-			const currentQuery = this._inFlightQuery;
-			if (currentQuery !== null && currentQuery !== false && currentQuery.generation === resultsMessage.generation) {
-				this._inFlightQuery = null;
-				this._flushQueuedQuery();
+			try {
+				if (isLatestGeneration && this._inFlightQuery !== false) {
+					this._deliverResults(resultsMessage.payload);
+				}
+			} finally {
+				// A throwing results callback must not wedge
+				// the context: the in-flight slot is released
+				// and the queued query flushes either way.
+				const currentQuery = this._inFlightQuery;
+				if (
+					currentQuery !== null &&
+					currentQuery !== false &&
+					currentQuery.generation === resultsMessage.generation
+				) {
+					this._inFlightQuery = null;
+					this._flushQueuedQuery();
+				}
 			}
 		};
 		searchContexts.add(this);
@@ -252,14 +262,27 @@ export class SearchContext {
 		if (this._inFlightQuery || !this._queuedQuery) {
 			return;
 		}
-		this._inFlightQuery = this._queuedQuery;
+		const query = this._queuedQuery;
+		this._inFlightQuery = query;
 		this._queuedQuery = null;
 		if (this._attachedWorker != null) {
-			this._attachedWorker.postMessage({
-				uuid: this._contextId,
-				type: MemberSearchWorkerMessageTypes.SEARCH_BEGIN,
-				payload: this._inFlightQuery,
-			} as QuerySetMessage);
+			try {
+				this._attachedWorker.postMessage({
+					uuid: this._contextId,
+					type: MemberSearchWorkerMessageTypes.SEARCH_BEGIN,
+					payload: query,
+				} as QuerySetMessage);
+			} catch (error) {
+				// Unsent is not in flight: no reply can come
+				// for a query the worker never received, so
+				// restore it as queued (unless a newer query
+				// already replaced it) instead of wedging.
+				if (this._inFlightQuery === query) {
+					this._inFlightQuery = null;
+					if (this._queuedQuery === null) this._queuedQuery = query;
+				}
+				throw error;
+			}
 		}
 	}
 }
@@ -290,7 +313,25 @@ class MemberSearch {
 				context.attachToWorker(worker);
 			}
 		} catch (err) {
+			// Partial initialization (initial directory send
+			// or context attach threw after the worker was
+			// created) must not leave the half-initialized
+			// worker installed: initialize() would return
+			// early on it forever and searches would queue
+			// behind a worker that never got the directory
+			// or the listeners. Tear it down so a later
+			// initialize retries from a clean slate; queued
+			// and in-flight queries stay on their contexts
+			// and replay onto the fresh worker.
+			const failedWorker = worker;
+			worker = null;
 			this.initialized = false;
+			if (failedWorker) {
+				for (const context of searchContexts) {
+					context.attachToWorker(null);
+				}
+				failedWorker.terminate();
+			}
 			this.logger.error('Failed to initialize worker:', err);
 		}
 	}
