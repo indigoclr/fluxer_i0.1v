@@ -183,7 +183,12 @@ class GuildBadgeDefinitions {
 		const unique = [...new Set(ids)];
 		for (const id of unique) this.retained.set(id, (this.retained.get(id) ?? 0) + 1);
 		this.request(unique);
+		let released = false;
 		return () => {
+			// Exactly-once: a second dispose must not steal
+			// another retainer's count and drop its retry.
+			if (released) return;
+			released = true;
 			for (const id of unique) {
 				const count = (this.retained.get(id) ?? 1) - 1;
 				if (count <= 0) this.retained.delete(id);
