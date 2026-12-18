@@ -24,7 +24,9 @@
 import {
 	recordStudioContextLatency,
 	recordStudioPcmReceipt,
+	claimStudioWorkletPath,
 	recordStudioWorkletStats,
+	releaseStudioWorkletPath,
 } from '@app/features/voice/studio/LatencyDiagnostics';
 import {setMicTestMonitorActive} from '@app/features/voice/studio/StudioLocalMonitor';
 import {studioRingWorkletSource} from '@app/features/voice/studio/StudioWorkletSource';
@@ -274,8 +276,9 @@ export async function startFinalOutputMonitor(options: {
 		});
 		let lastRenderedAtMs = 0;
 		let workletRenderReports = 0;
+		const workletToken = claimStudioWorkletPath('mic-test');
 		node.port.onmessage = (event) => {
-			recordStudioWorkletStats('mic-test', event.data);
+			recordStudioWorkletStats('mic-test', event.data, Date.now(), workletToken);
 			lastRenderedAtMs = Date.now();
 			workletRenderReports += 1;
 			finalOutputDiagnostics.lastRenderedAtMs = lastRenderedAtMs;
@@ -453,6 +456,8 @@ export async function startFinalOutputMonitor(options: {
 				void globals.fluxerStudio
 					?.updateActivity({source: 'mic-test', micTestMonitor: false})
 					.catch(() => undefined);
+				node.port.onmessage = null;
+				releaseStudioWorkletPath('mic-test', workletToken);
 				node.disconnect();
 				analyser.disconnect();
 				delay.disconnect();
