@@ -1798,3 +1798,15 @@
 2026-12-18 18:17 JSTユーザー指示「v1になるまでログは長期保存にしていいですそれならば意味ありますよね」・18:18 JST補足「持続記録形式であれば一晩放置で得られる情報増えると思ったのですが」により、音声デバッグ計数をポータブルデータ内logs/debug-longtermへ持続記録する。デバッグ欄を開いている間60秒毎に全計数スナップショットを時系列追記し（コピー時も追記）、後から変化点を追える形とする。保持365日・総量64MiB・1ファイル4MiB・1件256KiBでローテーションし無制限肥大を避ける。入力はsanitizer済みデバッグ本文のみで、認証情報形状の行は保存側でも落とす。削除はデバッグ欄の「保存ログ削除」から行える。未コミット・実機未検証。
 
 06再監査HEAD 0405a3cb残件対応（未コミット・実機未検証・台帳4件未閉）: additional→Busセンドピークを累積のみからfixedと同窓・同リセットのrecent化し（additionalSendRecentPeakDb・additionalSendRecentWindowMs、鮮度窓超過でrecentのみ失効し累積は証拠保持）、lastReceiveRtpAtMsの更新位置を全UDP入口から分類済みOpus RTPへ移し、復号後データの再スタンプはUDPフック未設置時のフォールバックのみに限定してRTCP・保持パケット遅延解放が上流無音を流入中に偽装しないようにした。長期保存ログは条件付き可のまま。対象304件・cargo261件・desktop tsc合格、scan母集団312・候補357不変（語彙2249）、変異2件kill。06再監査合格後にWin GitHubビルド.95。
+
+2026-12-18 Windows診断候補2026.1216.95 GitHubビルド成功（run 50266378698、x64 338,095,325 bytes、arm64 335,927,665 bytes、shared-renderer 209,200,383 bytes）。SHA三点は監査合格HEAD 9650b4dd52fb73785d943f767312aad1e4647028、identity proof OK portable-phase1@326f9888a5af allowed_diff=3 allowed_missing=26、dispatch 204でartifact名に326f9888a5afを含む。CIのNative Windows API contract testsステップはx64・arm64とも成功し、ステップ定義がexecuted 5/5でなければ失敗するため5/5を証明する。.94実機NGへのsuppressionロックアウト対策、bus253 fallback、DTX無音fade、デバッグ必要最大限、長期保存ログを含む。実機未検証、実機NG台帳4件未閉、パン・ピーク保留未着手。
+
+2026-12-18 Linux継続（.95後、GitHubビルドなし、実機未検証、台帳4件未閉）: MemberPendingEditsのechoを値証拠化し無関係更新で楽観値が消える問題とgrace無期限再始動を修正、MemberSearchのworker errorで検索が詰まる問題を再構築・再生で修正、長期保存ログの60秒追記が凍結表示を読んでいた問題をライブ計数へ修正した。設定画面削除導線と欄閉じ中記録は方針確認要で未実施。近似検証(u)送信ブツブツ判別では短い欠落でバイト数が崩れず、loss 0のブツブツには送信内部underrun/ring計数が要ることを示した。
+
+Linux継続（HEAD bd1ba9c0、GitHubビルドなし・ローカル可、台帳4件未閉、疑似証明のみで実機証明ではない、パン／ピーク保留未着手、clone内スクリプト未実行）: 所有権競合・exactly-once横展開でChannelPins・SavedMessages・MentionFeedの3ストアを確定バグとして修正し（回帰10件、変異証明4/4殺害後復元、scan母集団312・候補357不変）、Webhooks・Invites等は所有権規則・方式の裁定要として名指しのみとした。近似検証(v)長期ログ時系列・変化点判別を追加し、最終累計のみでは起動時一過性と未回復末尾を区別できず、位置情報とセッション／再起動ID等の安価な欄で切れることを2回実走・バイト同一で示した。未コミット。
+
+Linux継続（2026-12-18、HEAD 66222dce基準、GitHubビルドなし・ローカル可、台帳4件未閉・疑似証明のみ・パン/ピーク保留未着手）: ChannelPins単体/バルク削除追跡、SavedMessages ensureAllLoaded待機、Webhooks/Invites一覧所有権、MessageDeleteBulk配線の確定バグ5系統を修正し回帰30件合格・変異4件kill。近似検証(w)サンプルレート誤差形状を追加し2回実走バイト同一。実機・実Discord未検証。
+
+2026-12-18 19:23-19:27 JST .95実機: 共有proven PCM62308f・Master到達・Discord送信provenで改善分離。Discord受信は上流DTX疎（60ms音声+約87ms無音）に加え、自側overflow22588の確定根本はtick債務返済上限50フレーム（1秒）が受信リング容量320msを超え再生済み無音を二重返済して最古音声を破棄したことであり、上限をprebuffer120ms相当6フレームへ導出修正し超過はforgive計数した。無音表示回帰は45f25654の可変幅チップと抑止狭小化が原因で、固定占有・ミキサー右側・無送信中一律抑止の確定設計へ復帰。Invites他方キャッシュ無効化ほか所有権競合4件と近似検証(x)再接続連続性を合わせて対応。実機未検証・台帳4件未閉・パン/ピーク保留。
+
+2026-12-18 06再監査HEAD 77821bd3中低1証明の条件閉鎖: scanピン再生成（語彙2249不変・hashのみ f5c1298767d7）、母集団312・候補357（状態のみ225・非表示132）不変、desktop vitest 940/940全緑。並行実行時のFavoritesCopier後片付けENOTEMPTY競合はrmリトライで是正。未コミット・実機未検証・台帳4件未閉。
