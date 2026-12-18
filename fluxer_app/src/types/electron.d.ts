@@ -291,6 +291,9 @@ export interface ElectronAPI {
 	autostartIsEnabled(): Promise<boolean>;
 	autostartIsInitialized(): Promise<boolean>;
 	autostartMarkInitialized(): Promise<void>;
+	debugLogAppend?(text: string): Promise<boolean>;
+	debugLogClear?(): Promise<number>;
+	debugLogStats?(): Promise<{files: number; totalBytes: number; retentionDays: number; maxTotalBytes: number}>;
 	globalKeyHookStart(): Promise<boolean>;
 	globalKeyHookStop(): Promise<void>;
 	globalKeyHookRegister?(options: GlobalKeyHookRegisterOptions): Promise<void>;
