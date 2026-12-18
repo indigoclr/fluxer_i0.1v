@@ -127,6 +127,10 @@ import {
 	discordReceiveUserGain,
 	discordVoiceOccupantIds,
 	noteReceiveSubscribeFailure,
+	trySubscribeReceiveUser,
+	joinDiscordVoice,
+	installDiscordVoiceLoginStateForTests,
+	DISCORD_VOICE_PINNED_VERSION,
 	scheduleReceiveSubscribeRetry,
 	clearReceiveReorderForReconnect,
 	registerReceiveSpeakingHandler,
@@ -2440,6 +2444,20 @@ describe('audit B receive structural fixes', () => {
 		return b;
 	};
 
+	it('subscribe wrapper invokes the connection closure exactly once, never itself', () => {
+		const before = getDiscordBotState().receiveDeliverErrors;
+		const subscribed: Array<string> = [];
+		trySubscribeReceiveUser('user-subscribe-wrapper', (id) => subscribed.push(id));
+		expect(subscribed).toEqual(['user-subscribe-wrapper']);
+		expect(getDiscordBotState().receiveDeliverErrors).toBe(before);
+		// A throwing closure is contained and named exactly once;
+		// a missing closure (not joined) is a silent no-op.
+		trySubscribeReceiveUser('user-subscribe-wrapper', () => { throw new Error('boom'); });
+		expect(getDiscordBotState().receiveDeliverErrors).toBe(before + 1);
+		trySubscribeReceiveUser('user-subscribe-wrapper', null);
+		expect(getDiscordBotState().receiveDeliverErrors).toBe(before + 1);
+	});
+
 	it('B1: subscribe failure is counted, backs off, and retry is deduped + generation-bound', () => {
 		vi.useFakeTimers();
 		const before = getDiscordBotState();
@@ -2512,6 +2530,44 @@ describe('audit B receive structural fixes', () => {
 		expect(registerReceiveSpeakingHandler(speakingReceiver as never, (id) => starts.push(id))).toBe(false);
 		speakingHandler!('user-x');
 		expect(starts).toEqual(['user-x']);
+	});
+
+	it('install markers survive non-extensible foreign objects (no double wrap/register)', () => {
+		// Sealed receiver: onUdpMessage is writable, adding a
+		// marker property would throw after the wrap landed.
+		const seen: Array<number> = [];
+		const receiver = Object.seal({
+			onUdpMessage: (msg: Buffer) => { seen.push(msg.readUInt16BE(2)); },
+		});
+		expect(installReceiveReorder(receiver as never)).toBe(true);
+		const wrapped = receiver.onUdpMessage;
+		expect(installReceiveReorder(receiver as never)).toBe(true);
+		expect(receiver.onUdpMessage).toBe(wrapped);
+		receiver.onUdpMessage(rtpPkt(60, 777010));
+		expect(seen).toEqual([60]);
+		// Sealed speaking object: on() registers, marker write
+		// would throw and a retry would register a second handler.
+		const starts: Array<string> = [];
+		let registrations = 0;
+		const speakingReceiver = {
+			speaking: Object.seal({
+				on: (_event: string, _handler: (userId: string) => void) => { registrations += 1; },
+			}),
+		};
+		expect(registerReceiveSpeakingHandler(speakingReceiver as never, (id) => starts.push(id))).toBe(true);
+		expect(registerReceiveSpeakingHandler(speakingReceiver as never, (id) => starts.push(id))).toBe(false);
+		expect(registrations).toBe(1);
+		expect(hasReceiveSpeakingHandler(speakingReceiver as never)).toBe(true);
+		// Sealed DAVE prototype: decrypt is writable, marker
+		// write would throw and report not-installed.
+		const proto = Object.seal({
+			decrypt: (_packet: Buffer, _userId: string) => null,
+			recoverFromInvalidTransition: (_id: number) => undefined,
+		});
+		expect(installDaveDecryptFix({DAVESession: {prototype: proto}})).toBe(true);
+		const installedDecrypt = proto.decrypt;
+		expect(installDaveDecryptFix({DAVESession: {prototype: proto}})).toBe(true);
+		expect(proto.decrypt).toBe(installedDecrypt);
 	});
 
 	it('B2: reconnect boundary clears buffered epoch and counts the drop', () => {
@@ -2887,7 +2943,7 @@ describe('Discord receive residuals: unknown-SSRC hold + Opus FEC', () => {
 		setDiscordReceiving(false);
 		const before = getDiscordBotState();
 		const plan = planReceiveLossConcealment('user-fec', 3, true);
-		expect(plan).toEqual({inserted: 2, credited: 0, deferred: 1, remaining: 3});
+		expect(plan).toEqual({inserted: 2, credited: 0, deferred: 1, remaining: 3, skipped: 0});
 		expect(receiveSpeakerQueuedSamples('user-fec')).toBe(2 * 960 * 2);
 		armReceiveFecToken('user-fec');
 		expect(hasReceiveFecToken('user-fec')).toBe(true);
@@ -3352,5 +3408,390 @@ describe('Discord PLC separation counters (audit mid-13)', () => {
 			setDiscordReceiving(false);
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe('production join receive wiring (audit: subscribe closure + decoder rebuild)', () => {
+	// Only the library/network boundary is faked (discord.js
+	// client caches, @discordjs/voice connection/receiver).
+	// joinDiscordVoice itself, the receive closure it
+	// installs, trySubscribeReceiveUser's default argument,
+	// the stream handlers and every counter are production.
+	// The earlier wrapper test injected a closure, so a
+	// self-recursive default, a null default or a join that
+	// never installed the closure all stayed green.
+	const GUILD = '111111111111111111';
+	const CHANNEL = '222222222222222222';
+	const BOT = '333333333333333333';
+	type Handler = (...args: Array<never>) => void;
+	interface FakeStream {
+		handlers: Map<string, Handler>;
+		on(event: string, handler: Handler): void;
+		destroy(): void;
+		destroyed: boolean;
+	}
+	function makeVoiceFakes(occupants: Array<string>) {
+		const subscriptions: Array<{userId: string; options: unknown; stream: FakeStream}> = [];
+		const speakingHandlers = new Map<string, Handler>();
+		const connectionHandlers = new Map<string, Handler>();
+		const gatewayHandlers = new Map<string, Handler>();
+		const speakingUsers = new Map<string, number>();
+		const originalUdp = (_msg: Buffer): void => undefined;
+		const receiver = {
+			speaking: {
+				on: (event: string, handler: Handler) => { speakingHandlers.set(event, handler); },
+				users: speakingUsers,
+			},
+			subscribe: (userId: string, options?: unknown) => {
+				const stream: FakeStream = {
+					handlers: new Map(),
+					on(event, handler) { this.handlers.set(event, handler); },
+					destroy() { this.destroyed = true; },
+					destroyed: false,
+				};
+				subscriptions.push({userId, options, stream});
+				return stream;
+			},
+			onUdpMessage: originalUdp as (msg: Buffer) => void,
+			ssrcMap: {get: (_ssrc: number) => undefined},
+		};
+		const connection = {
+			destroy: () => undefined,
+			subscribe: (_player: unknown) => undefined,
+			receiver,
+			state: {status: 'ready', networking: {state: {connectionData: {packetsPlayed: 0}}}},
+			on: (event: string, handler: Handler) => { connectionHandlers.set(event, handler); },
+		};
+		class FakeDaveSession {
+			decrypt(): Buffer { throw new Error('upstream decrypt'); }
+			recoverFromInvalidTransition(): void { /* library */ }
+		}
+		const originalDecrypt = FakeDaveSession.prototype.decrypt;
+		const voiceLib: Record<string, unknown> = {
+			version: DISCORD_VOICE_PINNED_VERSION,
+			DAVESession: FakeDaveSession,
+			joinVoiceChannel: () => connection,
+			createAudioPlayer: () => ({
+				play: () => undefined, stop: () => undefined,
+				pause: () => true, unpause: () => true,
+				state: {status: 'idle'}, on: () => undefined,
+			}),
+			createAudioResource: () => ({}),
+			StreamType: {Raw: 'raw'},
+			NoSubscriberBehavior: {Play: 'play'},
+			VoiceConnectionStatus: {Ready: 'ready', Signalling: 'signalling', Connecting: 'connecting'},
+			entersState: async () => undefined,
+			generateDependencyReport: () => '',
+		};
+		const me = {id: BOT, voice: {channelId: CHANNEL}};
+		const members = new Map<string, unknown>([[BOT, me]]);
+		for (const id of occupants) members.set(id, {id, voice: {channelId: CHANNEL}});
+		const channel = {
+			id: CHANNEL, name: 'vc', type: 2,
+			permissionsFor: () => ({has: (perm: string) => ['ViewChannel', 'Connect', 'Speak'].includes(perm)}),
+		};
+		const guild = {
+			id: GUILD, name: 'g', voiceAdapterCreator: () => undefined,
+			channels: {cache: new Map([[CHANNEL, channel]]), fetch: async () => channel},
+			members: {cache: members, me, fetch: async () => me},
+			roles: {cache: new Map(), fetch: async () => new Map()},
+			emojis: {cache: new Map()},
+			scheduledEvents: {cache: new Map(), fetch: async () => undefined},
+		};
+		const client = {
+			user: {id: BOT, username: 'bot'},
+			guilds: {cache: new Map([[GUILD, guild]]), fetch: async () => guild},
+			channels: {cache: new Map(), fetch: async () => null},
+			on: (event: string, handler: Handler) => { gatewayHandlers.set(event, handler); },
+			login: async () => '', destroy: async () => undefined,
+		};
+		const emit = (stream: FakeStream, event: string, chunk?: Buffer): void => {
+			(stream.handlers.get(event) as ((c?: Buffer) => void) | undefined)?.(chunk);
+		};
+		return {
+			client, voiceLib, receiver, originalUdp, originalDecrypt,
+			daveProto: FakeDaveSession.prototype, subscriptions,
+			speakingHandlers, connectionHandlers, gatewayHandlers, speakingUsers, emit,
+			subscribedIds: () => subscriptions.map((entry) => entry.userId),
+			latestStream: (userId: string) => [...subscriptions].reverse().find((e) => e.userId === userId)!.stream,
+		};
+	}
+	afterEach(() => {
+		leaveDiscordVoice();
+		installDiscordVoiceLoginStateForTests(null);
+		setDiscordReceivePcmSink(null);
+		vi.useRealTimers();
+	});
+
+	it('join installs the closure: occupants, speaking, gateway, reconnect and stream recovery all subscribe through it', async () => {
+		const f = makeVoiceFakes(['user-join-a']);
+		// No decoder ctor: join imports the shipped opusscript
+		// and runs its PLC probe itself.
+		installDiscordVoiceLoginStateForTests({client: f.client as never, voiceLib: f.voiceLib, opusDecoderCtor: null});
+		setDiscordReceivePcmSink(() => true);
+		const joined = await joinDiscordVoice(GUILD, CHANNEL);
+		expect(joined.ok).toBe(true);
+		// subscribe(3) audit: subscriptions alone do not prove
+		// the wrapper stayed clean -- the self-recursive
+		// trySubscribeReceiveUser swallowed its RangeError in
+		// its own catch, whose ONLY trace was
+		// receiveDeliverErrors moving. The episode counters
+		// reset at join/enable, so every subscribe path below
+		// (occupants, speaking-start, gateway voice-state,
+		// reconnect ready edge, stream recovery, post-leave
+		// default) must leave it at exactly zero. Checked
+		// BEFORE each subscribed-ids assert so a recursion
+		// regression fails on this term, not a later one.
+		const expectNoDeliverErrors = (): void => {
+			expect(getDiscordBotState().receiveDeliverErrors).toBe(0);
+		};
+		expectNoDeliverErrors();
+		// Auto-receive subscribed the occupant through
+		// trySubscribeReceiveUser(userId) with NO second
+		// argument: the default is the closure join installed.
+		expect(f.subscribedIds()).toEqual(['user-join-a']);
+		expect(f.subscriptions[0]!.options).toEqual({end: {behavior: 0}});
+		let state = getDiscordBotState();
+		expect(state.receiving).toBe(true);
+		expect(state.receiveSubscriptions).toBe(1);
+		expect(state.receiveOpusPlcCapable).toBe(true); // real opusscript, probed at join
+		expect(f.daveProto.decrypt).not.toBe(f.originalDecrypt); // DAVE fix installed at join
+		expect(f.receiver.onUdpMessage).not.toBe(f.originalUdp); // reorder wrapped at join
+		const udpBefore = state.receiveUdpPackets;
+		const rtp = Buffer.alloc(12);
+		rtp[0] = 0x80; rtp[1] = 120; rtp.writeUInt16BE(50, 2); rtp.writeUInt32BE(777099, 8);
+		f.receiver.onUdpMessage(rtp);
+		expect(getDiscordBotState().receiveUdpPackets).toBe(udpBefore + 1);
+		// Real stream data handler + real decoder: a DAVE
+		// silence frame decodes and queues.
+		f.emit(f.latestStream('user-join-a'), 'data', Buffer.from([248, 255, 254]));
+		state = getDiscordBotState();
+		expect(state.decodedPackets).toBe(1);
+		expect(state.receiveDecodeFailedPackets).toBe(0);
+		// Default argument again, deduped by the closure guard.
+		trySubscribeReceiveUser('user-join-a');
+		expect(f.subscribedIds()).toEqual(['user-join-a']);
+		// Speaking-start handler join registered (not injected).
+		(f.speakingHandlers.get('start') as (id: string) => void)('user-join-b');
+		expectNoDeliverErrors();
+		expect(f.subscribedIds()).toEqual(['user-join-a', 'user-join-b']);
+		// Gateway voiceStateUpdate newcomer (production handler;
+		// only its login call site is outside this seam).
+		(f.gatewayHandlers.get('voiceStateUpdate') as (o: unknown, n: unknown) => void)(
+			{channelId: CHANNEL},
+			{id: 'user-join-c', channelId: CHANNEL, member: {user: {id: 'user-join-c'}}},
+		);
+		expectNoDeliverErrors();
+		expect(f.subscribedIds()).toEqual(['user-join-a', 'user-join-b', 'user-join-c']);
+		// Reconnect cycle: signalling boundary, then the ready
+		// edge resubscribes speaking users + occupants (deduped).
+		f.speakingUsers.set('user-join-d', Date.now());
+		const stateChange = f.connectionHandlers.get('stateChange') as (o: unknown, n: unknown) => void;
+		stateChange({status: 'ready'}, {status: 'signalling'});
+		stateChange({status: 'signalling'}, {status: 'ready'});
+		expectNoDeliverErrors();
+		expect(f.subscribedIds()).toEqual(['user-join-a', 'user-join-b', 'user-join-c', 'user-join-d']);
+		// Stream recovery through the closure's own
+		// generation-bound scheduleResubscribe: error and
+		// close retry with backoff, a clean end while silent
+		// does not (the next speaking-start does).
+		vi.useFakeTimers();
+		f.emit(f.latestStream('user-join-b'), 'error');
+		vi.advanceTimersByTime(50);
+		expect(f.subscribedIds().at(-1)).toBe('user-join-b');
+		f.emit(f.latestStream('user-join-c'), 'close');
+		vi.advanceTimersByTime(50);
+		expect(f.subscribedIds().at(-1)).toBe('user-join-c');
+		f.speakingUsers.delete('user-join-d');
+		const countBeforeEnd = f.subscriptions.length;
+		f.emit(f.latestStream('user-join-d'), 'end');
+		vi.advanceTimersByTime(5_000);
+		expect(f.subscriptions).toHaveLength(countBeforeEnd);
+		(f.speakingHandlers.get('start') as (id: string) => void)('user-join-d');
+		expectNoDeliverErrors();
+		expect(f.subscribedIds().at(-1)).toBe('user-join-d');
+		// Leave tears the closure down: the default-argument
+		// path subscribes nobody afterwards.
+		leaveDiscordVoice();
+		const countAfterLeave = f.subscriptions.length;
+		trySubscribeReceiveUser('user-join-e');
+		expectNoDeliverErrors();
+		expect(f.subscriptions).toHaveLength(countAfterLeave);
+	});
+
+	it('decoder rebuild: 50 decode throws (queue failure between) drop the instance, next packet rebuilds counted', async () => {
+		interface FakeDecoder {deleted: boolean; decode(packet: Buffer): Buffer; delete(): void}
+		const instances: Array<FakeDecoder> = [];
+		class ScriptedDecoder implements FakeDecoder {
+			deleted = false;
+			constructor() { instances.push(this); }
+			decode(packet: Buffer): Buffer {
+				if (packet[0] === 0xff) throw new Error('Decode error: Invalid packet');
+				if (packet[0] === 0xfe) {
+					// Decodes, but conversion throws: queue failure.
+					return {length: 4, readInt16LE: () => { throw new Error('bad pcm'); }} as unknown as Buffer;
+				}
+				return Buffer.alloc(3840);
+			}
+			delete(): void { this.deleted = true; }
+		}
+		const f = makeVoiceFakes(['user-rebuild-a']);
+		installDiscordVoiceLoginStateForTests({
+			client: f.client as never, voiceLib: f.voiceLib,
+			opusDecoderCtor: ScriptedDecoder as never,
+		});
+		setDiscordReceivePcmSink(() => true);
+		expect((await joinDiscordVoice(GUILD, CHANNEL)).ok).toBe(true);
+		const stream = f.latestStream('user-rebuild-a');
+		const bad = Buffer.from([0xff]);
+		const queueBad = Buffer.from([0xfe]);
+		const good = Buffer.from([0xf8, 0xff, 0xfe]);
+		for (let i = 0; i < 49; i++) f.emit(stream, 'data', bad);
+		f.emit(stream, 'data', queueBad); // decode ok, queue throws: streak must NOT reset
+		let state = getDiscordBotState();
+		expect(state.receiveQueueFailedPackets).toBe(1);
+		expect(instances).toHaveLength(1);
+		expect(instances[0]!.deleted).toBe(false);
+		f.emit(stream, 'data', bad); // 50th throw with nothing queued between
+		expect(instances[0]!.deleted).toBe(true);
+		f.emit(stream, 'data', good); // next packet rebuilds and queues
+		state = getDiscordBotState();
+		expect(instances).toHaveLength(2);
+		expect(state.receiveDecoderRebuilds).toBe(1);
+		expect(state.receiveDecoderRebuildFailures).toBe(0);
+		expect(state.receiveDecodeFailedPackets).toBe(50);
+		// A queued packet DOES reset the streak: 49 + good + 49
+		// throws never drop the rebuilt instance.
+		for (let i = 0; i < 49; i++) f.emit(stream, 'data', bad);
+		f.emit(stream, 'data', good);
+		for (let i = 0; i < 49; i++) f.emit(stream, 'data', bad);
+		expect(instances[1]!.deleted).toBe(false);
+		expect(getDiscordBotState().receiveDecoderRebuilds).toBe(1);
+	});
+
+	it('decoder rebuild failure is named and bounded to one attempt per second', async () => {
+		let constructions = 0;
+		class FlakyDecoder {
+			constructor() {
+				constructions += 1;
+				if (constructions === 2) throw new Error('memory access out of bounds');
+			}
+			decode(packet: Buffer): Buffer {
+				if (packet[0] === 0xff) throw new Error('Decode error: Invalid packet');
+				return Buffer.alloc(3840);
+			}
+			delete(): void { /* gone */ }
+		}
+		const f = makeVoiceFakes(['user-rebuild-b']);
+		installDiscordVoiceLoginStateForTests({
+			client: f.client as never, voiceLib: f.voiceLib,
+			opusDecoderCtor: FlakyDecoder as never,
+		});
+		setDiscordReceivePcmSink(() => true);
+		expect((await joinDiscordVoice(GUILD, CHANNEL)).ok).toBe(true);
+		const stream = f.latestStream('user-rebuild-b');
+		vi.useFakeTimers();
+		for (let i = 0; i < 50; i++) f.emit(stream, 'data', Buffer.from([0xff]));
+		f.emit(stream, 'data', Buffer.from([0xf8])); // rebuild throws
+		let state = getDiscordBotState();
+		expect(constructions).toBe(2);
+		expect(state.receiveDecoderRebuildFailures).toBe(1);
+		expect(state.receiveDecoderRebuilds).toBe(0);
+		expect(state.receiveDataNoDecoderPackets).toBe(1);
+		f.emit(stream, 'data', Buffer.from([0xf8])); // inside 1 s: no new attempt
+		expect(constructions).toBe(2);
+		expect(getDiscordBotState().receiveDataNoDecoderPackets).toBe(2);
+		vi.advanceTimersByTime(1_000);
+		f.emit(stream, 'data', Buffer.from([0xf8])); // retry succeeds and queues
+		state = getDiscordBotState();
+		expect(constructions).toBe(3);
+		expect(state.receiveDecoderRebuilds).toBe(1);
+		expect(state.decodedPackets).toBe(1);
+	});
+
+	it('connection destroyed tears receive down like leave: no idle+receiving, no dead stream, intent ends, backoff kept', async () => {
+		const f = makeVoiceFakes(['user-destroyed-a', 'user-destroyed-b']);
+		installDiscordVoiceLoginStateForTests({client: f.client as never, voiceLib: f.voiceLib, opusDecoderCtor: null});
+		setDiscordReceivePcmSink(() => true);
+		expect((await joinDiscordVoice(GUILD, CHANNEL)).ok).toBe(true);
+		expect(f.subscribedIds()).toEqual(['user-destroyed-a', 'user-destroyed-b']);
+		// Episode evidence + dead-connection state that used to
+		// survive destroyed: a decoded packet, a DAVE
+		// transition and the Bot's own mute flag (gateway).
+		f.emit(f.latestStream('user-destroyed-a'), 'data', Buffer.from([248, 255, 254]));
+		(f.connectionHandlers.get('transitioned') as (id: number) => void)(7);
+		(f.gatewayHandlers.get('voiceStateUpdate') as (o: unknown, n: unknown) => void)(
+			{channelId: CHANNEL},
+			{id: BOT, channelId: CHANNEL, selfMute: true, member: {user: {id: BOT}}},
+		);
+		let state = getDiscordBotState();
+		expect(state.receiving).toBe(true);
+		expect(state.decodedPackets).toBe(1);
+		expect(state.daveTransitionId).toBe(7);
+		expect(state.botSelfMute).toBe(true);
+		vi.useFakeTimers();
+		// A pending resubscribe (stream error, 50 ms backoff) and
+		// a pending send backoff with live intent (gate-ack
+		// failure) both ride into the destroy.
+		f.emit(f.latestStream('user-destroyed-b'), 'error');
+		pauseDiscordSendingForGateAckFailure();
+		state = getDiscordBotState();
+		expect(state.sendingIntent).toBe(true);
+		expect(state.sendRetryNotBeforeMs).not.toBeNull();
+		const backoffDeadline = state.sendRetryNotBeforeMs;
+		const retryAttempts = state.sendRetryAttempts;
+		const streamErrors = state.receiveStreamErrors;
+		const decodeErrors = state.decodeErrors;
+		const subscriptionsBefore = f.subscriptions.length;
+		const stateChange = f.connectionHandlers.get('stateChange') as (o: unknown, n: unknown) => void;
+		stateChange({status: 'ready'}, {status: 'destroyed'});
+		state = getDiscordBotState();
+		// The inconsistency itself: terminal idle must not claim
+		// receiving, and the surviving speaker stream is
+		// destroyed, not left dead in the map.
+		expect(state.voiceStatus).toBe('idle');
+		expect(state.receiving).toBe(false);
+		expect(f.latestStream('user-destroyed-a').destroyed).toBe(true);
+		expect(state.voiceGuildId).toBeNull();
+		expect(state.voiceChannelId).toBeNull();
+		expect(state.connectionStatus).toBe('none');
+		expect(state.daveTransitionId).toBeNull();
+		expect(state.daveTransitionedAtMs).toBeNull();
+		expect(state.botSelfMute).toBe(false);
+		expect(state.botSelfDeaf).toBe(false);
+		expect(state.botServerMute).toBe(false);
+		expect(state.botServerDeaf).toBe(false);
+		// Existing send rule unchanged: destroyed ends intent and
+		// actual sending, but the recorded backoff deadline is
+		// NOT reset (timer cancelled only), so a destroy cannot
+		// shorten the wait.
+		expect(state.sending).toBe(false);
+		expect(state.sendingIntent).toBe(false);
+		expect(state.sendRetryNotBeforeMs).toBe(backoffDeadline);
+		// Evidence retention, as on leave: hop counters survive
+		// for the debug copy, proof reads idle while not receiving.
+		expect(state.decodedPackets).toBe(1);
+		expect(state.receivePlaybackProof).toBe('idle');
+		// Map really cleared, not merely destroy()ed: a late
+		// library error/close on the dead stream fails the
+		// identity guard and moves no counter (a residual entry
+		// would count both).
+		f.emit(f.latestStream('user-destroyed-a'), 'error');
+		f.emit(f.latestStream('user-destroyed-a'), 'close');
+		state = getDiscordBotState();
+		expect(state.receiveStreamErrors).toBe(streamErrors);
+		expect(state.decodeErrors).toBe(decodeErrors);
+		// Nothing resurrects the episode: speaking-start and the
+		// default-argument subscribe path subscribe nobody, the
+		// pending resubscribe timer dies by generation, and the
+		// cancelled send-retry timer never fires an attempt.
+		(f.speakingHandlers.get('start') as (id: string) => void)('user-destroyed-c');
+		trySubscribeReceiveUser('user-destroyed-c');
+		vi.advanceTimersByTime(60_000);
+		expect(f.subscriptions).toHaveLength(subscriptionsBefore);
+		state = getDiscordBotState();
+		expect(state.sending).toBe(false);
+		expect(state.sendRetryAttempts).toBe(retryAttempts);
+		expect(state.receiving).toBe(false);
 	});
 });
