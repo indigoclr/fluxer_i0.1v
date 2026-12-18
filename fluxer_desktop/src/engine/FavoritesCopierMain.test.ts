@@ -78,4 +78,25 @@ describe('FavoritesCopier reconfigure during an in-flight copy', () => {
 			await fs.rm(folder, {recursive: true, force: true});
 		}
 	});
+
+	it('counts an unsafe-path terminal failure in batch done', async () => {
+		const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'favorites-copier-'));
+		try {
+			vi.stubGlobal('fetch', () => Promise.resolve(new Response('bytes')));
+			const copier = new FavoritesCopier(() => undefined);
+			await copier.handle({
+				type: 'configure',
+				config: {accountId: 'account-1', enabled: true, folder, createFolder: true, paused: false},
+			});
+			// file without the files/ prefix is rejected by
+			// safeRelativePath: terminal failed, never fetched.
+			// done + queue + active must still equal total.
+			await copier.handle({type: 'sync', items: [{item: {...item, file: 'pic.png'}, fetchUrl: item.url}]});
+			await vi.waitFor(() => expect(copier.status().failedIds).toContain('fav-1'), {timeout: 5_000});
+			expect(copier.status().done).toBe(1);
+			expect(copier.status().total).toBe(1);
+		} finally {
+			await fs.rm(folder, {recursive: true, force: true});
+		}
+	});
 });
