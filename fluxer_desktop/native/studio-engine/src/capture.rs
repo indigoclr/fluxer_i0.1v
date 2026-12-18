@@ -197,6 +197,65 @@ pub fn identity_refusal_stats() -> IdentityRefusalStats {
     }
 }
 
+/// Identity-probe sub-stage breakdown (counting only): which
+/// OS call inside the process-identity probe refused, so an
+/// "unverified" refusal is uniquely named by the next debug
+/// copy instead of inferred (2026-12-18: WaitForSingleObject
+/// on a handle opened without SYNCHRONIZE failed for every
+/// target, and the kind+HRESULT alone could not name it).
+/// Label-shaped only: never pids, exe names or paths. "ok"
+/// counts probes that proved a live/exited identity;
+/// "sync-fallback" counts handles opened without SYNCHRONIZE
+/// (exit judged by exit code). Last stage is the last FAILURE
+/// stage, so a later ok probe cannot erase it.
+pub const IDENTITY_PROBE_STAGES: [&str; 11] = [
+    "ok",
+    "sync-fallback",
+    "open-process",
+    "wait",
+    "exit-code",
+    "process-times",
+    "creation-missing",
+    "image-query",
+    "image-missing",
+    "own-pid-missing",
+    "no-snapshot",
+];
+static IDENTITY_PROBE_COUNTS: [AtomicU64; 11] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static IDENTITY_PROBE_LAST_FAILURE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn record_identity_probe(stage: &str) {
+    let Some(index) = IDENTITY_PROBE_STAGES.iter().position(|s| *s == stage) else {
+        return;
+    };
+    IDENTITY_PROBE_COUNTS[index].fetch_add(1, Ordering::SeqCst);
+    if index >= 2 {
+        IDENTITY_PROBE_LAST_FAILURE.store(index as u8, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentityProbeStats {
+    pub by_stage: [u64; 11],
+    pub last_failure_stage: &'static str,
+}
+
+pub fn identity_probe_stats() -> IdentityProbeStats {
+    let mut by_stage = [0u64; 11];
+    for (slot, counter) in by_stage.iter_mut().zip(IDENTITY_PROBE_COUNTS.iter()) {
+        *slot = counter.load(Ordering::SeqCst);
+    }
+    let last = IDENTITY_PROBE_LAST_FAILURE.load(Ordering::SeqCst);
+    IdentityProbeStats {
+        by_stage,
+        last_failure_stage: if (last as usize) < 11 { IDENTITY_PROBE_STAGES[last as usize] } else { "" },
+    }
+}
+
 pub fn share_wasapi_open_failure_stats() -> ShareWasapiOpenFailureStats {
     let mut by_stage = [0u64; 7];
     for (slot, counter) in by_stage.iter_mut().zip(SHARE_WASAPI_OPEN_FAILURES.iter()) {
@@ -645,7 +704,97 @@ pub enum CaptureKind {
     /// WASAPI process loopback: only the target tree incl.
     /// children (app audio). Fluxer's own tree is rejected as a
     /// target in config validation, never captured.
-    ProcessLoopback { target_process_id: u32 },
+    /// `expected_process_name` / `expected_creation_time` are
+    /// the identity material upstream validation proved just
+    /// before this generation was resolved (saved exe name +
+    /// the validated process row's creation/start time when
+    /// the platform table carries it). The capture thread's
+    /// identity snapshot must match them: without them a
+    /// target that exits and whose pid is reused between
+    /// validation and the snapshot would be adopted as the
+    /// legitimate identity and captured. A missing expected
+    /// name is itself a terminal refusal at snapshot time,
+    /// never a capture by bare pid. Endpoint / render-loopback
+    /// kinds carry no process identity and are unaffected.
+    ProcessLoopback {
+        target_process_id: u32,
+        expected_process_name: Option<String>,
+        expected_creation_time: Option<u64>,
+    },
+}
+
+/// Snapshot-time expected-identity check shared by the
+/// Windows and Linux capture threads (pure, so the
+/// replacement detection is fixed by tests on either
+/// platform). `actual_names` is every name the live process
+/// is known by (Windows image basename; Linux comm + exe /
+/// argv[0] aliases -- the same set upstream validation
+/// matched against), `actual_creation_time` its creation /
+/// start time in the platform's opaque units.
+/// Returns the named terminal refusal (stage, message) for a
+/// missing expected name, a name mismatch (the pid was
+/// reused by a differently-named process after validation),
+/// or a creation-time mismatch (reused by a same-named
+/// process); None only when the snapshot is the validated
+/// process. Stages are the existing identity-refusal kinds,
+/// so counting / park discipline is unchanged.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub fn expected_identity_refusal(
+    pid: u32,
+    expected_name: Option<&str>,
+    expected_creation_time: Option<u64>,
+    actual_names: &[&str],
+    actual_creation_time: u64,
+) -> Option<(&'static str, String)> {
+    // Names are process-/profile-controlled; keep control
+    // characters out of error events.
+    let clean = |name: &str| -> String {
+        name.chars().filter(|c| !c.is_control()).collect()
+    };
+    let actual = actual_names.first().copied().unwrap_or_default();
+    let Some(expected) = expected_name.map(str::trim).filter(|name| !name.is_empty()) else {
+        return Some((
+            "target-name-missing",
+            format!(
+                "app-output target pid {pid} ('{}') has no saved process name to \
+                 verify against, so pid reuse cannot be ruled out; refusing to \
+                 capture by pid alone — reselect the app output",
+                clean(actual)
+            ),
+        ));
+    };
+    if !actual_names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(expected))
+    {
+        return Some((
+            "target-name-mismatch",
+            format!(
+                "app-output target pid {pid} is now '{}', not the selected '{}' \
+                 (the selected app exited and its pid was reused before capture \
+                 started); refusing to capture the wrong app — reselect the \
+                 app output",
+                clean(actual),
+                clean(expected)
+            ),
+        ));
+    }
+    if let Some(expected_creation) = expected_creation_time {
+        if actual_creation_time != expected_creation {
+            return Some((
+                "target-pid-reused",
+                format!(
+                    "app-output target pid {pid} was reused by a different process \
+                     ('{}') after the selected '{}' exited (creation time \
+                     changed before capture started); refusing to capture the \
+                     wrong app — reselect the app output",
+                    clean(actual),
+                    clean(expected)
+                ),
+            ));
+        }
+    }
+    None
 }
 
 impl CaptureKind {
@@ -1368,8 +1517,56 @@ mod tests {
         // Idle monitor / silent app: no packets is empty-but-
         // valid, never a stall fault.
         assert!(!CaptureKind::RenderLoopback { device_id: None }.frame_absence_is_fault());
-        assert!(!CaptureKind::ProcessLoopback { target_process_id: 42 }
-            .frame_absence_is_fault());
+        assert!(!CaptureKind::ProcessLoopback {
+            target_process_id: 42,
+            expected_process_name: Some("DAW.exe".to_string()),
+            expected_creation_time: None,
+        }
+        .frame_absence_is_fault());
+    }
+
+    #[test]
+    fn expected_identity_refusal_detects_snapshot_replacement() {
+        // The validated process itself: name matches (case-
+        // insensitive, any known alias) and creation matches.
+        assert_eq!(
+            expected_identity_refusal(4242, Some("DAW.exe"), Some(100), &["daw.exe"], 100),
+            None
+        );
+        assert_eq!(
+            expected_identity_refusal(4242, Some("reaper"), None, &["REAPER", "reaper-bin"], 7),
+            None
+        );
+        // No creation material (platform table did not carry
+        // it): the name alone still gates the snapshot.
+        assert_eq!(
+            expected_identity_refusal(4242, Some("DAW.exe"), None, &["DAW.exe"], 999),
+            None
+        );
+        // TOCTOU replacement: validated DAW.exe exited and the
+        // pid was reused by another app before the snapshot.
+        // The snapshot must refuse by name, never adopt the
+        // replacement as the legitimate identity.
+        let (stage, message) =
+            expected_identity_refusal(4242, Some("DAW.exe"), Some(100), &["browser.exe"], 200)
+                .expect("replacement refused");
+        assert_eq!(stage, "target-name-mismatch");
+        assert!(message.contains("browser.exe") && message.contains("DAW.exe"), "{message}");
+        // Same-name replacement: only the creation time tells
+        // the new instance from the selected one.
+        let (stage, message) =
+            expected_identity_refusal(4242, Some("DAW.exe"), Some(100), &["DAW.exe"], 200)
+                .expect("same-name replacement refused");
+        assert_eq!(stage, "target-pid-reused");
+        assert!(message.contains("reused"), "{message}");
+        // Unconfirmed identity: no saved expected name (or a
+        // blank one) refuses instead of capturing by bare pid.
+        for expected in [None, Some(""), Some("  ")] {
+            let (stage, _) =
+                expected_identity_refusal(4242, expected, None, &["DAW.exe"], 100)
+                    .expect("missing expected name refused");
+            assert_eq!(stage, "target-name-missing");
+        }
     }
 
     #[test]
