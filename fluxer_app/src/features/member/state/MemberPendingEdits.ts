@@ -7,6 +7,15 @@ const ECHO_GRACE_MS = 5000;
 
 export type MemberEditField = 'mute' | 'deaf' | `role:${string}`;
 
+/** Member fields as a gateway GUILD_MEMBER_UPDATE reports
+ * them. Absent mute/deaf stay undefined: an echo that does
+ * not report a field cannot prove that field. */
+export interface MemberEchoObserved {
+	readonly mute?: boolean;
+	readonly deaf?: boolean;
+	readonly roles: ReadonlyArray<string>;
+}
+
 interface QueuedEdit {
 	readonly value: boolean;
 	readonly send: (value: boolean) => Promise<unknown>;
@@ -18,8 +27,7 @@ interface MemberEditSession {
 	readonly fields: Set<MemberEditField>;
 	readonly accepted: Map<MemberEditField, boolean>;
 	running: boolean;
-	confirmed: number;
-	echoes: number;
+	lastObserved: MemberEchoObserved | null;
 	graceTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -63,8 +71,7 @@ class MemberPendingEdits {
 				fields: new Set(),
 				accepted: new Map(),
 				running: false,
-				confirmed: 0,
-				echoes: 0,
+				lastObserved: null,
 				graceTimer: null,
 			};
 			this.sessions.set(key, session);
@@ -76,12 +83,35 @@ class MemberPendingEdits {
 		if (!session.running) void this.drain(key, session);
 	}
 
-	observeEcho(guildId: string, userId: string): void {
+	observeEcho(guildId: string, userId: string, observed: MemberEchoObserved): void {
 		const key = memberKey(guildId, userId);
 		const session = this.sessions.get(key);
 		if (!session) return;
-		session.echoes += 1;
+		// An echo is evidence about values, not a count: any
+		// GUILD_MEMBER_UPDATE for this member (nick change, a
+		// moderator's unrelated edit, one that raced ahead of
+		// our REST response) used to increment a counter, and
+		// echoes >= confirmed then dropped the optimistic
+		// desired values before the gateway had reported our
+		// edit at all, flapping the UI back to the stale
+		// confirmed state. Only an observed state that already
+		// equals every accepted field may settle the session;
+		// anything else waits for the grace timer.
+		session.lastObserved = observed;
 		this.settleIfIdle(key, session);
+	}
+
+	private echoProvesAccepted(session: MemberEditSession): boolean {
+		const observed = session.lastObserved;
+		if (observed == null) return session.accepted.size === 0;
+		for (const [field, value] of session.accepted) {
+			if (field === 'mute' || field === 'deaf') {
+				if (observed[field] !== value) return false;
+			} else if (observed.roles.includes(field.slice('role:'.length)) !== value) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	reset(): void {
@@ -113,7 +143,6 @@ class MemberPendingEdits {
 				continue;
 			}
 			if (this.sessions.get(key) !== session) return;
-			session.confirmed += 1;
 			session.accepted.set(field, edit.value);
 		}
 		session.running = false;
@@ -129,12 +158,17 @@ class MemberPendingEdits {
 
 	private settleIfIdle(key: string, session: MemberEditSession): void {
 		if (session.running || session.queue.size > 0) return;
-		this.clearGrace(session);
-		if (session.echoes >= session.confirmed) {
+		if (this.echoProvesAccepted(session)) {
 			this.finish(key, session);
 			return;
 		}
-		session.graceTimer = setTimeout(() => this.finish(key, session), ECHO_GRACE_MS);
+		// An unproving echo must not restart the grace clock:
+		// unrelated member updates arriving faster than the
+		// grace window would keep the optimistic values (and
+		// the session) alive indefinitely.
+		if (session.graceTimer === null) {
+			session.graceTimer = setTimeout(() => this.finish(key, session), ECHO_GRACE_MS);
+		}
 	}
 
 	private finish(key: string, session: MemberEditSession): void {
