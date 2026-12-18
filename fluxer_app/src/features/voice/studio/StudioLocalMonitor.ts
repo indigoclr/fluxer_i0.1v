@@ -35,6 +35,7 @@ import {
 	STUDIO_PCM_SAMPLE_RATE,
 	StudioPcmContentMeter,
 	studioPcmFirstZeroHop,
+	type StudioPcmContentCounters,
 } from '@app/features/voice/studio/StudioPcmContent';
 import {isStudioMixerUiVisible} from '@app/features/voice/studio/StudioSendPolicy';
 import {resolveStoredOutputSinkId, routeOutputToSink} from '@app/features/voice/utils/OutputSinkRouting';
@@ -188,6 +189,10 @@ export interface StudioPlayerBusDiagnostics {
 	readonly startFailures: number;
 	readonly noPlaybackRestarts: number;
 	readonly lastFrameAtMs: number;
+	/** Full content meter (rate windows / seq / gap change
+	 * points), as on the publish buses: selected fields alone
+	 * could not name a receive jitter/rate failure. */
+	readonly pcmContent: StudioPcmContentCounters;
 }
 interface PlayerHops {
 	subscriberFrames: number;
@@ -299,6 +304,7 @@ export function getStudioLocalPlayerDiagnostics(): {
 			startFailures: state.startFailures,
 			noPlaybackRestarts: hops.noPlaybackRestarts,
 			lastFrameAtMs: hops.lastFrameAtMs,
+			pcmContent: state.meter.snapshot(),
 		};
 	};
 	return {
